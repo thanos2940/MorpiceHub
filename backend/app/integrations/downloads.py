@@ -38,6 +38,7 @@ from app.integrations.qbittorrent import (
     format_eta,
     format_size,
     format_speed,
+    merge_torrents_by_hash,
     qbittorrent,
 )
 from app.models import Role, User
@@ -518,23 +519,6 @@ def _telemetry(
     return payload
 
 
-def _merge_torrents_by_hash(*batches: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Merge torrent summary lists into a fresh list, deduplicated by lowercased hash."""
-    merged: list[dict[str, Any]] = []
-    seen_hashes: set[str] = set()
-    for batch in batches:
-        for torrent in batch:
-            if not isinstance(torrent, dict):
-                continue
-            h = str(torrent.get("hash") or "").strip().lower()
-            if h:
-                if h in seen_hashes:
-                    continue
-                seen_hashes.add(h)
-            merged.append(torrent)
-    return merged
-
-
 def download_monitoring_configured() -> bool:
     """Return True when any download telemetry source is configured."""
     return bool(qbittorrent.configured or radarr.configured or sonarr.configured)
@@ -783,7 +767,7 @@ async def get_filtered_download_telemetry(
                 }
                 if not requested_hash_set.issubset(matched_hashes):
                     fallback_torrents = await qbittorrent.get_non_seeding_torrents_summary()
-                    torrents = _merge_torrents_by_hash(torrents, fallback_torrents)
+                    torrents = merge_torrents_by_hash(torrents, fallback_torrents)
             else:
                 torrents = await qbittorrent.get_all_torrents_summary()
         except ServiceMaintenanceError as exc:
@@ -1043,7 +1027,7 @@ async def get_admin_stuck_downloads_summary() -> dict[str, Any]:
                     qbittorrent.get_torrents_summary(hashes=queue_hashes),
                     qbittorrent.get_non_seeding_torrents_summary(),
                 )
-                torrents = _merge_torrents_by_hash(by_hash, non_seeding)
+                torrents = merge_torrents_by_hash(by_hash, non_seeding)
             elif queue_hashes:
                 torrents = await qbittorrent.get_torrents_summary(hashes=queue_hashes)
             else:
@@ -1220,7 +1204,7 @@ async def fetch_targeted_download_enrichment(
                 qbittorrent.get_torrents_summary(hashes=requested_hashes),
                 qbittorrent.get_non_seeding_torrents_summary(),
             )
-            torrents = _merge_torrents_by_hash(by_hash, non_seeding)
+            torrents = merge_torrents_by_hash(by_hash, non_seeding)
         elif requested_hashes:
             torrents = await qbittorrent.get_torrents_summary(hashes=requested_hashes)
             matched_hashes = {
@@ -1230,7 +1214,7 @@ async def fetch_targeted_download_enrichment(
             }
             if not requested_hashes.issubset(matched_hashes):
                 fallback_torrents = await qbittorrent.get_non_seeding_torrents_summary()
-                torrents = _merge_torrents_by_hash(torrents, fallback_torrents)
+                torrents = merge_torrents_by_hash(torrents, fallback_torrents)
         else:
             torrents = await qbittorrent.get_non_seeding_torrents_summary()
     except (ServiceMaintenanceError, IntegrationError) as exc:

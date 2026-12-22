@@ -83,6 +83,30 @@ def _normalize_hashes(hashes: Iterable[str] | None) -> tuple[str, ...] | None:
     }
     return tuple(sorted(normalized))
 
+
+def merge_torrents_by_hash(*batches: Iterable[Any]) -> list[dict[str, Any]]:
+    """Merge torrent batches into a fresh list, deduplicated by lowercased hash.
+
+    Non-dict items are skipped, non-empty hashes are normalized via
+    ``str(torrent.get("hash") or "").strip().lower()`` with first-seen
+    precedence, and hashless/blank-hash dicts are retained without
+    deduplication.
+    """
+    merged: list[dict[str, Any]] = []
+    seen_hashes: set[str] = set()
+    for batch in batches:
+        for torrent in batch:
+            if not isinstance(torrent, dict):
+                continue
+            h = str(torrent.get("hash") or "").strip().lower()
+            if h:
+                if h in seen_hashes:
+                    continue
+                seen_hashes.add(h)
+            merged.append(torrent)
+    return merged
+
+
 NUM_EQUIV = {
     "1": "one",
     "one": "1",
@@ -598,19 +622,7 @@ class QBittorrentClient(ServiceClient):
         batches = await asyncio.gather(
             *(self._fetch_torrents_request(filter_status, chunk) for chunk in chunks)
         )
-        merged: list[dict] = []
-        seen_hashes: set[str] = set()
-        for batch in batches:
-            for torrent in batch:
-                if not isinstance(torrent, dict):
-                    continue
-                h = str(torrent.get("hash") or "").strip().lower()
-                if h:
-                    if h in seen_hashes:
-                        continue
-                    seen_hashes.add(h)
-                merged.append(torrent)
-        return merged
+        return merge_torrents_by_hash(*batches)
 
     async def get_torrents(
         self,
@@ -722,19 +734,7 @@ class QBittorrentClient(ServiceClient):
                 for status in NON_SEEDING_TORRENT_FILTERS
             )
         )
-        merged: list[dict[str, Any]] = []
-        seen_hashes: set[str] = set()
-        for batch in batches:
-            for torrent in batch:
-                if not isinstance(torrent, dict):
-                    continue
-                h = str(torrent.get("hash") or "").strip().lower()
-                if h:
-                    if h in seen_hashes:
-                        continue
-                    seen_hashes.add(h)
-                merged.append(torrent)
-        return merged
+        return merge_torrents_by_hash(*batches)
 
     async def get_torrents_summary(
         self,
