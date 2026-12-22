@@ -360,3 +360,232 @@ test("Requests.tsx excludes hiddenWatchlistKeys from tab counts and filteredRequ
   assert.match(reqSrc, /key: "all", label: t\("requests\.tabs\.all"\), count: visibleRequests\.length/);
 });
 
+test("Toast renders generic action pill with 8000ms minimum duration, no undo shortcuts, and no 2-line clamp", async () => {
+  const { Toast } = await server.ssrLoadModule("./src/components/Toast.tsx");
+
+  const withActionHtml = renderToStaticMarkup(
+    React.createElement(Toast, {
+      toast: {
+        id: "action-1",
+        type: "warning",
+        title: "Watchlist removed — cleanup incomplete",
+        message:
+          'Removed "Dune: Part Two" from your Watchlist, but the active download could not be stopped automatically. The server owner can stop the remaining download for you.',
+        actionLabel: "Cleanup",
+        durationMs: 5000,
+        action: {
+          label: "Report issue",
+          onClick: () => {},
+        },
+      },
+      onClose: () => {},
+    }),
+  );
+
+  assert.match(withActionHtml, />Report issue<\/button>/, "Toast must render the generic action button");
+  assert.match(withActionHtml, />Cleanup<\/span>/, "Passive actionLabel badge must still render alongside action");
+  assert.doesNotMatch(
+    withActionHtml,
+    /aria-keyshortcuts=/,
+    "Generic action button must not advertise undo keyboard shortcuts",
+  );
+  assert.match(
+    withActionHtml,
+    /(?:\bmin-h-11\b|\bmin-h-\[44px\])/,
+    "Generic action button must meet 44px minimum height",
+  );
+  assert.match(
+    withActionHtml,
+    /animation-duration:8000ms/,
+    "Toast must enforce an 8000ms minimum duration for generic action toasts even when 5000ms is passed",
+  );
+  assert.doesNotMatch(
+    withActionHtml,
+    /\bline-clamp-2\b/,
+    "Warning toast with generic action must not clamp the message to 2 lines",
+  );
+
+  const defaultActionHtml = renderToStaticMarkup(
+    React.createElement(Toast, {
+      toast: {
+        id: "action-default",
+        type: "warning",
+        title: "Watchlist removed — cleanup incomplete",
+        message: "Default duration check",
+        action: {
+          label: "Open Downloads",
+          onClick: () => {},
+        },
+      },
+      onClose: () => {},
+    }),
+  );
+  assert.match(
+    defaultActionHtml,
+    /animation-duration:8000ms/,
+    "Toast must default to 8000ms when durationMs is omitted on a generic action toast",
+  );
+
+  const longerActionHtml = renderToStaticMarkup(
+    React.createElement(Toast, {
+      toast: {
+        id: "action-10s",
+        type: "warning",
+        title: "Watchlist removed — cleanup incomplete",
+        message: "Admin partial failure",
+        durationMs: 10000,
+        diagnostic: "radarr, qbittorrent",
+        action: {
+          label: "Open Downloads",
+          onClick: () => {},
+        },
+      },
+      onClose: () => {},
+      showDiagnostics: true,
+    }),
+  );
+  assert.match(
+    longerActionHtml,
+    /animation-duration:10000ms/,
+    "Toast must preserve explicit durationMs longer than 8000ms",
+  );
+  assert.match(longerActionHtml, /radarr, qbittorrent/, "Admin toast must render diagnostic details");
+
+  const memberHiddenDiagHtml = renderToStaticMarkup(
+    React.createElement(Toast, {
+      toast: {
+        id: "action-member",
+        type: "warning",
+        title: "Watchlist removed — cleanup incomplete",
+        message: "Member partial failure",
+        durationMs: 10000,
+        diagnostic: "radarr, qbittorrent",
+        action: {
+          label: "Report issue",
+          onClick: () => {},
+        },
+      },
+      onClose: () => {},
+      showDiagnostics: false,
+    }),
+  );
+  assert.doesNotMatch(
+    memberHiddenDiagHtml,
+    /radarr, qbittorrent/,
+    "Toast must not render diagnostics when showDiagnostics is false",
+  );
+
+  for (const persistentDuration of [0, Infinity]) {
+    const persistentHtml = renderToStaticMarkup(
+      React.createElement(Toast, {
+        toast: {
+          id: `action-persistent-${persistentDuration}`,
+          type: "warning",
+          title: "Persistent",
+          message: "Stays open",
+          durationMs: persistentDuration,
+          action: {
+            label: "Open Downloads",
+            onClick: () => {},
+          },
+        },
+        onClose: () => {},
+      }),
+    );
+    assert.doesNotMatch(
+      persistentHtml,
+      /data-toast-progress/,
+      `Persistent toast with durationMs=${persistentDuration} must not render an auto-dismiss progress bar`,
+    );
+  }
+});
+
+test("Requests.tsx wires role-aware partial-failure cancel toast actions, diagnostics, and bilingual copy", async () => {
+  const reqSrc = readSrc("pages/Requests.tsx");
+  const pageHeader = reqSrc.match(/export default function RequestsPage\(\) \{[\s\S]{0,600}/);
+  assert.ok(pageHeader, "RequestsPage must exist");
+  assert.match(
+    pageHeader[0],
+    /const\s*\{\s*openReportIssue\s*\}\s*=\s*useReportIssue\(\);/,
+    "RequestsPage must call useReportIssue()",
+  );
+
+  const cancelMatch = reqSrc.match(
+    /const handleConfirmCancel = async \(\) => \{[\s\S]*?finally \{\s*setCancelling\(false\);\s*\}\s*\};/,
+  );
+  assert.ok(cancelMatch, "handleConfirmCancel must exist");
+  const block = cancelMatch[0];
+
+  assert.match(block, /durationMs:\s*10000/, "Partial-failure cancel toast must stay visible for at least 8000ms");
+  assert.match(
+    block,
+    /t\("requests\.cancelPartialWarningAdmin",\s*\{\s*title:\s*cancelledTitle\s*\}\)/,
+    "Admin cancel toast must interpolate cancelledTitle into cancelPartialWarningAdmin",
+  );
+  assert.match(
+    block,
+    /t\("requests\.cancelPartialWarning",\s*\{\s*title:\s*cancelledTitle\s*\}\)/,
+    "Member cancel toast must interpolate cancelledTitle into cancelPartialWarning",
+  );
+  assert.match(
+    block,
+    /res\.failed_services[\s\S]*?res\.warning/,
+    "Admin cancel toast diagnostic must prefer res.failed_services and fall back to res.warning",
+  );
+  assert.match(
+    block,
+    /isAdmin[\s\S]*?undefined/,
+    "Diagnostic must be undefined for non-admin members",
+  );
+  assert.match(
+    block,
+    /t\("requests\.cancelPartialOpenDownloads"\)[\s\S]*?setToast\(null\)[\s\S]*?navigate\("\/admin\?tab=downloads"\)/,
+    "Admin action must close the toast and navigate to /admin?tab=downloads",
+  );
+  assert.match(
+    block,
+    /t\("requests\.cancelPartialReportAction"\)[\s\S]*?setToast\(null\)[\s\S]*?openReportIssue\(\{[\s\S]*?initialSummary:\s*t\("requests\.cancelPartialReportSummary",\s*\{[\s\S]*?title:\s*cancelledTitle[\s\S]*?\}\)[\s\S]*?context:\s*\{\s*title:\s*cancelledTitle\s*\}/,
+    "Member action must close the toast and open ReportIssueSheet with initialSummary and title context",
+  );
+
+  const { en, el } = await server.ssrLoadModule("./src/i18n.ts");
+  for (const key of [
+    "cancelPartialWarning",
+    "cancelPartialWarningAdmin",
+    "cancelPartialReportAction",
+    "cancelPartialOpenDownloads",
+    "cancelPartialReportSummary",
+  ]) {
+    assert.equal(typeof en.requests[key], "string", `Missing en.requests.${key}`);
+    assert.equal(typeof el.requests[key], "string", `Missing el.requests.${key}`);
+    assert.doesNotMatch(
+      en.requests[key],
+      /qBittorrent|Radarr|Sonarr|Pulsarr|Maintainerr/i,
+      `EN requests.${key} must not leak internal service names`,
+    );
+    assert.doesNotMatch(
+      el.requests[key],
+      /qBittorrent|Radarr|Sonarr|Pulsarr|Maintainerr/i,
+      `EL requests.${key} must not leak internal service names`,
+    );
+  }
+  for (const key of [
+    "cancelPartialWarning",
+    "cancelPartialWarningAdmin",
+    "cancelPartialReportSummary",
+  ]) {
+    assert.match(en.requests[key], /\{\{title\}\}/, `EN requests.${key} must interpolate {{title}}`);
+    assert.match(el.requests[key], /\{\{title\}\}/, `EL requests.${key} must interpolate {{title}}`);
+  }
+  assert.doesNotMatch(
+    en.requests.cancelPartialWarning,
+    /retry|manually/i,
+    "EN member cancelPartialWarning must not tell regular members to retry or check manually",
+  );
+  assert.doesNotMatch(
+    el.requests.cancelPartialWarning,
+    /δοκίμασε ξανά|χειροκίνητα/i,
+    "EL member cancelPartialWarning must not tell regular members to retry or check manually",
+  );
+});
+

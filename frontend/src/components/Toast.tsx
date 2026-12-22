@@ -35,6 +35,7 @@ export interface ToastData {
   durationMs?: number;
   undoLabel?: string;
   onUndo?: () => void;
+  action?: { label: string; onClick: () => void };
 }
 
 interface ToastProps {
@@ -48,6 +49,7 @@ const EXIT_MS = 240;
 const SNAP_BACK_FALLBACK_MS = 400;
 const DISMISS_OFFSET = -36;
 const DISMISS_VELOCITY = -0.3; // px per ms (-300 px/s)
+const ACTION_MIN_DURATION_MS = 8_000;
 
 function isEditableElement(el: Element | null): boolean {
   if (!el) return false;
@@ -167,12 +169,16 @@ export function Toast({ toast, onClose, showDiagnostics = false, onPauseChange }
       ? 12_000
       : activeToast?.onUndo
         ? UNDO_DELETE_DURATION_MS
-        : 5000);
+        : activeToast?.action
+          ? ACTION_MIN_DURATION_MS
+          : 5000);
   const durationMs = isPersistent
     ? 0
     : activeToast?.onUndo
       ? Math.max(rawDurationMs, UNDO_DELETE_DURATION_MS)
-      : rawDurationMs;
+      : activeToast?.action
+        ? Math.max(rawDurationMs, ACTION_MIN_DURATION_MS)
+        : rawDurationMs;
   const remainingRef = useRef(durationMs);
   const startedAtRef = useRef(0);
   const lastToastIdRef = useRef<string | null>(null);
@@ -466,6 +472,19 @@ export function Toast({ toast, onClose, showDiagnostics = false, onPauseChange }
               className="flex min-h-[44px] shrink-0 self-start items-center justify-center rounded-full bg-accent/[0.18] px-3.5 py-1.5 text-footnote font-semibold text-accent-text ring-1 ring-inset ring-accent/35 sm:-mt-1.5 transition-transform hover:bg-accent/[0.26] active:scale-95"
             >
               {item.undoLabel}
+            </button>
+          )}
+          {!(item.onUndo && item.undoLabel) && item.action && (
+            <button
+              type="button"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                item.action?.onClick();
+              }}
+              className="flex min-h-[44px] shrink-0 self-start items-center justify-center rounded-full bg-accent/[0.18] px-3.5 py-1.5 text-footnote font-semibold text-accent-text ring-1 ring-inset ring-accent/35 sm:-mt-1.5 transition-transform hover:bg-accent/[0.26] active:scale-95"
+            >
+              {item.action.label}
             </button>
           )}
         </div>
