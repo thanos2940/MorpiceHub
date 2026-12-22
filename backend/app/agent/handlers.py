@@ -1866,7 +1866,13 @@ async def get_media_tracks(
                     f"Sampled S{resolved_season:02d}E01 since no specific episode was requested."
                 )
 
-    tracks = await plex.get_media_tracks(target_rk)
+    try:
+        tracks = await plex.get_media_tracks(target_rk)
+    except ServiceMaintenanceError:
+        raise
+    except IntegrationError as exc:
+        log.warning("get_media_tracks track lookup failed for %r (%s): %s", resolved_title, target_rk, exc)
+        return {"error": "Plex could not load media tracks right now."}
     if tracks is None:
         return {
             "found": False,

@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from app.config import settings
-from app.integrations.base import TTL_QUERY, ServiceClient, async_ttl_cache
+from app.integrations.base import (
+    TTL_QUERY,
+    IntegrationError,
+    ServiceClient,
+    ServiceMaintenanceError,
+    async_ttl_cache,
+)
 from app.integrations.plex import plex
+from app.resilience import run_bounded_batch
 
 log = logging.getLogger(__name__)
 
@@ -94,17 +100,51 @@ class MaintainerrClient(ServiceClient):
             return []
 
         if plex.configured:
-            sem = asyncio.Semaphore(8)
+            unavailable_reason = getattr(plex, "unavailable_reason", None)
+            reason = unavailable_reason() if callable(unavailable_reason) else None
+            if reason == "maintenance":
+                log.debug("Maintainerr Plex metadata lookup skipped (maintenance mode)")
+                raise ServiceMaintenanceError(plex.name)
+            if reason == "circuit_breaker_open":
+                exc = plex._breaker_open_error(plex.breaker.retry_after())
+                log.debug(
+                    "Maintainerr Plex metadata lookup skipped (circuit breaker open): %s",
+                    exc,
+                )
+                raise exc
 
-            async def _fetch_metadata(rating_key: str) -> dict | None:
-                async with sem:
-                    return await plex.get_metadata(rating_key)
+            async def _fetch_metadata(entry: dict[str, Any]) -> dict | None:
+                return await plex.get_metadata(entry["media_server_id"])
 
-            metas = await asyncio.gather(
-                *(_fetch_metadata(entry["media_server_id"]) for entry in pending),
-                return_exceptions=True,
+            outcome = await run_bounded_batch(
+                pending,
+                _fetch_metadata,
+                concurrency=8,
             )
-            for entry, meta in zip(pending, metas, strict=True):
+            if outcome.aborted and outcome.aborted_by is not None:
+                log.debug(
+                    "Maintainerr Plex metadata lookup aborted after %d/%d item(s): %s",
+                    len(outcome.succeeded),
+                    len(pending),
+                    outcome.aborted_by,
+                )
+                raise outcome.aborted_by
+
+            if not outcome.succeeded:
+                first_integration_error = next(
+                    (
+                        item_outcome.error
+                        for item_outcome in outcome.errors
+                        if isinstance(item_outcome.error, IntegrationError)
+                    ),
+                    None,
+                )
+                if first_integration_error is not None:
+                    raise first_integration_error
+
+            for item_outcome in outcome.items:
+                entry = item_outcome.item
+                meta = item_outcome.value if item_outcome.ok else None
                 if isinstance(meta, dict):
                     entry["title"] = meta.get("title") or f"Plex #{entry['media_server_id']}"
                     entry["year"] = meta.get("year")
