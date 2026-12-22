@@ -9,6 +9,7 @@ import {
   type SharedMutationItem,
 } from "../api";
 import type { ToastDiagnostic } from "../components/Toast";
+import { formatIntegrationName } from "./maintenanceDegraded";
 
 export interface ResolvedAdminError {
   message: string;
@@ -144,7 +145,7 @@ export function formatMutationTitle(
         : null;
     const maintenance = typeof detail?.maintenance === "boolean" ? detail.maintenance : null;
     if (rawService && maintenance !== null) {
-      const service = rawService.charAt(0).toUpperCase() + rawService.slice(1);
+      const service = formatIntegrationName(rawService);
       return maintenance
         ? t("admin.ops.maintenanceEnabledTitle", { service })
         : t("admin.ops.maintenanceDisabledTitle", { service });

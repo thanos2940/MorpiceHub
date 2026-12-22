@@ -20,6 +20,7 @@ const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
 const i18n = i18nMod.default;
 const {
   formatDaysLeft,
+  formatDegradedSourceName,
   localizeDownloadState,
   localizeStreamTitle,
   localizeTrackLabel,
@@ -124,6 +125,41 @@ test("localizeTrackLabel and localizeStreamTitle fall back to localized labels",
   assert.equal(localizeStreamTitle("Dune: Part Two", tEn), "Dune: Part Two");
   assert.equal(localizeStreamTitle("", tEn), "Plex stream");
   assert.equal(localizeStreamTitle(undefined, tEl), "Ροή Plex");
+});
+
+test("formatDegradedSourceName localizes composite keys, preserves brand casing, and humanizes unknown snake_case keys", () => {
+  const tEn = i18n.getFixedT("en");
+  const tEl = i18n.getFixedT("el");
+
+  // Composite subsystem keys in EN and EL
+  assert.equal(formatDegradedSourceName("arr_health", tEn), "Arr health");
+  assert.equal(formatDegradedSourceName("downloads", tEn), "Downloads");
+  assert.equal(formatDegradedSourceName("integrations", tEn), "Integrations");
+
+  assert.equal(formatDegradedSourceName("arr_health", tEl), "Υγεία Radarr / Sonarr");
+  assert.equal(formatDegradedSourceName("downloads", tEl), "Λήψεις");
+  assert.equal(formatDegradedSourceName("integrations", tEl), "Συνδέσεις");
+
+  // Canonical integration brand names in both locales
+  assert.equal(formatDegradedSourceName("qbittorrent", tEn), "qBittorrent");
+  assert.equal(formatDegradedSourceName("qbittorrent", tEl), "qBittorrent");
+  assert.equal(formatDegradedSourceName("omnisub", tEn), "OmniSub");
+  assert.equal(formatDegradedSourceName("omnisub", tEl), "OmniSub");
+
+  // Mixed-case and whitespace normalization
+  assert.equal(formatDegradedSourceName("QBITTORRENT", tEn), "qBittorrent");
+  assert.equal(formatDegradedSourceName("  Arr_Health  ", tEn), "Arr health");
+  assert.equal(formatDegradedSourceName("Arr_Health", tEl), "Υγεία Radarr / Sonarr");
+
+  // Unknown snake_case keys convert underscores to spaces
+  assert.equal(formatDegradedSourceName("custom_worker", tEn), "Custom worker");
+  assert.equal(formatDegradedSourceName("custom_worker", tEl), "Custom worker");
+  assert.equal(formatDegradedSourceName("media__sync_job", tEn), "Media sync job");
+
+  // Empty, whitespace-only, or underscore-only keys return safely
+  assert.equal(formatDegradedSourceName("", tEn), "");
+  assert.equal(formatDegradedSourceName("   ", tEl), "");
+  assert.equal(formatDegradedSourceName("___", tEn), "");
 });
 
 test("requests.errors includes localized maintenance and circuit-breaker copy in EN and EL", () => {
