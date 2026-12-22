@@ -1,7 +1,14 @@
 import assert from "node:assert";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
+import {
+  SW_CACHE_PLACEHOLDER_TOKEN,
+  SW_CACHE_PREFIX,
+  stampServiceWorkerCacheVersion,
+} from "../scripts/stamp-sw-cache.mjs";
 
 const mainSrc = fs.readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
 const swSrc = fs.readFileSync(new URL("../public/sw.js", import.meta.url), "utf8");
@@ -30,21 +37,42 @@ test("main.tsx defers production SW registration until window load with bounded 
   assert.match(mainSrc, /navigator\.serviceWorker\.getRegistrations\(\)/);
 });
 
-test("sw.js bumps cache version, trims redundant precache entries, and reuses HTTP cache", async () => {
-  const versionMatch = swSrc.match(/const CACHE_NAME = "morpicehub-pwa-v(\d+)";/);
-  assert(versionMatch, "CACHE_NAME must follow morpicehub-pwa-vN format");
-  assert(Number(versionMatch[1]) >= 11, "CACHE_NAME must be bumped past v10");
+test("sw.js uses build-hash placeholder, fetches index.html once with reload, and populates both root and index cache entries", async () => {
+  assert.match(
+    swSrc,
+    /const CACHE_NAME = "morpicehub-pwa-__BUILD_HASH__";/,
+    "CACHE_NAME in public/sw.js must use the build-hash placeholder token",
+  );
 
   // Execute sw.js in a minimal Worker-like sandbox to test install precaching behavior directly.
   const listeners = {};
   const addedRequests = [];
+  const fetchedRequests = [];
   const cachedResponses = new Map();
+
+  const indexHtmlBody = `
+    <script type="module" src="/hub/assets/index-ABC12345.js"></script>
+    <link rel="stylesheet" href="/hub/assets/index-DEF67890.css" />
+  `;
 
   class FakeRequest {
     constructor(url, init = {}) {
       this.url = url;
       this.cache = init.cache ?? "default";
     }
+  }
+
+  function makeHtmlResponse(body) {
+    return {
+      ok: true,
+      status: 200,
+      clone() {
+        return makeHtmlResponse(body);
+      },
+      async text() {
+        return body;
+      },
+    };
   }
 
   const fakeCache = {
@@ -54,21 +82,10 @@ test("sw.js bumps cache version, trims redundant precache entries, and reuses HT
           ? { url: reqOrUrl, cache: "default" }
           : { url: reqOrUrl.url, cache: reqOrUrl.cache };
       addedRequests.push(entry);
-      if (entry.url.endsWith("/index.html")) {
-        cachedResponses.set(entry.url, {
-          ok: true,
-          clone() {
-            return {
-              async text() {
-                return `
-                  <script type="module" src="/hub/assets/index-ABC12345.js"></script>
-                  <link rel="stylesheet" href="/hub/assets/index-DEF67890.css" />
-                `;
-              },
-            };
-          },
-        });
-      }
+    },
+    async put(reqOrUrl, response) {
+      const key = typeof reqOrUrl === "string" ? reqOrUrl : reqOrUrl.url;
+      cachedResponses.set(key, response);
     },
     async match(url) {
       return cachedResponses.get(url);
@@ -81,6 +98,17 @@ test("sw.js bumps cache version, trims redundant precache entries, and reuses HT
     Promise,
     console,
     Request: FakeRequest,
+    async fetch(reqOrUrl, init = {}) {
+      const entry =
+        typeof reqOrUrl === "string"
+          ? { url: reqOrUrl, cache: init.cache ?? "default" }
+          : { url: reqOrUrl.url, cache: reqOrUrl.cache };
+      fetchedRequests.push(entry);
+      if (entry.url === "/hub/index.html") {
+        return makeHtmlResponse(indexHtmlBody);
+      }
+      throw new Error(`Unexpected fetch during install: ${entry.url}`);
+    },
     caches: {
       async open() {
         return fakeCache;
@@ -118,10 +146,35 @@ test("sw.js bumps cache version, trims redundant precache entries, and reuses HT
     assert.strictEqual(byUrl.has(excluded), false, `${excluded} should not be precached on install`);
   }
 
-  // HTML and manifest entries must use cache: "reload".
-  for (const reloadUrl of ["/hub/", "/hub/index.html", "/hub/manifest.webmanifest"]) {
-    assert.strictEqual(byUrl.get(reloadUrl), "reload", `${reloadUrl} should use cache: "reload"`);
-  }
+  // index.html must be fetched exactly once with cache: "reload" and /hub/ must NOT be fetched over the network.
+  assert.deepStrictEqual(
+    fetchedRequests,
+    [{ url: "/hub/index.html", cache: "reload" }],
+    "install must fetch /hub/index.html exactly once with cache: reload",
+  );
+  assert.strictEqual(
+    byUrl.has("/hub/"),
+    false,
+    "/hub/ must not be fetched via cache.add during install",
+  );
+  assert.strictEqual(
+    byUrl.has("/hub/index.html"),
+    false,
+    "/hub/index.html must not be fetched a second time via cache.add",
+  );
+
+  // Both /hub/index.html and /hub/ must be populated in cache via cache.put with cloned responses.
+  assert(cachedResponses.has("/hub/index.html"), "install must cache /hub/index.html via cache.put");
+  assert(cachedResponses.has("/hub/"), "install must cache /hub/ via cache.put");
+  assert.strictEqual(await cachedResponses.get("/hub/index.html").text(), indexHtmlBody);
+  assert.strictEqual(await cachedResponses.get("/hub/").text(), indexHtmlBody);
+
+  // Manifest must still use cache: "reload".
+  assert.strictEqual(
+    byUrl.get("/hub/manifest.webmanifest"),
+    "reload",
+    "/hub/manifest.webmanifest should use cache: \"reload\"",
+  );
 
   // Push notification icon and remaining static icons must use default cache mode.
   for (const iconUrl of [
@@ -147,9 +200,10 @@ test("sw.js bumps cache version, trims redundant precache entries, and reuses HT
 });
 
 function createSwSandbox({
+  swCode = swSrc,
   scope = "https://example.test/hub/",
   origin = "https://example.test",
-  existingCaches = ["morpicehub-pwa-v11", "morpicehub-pwa-v12"],
+  existingCaches = ["morpicehub-pwa-v12", SW_CACHE_PLACEHOLDER_TOKEN],
   navigationPreload = undefined,
   fetchImpl = async () => {
     throw new Error("unexpected fetch");
@@ -223,7 +277,7 @@ function createSwSandbox({
     },
   };
 
-  vm.runInNewContext(swSrc, sandbox);
+  vm.runInNewContext(swCode, sandbox);
 
   return {
     listeners,
@@ -235,13 +289,16 @@ function createSwSandbox({
   };
 }
 
-test("sw.js activate bumps cache to v12, enables navigationPreload when supported, and handles missing navigationPreload", async () => {
-  assert.match(swSrc, /const CACHE_NAME = "morpicehub-pwa-v12";/);
-
+test("sw.js activate deletes prior caches, enables navigationPreload when supported, and handles missing navigationPreload", async () => {
   // 1. Browser with navigationPreload support
   let preloadEnabled = 0;
   const withPreload = createSwSandbox({
-    existingCaches: ["morpicehub-pwa-v10", "morpicehub-pwa-v11", "morpicehub-pwa-v12"],
+    existingCaches: [
+      "morpicehub-pwa-v10",
+      "morpicehub-pwa-v12",
+      "morpicehub-pwa-000000000000",
+      SW_CACHE_PLACEHOLDER_TOKEN,
+    ],
     navigationPreload: {
       async enable() {
         preloadEnabled += 1;
@@ -260,14 +317,14 @@ test("sw.js activate bumps cache to v12, enables navigationPreload when supporte
   assert.strictEqual(preloadEnabled, 1, "activate must call navigationPreload.enable() when supported");
   assert.deepStrictEqual(
     withPreload.deletedCaches,
-    ["morpicehub-pwa-v10", "morpicehub-pwa-v11"],
-    "activate must delete all caches other than morpicehub-pwa-v12",
+    ["morpicehub-pwa-v10", "morpicehub-pwa-v12", "morpicehub-pwa-000000000000"],
+    "activate must delete all prior caches other than the active CACHE_NAME",
   );
   assert.strictEqual(withPreload.getClaimed(), true, "activate must call self.clients.claim()");
 
   // 2. Browser without navigationPreload (e.g. Safari)
   const withoutPreload = createSwSandbox({
-    existingCaches: ["morpicehub-pwa-v11", "morpicehub-pwa-v12"],
+    existingCaches: ["morpicehub-pwa-v12", SW_CACHE_PLACEHOLDER_TOKEN],
     navigationPreload: undefined,
   });
 
@@ -279,13 +336,102 @@ test("sw.js activate bumps cache to v12, enables navigationPreload when supporte
   });
   await safariActivatePromise;
 
-  assert.deepStrictEqual(withoutPreload.deletedCaches, ["morpicehub-pwa-v11"]);
+  assert.deepStrictEqual(withoutPreload.deletedCaches, ["morpicehub-pwa-v12"]);
   assert.strictEqual(withoutPreload.getClaimed(), true);
 
   // 3. Push notification handlers remain registered
   assert.strictEqual(typeof withPreload.listeners.push, "function");
   assert.strictEqual(typeof withPreload.listeners.pushsubscriptionchange, "function");
   assert.strictEqual(typeof withPreload.listeners.notificationclick, "function");
+});
+
+test("stampServiceWorkerCacheVersion deterministically hashes fixture dist outputs, rotates on asset changes, and evicts prior caches on activate", async () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "morpicehub-sw-stamp-"));
+  const createFixture = (name, overrides = {}) => {
+    const dir = path.join(tmpBase, name);
+    fs.mkdirSync(path.join(dir, "assets"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "icons"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "sw.js"), swSrc, "utf8");
+    fs.writeFileSync(
+      path.join(dir, "index.html"),
+      overrides.indexHtml ?? "<!doctype html><script src='/hub/assets/index-AAA.js'></script>",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(dir, "manifest.webmanifest"),
+      overrides.manifest ?? '{"name":"MorpiceHub"}',
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(dir, "assets", overrides.assetName ?? "index-AAA.js"),
+      overrides.assetContent ?? "console.log('build-1');",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(dir, "icons", "icon-192.png"),
+      overrides.iconContent ?? Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x01]),
+    );
+    return dir;
+  };
+
+  try {
+    const dirA1 = createFixture("build-a1");
+    const dirA2 = createFixture("build-a2");
+
+    const resA1 = stampServiceWorkerCacheVersion(dirA1);
+    const resA2 = stampServiceWorkerCacheVersion(dirA2);
+
+    assert.match(resA1.hash, /^[0-9a-f]{12}$/, "build hash must be a 12-char lowercase hex SHA-256 prefix");
+    assert.strictEqual(resA1.cacheName, `${SW_CACHE_PREFIX}${resA1.hash}`);
+    assert.strictEqual(resA1.hash, resA2.hash, "identical dist inputs must produce identical hashes");
+
+    const stampedA1 = fs.readFileSync(path.join(dirA1, "sw.js"), "utf8");
+    const stampedA2 = fs.readFileSync(path.join(dirA2, "sw.js"), "utf8");
+    assert.strictEqual(stampedA1, stampedA2, "identical dist inputs must produce byte-identical sw.js");
+    assert.strictEqual(
+      stampedA1.includes(SW_CACHE_PLACEHOLDER_TOKEN),
+      false,
+      "stamped dist/sw.js must not retain the placeholder token",
+    );
+    assert.match(stampedA1, new RegExp(`const CACHE_NAME = "${resA1.cacheName}";`));
+
+    // Changing any tracked input (asset, index.html, manifest, or icon) must rotate the hash.
+    const dirB = createFixture("build-b", {
+      assetName: "index-BBB.js",
+      assetContent: "console.log('build-2');",
+    });
+    const resB = stampServiceWorkerCacheVersion(dirB);
+    assert.notStrictEqual(resB.hash, resA1.hash, "changed assets must produce a new build hash");
+
+    const dirC = createFixture("build-c", {
+      iconContent: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x02]),
+    });
+    const resC = stampServiceWorkerCacheVersion(dirC);
+    assert.notStrictEqual(resC.hash, resA1.hash, "changed icons must produce a new build hash");
+
+    // Running activate on the newly stamped worker must evict legacy v12 and prior hashed caches.
+    const stampedB = fs.readFileSync(path.join(dirB, "sw.js"), "utf8");
+    const envB = createSwSandbox({
+      swCode: stampedB,
+      existingCaches: ["morpicehub-pwa-v12", resA1.cacheName, resB.cacheName],
+    });
+    let activatePromise;
+    envB.listeners.activate({
+      waitUntil(p) {
+        activatePromise = p;
+      },
+    });
+    await activatePromise;
+
+    assert.deepStrictEqual(
+      envB.deletedCaches,
+      ["morpicehub-pwa-v12", resA1.cacheName],
+      "stamped worker activate must evict legacy v12 and prior hashed caches while keeping active cache",
+    );
+    assert.strictEqual(envB.getClaimed(), true);
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
 });
 
 test("sw.js navigation handler consumes event.preloadResponse, falls back to fetch, and serves offline shell", async () => {
