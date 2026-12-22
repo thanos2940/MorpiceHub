@@ -1528,13 +1528,15 @@ async def fetch_upcoming_and_recent(
     missing_title_fallback: str | None = "Unknown",
 ) -> dict[str, Any]:
     """Concurrently fetch Plex recently added items and Radarr/Sonarr calendar releases."""
+    safe_days = max(1, min(int(days), 60))
+    safe_limit = max(1, min(int(limit), 50))
     degraded: dict[str, str] = {}
     maintenance: list[str] = []
 
     recent_outcome, radarr_outcome, sonarr_outcome = await asyncio.gather(
         call_integration(
             "plex",
-            lambda: plex.get_recently_added(limit=limit),
+            lambda: plex.get_recently_added(limit=safe_limit),
             default=[],
             degraded=degraded,
             maintenance=maintenance,
@@ -1545,7 +1547,7 @@ async def fetch_upcoming_and_recent(
         else _noop_result("plex", []),
         call_integration(
             "radarr",
-            lambda: radarr.get_calendar(days=days),
+            lambda: radarr.get_calendar(days=safe_days),
             default=[],
             degraded=degraded,
             maintenance=maintenance,
@@ -1556,7 +1558,7 @@ async def fetch_upcoming_and_recent(
         else _noop_result("radarr", []),
         call_integration(
             "sonarr",
-            lambda: sonarr.get_calendar(days=days),
+            lambda: sonarr.get_calendar(days=safe_days),
             default=[],
             degraded=degraded,
             maintenance=maintenance,
