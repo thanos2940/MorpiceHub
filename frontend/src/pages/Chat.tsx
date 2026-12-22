@@ -150,6 +150,7 @@ import {
   type ResolvedEscalationState,
 } from "../utils/chatEscalations";
 import {
+  hasActiveConfirmation,
   isUncertainConfirmationError,
   reconcileConfirmationMessages,
 } from "../utils/chatConfirmation";
@@ -1901,6 +1902,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         attempts: nextAttempts,
       });
 
+      const notices = {
+        idleNotice: t("chat.confirm.reconcilingIdle"),
+        expiredNotice: t("chat.confirm.reconcilingExpired"),
+      };
+
       try {
         const conversation = await api.conversation(conversationId);
         if (conversationIdRef.current !== conversationId) {
@@ -1911,11 +1917,17 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           messagesRef.current,
           token,
           conversation.messages,
+          notices,
         );
         if (reconciled.reconciled) {
           stopReconcilingToken(token);
           setMessages((current) => {
-            const res = reconcileConfirmationMessages(current, token, conversation.messages);
+            const res = reconcileConfirmationMessages(
+              current,
+              token,
+              conversation.messages,
+              notices,
+            );
             return res.reconciled ? res.messages : current;
           });
           return;
@@ -1938,9 +1950,29 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         if (currentEntry) {
           currentEntry.timerId = timerId;
         }
+      } else {
+        stopReconcilingToken(token);
+        setMessages((current) =>
+          current.map((m) =>
+            m.id === messageId
+              ? {
+                  ...m,
+                  confirmations: (m.confirmations ?? []).map((c) =>
+                    c.token === token && c.state === "reconciling"
+                      ? {
+                          ...c,
+                          reconcileExhausted: true,
+                          outcome: t("chat.confirm.reconcilingExhausted"),
+                        }
+                      : c,
+                  ),
+                }
+              : m,
+          ),
+        );
       }
     },
-    [stopReconcilingToken],
+    [stopReconcilingToken, t],
   );
 
   const openConversation = useCallback(async (id: number) => {
@@ -2434,7 +2466,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                     errorText: undefined,
                     confirmations: (m.confirmations ?? []).map((c) =>
                       c.token === token
-                        ? { ...c, state: "reconciling" as const, outcome }
+                        ? { ...c, state: "reconciling" as const, outcome, reconcileExhausted: false }
                         : c,
                     ),
                   }
@@ -2487,7 +2519,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                     errorText: undefined,
                     confirmations: (m.confirmations ?? []).map((c) =>
                       c.token === token
-                        ? { ...c, state: "reconciling" as const, outcome }
+                        ? { ...c, state: "reconciling" as const, outcome, reconcileExhausted: false }
                         : c,
                     ),
                   }
@@ -2533,22 +2565,43 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     (messageId: string, token: string) => {
       const convId = conversationIdRef.current;
       if (convId != null) {
+        setMessages((current) =>
+          current.map((m) =>
+            m.id === messageId
+              ? {
+                  ...m,
+                  confirmations: (m.confirmations ?? []).map((c) =>
+                    c.token === token && c.reconcileExhausted
+                      ? {
+                          ...c,
+                          reconcileExhausted: false,
+                          outcome: t("chat.confirm.reconcilingTimeout"),
+                        }
+                      : c,
+                  ),
+                }
+              : m,
+          ),
+        );
         void reconcileConfirmation(convId, messageId, token);
       }
     },
-    [reconcileConfirmation],
+    [reconcileConfirmation, t],
   );
 
   const cancelConfirmation = useCallback(
     async (messageId: string, token: string) => {
       if (isBusy()) return;
+      stopReconcilingToken(token);
       setMessages((current) =>
       current.map((m) =>
         m.id === messageId
           ? {
               ...m,
               confirmations: (m.confirmations ?? []).map((c) =>
-                c.token === token ? { ...c, state: "cancelled" as const } : c,
+                c.token === token
+                  ? { ...c, state: "cancelled" as const, reconcileExhausted: false }
+                  : c,
               ),
             }
           : m,
@@ -2564,7 +2617,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   ...m,
                   confirmations: (m.confirmations ?? []).map((c) =>
                     c.token === token
-                      ? { ...c, state: "cancelled" as const, outcome: res.message }
+                      ? { ...c, state: "cancelled" as const, outcome: res.message, reconcileExhausted: false }
                       : c,
                   ),
                 }
@@ -2575,7 +2628,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     } catch {
       /* keep local cancelled state so the card stays dismissed */
     }
-  }, [isBusy]);
+  }, [isBusy, stopReconcilingToken]);
 
   // Handle incoming contextual navigation state (prompt, subtitleContext, attachedStream).
   // Contextual jumps from other pages always start a clean new conversation.
@@ -4113,9 +4166,7 @@ export const MessageBubble = memo(function MessageBubble({
 
   const effectiveOptions: ChatOption[] =
     message.options && message.options.length > 0 ? message.options : parsedOptions;
-  const hasPendingConfirmation = confirmations.some(
-    (c) => c.state === "pending" || c.state === "sending",
-  );
+  const hasPendingConfirmation = hasActiveConfirmation(confirmations);
   const canRetry = Boolean(message.error && message.retryPayload);
   const showCopy = Boolean(cleanContent) && !revealing;
   const thinkingLabel = message.isThinking

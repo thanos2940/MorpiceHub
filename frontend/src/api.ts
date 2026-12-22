@@ -2231,6 +2231,7 @@ export interface PersistedConfirmation {
   payload: ConfirmationPayload;
   state: "pending" | "resolved" | "cancelled";
   outcome?: string | null;
+  live_status?: "running" | "idle" | "expired";
 }
 
 export type ChatWidget =
