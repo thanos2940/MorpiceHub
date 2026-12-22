@@ -12,8 +12,12 @@ from app.auth.deps import get_current_user
 from app.auth.plex_oauth import authorise, build_auth_url, plex_tv
 from app.config import settings
 from app.db import get_session, open_session
-from app.errors import map_integration_error
-from app.integrations.base import IntegrationError
+from app.errors import StructuredHTTPException, map_integration_error
+from app.integrations.base import (
+    CircuitBreakerOpenError,
+    IntegrationError,
+    ServiceMaintenanceError,
+)
 from app.integrations.pulsarr import pulsarr
 from app.models import Role, User, utcnow
 from app.security import (
@@ -136,15 +140,25 @@ async def claim_login(
 
     decision = await authorise(account, token)
     if decision.get("upstream_error"):
-        log.warning(
-            "Authorisation backends unavailable for %s: %s",
-            account.get("username"),
-            decision["upstream_error"],
-        )
-        raise HTTPException(
-            status.HTTP_502_BAD_GATEWAY,
-            # upstream_error is built from IntegrationError.public_message only.
-            f"Unable to verify server access right now: {decision['upstream_error']}",
+        # upstream_error is built from IntegrationError.public_message only.
+        detail = f"Unable to verify server access right now: {decision['upstream_error']}"
+        log_context = f"Authorisation backends unavailable for {account.get('username')}"
+        primary_exc = decision.get("upstream_exception")
+        if isinstance(primary_exc, IntegrationError):
+            raise map_integration_error(
+                primary_exc,
+                fallback_error_code="plex_auth_failed",
+                fallback_detail=detail,
+                maintenance_detail=detail,
+                breaker_detail=detail,
+                logger=log,
+                log_context=log_context,
+            ) from primary_exc
+        log.warning("%s: %s", log_context, decision["upstream_error"])
+        raise StructuredHTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            error_code="plex_auth_failed",
+            detail=detail,
         )
     if not decision["allowed"]:
         log.info("Rejected login for %s: %s", account.get("username"), decision["reason"])
@@ -170,6 +184,18 @@ async def claim_login(
                 record := await pulsarr.find_user(lookup_username, account["plex_uuid"])
             ) and record.get("id") is not None:
                 resolved_pulsarr_user_id = str(record["id"])
+        except ServiceMaintenanceError as exc:
+            log.info(
+                "Skipped Pulsarr user mapping for %s (maintenance mode): %s",
+                lookup_username,
+                exc,
+            )
+        except CircuitBreakerOpenError as exc:
+            log.info(
+                "Skipped Pulsarr user mapping for %s (circuit breaker open): %s",
+                lookup_username,
+                exc,
+            )
         except Exception as exc:  # noqa: BLE001 - non-fatal mapping
             log.warning("Could not map %s onto a Pulsarr user: %s", lookup_username, exc)
 
