@@ -6,6 +6,8 @@ import vm from "node:vm";
 const mainSrc = fs.readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
 const swSrc = fs.readFileSync(new URL("../public/sw.js", import.meta.url), "utf8");
 const indexHtml = fs.readFileSync(new URL("../index.html", import.meta.url), "utf8");
+const indexCss = fs.readFileSync(new URL("../src/index.css", import.meta.url), "utf8");
+const tailwindConfigSrc = fs.readFileSync(new URL("../tailwind.config.js", import.meta.url), "utf8");
 
 test("main.tsx defers production SW registration until window load with bounded idle timeout", () => {
   assert.match(
@@ -491,20 +493,73 @@ test("index.html gates Google Fonts on non-Apple user agents and keeps noscript 
     );
   }
 
-  // Non-Apple platforms: inject non-blocking Inter stylesheet with display=swap.
+  // Non-Apple platforms: inject preconnect hints followed by non-blocking Inter stylesheet with display=swap.
   for (const nonAppleUA of [
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36",
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36",
   ]) {
     const links = runWithUA(nonAppleUA);
-    assert.strictEqual(links.length, 1, `Non-Apple UA should inject Inter link: ${nonAppleUA}`);
-    assert.strictEqual(links[0].rel, "stylesheet");
-    assert.match(links[0].href, /fonts\.googleapis\.com\/css2\?family=Inter.*display=swap/);
-    assert.strictEqual(links[0].media, "print");
-    assert.strictEqual(typeof links[0].onload, "function");
-    links[0].onload();
-    assert.strictEqual(links[0].media, "all");
-    assert.strictEqual(links[0].onload, null);
+    assert.strictEqual(
+      links.length,
+      3,
+      `Non-Apple UA should inject 2 preconnect links and 1 Inter stylesheet link: ${nonAppleUA}`,
+    );
+
+    assert.strictEqual(links[0].rel, "preconnect");
+    assert.strictEqual(links[0].href, "https://fonts.googleapis.com");
+
+    assert.strictEqual(links[1].rel, "preconnect");
+    assert.strictEqual(links[1].href, "https://fonts.gstatic.com");
+    assert.strictEqual(links[1].crossOrigin, "anonymous");
+
+    assert.strictEqual(links[2].rel, "stylesheet");
+    assert.match(links[2].href, /fonts\.googleapis\.com\/css2\?family=Inter.*display=swap/);
+    assert.strictEqual(links[2].media, "print");
+    assert.strictEqual(typeof links[2].onload, "function");
+    links[2].onload();
+    assert.strictEqual(links[2].media, "all");
+    assert.strictEqual(links[2].onload, null);
   }
+});
+
+test("index.css defines metric-adjusted Inter Fallback @font-face rules and tailwind.config.js orders stack correctly", () => {
+  const fontFaceBlocks = [...indexCss.matchAll(/@font-face\s*\{([\s\S]*?)\}/g)].map((m) => m[1]);
+  const interFallbackBlocks = fontFaceBlocks.filter((block) =>
+    /font-family:\s*["']Inter Fallback["']/.test(block),
+  );
+  assert.ok(
+    interFallbackBlocks.length >= 4,
+    `Expected Inter Fallback @font-face rules across weights 400–700, found ${interFallbackBlocks.length}`,
+  );
+
+  for (const weight of ["400", "500", "600", "700"]) {
+    const block = interFallbackBlocks.find((b) =>
+      new RegExp(`font-weight:\\s*${weight}\\b`).test(b),
+    );
+    assert.ok(block, `Missing Inter Fallback @font-face rule for weight ${weight}`);
+    assert.match(block, /size-adjust:\s*[\d.]+%/, `Weight ${weight} must set size-adjust`);
+    assert.match(block, /ascent-override:\s*[\d.]+%/, `Weight ${weight} must set ascent-override`);
+    assert.match(block, /descent-override:\s*[\d.]+%/, `Weight ${weight} must set descent-override`);
+    assert.match(block, /line-gap-override:\s*[\d.]+%/, `Weight ${weight} must set line-gap-override`);
+    assert.match(block, /local\(["']Roboto/, `Weight ${weight} must include local Roboto fallback`);
+    assert.match(block, /local\(["']Segoe UI/, `Weight ${weight} must include local Segoe UI fallback`);
+    assert.match(block, /local\(["']Arial/, `Weight ${weight} must include local Arial fallback`);
+  }
+
+  // Verify fontFamily.sans stack order in tailwind.config.js:
+  // Apple system fonts first, then Inter, then Inter Fallback immediately after Inter.
+  const sansMatch = tailwindConfigSrc.match(/sans:\s*\[([\s\S]*?)\]/);
+  assert.ok(sansMatch, "tailwind.config.js must define fontFamily.sans");
+  const stack = [...sansMatch[1].matchAll(/["']([^"']+)["']/g)].map((m) => m[1]);
+  assert.strictEqual(stack[0], "-apple-system");
+  assert.strictEqual(stack[1], "BlinkMacSystemFont");
+  const interIdx = stack.indexOf("Inter");
+  const fallbackIdx = stack.indexOf("Inter Fallback");
+  assert.ok(interIdx >= 2, "Inter must appear after Apple system fonts");
+  assert.strictEqual(
+    fallbackIdx,
+    interIdx + 1,
+    'Inter Fallback must appear immediately after "Inter" in fontFamily.sans',
+  );
 });

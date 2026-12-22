@@ -109,6 +109,52 @@
     overscroll-behavior: none;
   }
 
+  /* Metric-adjusted local fallback for Inter on Android/Windows so swapping
+     from Roboto, Segoe UI, or Arial to Inter does not shift Greek/Latin text. */
+  @font-face {
+    font-family: "Inter Fallback";
+    font-style: normal;
+    font-weight: 400;
+    src: local("Roboto"), local("Segoe UI"), local("Arial");
+    size-adjust: 107%;
+    ascent-override: 90.2%;
+    descent-override: 22.48%;
+    line-gap-override: 0%;
+  }
+
+  @font-face {
+    font-family: "Inter Fallback";
+    font-style: normal;
+    font-weight: 500;
+    src: local("Roboto Medium"), local("Segoe UI Semibold"), local("Roboto"), local("Segoe UI"), local("Arial");
+    size-adjust: 107%;
+    ascent-override: 90.2%;
+    descent-override: 22.48%;
+    line-gap-override: 0%;
+  }
+
+  @font-face {
+    font-family: "Inter Fallback";
+    font-style: normal;
+    font-weight: 600;
+    src: local("Roboto Medium"), local("Segoe UI Semibold"), local("Roboto Bold"), local("Segoe UI Bold"), local("Arial Bold"), local("Arial");
+    size-adjust: 107%;
+    ascent-override: 90.2%;
+    descent-override: 22.48%;
+    line-gap-override: 0%;
+  }
+
+  @font-face {
+    font-family: "Inter Fallback";
+    font-style: normal;
+    font-weight: 700;
+    src: local("Roboto Bold"), local("Segoe UI Bold"), local("Arial Bold"), local("Roboto"), local("Segoe UI"), local("Arial");
+    size-adjust: 107%;
+    ascent-override: 90.2%;
+    descent-override: 22.48%;
+    line-gap-override: 0%;
+  }
+
   body {
     margin: 0;
     background-color: var(--color-canvas);

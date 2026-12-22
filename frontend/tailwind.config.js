@@ -202,6 +202,7 @@ export default {
           "-apple-system",
           "BlinkMacSystemFont",
           "Inter",
+          "Inter Fallback",
           "Segoe UI Variable Text",
           "Segoe UI",
           "Roboto",
