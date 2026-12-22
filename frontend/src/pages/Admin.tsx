@@ -57,10 +57,19 @@ import { BarButton, NavBar } from "../components/NavBar";
 import { PullToRefresh } from "../components/PullToRefresh";
 import { isTouchDevice } from "../utils/platform";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
-import { ConfirmSheet, Sheet } from "../components/Sheet";
 import { SidebarSlot } from "../components/SidebarSlot";
 import { AdminCardSkeleton, RowsSkeleton, StatusGridSkeleton } from "../components/Skeleton";
-import { Toast, type ToastData } from "../components/Toast";
+import type { ToastData } from "../components/Toast";
+
+const ConfirmSheet = lazy(() =>
+  import("../components/Sheet").then((m) => ({ default: m.ConfirmSheet })),
+);
+const Sheet = lazy(() =>
+  import("../components/Sheet").then((m) => ({ default: m.Sheet })),
+);
+const Toast = lazy(() =>
+  import("../components/Toast").then((m) => ({ default: m.Toast })),
+);
 import { usePolling } from "../hooks/usePolling";
 import {
   resolveAdminError,
@@ -425,7 +434,17 @@ export default function AdminPage() {
   const replyDraftsRef = useRef<Record<number, string>>({});
   const [savingId, setSavingId] = useState<number | null>(null);
   const [toast, setToast] = useState<ToastData | null>(null);
+  const [hasShownToast, setHasShownToast] = useState(false);
   const [pendingConfirm, setPendingConfirm] = useState<PendingAdminConfirm | null>(null);
+  const [hasOpenedConfirm, setHasOpenedConfirm] = useState(false);
+
+  useEffect(() => {
+    if (toast) setHasShownToast(true);
+  }, [toast]);
+
+  useEffect(() => {
+    if (pendingConfirm !== null) setHasOpenedConfirm(true);
+  }, [pendingConfirm]);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [confirmError, setConfirmError] = useState<string | null>(null);
   const [, setChunkRetryVersion] = useState(0);
@@ -915,6 +934,10 @@ export default function AdminPage() {
 
   const isDesktop = useIsDesktop();
   const [sectionSheetOpen, setSectionSheetOpen] = useState(false);
+  const [hasOpenedSectionSheet, setHasOpenedSectionSheet] = useState(false);
+  useEffect(() => {
+    if (sectionSheetOpen) setHasOpenedSectionSheet(true);
+  }, [sectionSheetOpen]);
   useEffect(() => {
     if (isDesktop) setSectionSheetOpen(false);
   }, [isDesktop]);
@@ -1477,98 +1500,110 @@ export default function AdminPage() {
         )}
       </AdminPanelContainer>
 
-      <Sheet
-        open={sectionSheetOpen}
-        onClose={() => setSectionSheetOpen(false)}
-        title={t("admin.tabsAria")}
-      >
-        <div className="space-y-4 pt-1">
-          {sectionGroups.map((group) => (
-            <div key={group.id}>
-              <p className="mb-1.5 px-2 text-caption2 font-semibold uppercase tracking-wider text-label-3">
-                {group.label}
-              </p>
-              <div className="group-list">
-                {group.items.map(({ key, label, count, degraded, tone }) => {
-                  const selected = tab === key;
-                  const badgeToneClass = getSectionBadgeToneClass(selected, tone);
-                  return (
-                    <button
-                      key={key}
-                      type="button"
-                      aria-current={selected ? "page" : undefined}
-                      onClick={() => {
-                        selectTab(key);
-                        setSectionSheetOpen(false);
-                      }}
-                      className={`flex min-h-[48px] w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-subhead transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-focus-ring ${
-                        selected
-                          ? "bg-accent/[0.12] font-semibold text-accent-text"
-                          : "font-medium text-label hover:bg-fill active:bg-fill"
-                      }`}
-                    >
-                      <span className="truncate">{label}</span>
-                      {degraded ? (
-                        <span
-                          className="inline-flex shrink-0 items-center text-warning"
-                          title={t("admin.unavailable")}
+      {(hasOpenedSectionSheet || sectionSheetOpen) && (
+        <Suspense fallback={null}>
+          <Sheet
+            open={sectionSheetOpen}
+            onClose={() => setSectionSheetOpen(false)}
+            title={t("admin.tabsAria")}
+          >
+            <div className="space-y-4 pt-1">
+              {sectionGroups.map((group) => (
+                <div key={group.id}>
+                  <p className="mb-1.5 px-2 text-caption2 font-semibold uppercase tracking-wider text-label-3">
+                    {group.label}
+                  </p>
+                  <div className="group-list">
+                    {group.items.map(({ key, label, count, degraded, tone }) => {
+                      const selected = tab === key;
+                      const badgeToneClass = getSectionBadgeToneClass(selected, tone);
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          aria-current={selected ? "page" : undefined}
+                          onClick={() => {
+                            selectTab(key);
+                            setSectionSheetOpen(false);
+                          }}
+                          className={`flex min-h-[48px] w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-subhead transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-focus-ring ${
+                            selected
+                              ? "bg-accent/[0.12] font-semibold text-accent-text"
+                              : "font-medium text-label hover:bg-fill active:bg-fill"
+                          }`}
                         >
-                          <AlertIcon className="h-4 w-4" />
-                          <span className="sr-only">{t("admin.unavailable")}</span>
-                        </span>
-                      ) : count != null && count > 0 ? (
-                        <span
-                          className={`inline-flex min-w-[24px] shrink-0 items-center justify-center rounded-full px-2 py-0.5 text-caption2 font-semibold leading-none tabular-nums ${badgeToneClass}`}
-                        >
-                          {count}
-                        </span>
-                      ) : null}
-                    </button>
-                  );
-                })}
-              </div>
+                          <span className="truncate">{label}</span>
+                          {degraded ? (
+                            <span
+                              className="inline-flex shrink-0 items-center text-warning"
+                              title={t("admin.unavailable")}
+                            >
+                              <AlertIcon className="h-4 w-4" />
+                              <span className="sr-only">{t("admin.unavailable")}</span>
+                            </span>
+                          ) : count != null && count > 0 ? (
+                            <span
+                              className={`inline-flex min-w-[24px] shrink-0 items-center justify-center rounded-full px-2 py-0.5 text-caption2 font-semibold leading-none tabular-nums ${badgeToneClass}`}
+                            >
+                              {count}
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
             </div>
-          ))}
-        </div>
-      </Sheet>
+          </Sheet>
+        </Suspense>
+      )}
 
-      <ConfirmSheet
-        open={pendingConfirm !== null}
-        onClose={() => {
-          setPendingConfirm(null);
-          setConfirmError(null);
-        }}
-        title={
-          pendingConfirm?.kind === "reject_approval"
-            ? t("admin.ops.confirmRejectTitle")
-            : pendingConfirm?.kind === "blocklist_download"
-              ? t("admin.ops.confirmBlocklistTitle")
-              : t("admin.ops.confirmRevertTitle")
-        }
-        message={
-          pendingConfirm?.kind === "reject_approval"
-            ? t("admin.ops.confirmRejectMessage", { title: pendingConfirm.item.title })
-            : pendingConfirm?.kind === "blocklist_download"
-              ? t("admin.ops.confirmBlocklistMessage", { title: pendingConfirm.cleanTitle })
-              : pendingConfirm?.kind === "revert_mutation"
-                ? t("admin.ops.confirmRevertMessage", { title: pendingConfirm.item.title })
-                : undefined
-        }
-        confirmLabel={
-          pendingConfirm?.kind === "reject_approval"
-            ? t("admin.ops.confirmRejectAction")
-            : pendingConfirm?.kind === "blocklist_download"
-              ? t("admin.ops.confirmBlocklistAction")
-              : t("admin.ops.confirmRevertAction")
-        }
-        cancelLabel={t("common.cancel")}
-        busy={confirmBusy}
-        destructive
-        error={confirmError}
-        onConfirm={() => void handleConfirmAdminAction()}
-      />
+      {(hasOpenedConfirm || pendingConfirm !== null) && (
+        <Suspense fallback={null}>
+          <ConfirmSheet
+            open={pendingConfirm !== null}
+            onClose={() => {
+              setPendingConfirm(null);
+              setConfirmError(null);
+            }}
+            title={
+              pendingConfirm?.kind === "reject_approval"
+                ? t("admin.ops.confirmRejectTitle")
+                : pendingConfirm?.kind === "blocklist_download"
+                  ? t("admin.ops.confirmBlocklistTitle")
+                  : t("admin.ops.confirmRevertTitle")
+            }
+            message={
+              pendingConfirm?.kind === "reject_approval"
+                ? t("admin.ops.confirmRejectMessage", { title: pendingConfirm.item.title })
+                : pendingConfirm?.kind === "blocklist_download"
+                  ? t("admin.ops.confirmBlocklistMessage", { title: pendingConfirm.cleanTitle })
+                  : pendingConfirm?.kind === "revert_mutation"
+                    ? t("admin.ops.confirmRevertMessage", { title: pendingConfirm.item.title })
+                    : undefined
+            }
+            confirmLabel={
+              pendingConfirm?.kind === "reject_approval"
+                ? t("admin.ops.confirmRejectAction")
+                : pendingConfirm?.kind === "blocklist_download"
+                  ? t("admin.ops.confirmBlocklistAction")
+                  : t("admin.ops.confirmRevertAction")
+            }
+            cancelLabel={t("common.cancel")}
+            busy={confirmBusy}
+            destructive
+            error={confirmError}
+            onConfirm={() => void handleConfirmAdminAction()}
+          />
+        </Suspense>
+      )}
 
-      <Toast toast={toast} showDiagnostics onClose={() => setToast(null)} />
+      {(hasShownToast || toast !== null) && (
+        <Suspense fallback={null}>
+          <Toast toast={toast} showDiagnostics onClose={() => setToast(null)} />
+        </Suspense>
+      )}
     </div>
   );
 }

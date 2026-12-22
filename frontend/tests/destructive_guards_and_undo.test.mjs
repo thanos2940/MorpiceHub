@@ -220,7 +220,14 @@ test("Admin.tsx guards reject, blocklist_and_research, and revert_mutation with 
   const downloadsSrc = readSrc("pages/admin/DownloadsTab.tsx");
   const mutationsSrc = readSrc("pages/admin/MutationsTab.tsx");
 
-  assert.match(adminSrc, /import \{ ConfirmSheet, Sheet \} from "\.\.\/components\/Sheet"/);
+  assert.match(
+    adminSrc,
+    /const ConfirmSheet = lazy\(\(\) =>[\s\S]*?import\("\.\.\/components\/Sheet"\)\.then\(\(m\) => \(\{ default: m\.ConfirmSheet \}\)\)/,
+  );
+  assert.match(
+    adminSrc,
+    /const Sheet = lazy\(\(\) =>[\s\S]*?import\("\.\.\/components\/Sheet"\)\.then\(\(m\) => \(\{ default: m\.Sheet \}\)\)/,
+  );
   assert.match(adminSrc, /<ConfirmSheet\b/);
   assert.match(approvalsSrc, /onRequestConfirm\(\{\s*kind: "reject_approval",\s*item,\s*note,/);
   assert.match(downloadsSrc, /onRequestConfirm\(\{\s*kind: "blocklist_download",\s*item,\s*cleanTitle,/);
