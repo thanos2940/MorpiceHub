@@ -374,21 +374,12 @@ test("Admin degraded-banner warning buttons stay >= 4.5:1 at rest and hover and 
   );
 
   const adminSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Admin.tsx"), "utf8");
-  const quotasTabSrc = fs.readFileSync(
-    path.join(frontendDir, "src/pages/admin/QuotasTab.tsx"),
-    "utf8",
+  assert.doesNotMatch(
+    adminSrc,
+    /hover:bg-warning\/30/,
+    "Admin.tsx must not stack hover:bg-warning/30 over bg-warning/[0.11] warning banners",
   );
-  for (const [label, src] of [
-    ["Admin.tsx", adminSrc],
-    ["QuotasTab.tsx", quotasTabSrc],
-  ]) {
-    assert.doesNotMatch(
-      src,
-      /hover:bg-warning\/30/,
-      `${label} must not stack hover:bg-warning/30 over bg-warning/[0.11] warning banners`,
-    );
-    assert.match(src, /bg-warning\/15[^\n"]*hover:bg-warning\/25/);
-  }
+  assert.match(adminSrc, /bg-warning\/15[^\n"]*hover:bg-warning\/25/);
 });
 
 test("all seven audited dark-theme surface stacks meet WCAG 2.1 AA across resting, thinking, hover, and active states", () => {

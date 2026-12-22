@@ -43,15 +43,17 @@ test("frontend pages and types propagate degraded state consistently", () => {
   assert.match(apiSrc, /export interface AdminQuotasResponse[\s\S]*?degraded\?: Record<string, string>;/);
   assert.match(apiSrc, /kind: "admin_health";[\s\S]*?degraded\?: Record<string, string>;/);
 
-  // Admin quotas tab stores and displays degraded banner
+  // Admin shell consolidates Quotas and Downloads degraded banners into NavBar without duplicating them in child tabs
   assert.match(adminSrc, /quotasDegraded/);
-  assert.match(quotasSrc, /admin\.quotasDegradedBanner/);
+  assert.match(adminSrc, /admin\.quotasDegradedBanner/);
+  assert.doesNotMatch(quotasSrc, /admin\.quotasDegradedBanner/);
 
   // Server & Streams maps arrHealth.degraded to an explicit per-service error state and separates !downloads.available / downloads.degraded
   assert.match(streamsSrc, /arrHealth\.degraded\?\.\[key\]/);
   assert.match(streamsSrc, /status\.arrHealthErrorFallback/);
   assert.match(downloadsSrc, /status\.downloadsUnavailable/);
-  assert.match(downloadsSrc, /status\.downloadsPartialWarning/);
+  assert.match(adminSrc, /status\.downloadsPartialWarning/);
+  assert.doesNotMatch(downloadsSrc, /status\.downloadsPartialWarning/);
 
   // Requests page tracks degraded state for /me, /leaving-soon, and /search
   assert.match(requestsSrc, /requestsDegraded/);
@@ -136,16 +138,33 @@ test("Requests renders EmptyState below degraded warning and in degraded empty L
   );
 });
 
-test("Admin hides NavBar degraded-services banner on the Integrations tab", () => {
+test("Admin consolidates outage warnings into NavBar banner and hides it on the Integrations tab", () => {
   const adminSrc = readFileSync(path.join(SRC_DIR, "pages/Admin.tsx"), "utf8");
+  const quotasSrc = readFileSync(path.join(SRC_DIR, "pages/admin/QuotasTab.tsx"), "utf8");
+  const downloadsSrc = readFileSync(path.join(SRC_DIR, "pages/admin/DownloadsTab.tsx"), "utf8");
 
   assert.match(
     adminSrc,
-    /\{degradedKeys\.length\s*>\s*0\s*&&\s*tab\s*!==\s*"integrations"\s*&&\s*\(\s*<div[\s\S]*?role="status"[\s\S]*?t\("admin\.degradedBannerTitle"[\s\S]*?onClick=\{\(\)\s*=>\s*selectTab\("integrations"\)\}[\s\S]*?t\("admin\.degradedBannerAction"\)[\s\S]*?<\/div>\s*\)\}/,
+    /\{adminDegradedBanner\s*&&\s*tab\s*!==\s*"integrations"\s*&&\s*\(\s*<div[\s\S]*?role="status"[\s\S]*?adminDegradedBanner\.message[\s\S]*?onClick=\{handleRetryQuotas\}[\s\S]*?t\("common\.retry"\)[\s\S]*?onClick=\{\(\)\s*=>\s*void handleRefreshDownloads\(\)\}[\s\S]*?t\("requests\.refresh"\)[\s\S]*?onClick=\{\(\)\s*=>\s*selectTab\("integrations"\)\}[\s\S]*?t\("admin\.degradedBannerAction"\)[\s\S]*?<\/div>\s*\)\}/,
   );
   assert.doesNotMatch(
     adminSrc,
     /\{degradedKeys\.length\s*>\s*0\s*&&\s*\(\s*<div[\s\S]*?admin\.degradedBannerTitle/,
+  );
+  assert.doesNotMatch(
+    quotasSrc,
+    /admin\.degradedBannerAction|admin\.quotasDegradedBanner/,
+    "QuotasTab must not render a duplicate degraded banner or integrations button",
+  );
+  assert.doesNotMatch(
+    downloadsSrc,
+    /status\.downloadsPartialWarning/,
+    "DownloadsTab must not render a duplicate partial-outage banner",
+  );
+  assert.match(
+    quotasSrc,
+    /<h2[^>]*>\s*\{qUser\.username\}\s*<\/h2>\s*\{hasStatusTags && \(\s*<div className="mt-1\.5 flex flex-wrap items-center gap-1\.5">/,
+    "QuotasTab must render username on its own top row and all active status tags in one wrapping row below",
   );
 });
 
