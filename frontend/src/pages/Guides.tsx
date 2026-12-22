@@ -1,13 +1,10 @@
 import {
-  Component,
   Suspense,
-  lazy,
   useEffect,
   useId,
   useMemo,
   useRef,
   useState,
-  type ErrorInfo,
   type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
@@ -34,6 +31,7 @@ import {
   SparklesIcon,
   TvIcon,
 } from "../components/Icons";
+import { ChunkErrorBoundary, retryableLazy as lazy } from "../components/ChunkErrorBoundary";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { BrandMark, useReportIssue } from "../components/Layout";
 import { BarButton, NavBar } from "../components/NavBar";
@@ -149,58 +147,27 @@ interface DeviceFrameErrorBoundaryProps {
   children: ReactNode;
 }
 
-interface DeviceFrameErrorBoundaryState {
-  hasError: boolean;
-  retryKey: number;
-}
-
-class DeviceFrameErrorBoundary extends Component<
-  DeviceFrameErrorBoundaryProps,
-  DeviceFrameErrorBoundaryState
-> {
-  state: DeviceFrameErrorBoundaryState = { hasError: false, retryKey: 0 };
-  private unsubscribeTransport: (() => void) | null = null;
-
-  static getDerivedStateFromError(): Partial<DeviceFrameErrorBoundaryState> {
-    return { hasError: true };
-  }
-
-  componentDidMount() {
-    this.unsubscribeTransport = subscribeApiTransport((event) => {
-      if (event.type === "reconnect" && this.state.hasError) {
-        this.setState((s) => ({ hasError: false, retryKey: s.retryKey + 1 }));
-      }
-    });
-  }
-
-  componentWillUnmount() {
-    this.unsubscribeTransport?.();
-    this.unsubscribeTransport = null;
-  }
-
-  componentDidCatch(_error: Error, _info: ErrorInfo) {
-    // Handled via inline retry banner below.
-  }
-
-  componentDidUpdate(prevProps: DeviceFrameErrorBoundaryProps) {
-    if (prevProps.resetKey !== this.props.resetKey && this.state.hasError) {
-      this.setState({ hasError: false });
-    }
-  }
-
-  render() {
-    if (this.state.hasError) {
-      return (
+function DeviceFrameErrorBoundary({
+  resetKey,
+  errorMessage,
+  children,
+}: DeviceFrameErrorBoundaryProps) {
+  return (
+    <ChunkErrorBoundary
+      resetKey={resetKey}
+      onRetry={DeviceFrame.reset}
+      className="w-full"
+      renderFallback={({ retry }) => (
         <InlineErrorBanner
-          message={this.props.errorMessage}
-          onRetry={() => this.setState((s) => ({ hasError: false, retryKey: s.retryKey + 1 }))}
+          message={errorMessage}
+          onRetry={retry}
           className="w-full max-w-xl"
         />
-      );
-    }
-
-    return <div key={this.state.retryKey} className="w-full">{this.props.children}</div>;
-  }
+      )}
+    >
+      {children}
+    </ChunkErrorBoundary>
+  );
 }
 
 /** Clamp a 1-based `?step=<n>` query param to a valid 0-based step index. */

@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, useEffect, useState } from "react";
+import { memo, Suspense, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 
@@ -59,6 +59,7 @@ import {
   TvIcon,
   WrenchIcon,
 } from "./Icons";
+import { ChunkErrorBoundary, retryableLazy as lazy } from "./ChunkErrorBoundary";
 import { Poster } from "./Poster";
 import { QuotaMeterRow } from "./QuotaMeterRow";
 
@@ -187,15 +188,22 @@ export const ChatWidgets = memo(function ChatWidgets({
           case "admin_escalations":
           case "admin_quotas":
             return (
-              <Suspense key={key} fallback={<AdminWidgetFallback />}>
-                <AdminChatWidget
-                  widget={widget}
-                  onActionPrompt={onActionPrompt}
-                  resolvedApprovalIds={resolvedApprovalIds}
-                  resolvedEscalations={resolvedEscalations}
-                  disabled={disabled}
-                />
-              </Suspense>
+              <ChunkErrorBoundary
+                key={key}
+                variant="compact"
+                resetKey={key}
+                onRetry={AdminChatWidget.reset}
+              >
+                <Suspense fallback={<AdminWidgetFallback />}>
+                  <AdminChatWidget
+                    widget={widget}
+                    onActionPrompt={onActionPrompt}
+                    resolvedApprovalIds={resolvedApprovalIds}
+                    resolvedEscalations={resolvedEscalations}
+                    disabled={disabled}
+                  />
+                </Suspense>
+              </ChunkErrorBoundary>
             );
           default:
             return null;

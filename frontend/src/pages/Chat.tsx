@@ -101,19 +101,25 @@ const warmChatWidgets = () => void import("../components/ChatWidgets");
 const warmAdminChatWidgets = () => void import("../components/AdminChatWidgets");
 const ConfirmationCard = lazy(() => import("../components/ChatConfirmationCards"));
 const warmConfirmationCards = () => void import("../components/ChatConfirmationCards");
-const LazyToast = lazy(() =>
+const LazyToast = retryableLazy(() =>
   import("../components/Toast").then((m) => ({ default: m.Toast })),
 );
-const ChatHistorySheet = lazy(() =>
+const ChatHistorySheet = retryableLazy(() =>
   import("../components/ChatHistorySheet").then((m) => ({ default: m.ChatHistorySheet })),
 );
 const ChatThreadSkeleton = lazy(() =>
   import("../components/ChatThreadSkeleton").then((m) => ({ default: m.ChatThreadSkeleton })),
 );
 const warmChatThreadSkeleton = () => void import("../components/ChatThreadSkeleton");
-const PWAInstallBanner = lazy(() =>
+const PWAInstallBanner = retryableLazy(() =>
   import("../components/PWAInstallPrompt").then((m) => ({ default: m.PWAInstallBanner })),
 );
+import {
+  ChunkErrorBoundary,
+  ChunkOverlayLoading,
+  SilentToastAnnouncer,
+  retryableLazy,
+} from "../components/ChunkErrorBoundary";
 import type { Confirmation } from "../components/ChatConfirmationCards";
 import type { ChatHistoryItem } from "../components/ChatHistorySheet";
 import type { DrawerHandle } from "../components/Drawer";
@@ -2918,20 +2924,28 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
       {/* History sheet (phones and tablets) */}
       {hasOpenedHistory && (
-        <Suspense fallback={null}>
-          <ChatHistorySheet
-            ref={historyDrawerRef}
-            open={showHistory}
-            peeking={historyPeeking}
-            onClose={closeHistory}
-            history={history}
-            conversationId={conversationId}
-            lang={lang}
-            onNewChat={startNewChat}
-            onOpenConversation={openConversation}
-            onRemoveConversation={removeConversation}
-          />
-        </Suspense>
+        <ChunkErrorBoundary
+          variant="overlay"
+          active={showHistory}
+          resetKey={showHistory ? "open" : "closed"}
+          onRetry={ChatHistorySheet.reset}
+          onDismiss={closeHistory}
+        >
+          <Suspense fallback={showHistory ? <ChunkOverlayLoading /> : null}>
+            <ChatHistorySheet
+              ref={historyDrawerRef}
+              open={showHistory}
+              peeking={historyPeeking}
+              onClose={closeHistory}
+              history={history}
+              conversationId={conversationId}
+              lang={lang}
+              onNewChat={startNewChat}
+              onOpenConversation={openConversation}
+              onRemoveConversation={removeConversation}
+            />
+          </Suspense>
+        </ChunkErrorBoundary>
       )}
 
       <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
@@ -3136,9 +3150,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   )}
 
                   {showPWABanner && (
-                    <Suspense fallback={null}>
-                      <PWAInstallBanner />
-                    </Suspense>
+                    <ChunkErrorBoundary variant="silent" onRetry={PWAInstallBanner.reset}>
+                      <Suspense fallback={null}>
+                        <PWAInstallBanner />
+                      </Suspense>
+                    </ChunkErrorBoundary>
                   )}
                 </div>
               </div>
@@ -3389,13 +3405,20 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         </div>
       </div>
       {hasShownToast && (
-        <Suspense fallback={null}>
-          <LazyToast
-            toast={toast}
-            onClose={handleToastClose}
-            onPauseChange={setConversationToastPaused}
-          />
-        </Suspense>
+        <ChunkErrorBoundary
+          variant="silent"
+          resetKey={toast?.id ?? "none"}
+          onRetry={LazyToast.reset}
+          fallback={<SilentToastAnnouncer toast={toast} />}
+        >
+          <Suspense fallback={null}>
+            <LazyToast
+              toast={toast}
+              onClose={handleToastClose}
+              onPauseChange={setConversationToastPaused}
+            />
+          </Suspense>
+        </ChunkErrorBoundary>
       )}
     </div>
   );

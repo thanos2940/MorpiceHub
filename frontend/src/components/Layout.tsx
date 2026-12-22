@@ -1,7 +1,6 @@
 import {
   Suspense,
   createContext,
-  lazy,
   useCallback,
   useContext,
   useEffect,
@@ -39,6 +38,12 @@ import { syncPush } from "../utils/push";
 import { scrollElementTo } from "../utils/scroll";
 import { Ambient } from "./Ambient";
 import { Avatar } from "./Avatar";
+import {
+  ChunkErrorBoundary,
+  ChunkOverlayLoading,
+  SilentToastAnnouncer,
+  retryableLazy as lazy,
+} from "./ChunkErrorBoundary";
 import { BookIcon, BookmarkIcon, ChatIcon, ShieldIcon, SubtitlesIcon } from "./Icons";
 import type { ReportIssueContext, ReportIssueResult } from "./ReportIssueSheet";
 import { SidebarSlotProvider } from "./SidebarSlot";
@@ -498,30 +503,45 @@ export default function Layout({
       </div>
 
       {hasOpenedReport && (
-        <Suspense fallback={null}>
-          <ReportIssueSheet
-            open={reportOpen}
-            onClose={closeReportIssue}
-            onSubmitted={handleReportSubmitted}
-            username={user?.username || ""}
-            ownerName={ownerName}
-            discordConfigured={discordConfigured}
-            conversationId={reportOptions.conversationId ?? null}
-            initialSummary={reportOptions.initialSummary ?? ""}
-            fallbackSession={reportOptions.fallbackSession ?? null}
-            context={reportOptions.context ?? null}
-            description={reportOptions.description}
-            placeholder={reportOptions.placeholder}
-            onSubmit={reportOptions.onSubmit}
-            requestKey={reportRequestKey}
-          />
-        </Suspense>
+        <ChunkErrorBoundary
+          variant="overlay"
+          active={reportOpen}
+          resetKey={`${reportOpen}-${reportRequestKey}`}
+          onRetry={ReportIssueSheet.reset}
+          onDismiss={closeReportIssue}
+        >
+          <Suspense fallback={reportOpen ? <ChunkOverlayLoading /> : null}>
+            <ReportIssueSheet
+              open={reportOpen}
+              onClose={closeReportIssue}
+              onSubmitted={handleReportSubmitted}
+              username={user?.username || ""}
+              ownerName={ownerName}
+              discordConfigured={discordConfigured}
+              conversationId={reportOptions.conversationId ?? null}
+              initialSummary={reportOptions.initialSummary ?? ""}
+              fallbackSession={reportOptions.fallbackSession ?? null}
+              context={reportOptions.context ?? null}
+              description={reportOptions.description}
+              placeholder={reportOptions.placeholder}
+              onSubmit={reportOptions.onSubmit}
+              requestKey={reportRequestKey}
+            />
+          </Suspense>
+        </ChunkErrorBoundary>
       )}
 
       {hasShownReportToast && (
-        <Suspense fallback={null}>
-          <LazyToast toast={reportToast} onClose={() => setReportToast(null)} />
-        </Suspense>
+        <ChunkErrorBoundary
+          variant="silent"
+          resetKey={reportToast?.id ?? "none"}
+          onRetry={LazyToast.reset}
+          fallback={<SilentToastAnnouncer toast={reportToast} />}
+        >
+          <Suspense fallback={null}>
+            <LazyToast toast={reportToast} onClose={() => setReportToast(null)} />
+          </Suspense>
+        </ChunkErrorBoundary>
       )}
     </div>
   );
