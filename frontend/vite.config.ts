@@ -1,5 +1,7 @@
+import path from "node:path";
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
+import { stampServiceWorkerCacheVersion } from "./scripts/stamp-sw-cache.mjs";
 
 const base = process.env.VITE_BASE_PATH || "/hub/";
 const basePrefix = base.replace(/\/$/, "");
@@ -80,9 +82,23 @@ function getFrontendSrcPath(normalizedId: string): string | null {
   return normalizedId.slice(idx + 1);
 }
 
+function stampServiceWorkerPlugin(): Plugin {
+  let resolvedOutDir = path.resolve(process.cwd(), "dist");
+  return {
+    name: "morpicehub-stamp-sw-cache",
+    apply: "build",
+    configResolved(config) {
+      resolvedOutDir = path.resolve(config.root, config.build.outDir);
+    },
+    closeBundle() {
+      stampServiceWorkerCacheVersion(resolvedOutDir);
+    },
+  };
+}
+
 export default defineConfig({
   base,
-  plugins: [react()],
+  plugins: [react(), stampServiceWorkerPlugin()],
   server: {
     port: 5173,
     proxy: {

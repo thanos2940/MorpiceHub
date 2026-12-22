@@ -3,15 +3,16 @@
  * Provides offline shell caching, instant load, and PWA installability on iOS and Android.
  */
 
-// Bump on deploy when the shell itself changes. `activate` deletes every cache
-// that is not this one, so a bump is what actually evicts a stale offline
-// shell — with a constant name the cleanup loop below could never match
-// anything and old entries lived forever.
-const CACHE_NAME = "morpicehub-pwa-v12";
+// Stamped at build time by the Vite build plugin in vite.config.ts with a
+// deterministic hash of the emitted dist/ assets. `activate` deletes every
+// cache that is not this one, so every asset-changing deploy produces a new
+// sw.js byte hash and automatically evicts stale offline shells and bundles.
+const CACHE_NAME = "morpicehub-pwa-__BUILD_HASH__";
 const SCOPE_PATH = new URL(self.registration.scope).pathname.replace(/\/$/, "");
+const INDEX_URL = `${SCOPE_PATH}/index.html`;
+const ROOT_URL = `${SCOPE_PATH}/`;
 const RELOAD_ASSETS = [
-  `${SCOPE_PATH}/`,
-  `${SCOPE_PATH}/index.html`,
+  INDEX_URL,
   `${SCOPE_PATH}/manifest.webmanifest`,
 ];
 const RELOAD_ASSET_SET = new Set(RELOAD_ASSETS);
@@ -29,10 +30,22 @@ self.addEventListener("install", (event) => {
     caches.open(CACHE_NAME).then(async (cache) => {
       // 1. Precache static assets one at a time for resiliency.
       // Only force reload for HTML and manifest deploy pointers; icons reuse HTTP cache.
+      // Fetch index.html once and populate both /index.html and / from cloned responses.
+      let indexResponse = null;
       await Promise.all(
         STATIC_ASSETS.map(async (asset) => {
           try {
-            if (RELOAD_ASSET_SET.has(asset)) {
+            if (asset === INDEX_URL) {
+              const res = await fetch(new Request(asset, { cache: "reload" }));
+              if (!res.ok) {
+                throw new Error(`HTTP ${res.status}`);
+              }
+              indexResponse = res;
+              await Promise.all([
+                cache.put(INDEX_URL, res.clone()),
+                cache.put(ROOT_URL, res.clone()),
+              ]);
+            } else if (RELOAD_ASSET_SET.has(asset)) {
               await cache.add(new Request(asset, { cache: "reload" }));
             } else {
               await cache.add(asset);
@@ -47,9 +60,6 @@ self.addEventListener("install", (event) => {
       // This guarantees the app shell scripts/styles are cached before first offline use
       // while reusing the immutable HTTP cache populated during page boot.
       try {
-        const indexResponse =
-          (await cache.match(`${SCOPE_PATH}/index.html`)) ||
-          (await fetch(`${SCOPE_PATH}/index.html`, { cache: "reload" }));
         if (indexResponse && indexResponse.ok) {
           const htmlText = await indexResponse.clone().text();
           const bundleUrls = new Set();
