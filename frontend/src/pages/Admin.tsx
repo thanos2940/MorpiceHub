@@ -416,6 +416,9 @@ export default function AdminPage() {
   const [approvalsConfigured, setApprovalsConfigured] = useState(
     () => initialCache.approvals?.configured ?? true,
   );
+  const [approvalsMaintenance, setApprovalsMaintenance] = useState(
+    () => Boolean(initialCache.approvals?.maintenance),
+  );
 
   const [downloads, setDownloads] = useState<DownloadTelemetry | null>(
     () => initialCache.downloads ?? null,
@@ -603,6 +606,7 @@ export default function AdminPage() {
           const a = await api.adminApprovals(opts);
           if (isStale()) return;
           setApprovalsConfigured(a.configured);
+          setApprovalsMaintenance(Boolean(a.maintenance));
           setApprovals(a.approvals ?? []);
         } else if (targetTab === "downloads") {
           const d = await api.adminDownloads(opts);
@@ -1354,6 +1358,7 @@ export default function AdminPage() {
                     <ApprovalsTab
                       approvals={approvals}
                       approvalsConfigured={approvalsConfigured}
+                      approvalsMaintenance={approvalsMaintenance}
                       lang={lang}
                       onRemoveApproval={handleRemoveApproval}
                       onRequestConfirm={handleRequestConfirm}

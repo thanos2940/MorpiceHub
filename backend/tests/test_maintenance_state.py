@@ -757,9 +757,8 @@ def test_admin_endpoints_return_503_service_in_maintenance_without_warnings(
         r_libs = as_owner.get("/api/admin/plex/libraries")
         r_approve = as_owner.post("/api/admin/approvals/req-1/approve", json={})
         r_reject = as_owner.post("/api/admin/approvals/req-1/reject", json={})
-        r_approvals = as_owner.get("/api/admin/approvals")
 
-    for resp in (r_spec, r_approve, r_reject, r_approvals):
+    for resp in (r_spec, r_approve, r_reject):
         assert resp.status_code == 503
         body = resp.json()
         assert body["error_code"] == "service_in_maintenance"
@@ -851,6 +850,148 @@ async def test_live_sessions_returns_maintenance_state_for_paused_tautulli(
     assert err_resp.status_code == 502
     assert err_resp.json()["error_code"] == "sessions_load_failed"
     assert len(_warnings_only(caplog.records)) == 1
+
+
+@pytest.mark.asyncio
+async def test_pulsarr_approvals_returns_maintenance_state_for_paused_pulsarr(
+    as_owner: TestClient,
+    owner: User,
+    monkeypatch,
+    caplog,
+):
+    from app.agent import handlers
+    from app.services import admin_ops
+
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test:3003")
+    monkeypatch.setattr(pulsarr, "api_key", "pulsarr-key")
+    set_service_maintenance("pulsarr", True)
+
+    fail_mock = AsyncMock(side_effect=AssertionError("should not call paused Pulsarr"))
+    monkeypatch.setattr(pulsarr, "get_all_pending_approvals", fail_mock)
+    monkeypatch.setattr(pulsarr, "get_approval_requests", fail_mock)
+    monkeypatch.setattr(pulsarr, "get_approval_stats", fail_mock)
+
+    with caplog.at_level(logging.WARNING):
+        res = await admin_ops.get_pulsarr_approvals(include_stats=True)
+        resp = as_owner.get("/api/admin/approvals")
+        ctx = handlers.ToolContext(user=owner)
+        agent_res = await handlers.admin_get_pulsarr_approvals(ctx)
+
+    expected = {
+        "configured": True,
+        "maintenance": True,
+        "approvals": [],
+        "stats": {},
+    }
+    assert res == expected
+    assert resp.status_code == 200
+    assert resp.json() == expected
+    assert agent_res == {
+        "configured": True,
+        "maintenance": True,
+        "count": 0,
+        "items": [],
+    }
+    assert "error" not in agent_res
+    assert "_widgets" not in agent_res
+    assert _warnings_only(caplog.records) == []
+
+    # Race condition: Pulsarr enters maintenance mid-flight and raises ServiceMaintenanceError.
+    set_service_maintenance("pulsarr", False)
+    monkeypatch.setattr(
+        pulsarr,
+        "get_all_pending_approvals",
+        AsyncMock(side_effect=ServiceMaintenanceError("pulsarr")),
+    )
+    monkeypatch.setattr(pulsarr, "get_approval_stats", AsyncMock(return_value={}))
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        race_resp = as_owner.get("/api/admin/approvals")
+    assert race_resp.status_code == 200
+    assert race_resp.json() == expected
+    assert _warnings_only(caplog.records) == []
+
+    # Genuine upstream IntegrationError still returns HTTP 502 with approvals_load_failed.
+    monkeypatch.setattr(
+        pulsarr,
+        "get_all_pending_approvals",
+        AsyncMock(side_effect=IntegrationError("pulsarr", "HTTP 502: bad gateway", status_code=502)),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="app.routers.admin"):
+        err_resp = as_owner.get("/api/admin/approvals")
+    assert err_resp.status_code == 502
+    assert err_resp.json()["error_code"] == "approvals_load_failed"
+    assert len(_warnings_only(caplog.records)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("service_fn_name", "endpoint_path", "upstream_methods"),
+    [
+        (
+            "get_pulsarr_approvals",
+            "/api/admin/approvals",
+            ("get_all_pending_approvals", "get_approval_stats"),
+        ),
+        (
+            "get_quotas",
+            "/api/admin/quotas",
+            ("list_users", "get_bulk_quota_status", "get_pending_held_count"),
+        ),
+    ],
+)
+async def test_pulsarr_read_endpoints_maintenance_contract(
+    as_owner: TestClient,
+    monkeypatch,
+    caplog,
+    service_fn_name: str,
+    endpoint_path: str,
+    upstream_methods: tuple[str, ...],
+):
+    from app.services import admin_ops
+
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test:3003")
+    monkeypatch.setattr(pulsarr, "api_key", "pulsarr-key")
+    service_fn = getattr(admin_ops, service_fn_name)
+
+    # 1. Pre-check maintenance short-circuits with zero upstream calls and zero warnings.
+    set_service_maintenance("pulsarr", True)
+    fail_mock = AsyncMock(side_effect=AssertionError("should not call paused Pulsarr"))
+    for method in upstream_methods:
+        monkeypatch.setattr(pulsarr, method, fail_mock)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        service_res = await service_fn()
+        http_resp = as_owner.get(endpoint_path)
+
+    assert service_res["configured"] is True
+    assert service_res["maintenance"] is True
+    assert http_resp.status_code == 200
+    body = http_resp.json()
+    assert body["configured"] is True
+    assert body["maintenance"] is True
+    assert _warnings_only(caplog.records) == []
+
+    # 2. Mid-flight ServiceMaintenanceError produces the same HTTP 200 maintenance payload.
+    set_service_maintenance("pulsarr", False)
+    maint_mock = AsyncMock(side_effect=ServiceMaintenanceError("pulsarr"))
+    for method in upstream_methods:
+        monkeypatch.setattr(pulsarr, method, maint_mock)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        race_service_res = await service_fn()
+        race_http_resp = as_owner.get(endpoint_path)
+
+    assert race_service_res["configured"] is True
+    assert race_service_res["maintenance"] is True
+    assert race_http_resp.status_code == 200
+    race_body = race_http_resp.json()
+    assert race_body["configured"] is True
+    assert race_body["maintenance"] is True
+    assert _warnings_only(caplog.records) == []
 
 
 @pytest.mark.asyncio

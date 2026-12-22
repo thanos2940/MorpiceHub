@@ -2,8 +2,9 @@ import { useTranslation } from "react-i18next";
 
 import type { AdminQuotaUser, QuotaMeter } from "../../api";
 import { EmptyState } from "../../components/EmptyState";
-import { AlertIcon, InfoIcon, SlidersIcon } from "../../components/Icons";
+import { AlertIcon, SlidersIcon } from "../../components/Icons";
 import { QuotaMeterRow } from "../../components/QuotaMeterRow";
+import { AdminMaintenanceState } from "./AdminMaintenanceState";
 import type { Tab } from "./types";
 
 export interface QuotasTabProps {
@@ -65,10 +66,7 @@ export default function QuotasTab({
           blurb={t("admin.ops.pulsarrNotConfiguredBlurb")}
         />
       ) : quotasMaintenance ? (
-        <EmptyState
-          framed
-          tone="amber"
-          icon={<InfoIcon className="h-7 w-7" />}
+        <AdminMaintenanceState
           title={t("admin.ops.quotasMaintenanceTitle")}
           blurb={t("admin.ops.quotasMaintenanceBlurb")}
         />

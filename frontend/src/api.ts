@@ -1901,6 +1901,7 @@ export interface AdminApprovalItem {
 
 export interface AdminApprovalsResponse {
   configured: boolean;
+  maintenance?: boolean;
   approvals: AdminApprovalItem[];
   stats: Record<string, unknown>;
 }
