@@ -646,6 +646,14 @@ def async_ttl_cache(
     def decorator(func: Callable[..., Awaitable[T]]) -> Callable[..., Awaitable[T]]:
         entries: dict[str, tuple[float, Any]] = {}
         inflight: dict[str, _InflightEntry] = {}
+        generation = 0
+
+        def _service_client_in_maintenance(args: tuple) -> ServiceClient | None:
+            if args and isinstance(args[0], ServiceClient):
+                client = args[0]
+                if client.base_url and is_service_in_maintenance(client.name):
+                    return client
+            return None
 
         def make_key(args: tuple, kwargs: dict) -> str:
             # Include client name/type for bound ServiceClient methods (e.g. radarr vs sonarr)
@@ -660,6 +668,10 @@ def async_ttl_cache(
 
         @functools.wraps(func)
         async def wrapper(*args, **kwargs) -> T:
+            paused_client = _service_client_in_maintenance(args)
+            if paused_client is not None:
+                raise ServiceMaintenanceError(paused_client.name)
+
             key = make_key(args, kwargs)
             now = time.monotonic()
 
@@ -670,11 +682,16 @@ def async_ttl_cache(
             entry = inflight.get(key)
             if entry is None:
                 new_entry: _InflightEntry | None = None
+                fetch_generation = generation
 
                 async def _fetch() -> T:
                     try:
                         result = await func(*args, **kwargs)
-                        if cache_none or result is not None:
+                        if (
+                            (cache_none or result is not None)
+                            and fetch_generation == generation
+                            and _service_client_in_maintenance(args) is None
+                        ):
                             entries[key] = (time.monotonic(), result)
                             if len(entries) > maxsize:
                                 oldest = min(entries, key=lambda k: entries[k][0])
@@ -702,7 +719,15 @@ def async_ttl_cache(
                         inflight.pop(key, None)
                     entry.task.cancel()
 
+        def cache_clear() -> None:
+            nonlocal generation
+            generation += 1
+            entries.clear()
+            inflight.clear()
+
         def cache_get(*args, **kwargs) -> Any:
+            if _service_client_in_maintenance(args) is not None:
+                return None
             key = make_key(args, kwargs)
             hit = entries.get(key)
             if hit is not None and time.monotonic() - hit[0] < ttl:
@@ -710,6 +735,8 @@ def async_ttl_cache(
             return None
 
         def cache_has(*args, **kwargs) -> bool:
+            if _service_client_in_maintenance(args) is not None:
+                return False
             key = make_key(args, kwargs)
             hit = entries.get(key)
             return hit is not None and time.monotonic() - hit[0] < ttl
@@ -718,7 +745,7 @@ def async_ttl_cache(
             key = make_key(args, kwargs)
             entries[key] = (time.monotonic(), value)
 
-        wrapper.cache_clear = entries.clear  # type: ignore[attr-defined]
+        wrapper.cache_clear = cache_clear  # type: ignore[attr-defined]
         wrapper.cache_get = cache_get  # type: ignore[attr-defined]
         wrapper.cache_has = cache_has  # type: ignore[attr-defined]
         wrapper.cache_set = cache_set  # type: ignore[attr-defined]
