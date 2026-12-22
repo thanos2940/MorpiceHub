@@ -33,8 +33,6 @@ const UI_SHARED_MODULES = new Set([
   "src/components/Notifications.tsx",
   "src/components/Switch.tsx",
   "src/components/Motion.tsx",
-  "src/components/PWAInstallModal.tsx",
-  "src/components/PWAInstallPrompt.tsx",
   "src/components/EmptyState.tsx",
   "src/components/InlineErrorBanner.tsx",
 ]);

@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from "react";
+import { Suspense, lazy, useRef, useState, type ReactNode } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
@@ -14,10 +14,13 @@ import {
 import { CountBadge, useAdminAttentionCounts } from "../components/Layout";
 import { NavBar } from "../components/NavBar";
 import { NotificationSettings } from "../components/Notifications";
-import { PWAInstallModal } from "../components/PWAInstallModal";
 import { Segmented } from "../components/Segmented";
 import { ConfirmSheet } from "../components/Sheet";
 import { usePWAInstall } from "../utils/pwaInstall";
+
+const PWAInstallModal = lazy(() =>
+  import("../components/PWAInstallModal").then((m) => ({ default: m.PWAInstallModal })),
+);
 
 /**
  * Profile, laid out like iOS Settings: who you are, your one preference, the
@@ -30,7 +33,12 @@ export default function AccountPage() {
   const { t, i18n } = useTranslation();
   const { user, signOut, setLocale } = useAuth();
   const { isStandalone } = usePWAInstall();
-  const [showInstall, setShowInstall] = useState(false);
+  const [showInstall, setShowInstallState] = useState(false);
+  const [hasOpenedInstall, setHasOpenedInstall] = useState(false);
+  const setShowInstall = (open: boolean) => {
+    if (open) setHasOpenedInstall(true);
+    setShowInstallState(open);
+  };
   const [confirmSignOut, setConfirmSignOut] = useState(false);
   const [localeSyncFailed, setLocaleSyncFailed] = useState(false);
   const localeReqRef = useRef(0);
@@ -145,7 +153,11 @@ export default function AccountPage() {
         <p className="pb-2 text-center text-footnote text-label-3">MorpiceHub</p>
       </div>
 
-      <PWAInstallModal isOpen={showInstall} onClose={() => setShowInstall(false)} />
+      {hasOpenedInstall && (
+        <Suspense fallback={null}>
+          <PWAInstallModal isOpen={showInstall} onClose={() => setShowInstall(false)} />
+        </Suspense>
+      )}
 
       <ConfirmSheet
         open={confirmSignOut}

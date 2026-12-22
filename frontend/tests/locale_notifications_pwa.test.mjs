@@ -281,3 +281,24 @@ test("NotifyPrompt keeps mounted on error and denial with aria-live feedback, re
   );
   assert.match(notifSrc, /getPushState\(\{\s*heal:\s*true\s*\}\)/);
 });
+
+test("Account.tsx lazy-loads PWAInstallModal inside Suspense only after first open", () => {
+  const accountSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Account.tsx"), "utf8");
+
+  assert.doesNotMatch(
+    accountSrc,
+    /^\s*import\s+(?!type\b)[^;]*from\s+["']\.\.\/components\/PWAInstallModal["']/m,
+    "Account.tsx must not statically import PWAInstallModal",
+  );
+  assert.match(
+    accountSrc,
+    /lazy\(\s*\(\)\s*=>[\s\S]*?import\(\s*["']\.\.\/components\/PWAInstallModal["']\s*\)/,
+    "Account.tsx must lazy-load PWAInstallModal",
+  );
+  assert.match(
+    accountSrc,
+    /\{hasOpenedInstall\s*&&\s*\(\s*<Suspense\s+fallback=\{null\}>\s*<PWAInstallModal\s+isOpen=\{showInstall\}\s+onClose=\{\(\)\s*=>\s*setShowInstall\(false\)\}\s*\/>\s*<\/Suspense>\s*\)\}/,
+    "Account.tsx must gate PWAInstallModal behind hasOpenedInstall inside Suspense",
+  );
+});
+

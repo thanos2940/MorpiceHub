@@ -8,6 +8,7 @@ const chatSrc = fs.readFileSync(path.join(root, "src/pages/Chat.tsx"), "utf8");
 const chatWidgetsSrc = fs.readFileSync(path.join(root, "src/components/ChatWidgets.tsx"), "utf8");
 const guidesSrc = fs.readFileSync(path.join(root, "src/pages/Guides.tsx"), "utf8");
 const adminSrc = fs.readFileSync(path.join(root, "src/pages/Admin.tsx"), "utf8");
+const accountSrc = fs.readFileSync(path.join(root, "src/pages/Account.tsx"), "utf8");
 const assetsDir = path.join(root, "dist/assets");
 
 const failures = [];
@@ -255,6 +256,19 @@ for (const tabModule of adminTabModules) {
   );
 }
 
+checkNoStaticImport(
+  accountSrc,
+  "src/pages/Account.tsx",
+  "\\.\\./components/PWAInstallModal",
+  "PWAInstallModal (../components/PWAInstallModal)",
+);
+checkHasLazyImport(
+  accountSrc,
+  "src/pages/Account.tsx",
+  "\\.\\./components/PWAInstallModal",
+  "PWAInstallModal (../components/PWAInstallModal)",
+);
+
 // 2. Verify emitted Vite build chunks.
 const guideSceneChunks = [
   "playbackQualityScenes",
@@ -304,6 +318,8 @@ if (!fs.existsSync(assetsDir)) {
     "ChatConfirmationCards",
     "ChatHistorySheet",
     "ChatThreadSkeleton",
+    "PWAInstallPrompt",
+    "PWAInstallModal",
     "ui-shared",
     "media-shared",
     ...adminTabModules,
@@ -338,11 +354,47 @@ if (!fs.existsSync(assetsDir)) {
       "ChatConfirmationCards",
       "ChatHistorySheet",
       "ChatThreadSkeleton",
+      "PWAInstallPrompt",
+      "PWAInstallModal",
       "ui-shared",
       "media-shared",
     ]) {
       checkNoStaticChunkEdge(`Chat chunk ${foundChunks.Chat}`, chatCode, name, foundChunks[name]);
     }
+  }
+
+  if (foundChunks.Account) {
+    const accountCode = fs.readFileSync(path.join(assetsDir, foundChunks.Account), "utf8");
+    checkNoStaticChunkEdge(
+      `Account chunk ${foundChunks.Account}`,
+      accountCode,
+      "PWAInstallModal",
+      foundChunks.PWAInstallModal,
+    );
+  }
+
+  const MAX_PWA_INSTALL_PROMPT_CHUNK_BYTES = 4 * 1024;
+  if (foundChunks.PWAInstallPrompt) {
+    const pwaPromptPath = path.join(assetsDir, foundChunks.PWAInstallPrompt);
+    const pwaPromptBytes = fs.statSync(pwaPromptPath).size;
+    if (pwaPromptBytes > MAX_PWA_INSTALL_PROMPT_CHUNK_BYTES) {
+      failures.push(
+        `PWAInstallPrompt chunk ${foundChunks.PWAInstallPrompt} is ${(pwaPromptBytes / 1024).toFixed(2)} kB raw, exceeding ${(MAX_PWA_INSTALL_PROMPT_CHUNK_BYTES / 1024).toFixed(0)} kB ceiling`,
+      );
+    }
+    const pwaPromptCode = fs.readFileSync(pwaPromptPath, "utf8");
+    checkNoStaticChunkEdge(
+      `PWAInstallPrompt chunk ${foundChunks.PWAInstallPrompt}`,
+      pwaPromptCode,
+      "ui-shared",
+      foundChunks["ui-shared"],
+    );
+    checkNoStaticChunkEdge(
+      `PWAInstallPrompt chunk ${foundChunks.PWAInstallPrompt}`,
+      pwaPromptCode,
+      "PWAInstallModal",
+      foundChunks.PWAInstallModal,
+    );
   }
 
   const MAX_MARKDOWN_CHUNK_BYTES = 25 * 1024;
@@ -478,5 +530,5 @@ if (failures.length > 0) {
 }
 
 console.log(
-  "Chunk split verification passed: Chat, Login, Markdown (<=25 kB raw), ChatWidgets (<=38 kB raw), AdminChatWidgets, ChatConfirmationCards, ui-shared, media-shared, Admin + 8 lazy tabs, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks, and all lazy routes stay within 6 non-vendor chunks.",
+  "Chunk split verification passed: Chat, Login, Markdown (<=25 kB raw), ChatWidgets (<=38 kB raw), AdminChatWidgets, ChatConfirmationCards, PWAInstallPrompt (<=4 kB raw), PWAInstallModal, ui-shared, media-shared, Admin + 8 lazy tabs, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks, and all lazy routes stay within 6 non-vendor chunks.",
 );
