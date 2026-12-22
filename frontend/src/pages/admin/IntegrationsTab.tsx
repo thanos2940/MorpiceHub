@@ -289,13 +289,20 @@ export default function IntegrationsTab({
                     </span>
                   ) : null}
 
-                  {state.latency_ms != null && state.configured && !inMaintenance && (
+                  {state.latency_ms != null &&
+                    state.configured &&
+                    !inMaintenance &&
+                    state.error_code !== "circuit_breaker_open" && (
                     <span className="tag tag-gray tabular-nums">
                       {t("admin.integrationDiag.latency", { ms: state.latency_ms })}
                     </span>
                   )}
 
-                  {state.status_code != null && state.configured && !state.reachable && !inMaintenance && (
+                  {state.status_code != null &&
+                    state.configured &&
+                    !state.reachable &&
+                    !inMaintenance &&
+                    state.error_code !== "circuit_breaker_open" && (
                     <span className="tag tag-red tabular-nums">
                       {t("admin.integrationDiag.httpStatus", { code: state.status_code })}
                     </span>

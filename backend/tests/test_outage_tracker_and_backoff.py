@@ -173,6 +173,48 @@ async def test_service_client_probe_transition_logging_and_maintenance(
         assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
 
 
+@pytest.mark.asyncio
+async def test_service_client_probe_open_breaker_skips_outage_tracker_and_logs_debug(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-secret")
+    monkeypatch.setattr(omnisub, "base_url", "http://omnisub.test:9000")
+    monkeypatch.setattr(omnisub, "api_key", "omnisub-secret")
+
+    for client in (radarr, omnisub):
+        client._probe_outages.clear(client.name)
+        client.breaker.reset()
+        for _ in range(client.breaker.threshold):
+            client.breaker.record_failure()
+        assert client.breaker.state == "open"
+        assert client._probe_outages.is_in_outage(client.name) is False
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="app.integrations.base"):
+        r_radarr = await radarr.probe()
+        r_omnisub = await omnisub.probe()
+
+    for client, result in ((radarr, r_radarr), (omnisub, r_omnisub)):
+        assert result["reachable"] is False
+        assert result["maintenance"] is False
+        assert result["error_code"] == "circuit_breaker_open"
+        assert result["status_code"] is None
+        assert result["latency_ms"] is None
+        assert client._probe_outages.is_in_outage(client.name) is False
+
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+    assert any(
+        r.levelno == logging.DEBUG and "radarr health probe skipped (circuit breaker open)" in r.message
+        for r in caplog.records
+    )
+    assert any(
+        r.levelno == logging.DEBUG and "omnisub health probe skipped (circuit breaker open)" in r.message
+        for r in caplog.records
+    )
+
+
 # ---------------------------------------------------------------------------
 # 3. Watchdog passes: transition logging and CircuitBreakerOpenError skips
 # ---------------------------------------------------------------------------

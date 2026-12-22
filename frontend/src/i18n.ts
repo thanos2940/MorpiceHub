@@ -858,6 +858,7 @@ export const en = {
       breakerResetError: "Could not reset circuit breaker for {{service}}.",
       errors: {
         maintenance_mode: "Paused in maintenance mode.",
+        circuit_breaker_open: "Health probes are paused while the circuit breaker cools down.",
         http_error: "The service returned an error response.",
         http_error_status: "The service returned HTTP {{code}}.",
         unreachable: "Could not reach this service.",
@@ -2186,6 +2187,7 @@ export const el: typeof en = {
       breakerResetError: "Αποτυχία επαναφοράς κυκλώματος για {{service}}.",
       errors: {
         maintenance_mode: "Η υπηρεσία βρίσκεται σε λειτουργία συντήρησης.",
+        circuit_breaker_open: "Οι έλεγχοι υγείας έχουν παύσει προσωρινά όσο το κύκλωμα είναι ανοιχτό.",
         http_error: "Η υπηρεσία επέστρεψε σφάλμα.",
         http_error_status: "Η υπηρεσία επέστρεψε HTTP {{code}}.",
         unreachable: "Δεν ήταν δυνατή η επικοινωνία με την υπηρεσία.",

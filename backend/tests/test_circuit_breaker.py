@@ -580,3 +580,95 @@ async def test_send_default_records_read_timeout_failure(monkeypatch):
     assert svc.breaker.state == "open"
 
 
+@respx.mock
+async def test_service_client_probe_open_breaker_classification_and_half_open_recovery():
+    svc = DummyService()
+    svc.breaker.threshold = 1
+    svc.breaker.cooldown = 60
+
+    route = respx.get("http://dummy.lan/health").mock(
+        return_value=httpx.Response(503, text="upstream down")
+    )
+
+    # First probe hits upstream and trips the breaker.
+    first = await svc.probe()
+    assert first["reachable"] is False
+    assert first["error_code"] == "http_error"
+    assert first["status_code"] == 503
+    assert svc.breaker.state == "open"
+    assert route.call_count == 1
+
+    # Second probe while breaker is open classifies as circuit_breaker_open without hitting HTTP.
+    while_open = await svc.probe()
+    assert route.call_count == 1
+    assert while_open["configured"] is True
+    assert while_open["reachable"] is False
+    assert while_open["maintenance"] is False
+    assert while_open["error_code"] == "circuit_breaker_open"
+    assert while_open["status_code"] is None
+    assert while_open["latency_ms"] is None
+    assert while_open["error"] is not None
+    assert "circuit breaker open" in while_open["error"].lower()
+    assert while_open["circuit_breaker"]["state"] == "open"
+
+    # Once cooldown expires, probe executes a half-open healthcheck and recovers on success.
+    svc.breaker.opened_at = (svc.breaker.opened_at or 0.0) - 61.0
+    route.mock(return_value=httpx.Response(200, json={"ok": True}))
+    recovered = await svc.probe()
+    assert route.call_count == 2
+    assert recovered["reachable"] is True
+    assert recovered["error_code"] is None
+    assert recovered["status_code"] == 200
+    assert isinstance(recovered["latency_ms"], int)
+    assert recovered["circuit_breaker"]["state"] == "closed"
+
+
+@respx.mock
+async def test_omnisub_probe_open_breaker_suppresses_false_503_and_recovers(monkeypatch):
+    client = OmnisubClient()
+    monkeypatch.setattr(client, "base_url", "http://omnisub.lan:9000")
+    monkeypatch.setattr(client, "api_key", "secret-omni-key")
+    client.breaker.threshold = 1
+    client.breaker.cooldown = 60
+
+    route = respx.get("http://omnisub.lan:9000/api/on-demand/status").mock(
+        return_value=httpx.Response(502, json={"detail": "bad gateway"})
+    )
+
+    # Trip breaker via live probe.
+    first = await client.probe()
+    assert first["reachable"] is False
+    assert first["error_code"] == "http_error"
+    assert first["status_code"] == 502
+    assert client.breaker.state == "open"
+    assert route.call_count == 1
+
+    # Open-breaker probe must NOT report status_code=503 even though OmnisubCircuitBreakerOpenError has status_code=503.
+    while_open = await client.probe()
+    assert route.call_count == 1
+    assert while_open["configured"] is True
+    assert while_open["reachable"] is False
+    assert while_open["maintenance"] is False
+    assert while_open["error_code"] == "circuit_breaker_open"
+    assert while_open["status_code"] is None
+    assert while_open["latency_ms"] is None
+    assert while_open["error"] is not None
+    assert "secret-omni-key" not in while_open["error"]
+    assert while_open["circuit_breaker"]["state"] == "open"
+
+    # Subtitle exception contract remains unchanged.
+    err = OmnisubCircuitBreakerOpenError(15)
+    assert err.status_code == 503
+
+    # After cooldown expires, probe runs half-open and recovers.
+    client.breaker.opened_at = (client.breaker.opened_at or 0.0) - 61.0
+    route.mock(return_value=httpx.Response(200, json={"ok": True}))
+    recovered = await client.probe()
+    assert route.call_count == 2
+    assert recovered["reachable"] is True
+    assert recovered["error_code"] is None
+    assert recovered["status_code"] == 200
+    assert recovered["circuit_breaker"]["state"] == "closed"
+
+
+
