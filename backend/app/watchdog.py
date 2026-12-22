@@ -8,7 +8,8 @@ import logging
 import re
 import shutil
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -131,6 +132,56 @@ class WatchdogState:
 
 
 _arr_tag_outages = OutageTracker()
+
+
+@contextmanager
+def _suppress_service_outage(
+    outages: OutageTracker | None,
+    key: str,
+    skip_label: str,
+    *,
+    fail_label: str | None = None,
+    target: str | None = None,
+) -> Iterator[None]:
+    """Suppress maintenance, open-breaker, and transient service errors with transition-only outage logging."""
+    effective_fail_label = fail_label or skip_label
+    try:
+        yield
+    except ServiceMaintenanceError:
+        if target is not None:
+            log.debug("%s skipped for %s (maintenance mode)", skip_label, target)
+        else:
+            log.debug("%s skipped (maintenance mode)", skip_label)
+    except CircuitBreakerOpenError as exc:
+        if target is not None:
+            log.debug("%s skipped for %s (circuit breaker open): %s", skip_label, target, exc)
+        else:
+            log.debug("%s skipped (circuit breaker open): %s", skip_label, exc)
+    except Exception as exc:  # noqa: BLE001
+        if outages is not None:
+            if target is not None:
+                outages.record_failure(
+                    key,
+                    log,
+                    "%s failed for %s: %s",
+                    effective_fail_label,
+                    target,
+                    exc,
+                    repeat_message="%s still failing for %s: %s",
+                )
+            else:
+                outages.record_failure(
+                    key,
+                    log,
+                    "%s failed: %s",
+                    effective_fail_label,
+                    exc,
+                    repeat_message="%s still failing: %s",
+                )
+        elif target is not None:
+            log.warning("%s failed for %s: %s", effective_fail_label, target, exc)
+        else:
+            log.warning("%s failed: %s", effective_fail_label, exc)
 
 
 def _get_kv(key: str) -> str | None:
@@ -288,7 +339,11 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
         or (qbittorrent.configured and is_service_in_maintenance("qbittorrent"))
     )
     sent = 0
-    try:
+    with _suppress_service_outage(
+        state.outages,
+        "stuck_downloads",
+        "Watchdog stuck download notification pass",
+    ):
         admin_user = User(
             id=0,
             plex_uuid="watchdog-admin",
@@ -421,31 +476,21 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
                         radarr.unavailable_reason(),
                     )
                 else:
-                    try:
+                    radarr_ok = False
+                    with _suppress_service_outage(
+                        state.outages,
+                        "stuck_downloads:radarr_tags",
+                        "Watchdog Radarr tag lookup",
+                    ):
                         radarr_tags_by_user = await radarr.get_user_tag_ids_map(usernames)
                         state.outages.record_recovery(
                             "stuck_downloads:radarr_tags",
                             log,
                             "Watchdog Radarr tag lookup recovered",
                         )
-                    except ServiceMaintenanceError:
+                        radarr_ok = True
+                    if not radarr_ok:
                         tag_lookups_complete = False
-                        log.debug("Watchdog Radarr tag lookup skipped (maintenance mode)")
-                    except CircuitBreakerOpenError as exc:
-                        tag_lookups_complete = False
-                        log.debug(
-                            "Watchdog Radarr tag lookup skipped (circuit breaker open): %s",
-                            exc,
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        tag_lookups_complete = False
-                        state.outages.record_failure(
-                            "stuck_downloads:radarr_tags",
-                            log,
-                            "Watchdog Radarr tag lookup failed: %s",
-                            exc,
-                            repeat_message="Watchdog Radarr tag lookup still failing: %s",
-                        )
             if need_sonarr and usernames:
                 if is_service_in_maintenance("sonarr"):
                     tag_lookups_complete = False
@@ -457,31 +502,21 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
                         sonarr.unavailable_reason(),
                     )
                 else:
-                    try:
+                    sonarr_ok = False
+                    with _suppress_service_outage(
+                        state.outages,
+                        "stuck_downloads:sonarr_tags",
+                        "Watchdog Sonarr tag lookup",
+                    ):
                         sonarr_tags_by_user = await sonarr.get_user_tag_ids_map(usernames)
                         state.outages.record_recovery(
                             "stuck_downloads:sonarr_tags",
                             log,
                             "Watchdog Sonarr tag lookup recovered",
                         )
-                    except ServiceMaintenanceError:
+                        sonarr_ok = True
+                    if not sonarr_ok:
                         tag_lookups_complete = False
-                        log.debug("Watchdog Sonarr tag lookup skipped (maintenance mode)")
-                    except CircuitBreakerOpenError as exc:
-                        tag_lookups_complete = False
-                        log.debug(
-                            "Watchdog Sonarr tag lookup skipped (circuit breaker open): %s",
-                            exc,
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        tag_lookups_complete = False
-                        state.outages.record_failure(
-                            "stuck_downloads:sonarr_tags",
-                            log,
-                            "Watchdog Sonarr tag lookup failed: %s",
-                            exc,
-                            repeat_message="Watchdog Sonarr tag lookup still failing: %s",
-                        )
 
         active_user_stuck: set[str] = set()
         for u in eligible_users:
@@ -516,18 +551,6 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
                     )
         if telemetry_complete and tag_lookups_complete:
             state.notified_user_stuck &= active_user_stuck
-    except ServiceMaintenanceError:
-        log.debug("Watchdog stuck download notification pass skipped (maintenance mode)")
-    except CircuitBreakerOpenError as exc:
-        log.debug("Watchdog stuck download notification pass skipped (circuit breaker open): %s", exc)
-    except Exception as exc:  # noqa: BLE001
-        state.outages.record_failure(
-            "stuck_downloads",
-            log,
-            "Watchdog stuck download notification pass failed: %s",
-            exc,
-            repeat_message="Watchdog stuck download notification pass still failing: %s",
-        )
     return sent
 
 
@@ -535,7 +558,11 @@ async def _check_pending_approvals_notifications(state: WatchdogState) -> int:
     if not pulsarr.configured or is_service_in_maintenance("pulsarr"):
         return 0
     sent = 0
-    try:
+    with _suppress_service_outage(
+        state.outages,
+        "pending_approvals",
+        "Watchdog approval notification pass",
+    ):
         approvals = await pulsarr.get_all_pending_approvals()
         state.outages.record_recovery(
             "pending_approvals",
@@ -585,18 +612,6 @@ async def _check_pending_approvals_notifications(state: WatchdogState) -> int:
                     )
                 except Exception as exc:  # noqa: BLE001
                     log.warning("Watchdog approval Discord alert failed: %s", exc)
-    except ServiceMaintenanceError:
-        log.debug("Watchdog approval notification pass skipped (maintenance mode)")
-    except CircuitBreakerOpenError as exc:
-        log.debug("Watchdog approval notification pass skipped (circuit breaker open): %s", exc)
-    except Exception as exc:  # noqa: BLE001
-        state.outages.record_failure(
-            "pending_approvals",
-            log,
-            "Watchdog approval notification pass failed: %s",
-            exc,
-            repeat_message="Watchdog approval notification pass still failing: %s",
-        )
     return sent
 
 
@@ -604,7 +619,11 @@ async def _check_leaving_soon_notifications(state: WatchdogState) -> int:
     if not maintainerr.configured or is_service_in_maintenance("maintainerr"):
         return 0
     sent = 0
-    try:
+    with _suppress_service_outage(
+        state.outages,
+        "leaving_soon",
+        "Watchdog leaving-soon notification pass",
+    ):
         leaving = await maintainerr.get_leaving_soon()
         state.outages.record_recovery(
             "leaving_soon",
@@ -762,18 +781,6 @@ async def _check_leaving_soon_notifications(state: WatchdogState) -> int:
             state.notified_user_leaving -= stale_keys
         else:
             state.notified_user_leaving &= active_leaving
-    except ServiceMaintenanceError:
-        log.debug("Watchdog leaving-soon notification pass skipped (maintenance mode)")
-    except CircuitBreakerOpenError as exc:
-        log.debug("Watchdog leaving-soon notification pass skipped (circuit breaker open): %s", exc)
-    except Exception as exc:  # noqa: BLE001
-        state.outages.record_failure(
-            "leaving_soon",
-            log,
-            "Watchdog leaving-soon notification pass failed: %s",
-            exc,
-            repeat_message="Watchdog leaving-soon notification pass still failing: %s",
-        )
     return sent
 
 
@@ -946,7 +953,12 @@ async def sync_plex_qbit_throttle(state: WatchdogState) -> dict[str, Any]:
     if state.qbit_alt_speed_active is want_alt:
         return {"skipped": False, "remote_streams": remote_streams, "alt_speed": want_alt, "changed": False}
 
-    try:
+    with _suppress_service_outage(
+        state.outages,
+        "qbit_throttle",
+        "Plex-aware qBittorrent throttle",
+        fail_label="Plex-aware qBittorrent throttle update",
+    ):
         ok = await qbittorrent.set_speed_limits_mode(1 if want_alt else 0)
         if ok:
             state.outages.record_recovery(
@@ -961,18 +973,6 @@ async def sync_plex_qbit_throttle(state: WatchdogState) -> dict[str, Any]:
                 "ON" if want_alt else "OFF",
             )
             return {"skipped": False, "remote_streams": remote_streams, "alt_speed": want_alt, "changed": True}
-    except ServiceMaintenanceError:
-        log.debug("Plex-aware qBittorrent throttle skipped (maintenance mode)")
-    except CircuitBreakerOpenError as exc:
-        log.debug("Plex-aware qBittorrent throttle skipped (circuit breaker open): %s", exc)
-    except Exception as exc:  # noqa: BLE001 - safe if qBit is temporarily unreachable
-        state.outages.record_failure(
-            "qbit_throttle",
-            log,
-            "Plex-aware qBittorrent throttle update failed: %s",
-            exc,
-            repeat_message="Plex-aware qBittorrent throttle update still failing: %s",
-        )
     return {"skipped": False, "remote_streams": remote_streams, "alt_speed": state.qbit_alt_speed_active, "changed": False}
 
 
@@ -993,7 +993,11 @@ async def sync_qbit_vpn_interface(state: WatchdogState | None = None) -> dict[st
                 "qBittorrent VPN interface check recovered: qBittorrent is reachable again",
             )
 
-    try:
+    with _suppress_service_outage(
+        state.outages if state is not None else None,
+        "qbit_vpn",
+        "qBittorrent VPN interface check",
+    ):
         prefs = await qbittorrent.get_preferences()
         cur_id = str(prefs.get("current_network_interface") or "").strip()
         cur_name = str(prefs.get("current_interface_name") or "").strip()
@@ -1044,24 +1048,7 @@ async def sync_qbit_vpn_interface(state: WatchdogState | None = None) -> dict[st
             "old_interface": cur_id,
             "new_interface": live_id,
         }
-    except ServiceMaintenanceError:
-        log.debug("qBittorrent VPN interface check skipped (maintenance mode)")
-        return {"skipped": True, "rebound": False}
-    except CircuitBreakerOpenError as exc:
-        log.debug("qBittorrent VPN interface check skipped (circuit breaker open): %s", exc)
-        return {"skipped": True, "rebound": False}
-    except Exception as exc:  # noqa: BLE001 - safe if qBit is temporarily unreachable
-        if state is not None:
-            state.outages.record_failure(
-                "qbit_vpn",
-                log,
-                "qBittorrent VPN interface check failed: %s",
-                exc,
-                repeat_message="qBittorrent VPN interface check still failing: %s",
-            )
-        else:
-            log.warning("qBittorrent VPN interface check failed: %s", exc)
-        return {"skipped": True, "rebound": False}
+    return {"skipped": True, "rebound": False}
 
 
 def _read_backup_status_file(path: Path) -> str | None:
@@ -1300,7 +1287,12 @@ async def ensure_arr_searchable_tags_once(state: WatchdogState | None = None) ->
 
     async def _sync_one(name: str, client: Any) -> tuple[str, int]:
         key = f"arr_searchable_tags:{name}"
-        try:
+        with _suppress_service_outage(
+            tracker,
+            key,
+            "Searchable tag sync",
+            target=name,
+        ):
             updated = await client.ensure_library_searchable_tags()
             if getattr(updated, "had_errors", False):
                 tracker.record_failure(
@@ -1320,22 +1312,7 @@ async def ensure_arr_searchable_tags_once(state: WatchdogState | None = None) ->
                     name,
                 )
             return name, int(updated)
-        except ServiceMaintenanceError:
-            log.debug("Searchable tag sync skipped for %s (maintenance mode)", name)
-            return name, 0
-        except CircuitBreakerOpenError as exc:
-            log.debug("Searchable tag sync skipped for %s (circuit breaker open): %s", name, exc)
-            return name, 0
-        except Exception as exc:  # noqa: BLE001 - periodic housekeeping must not crash loop
-            tracker.record_failure(
-                key,
-                log,
-                "Searchable tag sync failed for %s: %s",
-                name,
-                exc,
-                repeat_message="Searchable tag sync still failing for %s: %s",
-            )
-            return name, 0
+        return name, 0
 
     results = await asyncio.gather(
         *(_sync_one(name, client) for name, client in configured_clients)
