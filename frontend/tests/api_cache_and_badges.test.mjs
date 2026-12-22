@@ -1340,6 +1340,368 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     assert.equal(apiMod.peekApiCache("/admin/plex/libraries"), undefined);
   });
 
+  it("does not cache HTTP 200 responses with non-empty degraded maps on 60s/30s routes and evicts stale entries on revalidation", async () => {
+    let leavingSoonRecovered = false;
+    let quotasRecovered = false;
+    let checkupRecovered = false;
+    let subtitlesRecovered = false;
+
+    globalThis.fetch = async (url, init) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      if (url.endsWith("/requests/leaving-soon")) {
+        if (!leavingSoonRecovered) {
+          return jsonResponse({
+            configured: true,
+            items: [],
+            degraded: { maintainerr: "upstream timeout" },
+            maintenance: [],
+          });
+        }
+        return jsonResponse({
+          configured: true,
+          items: [{ media_server_id: "101", title: "Dune", collection_id: 1 }],
+          degraded: {},
+          maintenance: [],
+        });
+      }
+      if (url.endsWith("/admin/quotas")) {
+        if (!quotasRecovered) {
+          return jsonResponse({
+            configured: true,
+            users: [{ user_id: 1, username: "alice", quota: null }],
+            degraded: { pulsarr: "connection refused" },
+          });
+        }
+        return jsonResponse({
+          configured: true,
+          users: [{ user_id: 1, username: "alice", quota: { any_exceeded: false } }],
+          degraded: {},
+        });
+      }
+      if (url.endsWith("/status/playback-checkup")) {
+        if (!checkupRecovered) {
+          return jsonResponse({
+            issue: null,
+            degraded: { tautulli: "503 Service Unavailable" },
+            maintenance: [],
+          });
+        }
+        return jsonResponse({
+          issue: { kind: "recurring_transcode", count: 3 },
+          degraded: {},
+          maintenance: [],
+        });
+      }
+      if (url.endsWith("/subtitles/recent")) {
+        if (!subtitlesRecovered) {
+          return jsonResponse({
+            items: [],
+            degraded: { tautulli: "timeout" },
+            maintenance: [],
+          });
+        }
+        return jsonResponse({
+          items: [{ key: "m1", title: "Arrival", media_type: "movie" }],
+          degraded: {},
+          maintenance: [],
+        });
+      }
+      return jsonResponse({ ok: true });
+    };
+
+    // 1. 60s route (/requests/leaving-soon): degraded resolves to caller but is NOT cached
+    const degradedLeaving = await apiMod.api.leavingSoon();
+    assert.deepEqual(degradedLeaving.items, []);
+    assert.equal(degradedLeaving.degraded?.maintainerr, "upstream timeout");
+    assert.equal(
+      apiMod.peekApiCache("/requests/leaving-soon"),
+      undefined,
+      "degraded /requests/leaving-soon response must not be cached",
+    );
+
+    // 2. Subsequent non-forced GET after recovery hits network immediately and caches healthy response
+    leavingSoonRecovered = true;
+    const healthyLeaving = await apiMod.api.leavingSoon();
+    assert.equal(healthyLeaving.items.length, 1);
+    assert.equal(fetchCalls.length, 2, "follow-up after degraded response must hit network");
+    assert.equal(
+      apiMod.peekApiCache("/requests/leaving-soon")?.items.length,
+      1,
+      "healthy response with empty degraded: {} must be cached",
+    );
+
+    // 3. Healthy read within 60s TTL uses cache with zero network calls
+    now += 30_000;
+    const cachedLeaving = await apiMod.api.leavingSoon();
+    assert.equal(cachedLeaving.items.length, 1);
+    assert.equal(fetchCalls.length, 2, "healthy 60s cache hit must not trigger network call");
+
+    // 4. Stale SWR background revalidation returning degraded payload evicts cached entry
+    leavingSoonRecovered = false;
+    now += 35_000; // 65s elapsed (> 60s ttlMs, < 300s staleMs)
+    const staleHit = await apiMod.api.leavingSoon();
+    assert.equal(staleHit.items.length, 1, "SWR returns stale data immediately while revalidating");
+    await flushMicrotasks();
+    assert.equal(fetchCalls.length, 3, "SWR revalidation must hit network");
+    assert.equal(
+      apiMod.peekApiCache("/requests/leaving-soon"),
+      undefined,
+      "degraded response during SWR revalidation must evict stale cache entry",
+    );
+
+    // 5. 30s route (/admin/quotas): degraded bypasses cache, healthy caches, forced degraded evicts
+    const degradedQuotas = await apiMod.api.adminQuotas();
+    assert.equal(degradedQuotas.degraded?.pulsarr, "connection refused");
+    assert.equal(apiMod.peekApiCache("/admin/quotas"), undefined);
+
+    quotasRecovered = true;
+    const healthyQuotas = await apiMod.api.adminQuotas();
+    assert.equal(healthyQuotas.users[0].quota?.any_exceeded, false);
+    assert.ok(apiMod.peekApiCache("/admin/quotas"));
+
+    quotasRecovered = false;
+    await apiMod.api.adminQuotas({ force: true });
+    assert.equal(
+      apiMod.peekApiCache("/admin/quotas"),
+      undefined,
+      "forced degraded /admin/quotas fetch must evict prior cached entry",
+    );
+
+    // 6. Other 60s routes (/status/playback-checkup and /subtitles/recent)
+    const degradedCheckup = await apiMod.api.playbackCheckup();
+    assert.equal(degradedCheckup.issue, null);
+    assert.equal(apiMod.peekApiCache("/status/playback-checkup"), undefined);
+    checkupRecovered = true;
+    await apiMod.api.playbackCheckup();
+    assert.equal(apiMod.peekApiCache("/status/playback-checkup")?.issue?.count, 3);
+
+    const degradedSubtitles = await apiMod.api.recentSubtitles();
+    assert.deepEqual(degradedSubtitles.items, []);
+    assert.equal(apiMod.peekApiCache("/subtitles/recent"), undefined);
+    subtitlesRecovered = true;
+    await apiMod.api.recentSubtitles();
+    assert.equal(apiMod.peekApiCache("/subtitles/recent")?.items.length, 1);
+
+    // 7. Direct setApiCache with non-empty degraded map is ignored and evicts existing entry
+    apiMod.setApiCache("/requests/upcoming", { recently_added: [], upcoming: [], degraded: {} });
+    assert.ok(apiMod.peekApiCache("/requests/upcoming"));
+    apiMod.setApiCache("/requests/upcoming", {
+      recently_added: [],
+      upcoming: [],
+      degraded: { radarr: "502 Bad Gateway" },
+    });
+    assert.equal(apiMod.peekApiCache("/requests/upcoming"), undefined);
+  });
+
+  it("does not cache responses with non-empty arr_health.degraded on /status and /admin/overview", async () => {
+    let statusArrRecovered = false;
+    let overviewArrRecovered = false;
+
+    globalThis.fetch = async (url, init) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      if (url.endsWith("/status")) {
+        return jsonResponse({
+          available: true,
+          is_online: true,
+          telemetry_state: "online",
+          arr_health: {
+            radarr: [],
+            sonarr: [],
+            degraded: statusArrRecovered ? {} : { radarr: "connection timed out" },
+            status: { radarr: statusArrRecovered ? "healthy" : "error", sonarr: "healthy" },
+          },
+        });
+      }
+      if (url.endsWith("/admin/overview")) {
+        return jsonResponse({
+          open_escalations: 0,
+          unresolved_escalations: 0,
+          pending_approvals: 0,
+          stuck_downloads: 0,
+          active_streams: 1,
+          services: {},
+          disks: [],
+          degraded: {},
+          arr_health: {
+            radarr: [],
+            sonarr: [],
+            degraded: overviewArrRecovered ? {} : { sonarr: "upstream 500" },
+            status: { radarr: "healthy", sonarr: overviewArrRecovered ? "healthy" : "error" },
+          },
+        });
+      }
+      return jsonResponse({ ok: true });
+    };
+
+    // /status with arr_health.degraded populated bypasses cache
+    const degradedStatus = await apiMod.api.serverStatus();
+    assert.equal(degradedStatus.available, true);
+    assert.equal(degradedStatus.arr_health?.degraded?.radarr, "connection timed out");
+    assert.equal(apiMod.peekApiCache("/status"), undefined);
+
+    // After recovery, /status caches normally
+    statusArrRecovered = true;
+    await apiMod.api.serverStatus();
+    assert.equal(fetchCalls.length, 2);
+    assert.ok(apiMod.peekApiCache("/status"));
+
+    // Forced fetch with arr_health.degraded evicts /status cache entry
+    statusArrRecovered = false;
+    await apiMod.api.serverStatus({ force: true });
+    assert.equal(apiMod.peekApiCache("/status"), undefined);
+
+    // /admin/overview with arr_health.degraded populated bypasses cache
+    const degradedOverview = await apiMod.api.adminOverview();
+    assert.equal(degradedOverview.arr_health.degraded.sonarr, "upstream 500");
+    assert.equal(apiMod.peekApiCache("/admin/overview"), undefined);
+
+    // After recovery, /admin/overview caches normally
+    overviewArrRecovered = true;
+    await apiMod.api.adminOverview();
+    assert.ok(apiMod.peekApiCache("/admin/overview"));
+  });
+
+  it("bypasses cache for transient available: false but retains cache for maintenance: true and telemetry_state: unconfigured", async () => {
+    let statusMode = "error";
+    let myStatusMode = "error";
+    let downloadsMode = "error";
+
+    globalThis.fetch = async (url, init) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      if (url.endsWith("/status")) {
+        if (statusMode === "error") {
+          return jsonResponse({
+            available: false,
+            is_online: false,
+            telemetry_state: "error",
+            reason: "Tautulli unreachable",
+          });
+        }
+        if (statusMode === "maintenance") {
+          return jsonResponse({
+            available: false,
+            is_online: false,
+            telemetry_state: "maintenance",
+            maintenance: true,
+            reason: "Tautulli is in maintenance mode",
+          });
+        }
+        if (statusMode === "unconfigured") {
+          return jsonResponse({
+            available: false,
+            is_online: false,
+            telemetry_state: "unconfigured",
+            reason: "Tautulli is not configured",
+          });
+        }
+        return jsonResponse({
+          available: true,
+          is_online: true,
+          telemetry_state: "online",
+        });
+      }
+      if (url.endsWith("/status/me")) {
+        if (myStatusMode === "error") {
+          return jsonResponse({ available: false, sessions: [] });
+        }
+        if (myStatusMode === "maintenance") {
+          return jsonResponse({ available: false, maintenance: true, sessions: [] });
+        }
+        return jsonResponse({ available: true, sessions: [{ session_id: "s1" }] });
+      }
+      if (url.endsWith("/status/downloads")) {
+        if (downloadsMode === "error") {
+          return jsonResponse({
+            available: false,
+            reason: "The download services are not responding",
+            downloads: [],
+          });
+        }
+        if (downloadsMode === "maintenance") {
+          return jsonResponse({
+            available: false,
+            maintenance: true,
+            reason: "Download services are in maintenance mode",
+            downloads: [],
+          });
+        }
+        return jsonResponse({ available: true, downloads: [] });
+      }
+      return jsonResponse({ ok: true });
+    };
+
+    // 1. Transient /status error (available: false, telemetry_state: "error") bypasses cache
+    const statusErr = await apiMod.api.serverStatus();
+    assert.equal(statusErr.available, false);
+    assert.equal(apiMod.peekApiCache("/status"), undefined);
+
+    // 2. Planned maintenance on /status (maintenance: true) caches normally within LIVE TTL
+    statusMode = "maintenance";
+    const statusMaint = await apiMod.api.serverStatus();
+    assert.equal(statusMaint.available, false);
+    assert.equal(statusMaint.maintenance, true);
+    assert.equal(apiMod.peekApiCache("/status")?.maintenance, true);
+    const callsBeforeMaintHit = fetchCalls.length;
+    now += 1_000;
+    await apiMod.api.serverStatus();
+    assert.equal(
+      fetchCalls.length,
+      callsBeforeMaintHit,
+      "maintenance /status response must be served from cache within LIVE TTL",
+    );
+
+    // 3. Unconfigured /status (telemetry_state: "unconfigured") caches normally within LIVE TTL
+    apiMod.clearApiCache();
+    statusMode = "unconfigured";
+    const statusUnconf = await apiMod.api.serverStatus();
+    assert.equal(statusUnconf.telemetry_state, "unconfigured");
+    assert.equal(apiMod.peekApiCache("/status")?.telemetry_state, "unconfigured");
+    const callsBeforeUnconfHit = fetchCalls.length;
+    now += 1_000;
+    await apiMod.api.serverStatus();
+    assert.equal(
+      fetchCalls.length,
+      callsBeforeUnconfHit,
+      "unconfigured /status response must be served from cache within LIVE TTL",
+    );
+
+    // 4. Forced transient error evicts prior cached /status entry
+    statusMode = "error";
+    await apiMod.api.serverStatus({ force: true });
+    assert.equal(apiMod.peekApiCache("/status"), undefined);
+
+    // 5. /status/me: transient available: false bypasses cache; maintenance: true caches
+    const myStatusErr = await apiMod.api.myStatus();
+    assert.equal(myStatusErr.available, false);
+    assert.equal(apiMod.peekApiCache("/status/me"), undefined);
+
+    myStatusMode = "maintenance";
+    await apiMod.api.myStatus();
+    assert.equal(apiMod.peekApiCache("/status/me")?.available, false);
+    const callsBeforeMyMaintHit = fetchCalls.length;
+    now += 1_000;
+    await apiMod.api.myStatus();
+    assert.equal(fetchCalls.length, callsBeforeMyMaintHit);
+
+    // 6. /status/downloads: transient available: false bypasses cache; maintenance: true caches
+    const dlErr = await apiMod.api.downloads();
+    assert.equal(dlErr.available, false);
+    assert.equal(apiMod.peekApiCache("/status/downloads"), undefined);
+
+    downloadsMode = "maintenance";
+    await apiMod.api.downloads();
+    assert.equal(apiMod.peekApiCache("/status/downloads")?.maintenance, true);
+    const callsBeforeDlMaintHit = fetchCalls.length;
+    now += 1_000;
+    await apiMod.api.downloads();
+    assert.equal(fetchCalls.length, callsBeforeDlMaintHit);
+
+    // Transient error on forced fetch evicts prior /status/downloads cache entry
+    downloadsMode = "error";
+    await apiMod.api.downloads({ force: true });
+    assert.equal(apiMod.peekApiCache("/status/downloads"), undefined);
+  });
+
   it("Admin.tsx integration action handlers force-reload overview and clear stale pre-recovery tab errors", () => {
     const __dirname = path.dirname(fileURLToPath(import.meta.url));
     const adminSource = fs.readFileSync(
