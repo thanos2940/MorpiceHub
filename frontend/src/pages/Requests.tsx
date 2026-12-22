@@ -2370,7 +2370,9 @@ export default function RequestsPage() {
                       {canLoadOlderInTab && (
                         <div className="mt-4 flex flex-col items-center gap-2">
                           {loadMoreError && (
-                            <p className="text-footnote text-tint-amber">{t("requests.loadOlderFailed")}</p>
+                            <p role="alert" className="text-footnote text-warning">
+                              {t("requests.loadOlderFailed")}
+                            </p>
                           )}
                           <button
                             type="button"
@@ -2442,7 +2444,9 @@ export default function RequestsPage() {
                         canLoadOlderInTab ? (
                           <div className="flex flex-col items-center gap-2.5">
                             {loadMoreError && (
-                              <p className="text-footnote text-tint-amber">{t("requests.loadOlderFailed")}</p>
+                              <p role="alert" className="text-footnote text-warning">
+                                {t("requests.loadOlderFailed")}
+                              </p>
                             )}
                             <div className="flex flex-wrap items-center justify-center gap-2">
                               <button

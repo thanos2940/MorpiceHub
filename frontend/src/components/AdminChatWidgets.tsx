@@ -665,13 +665,13 @@ export function AdminEscalationsWidget({
               <li key={item.id} className="px-3.5 py-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex min-w-0 items-center gap-2">
-                    <span className="font-mono text-caption1 text-label-3">#{item.id}</span>
+                    <span className="font-mono text-caption text-label-3">#{item.id}</span>
                     <span className="truncate text-subhead font-semibold text-label">
                       {item.user}
                     </span>
                   </div>
                   <div className="flex items-center gap-1.5">
-                    {createdText && <span className="text-caption1 text-label-3">{createdText}</span>}
+                    {createdText && <span className="text-caption text-label-3">{createdText}</span>}
                     <span className={`tag ${statusTagClass(effectiveStatus)}`}>{statusLabel}</span>
                   </div>
                 </div>
@@ -679,7 +679,7 @@ export function AdminEscalationsWidget({
                 <p className="mt-1.5 text-footnote text-label-2">{item.summary}</p>
 
                 {adminReply && (
-                  <p className="mt-1.5 rounded-lg bg-fill px-2.5 py-1.5 text-caption1 text-label-2">
+                  <p className="mt-1.5 rounded-lg bg-fill px-2.5 py-1.5 text-caption text-label-2">
                     {adminReply}
                   </p>
                 )}

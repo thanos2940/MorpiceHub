@@ -1235,7 +1235,7 @@ function WhatsNewWidget({
         <div className="mt-3 space-y-3">
           {recent.length > 0 && (
             <div className="space-y-1.5">
-              <p className="text-caption1 font-medium uppercase tracking-[0.04em] text-label-3">
+              <p className="text-caption font-medium uppercase tracking-[0.04em] text-label-3">
                 {t("chat.widgets.recentlyAddedLabel", { defaultValue: "Recently added on Plex" })}
               </p>
               <ul className="group-list bg-surface-2">
@@ -1261,7 +1261,7 @@ function WhatsNewWidget({
                               : t("chat.widgets.show")}
                           </span>
                           {addedText && (
-                            <span className="text-caption1 text-label-3">{addedText}</span>
+                            <span className="text-caption text-label-3">{addedText}</span>
                           )}
                         </div>
                       </div>
@@ -1318,7 +1318,7 @@ function WhatsNewWidget({
 
           {upcoming.length > 0 && (
             <div className="space-y-1.5">
-              <p className="text-caption1 font-medium uppercase tracking-[0.04em] text-label-3">
+              <p className="text-caption font-medium uppercase tracking-[0.04em] text-label-3">
                 {t("chat.widgets.upcomingLabel", { defaultValue: "Coming soon" })}
               </p>
               <ul className="group-list bg-surface-2">
@@ -1362,7 +1362,7 @@ function WhatsNewWidget({
                             </span>
                           )}
                           {dateText && (
-                            <span className="text-caption1 text-label-3">{dateText}</span>
+                            <span className="text-caption text-label-3">{dateText}</span>
                           )}
                         </div>
                       </div>
@@ -1546,7 +1546,7 @@ function PlaybackHistoryWidget({
                         : t("chat.widgets.directPlay")}
                     </span>
                   </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-caption1 text-label-3">
+                  <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-caption text-label-3">
                     {item.player && <span className="text-label-2">{item.player}</span>}
                     {pct != null && (
                       <span>
