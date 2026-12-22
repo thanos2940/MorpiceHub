@@ -54,3 +54,22 @@ test("Subtitles season and episode selection toolbars wrap with vertical hit-slo
   );
 });
 
+test("SubtitleSearchInput seeds value and wasNonEmptyRef from committedQuery on remount", () => {
+  assert.match(
+    subtitlesSrc,
+    /<SubtitleSearchInput[\s\S]*?initialValue=\{committedQuery\}/,
+    "SubtitlesPage must pass initialValue={committedQuery} to SubtitleSearchInput so remounting after selection restores the active query",
+  );
+  assert.match(
+    subtitlesSrc,
+    /function SubtitleSearchInput\(\s*\{\s*initialValue,\s*searching,[\s\S]*?const \[value, setValue\] = useState\(initialValue\);[\s\S]*?const wasNonEmptyRef = useRef\(initialValue\.trim\(\)\.length > 0\);/,
+    "SubtitleSearchInput must initialize value and wasNonEmptyRef from initialValue",
+  );
+  assert.match(
+    subtitlesSrc,
+    /const closeSelection = \(\) => \{[\s\S]*?if \(!committedQuery\.trim\(\)\) \{\s*setHasQuery\(false\);\s*\}[\s\S]*?setSelected\(null\);/,
+    "closeSelection must reset hasQuery when committedQuery is empty so stale search skeletons cannot render",
+  );
+});
+
+
