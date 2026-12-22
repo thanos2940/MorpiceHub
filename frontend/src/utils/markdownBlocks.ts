@@ -1,3 +1,12 @@
+import {
+  BLANK_LINE_RE,
+  THEMATIC_BREAK_RE,
+  matchFenceOpen,
+  matchesFenceClose,
+  stripQuotePrefix,
+  type FenceMarker,
+} from "./markdownSyntax";
+
 export interface StreamingMarkdownBlocks {
   completed: string[];
   tail: string;
@@ -5,31 +14,15 @@ export interface StreamingMarkdownBlocks {
 
 type BlockKind = "none" | "ul" | "ol" | "indented" | "other";
 
-interface FenceState {
-  char: "`" | "~";
-  length: number;
+interface FenceState extends FenceMarker {
   quoteDepth: number;
 }
 
-const BLANK_LINE_RE = /^[ \t]*$/;
-const THEMATIC_BREAK_RE = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
 const UL_MARKER_RE = /^ {0,3}[-+*](?:[ \t]+|$)/;
 const OL_MARKER_RE = /^ {0,3}\d{1,9}[.)](?:[ \t]+|$)/;
 const PARTIAL_LIST_PREFIX_RE = /^(?: {1,3}| {0,3}\d{1,9}| {0,3}[-+*])$/;
 const INDENTED_LIST_CONT_RE = /^(?: {2,}|\t)/;
 const INDENTED_CODE_RE = /^(?: {4}|\t)/;
-
-function stripQuotePrefix(line: string): { depth: number; rest: string } {
-  let depth = 0;
-  let rest = line;
-  while (true) {
-    const match = rest.match(/^ {0,3}>[ \t]?/);
-    if (!match) break;
-    depth += 1;
-    rest = rest.slice(match[0].length);
-  }
-  return { depth, rest };
-}
 
 function matchOpeningFence(line: string, inList: boolean): FenceState | null {
   const { depth, rest } = stripQuotePrefix(line);
@@ -37,28 +30,15 @@ function matchOpeningFence(line: string, inList: boolean): FenceState | null {
     depth === 0 && inList
       ? rest.replace(/^[ \t]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?/, "")
       : rest;
-  const maxIndentRe = depth === 0 && inList ? /^(`{3,}|~{3,})(.*)$/ : /^ {0,3}(`{3,}|~{3,})(.*)$/;
-  const match = candidate.match(maxIndentRe);
-  if (!match) return null;
-  const marker = match[1];
-  const info = match[2];
-  const char = marker[0] as "`" | "~";
-  // CommonMark: info strings for backtick code blocks cannot contain backticks.
-  if (char === "`" && info.includes("`")) {
-    return null;
-  }
-  return { char, length: marker.length, quoteDepth: depth };
+  const opened = matchFenceOpen(candidate);
+  if (!opened) return null;
+  return { char: opened.char, length: opened.length, quoteDepth: depth };
 }
 
 function matchesClosingFence(line: string, fence: FenceState, inList: boolean): boolean {
   const { depth, rest } = stripQuotePrefix(line);
   if (depth !== fence.quoteDepth) return false;
-  const closeRe =
-    depth === 0 && inList ? /^[ \t]*(`{3,}|~{3,})[ \t]*$/ : /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
-  const match = rest.match(closeRe);
-  if (!match) return false;
-  const marker = match[1];
-  return marker[0] === fence.char && marker.length >= fence.length;
+  return matchesFenceClose(rest, fence, depth === 0 && inList);
 }
 
 function classifyBlockStart(line: string): BlockKind {
