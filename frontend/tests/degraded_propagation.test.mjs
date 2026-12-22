@@ -149,3 +149,57 @@ test("Admin hides NavBar degraded-services banner on the Integrations tab", () =
   );
 });
 
+test("Requests tracks leavingLoadFailed with error banner, amber EmptyState, and tab visibility", () => {
+  const requestsSrc = readFileSync(path.join(SRC_DIR, "pages/Requests.tsx"), "utf8");
+
+  // Tracks leavingLoadFailed state and sequence ref to guard against stale responses
+  assert.match(requestsSrc, /const \[leavingLoadFailed, setLeavingLoadFailed\] = useState\(false\);/);
+  assert.match(requestsSrc, /const leavingSeqRef = useRef<number>\(0\);/);
+
+  // Clears leavingLoadFailed when cached /requests/leaving-soon updates
+  assert.match(
+    requestsSrc,
+    /subscribeApiCache<[\s\S]*?>\("\/requests\/leaving-soon",\s*\(data\)\s*=>\s*\{[\s\S]*?setLeavingLoadFailed\(false\);[\s\S]*?setLeavingLoading\(false\);/,
+  );
+
+  // fetchLeavingSoon guards stale/aborted responses, clears on success, and warns + sets leavingLoadFailed on error
+  assert.match(
+    requestsSrc,
+    /const fetchLeavingSoon = useCallback\(async \(forceOrSignal\?: boolean \| AbortSignal\) => \{[\s\S]*?const seq = \+\+leavingSeqRef\.current;[\s\S]*?if \(signal\?\.aborted \|\| seq !== leavingSeqRef\.current\) return;[\s\S]*?setLeavingLoadFailed\(false\);[\s\S]*?catch \(err\) \{[\s\S]*?if \(isAbortError\(err\) \|\| seq !== leavingSeqRef\.current\) return;[\s\S]*?console\.warn\([\s\S]*?setLeavingLoadFailed\(true\);[\s\S]*?finally \{[\s\S]*?if \(!signal\?\.aborted && seq === leavingSeqRef\.current\) setLeavingLoading\(false\);/,
+  );
+
+  // Cached leavingItems show InlineErrorBanner for leavingLoadFailed and separate !leavingLoadFailed && hasLeavingDegraded
+  assert.match(
+    requestsSrc,
+    /\{leavingLoadFailed && \(\s*<InlineErrorBanner\s+message=\{t\("requests\.leavingLoadFailed"\)\}\s+onRetry=\{\(\) => void fetchLeavingSoon\(true\)\}\s*\/>\s*\)\}/,
+  );
+  assert.match(
+    requestsSrc,
+    /\{!leavingLoadFailed && hasLeavingDegraded && \(\s*<InlineErrorBanner\s+message=\{t\("requests\.leavingDegradedWarning"\)\}\s+onRetry=\{\(\) => void fetchLeavingSoon\(true\)\}\s*\/>\s*\)\}/,
+  );
+
+  // Empty leavingItems checks leavingLoadFailed before hasLeavingDegraded and renders amber EmptyState with Retry and All
+  assert.match(
+    requestsSrc,
+    /\)\s*:\s*leavingLoadFailed\s*\?\s*\(\s*<EmptyState\s+tone="amber"[\s\S]*?<AlertIcon[\s\S]*?title=\{t\("requests\.leavingLoadFailed"\)\}[\s\S]*?blurb=\{t\("requests\.leavingLoadFailedBlurb"\)\}[\s\S]*?fetchLeavingSoon\(true\)[\s\S]*?selectTab\("all"\)[\s\S]*?\/>\s*\)\s*:\s*hasLeavingDegraded\s*\?/,
+  );
+
+  // Keeps Leaving Soon tab pill visible on activeTab === "leaving" (including cold loads) and tracks leavingLoadFailed in tabs & showFilters
+  assert.match(
+    requestsSrc,
+    /\.\.\.\(activeTab === "leaving" \|\|\s*\(leavingConfigured && \(leavingItems\.length > 0 \|\| hasLeavingDegraded \|\| leavingLoadFailed\)\)/,
+  );
+  assert.match(
+    requestsSrc,
+    /const showFilters =[\s\S]*?\(leavingConfigured && \(leavingItems\.length > 0 \|\| hasLeavingDegraded \|\| leavingLoadFailed\)\)/,
+  );
+
+  // Localized copy exists in both EN and EL
+  const tEn = i18n.getFixedT("en");
+  const tEl = i18n.getFixedT("el");
+  assert.notEqual(tEn("requests.leavingLoadFailed"), "requests.leavingLoadFailed");
+  assert.notEqual(tEn("requests.leavingLoadFailedBlurb"), "requests.leavingLoadFailedBlurb");
+  assert.notEqual(tEl("requests.leavingLoadFailed"), "requests.leavingLoadFailed");
+  assert.notEqual(tEl("requests.leavingLoadFailedBlurb"), "requests.leavingLoadFailedBlurb");
+});
+

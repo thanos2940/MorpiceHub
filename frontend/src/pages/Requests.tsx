@@ -831,6 +831,7 @@ export default function RequestsPage() {
   const loadedLimitRef = useRef<number>(REQUESTS_PAGE_SIZE);
   const retainedOlderRequestsRef = useRef<UserRequestItem[]>([]);
   const requestsSeqRef = useRef<number>(0);
+  const leavingSeqRef = useRef<number>(0);
   const [loading, setLoading] = useState(() => !initialCache.requests);
   const [refreshing, setRefreshing] = useState(false);
   const [activeTab, setActiveTab] = useState<TabKey>(() => {
@@ -929,6 +930,7 @@ export default function RequestsPage() {
   // Kept separate from toast: cancel error lives inside the cancel modal
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
+  const [leavingLoadFailed, setLeavingLoadFailed] = useState(false);
   const [requestsDegraded, setRequestsDegraded] = useState<Record<string, string>>(
     () => initialCache.requests?.degraded ?? {},
   );
@@ -978,6 +980,7 @@ export default function RequestsPage() {
       setLeavingConfigured(Boolean(data.configured));
       setLeavingItems(data.items ?? []);
       setLeavingDegraded(data.degraded ?? {});
+      setLeavingLoadFailed(false);
       setLeavingLoading(false);
     });
     const unsubSubs = subscribeApiCache<{
@@ -1019,17 +1022,20 @@ export default function RequestsPage() {
   const fetchLeavingSoon = useCallback(async (forceOrSignal?: boolean | AbortSignal) => {
     const force = forceOrSignal === true;
     const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
+    const seq = ++leavingSeqRef.current;
     try {
       const res = await api.leavingSoon(force || signal ? { force, signal } : undefined);
-      if (signal?.aborted) return;
+      if (signal?.aborted || seq !== leavingSeqRef.current) return;
       setLeavingConfigured(Boolean(res.configured));
       setLeavingItems(res.items ?? []);
       setLeavingDegraded(res.degraded ?? {});
+      setLeavingLoadFailed(false);
     } catch (err) {
-      if (isAbortError(err)) return;
-      /* Leaving Soon is supplementary on the Requests page. */
+      if (isAbortError(err) || seq !== leavingSeqRef.current) return;
+      console.warn("Could not fetch leaving soon items:", err);
+      setLeavingLoadFailed(true);
     } finally {
-      if (!signal?.aborted) setLeavingLoading(false);
+      if (!signal?.aborted && seq === leavingSeqRef.current) setLeavingLoading(false);
     }
   }, []);
 
@@ -1797,7 +1803,8 @@ export default function RequestsPage() {
       ...(stuckRequests.length > 0
         ? [{ key: "stuck" as const, label: t("requests.tabs.stuck"), count: stuckRequests.length }]
         : []),
-      ...(leavingConfigured && (leavingItems.length > 0 || hasLeavingDegraded || activeTab === "leaving")
+      ...(activeTab === "leaving" ||
+      (leavingConfigured && (leavingItems.length > 0 || hasLeavingDegraded || leavingLoadFailed))
         ? [{ key: "leaving" as const, label: t("requests.tabs.leaving"), count: leavingItems.length }]
         : []),
     ],
@@ -1812,6 +1819,7 @@ export default function RequestsPage() {
       leavingConfigured,
       leavingItems.length,
       hasLeavingDegraded,
+      leavingLoadFailed,
       activeTab,
     ],
   );
@@ -1824,7 +1832,7 @@ export default function RequestsPage() {
     !loading &&
     (visibleRequests.length > 0 ||
       watchlistHeldItems.length > 0 ||
-      (leavingConfigured && (leavingItems.length > 0 || hasLeavingDegraded)) ||
+      (leavingConfigured && (leavingItems.length > 0 || hasLeavingDegraded || leavingLoadFailed)) ||
       activeTab !== "all");
 
   const hasQuotaLimits = Boolean(
@@ -2047,7 +2055,13 @@ export default function RequestsPage() {
                   <RequestCardSkeleton />
                 ) : leavingItems.length > 0 ? (
                   <div className="space-y-4">
-                    {hasLeavingDegraded && (
+                    {leavingLoadFailed && (
+                      <InlineErrorBanner
+                        message={t("requests.leavingLoadFailed")}
+                        onRetry={() => void fetchLeavingSoon(true)}
+                      />
+                    )}
+                    {!leavingLoadFailed && hasLeavingDegraded && (
                       <InlineErrorBanner
                         message={t("requests.leavingDegradedWarning")}
                         onRetry={() => void fetchLeavingSoon(true)}
@@ -2068,6 +2082,31 @@ export default function RequestsPage() {
                       })}
                     </div>
                   </div>
+                ) : leavingLoadFailed ? (
+                  <EmptyState
+                    tone="amber"
+                    icon={<AlertIcon className="h-7 w-7" />}
+                    title={t("requests.leavingLoadFailed")}
+                    blurb={t("requests.leavingLoadFailedBlurb")}
+                    action={
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void fetchLeavingSoon(true)}
+                          className="btn btn-gray"
+                        >
+                          {t("common.retry")}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => selectTab("all")}
+                          className="btn btn-plain"
+                        >
+                          {t("requests.tabs.all")}
+                        </button>
+                      </div>
+                    }
+                  />
                 ) : hasLeavingDegraded ? (
                   <EmptyState
                     tone="amber"
