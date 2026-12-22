@@ -26,7 +26,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlmodel import Session, select
 
 from app import db as db_mod
@@ -1799,4 +1799,332 @@ async def test_get_my_requests_indexed_title_scans_bounded_calls_and_cache_reuse
     assert info2.misses == info1.misses, (
         f"Expected zero new _matches_title cache misses on repeated poll, got {info1} -> {info2}"
     )
+
+
+@pytest.mark.asyncio
+async def test_get_my_requests_paginates_lightweight_projections_and_hydrates_only_page_rows(
+    perf_user: User, db: Session, monkeypatch
+):
+    """get_my_requests scans only lightweight 5-column projections in bounded LIMIT batches
+    and hydrates full RequestAudit ORM rows (with large detail payloads) only for the
+    final page slice, skipping the IN hydration query when the page is empty.
+    """
+    requests_router.build_availability_index.cache_clear()
+    base_time = datetime(2026, 3, 1, tzinfo=UTC)
+    large_note = "x" * 4096
+
+    # Seed 70 older duplicate rows (for titles 349..280) + 350 unique rows (0..349) = 420 rows
+    for idx in range(70):
+        dup_idx = 349 - idx
+        db.add(
+            RequestAudit(
+                user_id=perf_user.id,
+                media_type="movie",
+                title=f"Archive Film {dup_idx:03d}",
+                external_id=f"rk-arch-{dup_idx:03d}",
+                backend="pulsarr",
+                result="cancelled",
+                detail=json.dumps({"year": 2020, "note": large_note}),
+                created_at=base_time + timedelta(minutes=idx),
+            )
+        )
+    for i in range(350):
+        db.add(
+            RequestAudit(
+                user_id=perf_user.id,
+                media_type="movie",
+                title=f"Archive Film {i:03d}",
+                external_id=f"rk-arch-{i:03d}",
+                backend="pulsarr",
+                result="completed",
+                detail=json.dumps({"year": 2024, "note": large_note}),
+                created_at=base_time + timedelta(minutes=100 + i),
+            )
+        )
+    db.commit()
+
+    # Older title (Archive Film 005) lives deep in history; on page 1 it must still
+    # suppress synthetic download/watchlist cards via all_audit_titles / all_audit_external_ids.
+    downloads = [
+        {
+            "hash": "hash-old-suppressed",
+            "name": "Archive Film 005",
+            "clean_title": "Archive Film 005",
+            "media_type": "movie",
+            "progress": 50.0,
+        },
+        {
+            "hash": "hash-fresh-dl",
+            "name": "Fresh Unmatched Film",
+            "clean_title": "Fresh Unmatched Film",
+            "media_type": "movie",
+            "progress": 10.0,
+        },
+    ]
+    watchlist = [
+        {
+            "rating_key": "rk-arch-006",
+            "title": "Archive Film 006",
+            "year": 2024,
+            "media_type": "movie",
+        },
+        {
+            "rating_key": "rk-fresh-wl",
+            "title": "Fresh Watchlist Film",
+            "year": 2025,
+            "media_type": "movie",
+        },
+    ]
+
+    async def fake_dl(_user):
+        return {"available": True, "downloads": downloads}
+
+    async def fake_watchlist(_token: str):
+        return watchlist
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(pulsarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(plex), "configured", property(lambda self: False))
+    monkeypatch.setattr(requests_router, "get_filtered_download_telemetry", fake_dl)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+
+    # Capture SQL statements executed against request_audit
+    executed_queries: list[tuple[str, object]] = []
+
+    def _on_before_cursor_execute(conn, cursor, statement, parameters, context, executemany):
+        if "request_audit" in statement.lower():
+            executed_queries.append((statement, parameters))
+
+    event.listen(db_mod.engine, "before_cursor_execute", _on_before_cursor_execute)
+    try:
+        # --- Page 1 (offset=0, limit=20) ---
+        executed_queries.clear()
+        page1 = await requests_router.get_my_requests(limit=20, offset=0, user=perf_user)
+        page1_queries = list(executed_queries)
+
+        proj_queries_p1 = [
+            (sql, params) for sql, params in page1_queries if "limit ?" in sql.lower()
+        ]
+        hydrate_queries_p1 = [
+            (sql, params) for sql, params in page1_queries if " in (" in sql.lower()
+        ]
+        assert len(proj_queries_p1) >= 2, (
+            f"Expected batched projection queries for 420 rows, got {len(proj_queries_p1)}"
+        )
+        assert len(proj_queries_p1) + len(hydrate_queries_p1) == len(page1_queries), (
+            f"Unexpected unbounded request_audit query in {[q[0] for q in page1_queries]}"
+        )
+        for sql, _params in proj_queries_p1:
+            assert "request_audit.detail" not in sql.lower(), (
+                f"Projection query must not read detail payload: {sql}"
+            )
+            assert "order by request_audit.created_at desc, request_audit.id desc" in sql.lower()
+        assert len(hydrate_queries_p1) == 1
+        assert len(hydrate_queries_p1[0][1]) == 20, (
+            f"Expected at most 20 hydrated IDs on page 1, got {len(hydrate_queries_p1[0][1])}"
+        )
+
+        assert page1["has_more"] is True
+        p1_titles = [r["title"] for r in page1["requests"]]
+        assert p1_titles[:20] == [f"Archive Film {349 - i:03d}" for i in range(20)]
+        assert page1["requests"][0]["year"] == 2024
+        # Older rows from later batches must still suppress synthetic page-1 cards
+        assert "Archive Film 005" not in p1_titles
+        assert "Archive Film 006" not in p1_titles
+        assert "Fresh Unmatched Film" in p1_titles
+        assert "Fresh Watchlist Film" in p1_titles
+
+        # --- Page 2 (offset=20, limit=20) ---
+        executed_queries.clear()
+        page2 = await requests_router.get_my_requests(limit=20, offset=20, user=perf_user)
+        page2_queries = list(executed_queries)
+
+        proj_queries_p2 = [
+            (sql, params) for sql, params in page2_queries if "limit ?" in sql.lower()
+        ]
+        hydrate_queries_p2 = [
+            (sql, params) for sql, params in page2_queries if " in (" in sql.lower()
+        ]
+        # Only 41 unique rows needed (offset=20 + limit=20 + 1); stops in 1 bounded batch (LIMIT 64)
+        assert len(proj_queries_p2) == 1, (
+            f"Expected offset>0 to stop after 1 bounded batch, ran {len(proj_queries_p2)} queries"
+        )
+        assert "request_audit.detail" not in proj_queries_p2[0][0].lower()
+        assert proj_queries_p2[0][1][-1] <= 64, (
+            f"Expected bounded SQL LIMIT <= 64 for offset=20, limit=20, got {proj_queries_p2[0][1]}"
+        )
+        assert len(hydrate_queries_p2) == 1
+        assert len(hydrate_queries_p2[0][1]) == 20
+
+        assert page2["has_more"] is True
+        p2_titles = [r["title"] for r in page2["requests"]]
+        assert p2_titles == [f"Archive Film {329 - i:03d}" for i in range(20)]
+        assert set(p1_titles).isdisjoint(set(p2_titles))
+
+        # --- Empty page past end (offset=500, limit=20) ---
+        executed_queries.clear()
+        empty_page = await requests_router.get_my_requests(limit=20, offset=500, user=perf_user)
+        empty_queries = list(executed_queries)
+
+        hydrate_queries_empty = [
+            (sql, params) for sql, params in empty_queries if " in (" in sql.lower()
+        ]
+        assert len(hydrate_queries_empty) == 0, (
+            "Expected IN hydration query to be skipped when page_ids is empty"
+        )
+        assert empty_page["requests"] == []
+        assert empty_page["has_more"] is False
+    finally:
+        event.remove(db_mod.engine, "before_cursor_execute", _on_before_cursor_execute)
+
+
+def test_paginated_audit_projections_keyset_tiebreaker_and_cancelled_suppression(
+    perf_user: User, db: Session, monkeypatch
+):
+    """Strict (created_at, id) keyset pagination handles identical timestamps across batch
+    boundaries without skipping or duplicating rows, preserves newest-first cancelled/rejected
+    suppression parity with _deduplicate_audit_rows, and uses ix_request_audit_user_id_created_at.
+    """
+    # Force many small batches so identical timestamps span multiple cursor boundaries
+    monkeypatch.setattr(requests_router, "_AUDIT_PROJECTION_MIN_BATCH", 15)
+    monkeypatch.setattr(requests_router, "_AUDIT_PROJECTION_MAX_BATCH", 15)
+
+    same_ts = datetime(2026, 4, 1, 12, 0, 0, tzinfo=UTC)
+
+    # Older submitted rows that will be superseded by newer cancelled/rejected rows
+    db.add(
+        RequestAudit(
+            user_id=perf_user.id,
+            media_type="movie",
+            title="Superseded Cancelled Film",
+            external_id="rk-sup-cancel",
+            backend="pulsarr",
+            result="submitted",
+            created_at=same_ts,
+        )
+    )
+    db.add(
+        RequestAudit(
+            user_id=perf_user.id,
+            media_type="movie",
+            title="Superseded Rejected Film",
+            external_id="rk-sup-reject",
+            backend="pulsarr",
+            result="submitted",
+            created_at=same_ts,
+        )
+    )
+
+    # 80 unique rows all sharing the exact same created_at timestamp
+    for i in range(80):
+        db.add(
+            RequestAudit(
+                user_id=perf_user.id,
+                media_type="movie",
+                title=f"TieBreak Film {i:03d}",
+                external_id=f"rk-tie-{i:03d}",
+                backend="pulsarr",
+                result="completed",
+                created_at=same_ts,
+            )
+        )
+
+    # Newer cancelled and rejected rows with higher IDs (same timestamp -> newer by id DESC)
+    db.add(
+        RequestAudit(
+            user_id=perf_user.id,
+            media_type="movie",
+            title="Superseded Cancelled Film",
+            external_id="rk-sup-cancel",
+            backend="pulsarr",
+            result="cancelled",
+            created_at=same_ts,
+        )
+    )
+    db.add(
+        RequestAudit(
+            user_id=perf_user.id,
+            media_type="movie",
+            title="Superseded Rejected Film",
+            external_id="rk-sup-reject",
+            backend="pulsarr",
+            result="rejected",
+            created_at=same_ts,
+        )
+    )
+    db.commit()
+
+    # Build reference result using full-table _deduplicate_audit_rows
+    all_rows = list(
+        db.exec(
+            select(RequestAudit)
+            .where(RequestAudit.user_id == perf_user.id)
+            .order_by(RequestAudit.created_at.desc(), RequestAudit.id.desc())
+        ).all()
+    )
+    ref_deduped, ref_titles, ref_ext_ids = requests_router._deduplicate_audit_rows(
+        all_rows,
+        max_unique=None,
+        collect_all_keys=True,
+    )
+    ref_ids = [r.id for r in ref_deduped]
+    assert len(ref_ids) == 82
+
+    # Walk every page via _fetch_paginated_audit_records and assert exact parity
+    collected_ids: list[int] = []
+    page_size = 20
+    offset = 0
+    while True:
+        records, has_more, all_titles, all_ext_ids = requests_router._fetch_paginated_audit_records(
+            db,
+            user_id=perf_user.id,
+            effective_limit=page_size,
+            effective_offset=offset,
+        )
+        if offset == 0:
+            assert all_titles == ref_titles
+            assert all_ext_ids == ref_ext_ids
+            # Cancelled/rejected newer rows must keep older submitted rows excluded
+            assert requests_router._normalize_title("Superseded Cancelled Film") not in all_titles
+            assert "rk-sup-cancel" not in all_ext_ids
+            assert requests_router._normalize_title("Superseded Rejected Film") not in all_titles
+            assert "rk-sup-reject" not in all_ext_ids
+        else:
+            assert all_titles == set()
+            assert all_ext_ids == set()
+
+        collected_ids.extend(r.id for r in records)
+        expected_has_more = (offset + page_size) < len(ref_ids)
+        assert has_more is expected_has_more, (
+            f"has_more mismatch at offset={offset}: got {has_more}, expected {expected_has_more}"
+        )
+        if not has_more:
+            break
+        offset += page_size
+
+    assert collected_ids == ref_ids
+
+    # Verify SQLite uses ix_request_audit_user_id_created_at for the keyset cursor query
+    with db_mod.engine.connect() as conn:
+        plan_rows = conn.execute(
+            text(
+                "EXPLAIN QUERY PLAN "
+                "SELECT id, title, external_id, result, created_at "
+                "FROM request_audit "
+                "WHERE user_id = :uid "
+                "AND created_at <= :ts AND (created_at < :ts OR id < :last_id) "
+                "ORDER BY created_at DESC, id DESC "
+                "LIMIT 25"
+            ),
+            {"uid": perf_user.id, "ts": "2026-04-01 12:00:00", "last_id": 50},
+        ).fetchall()
+        plan_text = " ".join(str(row) for row in plan_rows)
+        assert "ix_request_audit_user_id_created_at" in plan_text, (
+            f"Expected keyset projection query to use composite index, got: {plan_text}"
+        )
+        assert "USE TEMP B-TREE FOR ORDER BY" not in plan_text, (
+            f"Expected index-ordered keyset scan without temp B-tree, got: {plan_text}"
+        )
+
 

@@ -18,7 +18,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
-from sqlmodel import Session, col, desc, select
+from sqlmodel import Session, and_, col, desc, or_, select
 
 from app.auth.deps import get_current_user
 from app.config import settings
@@ -725,6 +725,10 @@ def _resolve_held_reason(
     return None
 
 
+_AUDIT_PROJECTION_MIN_BATCH = 64
+_AUDIT_PROJECTION_MAX_BATCH = 250
+
+
 def _deduplicate_audit_rows(
     rows: list[RequestAudit],
     *,
@@ -773,6 +777,144 @@ def _deduplicate_audit_rows(
             break
 
     return deduped, all_audit_titles, all_audit_external_ids
+
+
+def _fetch_paginated_audit_records(
+    db_session: Session,
+    *,
+    user_id: int | None,
+    effective_limit: int,
+    effective_offset: int,
+) -> tuple[list[RequestAudit], bool, set[str], set[str]]:
+    """Paginate lightweight RequestAudit projections and hydrate only the final page.
+
+    Queries only ``(id, title, external_id, result, created_at)`` in bounded
+    ``LIMIT`` batches ordered by ``(created_at DESC, id DESC)`` with a strict
+    ``(created_at, id)`` keyset cursor so SQLite uses
+    ``ix_request_audit_user_id_created_at`` without reading ``detail`` payloads
+    or hydrating full ORM objects for non-page rows.
+
+    - When ``effective_offset > 0``, stops scanning as soon as
+      ``effective_offset + effective_limit + 1`` unique audit IDs are found.
+    - When ``effective_offset == 0``, streams all lightweight projection batches
+      to build ``all_audit_titles`` and ``all_audit_external_ids`` for page-1
+      synthetic item suppression while keeping at most ``effective_limit + 1``
+      unique page IDs.
+    - Hydrates full ``RequestAudit`` ORM rows via a single ``WHERE id IN (...)``
+      query only for the final ``page_ids`` slice (skipped if empty).
+    """
+    if user_id is None:
+        return [], False, set(), set()
+
+    max_unique = effective_offset + effective_limit + 1
+    collect_all_keys = effective_offset == 0
+
+    deduped_ids: list[int] = []
+    seen_audit_keys: set[str] = set()
+    seen_norm_titles: set[str] = set()
+    all_audit_titles: set[str] = set()
+    all_audit_external_ids: set[str] = set()
+
+    cursor: tuple[datetime, int] | None = None
+    done = False
+
+    while not done:
+        if collect_all_keys:
+            batch_limit = _AUDIT_PROJECTION_MAX_BATCH
+        else:
+            remaining = max_unique - len(deduped_ids)
+            batch_limit = min(
+                max(remaining, _AUDIT_PROJECTION_MIN_BATCH),
+                _AUDIT_PROJECTION_MAX_BATCH,
+            )
+
+        proj_stmt = select(
+            col(RequestAudit.id),
+            col(RequestAudit.title),
+            col(RequestAudit.external_id),
+            col(RequestAudit.result),
+            col(RequestAudit.created_at),
+        ).where(RequestAudit.user_id == user_id)
+
+        if cursor is not None:
+            cursor_created_at, cursor_id = cursor
+            proj_stmt = proj_stmt.where(
+                and_(
+                    col(RequestAudit.created_at) <= cursor_created_at,
+                    or_(
+                        col(RequestAudit.created_at) < cursor_created_at,
+                        col(RequestAudit.id) < cursor_id,
+                    ),
+                )
+            )
+
+        proj_stmt = proj_stmt.order_by(
+            desc(col(RequestAudit.created_at)),
+            desc(col(RequestAudit.id)),
+        ).limit(batch_limit)
+
+        batch = list(db_session.exec(proj_stmt).all())
+        if not batch:
+            break
+
+        for audit_id, title, external_id, result, _created_at in batch:
+            if audit_id is None:
+                continue
+            norm_title = _normalize_title(title)
+            ext_id = str(external_id).strip() if external_id else ""
+            dedup_key = ext_id or norm_title
+
+            if (dedup_key and dedup_key in seen_audit_keys) or (
+                norm_title and norm_title in seen_norm_titles
+            ):
+                continue
+
+            if dedup_key:
+                seen_audit_keys.add(dedup_key)
+            if norm_title:
+                seen_norm_titles.add(norm_title)
+
+            if collect_all_keys:
+                norm_result = (result or "").strip().lower()
+                if norm_result not in {"cancelled", "rejected"}:
+                    if norm_title:
+                        all_audit_titles.add(norm_title)
+                    if ext_id:
+                        all_audit_external_ids.add(ext_id)
+
+            if len(deduped_ids) < max_unique:
+                deduped_ids.append(audit_id)
+                if not collect_all_keys and len(deduped_ids) >= max_unique:
+                    done = True
+                    break
+            elif not collect_all_keys:
+                done = True
+                break
+
+        if done or len(batch) < batch_limit:
+            break
+
+        last_id = batch[-1][0]
+        last_created_at = batch[-1][4]
+        if last_id is None:
+            break
+        cursor = (last_created_at, last_id)
+
+    sliced_ids = deduped_ids[effective_offset : effective_offset + effective_limit + 1]
+    has_more = len(sliced_ids) > effective_limit
+    page_ids = sliced_ids[:effective_limit]
+
+    if not page_ids:
+        return [], has_more, all_audit_titles, all_audit_external_ids
+
+    hydrate_stmt = select(RequestAudit).where(col(RequestAudit.id).in_(page_ids))
+    rows_by_id = {
+        row.id: row
+        for row in db_session.exec(hydrate_stmt).all()
+        if row.id is not None
+    }
+    audit_records = [rows_by_id[aid] for aid in page_ids if aid in rows_by_id]
+    return audit_records, has_more, all_audit_titles, all_audit_external_ids
 
 
 def _download_card_identity(dl: dict[str, Any]) -> tuple[str, str, int | None]:
@@ -846,34 +988,35 @@ async def get_my_requests(
         str(user.pulsarr_user_id) if getattr(user, "pulsarr_user_id", None) else None
     )
 
-    # 1. Fetch and deduplicate the user's RequestAudit records before slicing and
-    #    release the SQLite connection before upstream awaits. Reusing FastAPI's
-    #    injected session (shared with get_current_user) avoids checking out a
-    #    second QueuePool connection concurrently, while expunge_all() + close()
-    #    immediately returns the connection to the pool before asyncio.gather.
-    audit_stmt = (
-        select(RequestAudit)
-        .where(RequestAudit.user_id == user.id)
-        .order_by(desc(col(RequestAudit.created_at)), desc(col(RequestAudit.id)))
-    )
+    # 1. Paginate lightweight RequestAudit projections, hydrate only the final
+    #    page slice, and release the SQLite connection before upstream awaits.
+    #    Reusing FastAPI's injected session (shared with get_current_user) avoids
+    #    checking out a second QueuePool connection concurrently, while
+    #    expunge_all() + close() immediately returns the connection to the pool
+    #    before asyncio.gather.
     if isinstance(session, Session):
-        raw_audit_rows = list(session.exec(audit_stmt).all())
+        audit_records, has_more, all_audit_titles, all_audit_external_ids = (
+            _fetch_paginated_audit_records(
+                session,
+                user_id=user.id,
+                effective_limit=effective_limit,
+                effective_offset=effective_offset,
+            )
+        )
         ensure_maintenance_state_loaded(session=session)
         session.expunge_all()
         session.close()
     else:
         with Session(engine, expire_on_commit=False) as db_session:
-            raw_audit_rows = list(db_session.exec(audit_stmt).all())
+            audit_records, has_more, all_audit_titles, all_audit_external_ids = (
+                _fetch_paginated_audit_records(
+                    db_session,
+                    user_id=user.id,
+                    effective_limit=effective_limit,
+                    effective_offset=effective_offset,
+                )
+            )
             ensure_maintenance_state_loaded(session=db_session)
-
-    deduped_audits, all_audit_titles, all_audit_external_ids = _deduplicate_audit_rows(
-        raw_audit_rows,
-        max_unique=effective_offset + effective_limit + 1,
-        collect_all_keys=(effective_offset == 0),
-    )
-    sliced_audits = deduped_audits[effective_offset : effective_offset + effective_limit + 1]
-    has_more = len(sliced_audits) > effective_limit
-    audit_records = sliced_audits[:effective_limit]
 
     if effective_offset > 0 and not audit_records:
         return {"requests": [], "quota": None, "has_more": False, "degraded": {}, "maintenance": []}
