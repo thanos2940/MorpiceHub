@@ -19,8 +19,10 @@ from app.config import settings
 from app.integrations.base import (
     TTL_METADATA,
     TTL_QUERY,
+    CircuitBreakerOpenError,
     IntegrationError,
     ServiceClient,
+    ServiceMaintenanceError,
     async_ttl_cache,
     format_transport_error,
 )
@@ -327,8 +329,13 @@ class PlexClient(ServiceClient):
             return None
         try:
             payload = await self.get(f"/library/metadata/{rating_key}")
-        except IntegrationError:
-            return None
+        except IntegrationError as exc:
+            if (
+                not isinstance(exc, (CircuitBreakerOpenError, ServiceMaintenanceError))
+                and exc.status_code == 404
+            ):
+                return None
+            raise
         meta_list = ((payload or {}).get("MediaContainer") or {}).get("Metadata") or []
         if not meta_list:
             return None
@@ -352,8 +359,13 @@ class PlexClient(ServiceClient):
             return None
         try:
             payload = await self.get(f"/library/metadata/{rating_key}")
-        except IntegrationError:
-            return None
+        except IntegrationError as exc:
+            if (
+                not isinstance(exc, (CircuitBreakerOpenError, ServiceMaintenanceError))
+                and exc.status_code == 404
+            ):
+                return None
+            raise
         meta_list = ((payload or {}).get("MediaContainer") or {}).get("Metadata") or []
         if not meta_list:
             return None

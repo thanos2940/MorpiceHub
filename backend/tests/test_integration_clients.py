@@ -581,7 +581,8 @@ async def test_plex_get_metadata_recovers_after_transient_error(monkeypatch):
 
     monkeypatch.setattr(client, "get", fake_get)
 
-    assert await client.get_metadata("42") is None
+    with pytest.raises(IntegrationError, match="timed out"):
+        await client.get_metadata("42")
     assert calls == 1
 
     recovered = await client.get_metadata("42")
