@@ -337,31 +337,36 @@
 
   /* --- Navigation bar ----------------------------------------------------- */
   /* Transparent while the large title is on screen; takes on material and a
-     hairline once content scrolls beneath it. */
+     hairline once content scrolls beneath it via a composited ::before layer. */
   .nav-bar {
-    transition:
-      background-color 0.3s ease,
-      box-shadow 0.3s ease,
-      -webkit-backdrop-filter 0.3s ease,
-      backdrop-filter 0.3s ease;
-    box-shadow: inset 0 -0.5px 0 transparent;
+    isolation: isolate;
   }
-  .nav-bar[data-scrolled="true"] {
+  .nav-bar::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    opacity: 0;
     background-color: rgb(20 18 17 / 0.76);
     -webkit-backdrop-filter: saturate(180%) blur(24px);
     backdrop-filter: saturate(180%) blur(24px);
     box-shadow: inset 0 -0.5px 0 rgb(255 248 240 / 0.09);
+    transition: opacity 0.3s ease;
+  }
+  .nav-bar[data-scrolled="true"]::before {
+    opacity: 1;
   }
 
-  /* Round glass bar button (iOS 26 / M3 tonal style). 44px: Apple's minimum target. */
+  /* Round tonal bar button (iOS 26 / M3 tonal style). 44px: Apple's minimum target.
+     Uses a static translucent tonal fill and inset border without backdrop-filter
+     so buttons inside NavBar never create nested backdrop blurs. */
   .bar-btn {
-    @apply relative flex h-11 min-w-[44px] shrink-0 items-center justify-center gap-1.5 rounded-full px-3.5 text-body font-semibold text-label transition-[transform,background-color,box-shadow,opacity] duration-300 active:scale-90 disabled:opacity-35;
+    @apply relative flex h-11 min-w-[44px] shrink-0 items-center justify-center gap-1.5 rounded-full px-3.5 text-body font-semibold text-label transition-[transform,background-color,opacity] duration-300 active:scale-90 disabled:opacity-35;
     background-color: rgb(255 246 236 / 0.09);
     box-shadow:
       inset 0 0.5px 0 rgb(255 248 240 / 0.14),
       inset 0 0 0 0.5px rgb(255 248 240 / 0.08);
-    -webkit-backdrop-filter: saturate(160%) blur(18px);
-    backdrop-filter: saturate(160%) blur(18px);
   }
   .bar-btn:hover {
     background-color: rgb(255 246 236 / 0.15);
@@ -1217,34 +1222,18 @@
   }
 
   .progress {
-    @apply h-1.5 w-full overflow-hidden rounded-full bg-fill-2;
+    @apply relative h-1.5 w-full overflow-hidden rounded-full bg-fill-2;
   }
   .progress > span {
-    @apply block h-full rounded-full transition-[width] duration-700 ease-smooth;
+    @apply block h-full w-full origin-left rounded-full transition-transform duration-700 ease-smooth;
   }
 
-  progress.hub-progress {
-    appearance: none;
-    border: 0 solid;
-    overflow: clip;
-    border-radius: 9999px;
-    height: 6px;
-    width: 100%;
-    background: var(--color-fill-2);
+  .hub-progress {
+    @apply relative block h-1.5 w-full overflow-hidden rounded-full bg-fill-2;
   }
-  progress.hub-progress::-webkit-progress-bar {
-    background: var(--color-fill-2);
-    border-radius: 9999px;
-  }
-  progress.hub-progress::-webkit-progress-value {
-    background: var(--progress-fill, var(--color-accent));
-    border-radius: 9999px;
-    transition: inline-size 0.3s ease;
-  }
-  progress.hub-progress::-moz-progress-bar {
-    background: var(--progress-fill, var(--color-accent));
-    border-radius: 9999px;
-    transition: inline-size 0.3s ease;
+  .hub-progress-fill {
+    @apply block h-full w-full origin-left rounded-full transition-transform duration-300 ease-out;
+    background-color: var(--progress-fill, var(--color-accent));
   }
   .hub-progress-warn {
     --progress-fill: var(--color-warning);

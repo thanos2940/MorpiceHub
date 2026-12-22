@@ -232,7 +232,7 @@ test("MobileRequestsAlertStrip places secondary Discord action above quota divid
     const dividerIdx = html.indexOf('class="border-t border-sep"');
     const discordIdx = html.indexOf(`href="${discordUrl}"`);
     const lastDiscordIdx = html.lastIndexOf(`href="${discordUrl}"`);
-    const quotaProgressIdx = html.indexOf("<progress");
+    const quotaProgressIdx = html.indexOf('role="progressbar"');
 
     assert.ok(dividerIdx > -1, `Expected quota divider in ${lang}`);
     assert.ok(discordIdx > -1, `Expected Discord fallback link in ${lang}`);

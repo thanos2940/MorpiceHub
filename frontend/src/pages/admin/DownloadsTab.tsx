@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import type { DownloadTelemetry } from "../../api";
 import { EmptyState } from "../../components/EmptyState";
 import { AlertIcon, DownloadIcon, InfoIcon, Spinner } from "../../components/Icons";
+import { ProgressBar } from "../../components/Motion";
 import { useStuckCopy } from "../../components/StuckNotice";
 import type { ToastData } from "../../components/Toast";
 import {
@@ -111,13 +112,12 @@ export default function DownloadsTab({
                 </span>
               </div>
 
-              <progress
-                className={`hub-progress mt-3 ${
-                  item.stuck ? "hub-progress-warn" : isImporting ? "hub-progress-info" : ""
-                }`}
+              <ProgressBar
+                className="mt-3"
+                toneClass={item.stuck ? "hub-progress-warn" : isImporting ? "hub-progress-info" : ""}
                 value={pct}
                 max={100}
-                aria-label={t("chat.widgets.progressLabel", { title: cleanTitle })}
+                ariaLabel={t("chat.widgets.progressLabel", { title: cleanTitle })}
               />
 
               {(item.stuck || item.stuck_reason || item.stuck_message || item.stuck_detail) && (() => {

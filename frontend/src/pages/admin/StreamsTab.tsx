@@ -11,6 +11,7 @@ import {
   InfoIcon,
   PlayIcon,
 } from "../../components/Icons";
+import { ProgressBar } from "../../components/Motion";
 import {
   formatIntegrationName,
   resolveArrServiceState,
@@ -292,17 +293,17 @@ export default function StreamsTab({
                       {t("status.diskFree", { free: disk.free_gb, total: disk.total_gb })}
                     </span>
                   </div>
-                  <progress
-                    className={`hub-progress ${
+                  <ProgressBar
+                    toneClass={
                       disk.low
                         ? "hub-progress-danger"
                         : pct >= 85
                           ? "hub-progress-warn"
                           : "hub-progress-ok"
-                    }`}
+                    }
                     value={pct}
                     max={100}
-                    aria-label={t("status.diskUsageAria", { path: disk.path, pct })}
+                    ariaLabel={t("status.diskUsageAria", { path: disk.path, pct })}
                   />
                 </div>
               );
@@ -487,13 +488,12 @@ export default function StreamsTab({
                     </div>
                   </div>
                 </div>
-                <progress
-                  className={`hub-progress mt-3 ${
-                    isDirect ? "hub-progress-ok" : "hub-progress-warn"
-                  }`}
+                <ProgressBar
+                  className="mt-3"
+                  toneClass={isDirect ? "hub-progress-ok" : "hub-progress-warn"}
                   value={Math.max(0, Math.min(100, session.progress_percent))}
                   max={100}
-                  aria-label={t("status.watchedPercent", { percent: session.progress_percent })}
+                  ariaLabel={t("status.watchedPercent", { percent: session.progress_percent })}
                 />
                 <div className="mt-4 flex flex-wrap gap-2 border-t border-sep pt-3.5">
                   <button
