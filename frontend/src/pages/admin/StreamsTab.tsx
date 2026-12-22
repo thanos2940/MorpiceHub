@@ -129,7 +129,7 @@ export default function StreamsTab({
     name: formatIntegrationName(key),
     state: resolveArrServiceState(arrHealth, key, overview?.services),
     warningCount: arrHealth[key]?.length ?? 0,
-    errorDetail: arrHealth.degraded?.[key],
+    errorDetail: arrHealth.degraded?.[key]?.trim() || undefined,
   }));
   const arrErrors = arrServices.filter((s) => s.state === "error");
   const allArrUnconfigured = arrServices.every((s) => s.state === "unconfigured");
@@ -358,8 +358,13 @@ export default function StreamsTab({
                   <div className="min-w-0 flex-1">
                     <span className="font-semibold text-label">{err.name}</span>
                     <p className="mt-0.5 text-label-2">
-                      {err.errorDetail || t("status.arrHealthErrorFallback")}
+                      {t("status.arrHealthErrorFallback")}
                     </p>
+                    {err.errorDetail && (
+                      <p className="mt-1 break-words font-mono text-caption text-label-2">
+                        {err.errorDetail}
+                      </p>
+                    )}
                   </div>
                 </li>
               ))}
