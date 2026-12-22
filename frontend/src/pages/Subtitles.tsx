@@ -661,6 +661,9 @@ export default function SubtitlesPage() {
     if (wasSelected) {
       captureTrigger();
     }
+    if (!committedQuery.trim()) {
+      setHasQuery(false);
+    }
     setSelected(null);
     setLookup(null);
     setLookupError(null);
@@ -988,6 +991,7 @@ export default function SubtitlesPage() {
             ) : (
               <SubtitleSearchInput
                 ref={searchInputRef}
+                initialValue={committedQuery}
                 searching={searching}
                 onHasQueryChange={handleHasQueryChange}
                 onCommitQuery={handleCommitQuery}
@@ -1529,6 +1533,7 @@ const SubtitleSearchInput = memo(
   forwardRef<
     SubtitleSearchInputHandle,
     {
+      initialValue: string;
       searching: boolean;
       onHasQueryChange: (hasQuery: boolean) => void;
       onCommitQuery: (query: string) => void;
@@ -1536,14 +1541,14 @@ const SubtitleSearchInput = memo(
       onTyping: () => void;
     }
   >(function SubtitleSearchInput(
-    { searching, onHasQueryChange, onCommitQuery, onClear, onTyping },
+    { initialValue, searching, onHasQueryChange, onCommitQuery, onClear, onTyping },
     ref,
   ) {
     const { t } = useTranslation();
-    const [value, setValue] = useState("");
+    const [value, setValue] = useState(initialValue);
     const inputRef = useRef<HTMLInputElement>(null);
     const debounceTimerRef = useRef<number | null>(null);
-    const wasNonEmptyRef = useRef(false);
+    const wasNonEmptyRef = useRef(initialValue.trim().length > 0);
 
     useImperativeHandle(
       ref,
