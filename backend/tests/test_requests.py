@@ -2071,6 +2071,276 @@ def test_older_page_cancelled_audit_does_not_drop_live_page_one_items_or_skip_pl
     assert "Re-Downloading Classic" in warmed_titles
 
 
+def test_older_page_active_and_stuck_non_cancelled_audits_pinned_on_page_one(
+    client: TestClient, linked_viewer: User, other_user: User, db: Session, monkeypatch
+):
+    """Active/stuck downloads & user-scoped queue items for page-2 non-cancelled audits pin on page 1 with real audit_id."""
+    from datetime import UTC, datetime, timedelta
+
+    from app.routers import requests as requests_router
+
+    requests_router.build_availability_index.cache_clear()
+    base_time = datetime(2026, 3, 1, tzinfo=UTC)
+
+    # 5 older requests that will sit on page 2 (offset=50..54):
+    # 1. Non-cancelled movie actively downloading in qBittorrent
+    active_movie = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Older Active Movie",
+        external_id="rk-older-active",
+        backend="pulsarr",
+        result="submitted",
+        created_at=base_time,
+    )
+    # 2. Non-cancelled movie stuck in Radarr queue (tagged for linked_viewer)
+    stuck_movie = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Older Stuck Movie",
+        external_id="rk-older-stuck",
+        backend="pulsarr",
+        result="submitted",
+        created_at=base_time + timedelta(minutes=1),
+    )
+    # 3. Completed TV show past row 50 with a newly downloading season
+    ongoing_show = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="show",
+        title="Older Ongoing Show",
+        external_id="rk-older-show",
+        backend="pulsarr",
+        result="completed",
+        created_at=base_time + timedelta(minutes=2),
+    )
+    # 4. Idle older request still on Plex watchlist — must NOT duplicate onto page 1
+    idle_watchlist_movie = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Older Idle Watchlist Movie",
+        external_id="rk-older-idle-wl",
+        backend="pulsarr",
+        result="submitted",
+        created_at=base_time + timedelta(minutes=3),
+    )
+    # 5. Another user's older request whose movie is in Radarr queue with another user's tag
+    other_user_movie = RequestAudit(
+        user_id=other_user.id,
+        media_type="movie",
+        title="Other User Downloading Movie",
+        external_id="rk-other-dl",
+        backend="pulsarr",
+        result="submitted",
+        created_at=base_time + timedelta(minutes=4),
+    )
+    # 6. Viewer's older movie in Radarr queue tagged ONLY for another user (not linked_viewer)
+    untagged_queue_movie = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Untagged Queue Movie",
+        external_id="rk-untagged-q",
+        backend="pulsarr",
+        result="submitted",
+        created_at=base_time + timedelta(minutes=5),
+    )
+    db.add_all(
+        [
+            active_movie,
+            stuck_movie,
+            ongoing_show,
+            idle_watchlist_movie,
+            other_user_movie,
+            untagged_queue_movie,
+        ]
+    )
+
+    # 50 newer completed audits occupying page 1
+    for idx in range(50):
+        db.add(
+            RequestAudit(
+                user_id=linked_viewer.id,
+                media_type="movie",
+                title=f"Page One Film {idx:02d}",
+                external_id=f"rk-p1-{idx}",
+                backend="pulsarr",
+                result="completed",
+                created_at=base_time + timedelta(hours=1, minutes=idx),
+            )
+        )
+    db.commit()
+    db.refresh(active_movie)
+    db.refresh(stuck_movie)
+    db.refresh(ongoing_show)
+    db.refresh(idle_watchlist_movie)
+
+    warmed_titles: list[str] = []
+
+    async def spy_warm(titles, gate=None):
+        warmed_titles.extend(titles)
+
+    async def fake_dl(_user):
+        return {
+            "available": True,
+            "downloads": [
+                {
+                    "hash": "hash-older-movie",
+                    "title": "Older Active Movie",
+                    "clean_title": "Older Active Movie",
+                    "base_title": "Older Active Movie",
+                    "media_type": "movie",
+                    "progress": 64.5,
+                    "download_speed_human": "8.4 MB/s",
+                    "eta_human": "4m 12s",
+                    "stuck": False,
+                },
+                {
+                    "hash": "hash-older-show-s04",
+                    "title": "Older Ongoing Show - S04E01",
+                    "clean_title": "Older Ongoing Show - S04E01",
+                    "base_title": "Older Ongoing Show",
+                    "media_type": "show",
+                    "season": 4,
+                    "progress": 27.0,
+                    "download_speed_human": "3.1 MB/s",
+                    "eta_human": "11m",
+                    "stuck": False,
+                },
+            ],
+        }
+
+    async def fake_watchlist(_token, *, limit=50):
+        return [
+            {
+                "title": "Older Idle Watchlist Movie",
+                "year": 2020,
+                "media_type": "movie",
+                "rating_key": "rk-older-idle-wl",
+            }
+        ]
+
+    async def fake_radarr_queue():
+        return [
+            {
+                "id": 901,
+                "title": "Older Stuck Movie",
+                "movie": {"title": "Older Stuck Movie", "tags": [7]},
+                "status": "warning",
+                "trackedDownloadStatus": "warning",
+                "trackedDownloadState": "importPending",
+                "statusMessages": [{"title": "Import failed", "messages": ["No files found"]}],
+                "size": 1000,
+                "sizeleft": 200,
+                "timeleft": "00:00:00",
+            },
+            {
+                "id": 902,
+                "title": "Untagged Queue Movie",
+                "movie": {"title": "Untagged Queue Movie", "tags": [999]},
+                "status": "downloading",
+                "trackedDownloadState": "downloading",
+                "size": 1000,
+                "sizeleft": 500,
+                "timeleft": "00:10:00",
+            },
+            {
+                "id": 903,
+                "title": "Other User Downloading Movie",
+                "movie": {"title": "Other User Downloading Movie", "tags": [999]},
+                "status": "downloading",
+                "trackedDownloadState": "downloading",
+                "size": 1000,
+                "sizeleft": 400,
+                "timeleft": "00:08:00",
+            },
+        ]
+
+    async def fake_radarr_tags(_username):
+        return {7}
+
+    async def fake_sonarr_queue():
+        return []
+
+    async def fake_sonarr_tags(_username):
+        return set()
+
+    monkeypatch.setattr(requests_router, "warm_plex_lookups", spy_warm)
+    monkeypatch.setattr(requests_router, "get_filtered_download_telemetry", fake_dl)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_radarr_tags)
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(sonarr, "get_queue", fake_sonarr_queue)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_sonarr_tags)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.get("/api/requests/me?limit=50&offset=0")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["has_more"] is True
+
+    rows = body["requests"]
+    by_title = {r["title"]: r for r in rows}
+
+    # 1. Older active movie is pinned with real audit_id and live telemetry
+    assert "Older Active Movie" in by_title
+    pinned_movie = by_title["Older Active Movie"]
+    assert pinned_movie["id"] == str(active_movie.id)
+    assert pinned_movie["audit_id"] == active_movie.id
+    assert pinned_movie["status"] == "downloading"
+    assert pinned_movie["progress"] == 64.5
+    assert pinned_movie["download_speed"] == "8.4 MB/s"
+    assert pinned_movie["eta"] == "4m 12s"
+
+    # 2. Older stuck movie from user-scoped Radarr queue is pinned with stuck metadata
+    assert "Older Stuck Movie" in by_title
+    pinned_stuck = by_title["Older Stuck Movie"]
+    assert pinned_stuck["id"] == str(stuck_movie.id)
+    assert pinned_stuck["audit_id"] == stuck_movie.id
+    assert pinned_stuck["status"] == "stuck"
+    assert pinned_stuck["stuck_reason"] is not None
+
+    # 3. Older completed TV show with newly downloading season is pinned with real audit_id
+    assert "Older Ongoing Show" in by_title
+    pinned_show = by_title["Older Ongoing Show"]
+    assert pinned_show["id"] == str(ongoing_show.id)
+    assert pinned_show["audit_id"] == ongoing_show.id
+    assert pinned_show["status"] == "downloading"
+    assert pinned_show["progress"] == 27.0
+    assert pinned_show["download_speed"] == "3.1 MB/s"
+    assert pinned_show["eta"] == "11m"
+
+    # 4. No synthetic dl-* duplicates for pinned older audits
+    assert not any(str(r["id"]).startswith("dl-") for r in rows)
+
+    # 5. Idle older watchlist item does NOT duplicate onto page 1
+    assert "Older Idle Watchlist Movie" not in by_title
+    assert not any(r["id"] == "wl-rk-older-idle-wl" for r in rows)
+
+    # 6. Multi-user scoping: untagged / other-user queue items are NOT pinned
+    assert "Untagged Queue Movie" not in by_title
+    assert "Other User Downloading Movie" not in by_title
+
+    # 7. Pinned older titles were included in Plex lookup warming
+    assert "Older Active Movie" in warmed_titles
+    assert "Older Stuck Movie" in warmed_titles
+    assert "Older Ongoing Show" in warmed_titles
+
+    # 8. Historical offset > 0 pagination remains fixed-size and returns the 5 older audits
+    page2_resp = client.get("/api/requests/me?limit=50&offset=50")
+    assert page2_resp.status_code == 200
+    page2_body = page2_resp.json()
+    assert page2_body["has_more"] is False
+    assert len(page2_body["requests"]) == 5
+    assert {r["title"] for r in page2_body["requests"]} == {
+        "Older Active Movie",
+        "Older Stuck Movie",
+        "Older Ongoing Show",
+        "Older Idle Watchlist Movie",
+        "Untagged Queue Movie",
+    }
+
+
 def test_cancel_shadowed_cancelled_audit_cleans_up_live_watchlist_and_arr_queue(
     client: TestClient, linked_viewer: User, db: Session, monkeypatch
 ):

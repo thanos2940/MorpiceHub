@@ -254,10 +254,17 @@ def test_older_audit_row_prevents_duplicate_synthetic_dl_and_wl_on_page_1(
     titles1 = [r["title"] for r in body1["requests"]]
     ids1 = {r["id"] for r in body1["requests"]}
 
-    # Older page-2 titles must NOT appear as synthetic cards on page 1
-    assert "Catalog Title 01" not in titles1
-    assert "Catalog Title 02" not in titles1
+    # Active page-2 download pins onto page 1 with its real audit_id (not as a synthetic dl-* card),
+    # while idle page-2 watchlist items remain suppressed on page 1.
     assert "dl-hash-older-1" not in ids1
+    pinned_cat_01 = next((r for r in body1["requests"] if r["title"] == "Catalog Title 01"), None)
+    assert pinned_cat_01 is not None
+    assert pinned_cat_01["audit_id"] is not None
+    assert pinned_cat_01["id"] == str(pinned_cat_01["audit_id"])
+    assert pinned_cat_01["status"] == "downloading"
+    assert pinned_cat_01["progress"] == 60.0
+
+    assert "Catalog Title 02" not in titles1
     assert "wl-rk-cat-02" not in ids1
 
     # Truly new synthetic download and watchlist items still appear on page 1

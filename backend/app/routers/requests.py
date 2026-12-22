@@ -184,6 +184,17 @@ def _queue_stuck_info(
     return info
 
 
+def _is_active_queue_record(record: dict[str, Any] | None, *, media_type: str | None = None) -> bool:
+    """Return True when a Radarr/Sonarr queue record is actively downloading, importing, or stuck."""
+    if not record:
+        return False
+    return bool(
+        _queue_stuck_info(record, media_type=media_type)
+        or is_arr_record_importing(record)
+        or is_arr_record_downloading(record)
+    )
+
+
 def _select_best_queue_match(matches: list[dict]) -> dict | None:
     """Pick the highest-severity diagnosed record, then active/importing, else first."""
     if not matches:
@@ -331,6 +342,24 @@ class _DownloadIndex:
                     continue
                 seen_tokens.add(tok)
                 self._by_token.setdefault(tok, []).append(idx)
+
+    def has_match(self, title: str) -> bool:
+        norm = _normalize_title(title)
+        if not norm:
+            return False
+        cand_indices: set[int] = set()
+        for idx in self._by_norm_title.get(norm, ()):
+            if idx not in self._consumed:
+                cand_indices.add(idx)
+        for tok in _title_tokens(title):
+            for idx in self._by_token.get(tok, ()):
+                if idx not in self._consumed:
+                    cand_indices.add(idx)
+        for idx in sorted(cand_indices):
+            _, match_name, dl_norm = self._entries[idx]
+            if dl_norm == norm or _matches_title(title, match_name):
+                return True
+        return False
 
     def pop_match(self, title: str) -> dict[str, Any] | None:
         norm = _normalize_title(title)
@@ -868,12 +897,17 @@ async def get_my_requests(
 
     deduped_audits, all_audit_titles, all_audit_external_ids = _deduplicate_audit_rows(
         raw_audit_rows,
-        max_unique=effective_offset + effective_limit + 1,
+        max_unique=None if effective_offset == 0 else effective_offset + effective_limit + 1,
         collect_all_keys=(effective_offset == 0),
     )
     sliced_audits = deduped_audits[effective_offset : effective_offset + effective_limit + 1]
     has_more = len(sliced_audits) > effective_limit
     audit_records = sliced_audits[:effective_limit]
+    older_non_terminal_audits = (
+        [a for a in deduped_audits[effective_limit:] if not _is_terminal_audit(a)]
+        if effective_offset == 0
+        else []
+    )
 
     if effective_offset > 0 and not audit_records:
         return {"requests": [], "quota": None, "has_more": False, "degraded": {}, "maintenance": []}
@@ -1126,48 +1160,9 @@ async def get_my_requests(
     if availability is None:
         availability = _AvailabilityIndex()
 
-    # Anything the *arr libraries already know about needs no Plex round-trip;
-    # the rest (audit records, and on page 1 active/unmatched downloads and
-    # watchlist items) are fetched together so the inline checks below hit cache.
-    dl_lookup_titles: list[str] = []
-    if effective_offset == 0:
-        for dl in active_downloads:
-            dl_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or ""
-            dl_lookup_title = dl.get("base_title") or _strip_episode_suffix(dl_name) or dl_name
-            norm_dl = _normalize_title(dl_name)
-            norm_lookup = _normalize_title(dl_lookup_title)
-            if (norm_dl and norm_dl in all_audit_titles) or (
-                norm_lookup and norm_lookup in all_audit_titles
-            ):
-                continue
-            if dl_lookup_title:
-                dl_lookup_titles.append(dl_lookup_title)
-
-    warm_candidates = [a.title for a in audit_records]
-    if effective_offset == 0:
-        wl_warm_titles = [
-            w.get("title") or ""
-            for w in watchlist_items
-            if _normalize_title(w.get("title") or "") not in all_audit_titles
-            and str(w.get("rating_key") or "").strip() not in all_audit_external_ids
-        ]
-        warm_candidates += dl_lookup_titles + wl_warm_titles
-
-    await warm_plex_lookups(
-        [
-            title
-            for title in warm_candidates
-            if title and not availability.has(title)
-        ]
-    )
-
-    items: list[dict[str, Any]] = []
-    processed_titles: set[str] = set()
-    processed_audit_titles: set[str] = set()
-    processed_external_ids: set[str] = set()
-    seen_audit_keys: set[str] = set()
-
-    # Index user-owned queue records
+    # Index user-owned queue records and in-memory lookup tables before warming
+    # Plex so page 1 can also warm any older non-terminal audits that match an
+    # active download or Radarr/Sonarr queue entry.
     user_radarr_queue = []
     for r in radarr_queue or []:
         movie = r.get("movie") or {}
@@ -1189,20 +1184,76 @@ async def get_my_requests(
         limit_summary.get("pending_items") if isinstance(limit_summary, dict) else None
     )
 
+    # Anything the *arr libraries already know about needs no Plex round-trip;
+    # the rest (audit records, and on page 1 active/unmatched downloads,
+    # pinned older active audits, and watchlist items) are fetched together so
+    # the inline checks below hit cache.
+    dl_lookup_titles: list[str] = []
+    pinned_older_warm_titles: list[str] = []
+    if effective_offset == 0:
+        for dl in active_downloads:
+            dl_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or ""
+            dl_lookup_title = dl.get("base_title") or _strip_episode_suffix(dl_name) or dl_name
+            norm_dl = _normalize_title(dl_name)
+            norm_lookup = _normalize_title(dl_lookup_title)
+            if (norm_dl and norm_dl in all_audit_titles) or (
+                norm_lookup and norm_lookup in all_audit_titles
+            ):
+                continue
+            if dl_lookup_title:
+                dl_lookup_titles.append(dl_lookup_title)
+        for older_audit in older_non_terminal_audits:
+            if download_index.has_match(older_audit.title) or _is_active_queue_record(
+                _match_queue_record(
+                    older_audit.title,
+                    older_audit.media_type,
+                    user_radarr_queue,
+                    user_sonarr_queue,
+                    queue_index=queue_index,
+                ),
+                media_type=older_audit.media_type,
+            ):
+                pinned_older_warm_titles.append(older_audit.title)
+
+    warm_candidates = [a.title for a in audit_records]
+    if effective_offset == 0:
+        wl_warm_titles = [
+            w.get("title") or ""
+            for w in watchlist_items
+            if _normalize_title(w.get("title") or "") not in all_audit_titles
+            and str(w.get("rating_key") or "").strip() not in all_audit_external_ids
+        ]
+        warm_candidates += dl_lookup_titles + pinned_older_warm_titles + wl_warm_titles
+
+    await warm_plex_lookups(
+        [
+            title
+            for title in warm_candidates
+            if title and not availability.has(title)
+        ]
+    )
+
+    items: list[dict[str, Any]] = []
+    processed_titles: set[str] = set()
+    processed_audit_titles: set[str] = set()
+    processed_external_ids: set[str] = set()
+    seen_audit_keys: set[str] = set()
+
     # Process RequestAudit records first
     completed_audit_ids: list[int] = []
-    for audit in audit_records:
+
+    async def _append_audit_item(
+        audit: RequestAudit,
+        *,
+        prematched_dl_override: dict[str, Any] | None = None,
+        prematched_queue_override: dict[str, Any] | None = None,
+        require_active_status: bool = False,
+    ) -> None:
         norm_title = _normalize_title(audit.title)
         ext_id = str(audit.external_id).strip() if audit.external_id else ""
         dedup_key = ext_id or norm_title
         if dedup_key in seen_audit_keys or norm_title in processed_titles:
-            continue
-        seen_audit_keys.add(dedup_key)
-        if norm_title:
-            processed_titles.add(norm_title)
-            processed_audit_titles.add(norm_title)
-        if ext_id:
-            processed_external_ids.add(ext_id)
+            return
 
         parsed_year: int | None = None
         parsed_thumb: str | None = None
@@ -1233,9 +1284,6 @@ async def get_my_requests(
         if wl_match:
             parsed_thumb = parsed_thumb or wl_match.get("thumb")
             parsed_year = parsed_year or wl_match.get("year")
-            wl_match_rk = str(wl_match.get("rating_key") or "").strip()
-            if wl_match_rk:
-                processed_external_ids.add(wl_match_rk)
 
         status_val = "queued"
         progress_val = 0.0
@@ -1247,10 +1295,10 @@ async def get_my_requests(
         is_show = (audit.media_type or "").strip().lower() in {"show", "series"}
 
         is_cancelled_audit = (audit.result or "").strip().lower() in {"cancelled", "rejected"}
-        prematched_dl: dict[str, Any] | None = None
-        prematched_queue: dict[str, Any] | None = None
-        has_live_signal = False
-        if is_cancelled_audit and effective_offset == 0:
+        prematched_dl: dict[str, Any] | None = prematched_dl_override
+        prematched_queue: dict[str, Any] | None = prematched_queue_override
+        has_live_signal = bool(prematched_dl or prematched_queue)
+        if is_cancelled_audit and effective_offset == 0 and not has_live_signal:
             if wl_match:
                 has_live_signal = True
             else:
@@ -1295,7 +1343,7 @@ async def get_my_requests(
             if not is_show and (is_complete or audit.result == "completed"):
                 status_val = "completed"
                 progress_val = 100.0
-                if not is_cancelled_audit and audit.result != "completed":
+                if not require_active_status and not is_cancelled_audit and audit.result != "completed":
                     audit.result = "completed"
                     if audit.id is not None:
                         completed_audit_ids.append(audit.id)
@@ -1340,15 +1388,26 @@ async def get_my_requests(
                     elif is_complete or audit.result == "completed":
                         status_val = "completed"
                         progress_val = 100.0
-                        if not is_cancelled_audit and audit.result != "completed":
+                        if not require_active_status and not is_cancelled_audit and audit.result != "completed":
                             audit.result = "completed"
                             if audit.id is not None:
                                 completed_audit_ids.append(audit.id)
                     else:
                         status_val = "queued"
 
-        norm_title = _normalize_title(audit.title)
-        processed_titles.add(norm_title)
+        if require_active_status and status_val not in {"downloading", "importing", "stuck"}:
+            return
+
+        seen_audit_keys.add(dedup_key)
+        if norm_title:
+            processed_titles.add(norm_title)
+            processed_audit_titles.add(norm_title)
+        if ext_id:
+            processed_external_ids.add(ext_id)
+        if wl_match:
+            wl_match_rk = str(wl_match.get("rating_key") or "").strip()
+            if wl_match_rk:
+                processed_external_ids.add(wl_match_rk)
 
         req_media_type = audit.media_type or "movie"
         monitored_val = availability.get_monitored(
@@ -1419,6 +1478,39 @@ async def get_my_requests(
                 **_stuck_fields(stuck_source, is_admin=is_admin),
             }
         )
+
+    for audit in audit_records:
+        await _append_audit_item(audit)
+
+    # On page 1, pin older non-terminal RequestAudit rows that currently have an
+    # active, importing, or stuck download or Radarr/Sonarr queue entry so live
+    # progress and stuck status stay visible without loading older pages.
+    if effective_offset == 0 and older_non_terminal_audits:
+        for older_audit in older_non_terminal_audits:
+            older_norm = _normalize_title(older_audit.title)
+            older_ext = str(older_audit.external_id).strip() if older_audit.external_id else ""
+            older_key = older_ext or older_norm
+            if older_key in seen_audit_keys or older_norm in processed_titles:
+                continue
+            older_dl = download_index.pop_match(older_audit.title)
+            older_queue: dict[str, Any] | None = None
+            if not older_dl:
+                candidate_queue = _match_queue_record(
+                    older_audit.title,
+                    older_audit.media_type,
+                    user_radarr_queue,
+                    user_sonarr_queue,
+                    queue_index=queue_index,
+                )
+                if _is_active_queue_record(candidate_queue, media_type=older_audit.media_type):
+                    older_queue = candidate_queue
+            if older_dl or older_queue:
+                await _append_audit_item(
+                    older_audit,
+                    prematched_dl_override=older_dl,
+                    prematched_queue_override=older_queue,
+                    require_active_status=True,
+                )
 
     if resolved_pulsarr_uid or completed_audit_ids:
         with Session(engine, expire_on_commit=False) as db_session:

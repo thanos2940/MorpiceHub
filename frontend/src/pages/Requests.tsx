@@ -119,6 +119,96 @@ function requestIdentityKeys(item: UserRequestItem): string[] {
   return keys;
 }
 
+function isMovingRequestStatus(status: UserRequestItem["status"]): boolean {
+  return status === "downloading" || status === "importing" || status === "stuck";
+}
+
+function isDownloadsTelemetryDegraded(degraded?: Record<string, string> | null): boolean {
+  if (!degraded) return false;
+  return Boolean(
+    degraded.downloads || degraded.qbittorrent || degraded.radarr || degraded.sonarr,
+  );
+}
+
+/**
+ * Reconcile retained older request pages against a fresh page-1 payload.
+ *
+ * - Any older item matched in `firstPage` (by id or normalized media identity)
+ *   is updated in place with the latest live telemetry from `firstPage`.
+ * - Any older item that was previously moving (`downloading`, `importing`, or
+ *   `stuck`) and disappeared from `firstPage` (when download telemetry is not
+ *   degraded) is transitioned out of the moving state so it never stays frozen.
+ */
+export function reconcileRetainedOlderRequests(
+  retainedOlder: UserRequestItem[],
+  firstPage: UserRequestItem[],
+  options?: { downloadsDegraded?: boolean },
+): UserRequestItem[] {
+  if (retainedOlder.length === 0) return retainedOlder;
+
+  const firstById = new Map<string, UserRequestItem>();
+  const firstByIdentity = new Map<string, UserRequestItem>();
+  for (const item of firstPage) {
+    if (!firstById.has(item.id)) {
+      firstById.set(item.id, item);
+    }
+    for (const key of requestIdentityKeys(item)) {
+      if (!firstByIdentity.has(key)) {
+        firstByIdentity.set(key, item);
+      }
+    }
+  }
+
+  const downloadsDegraded = Boolean(options?.downloadsDegraded);
+  let changed = false;
+
+  const next = retainedOlder.map((older) => {
+    let matched = firstById.get(older.id);
+    if (!matched) {
+      for (const key of requestIdentityKeys(older)) {
+        const byIdentity = firstByIdentity.get(key);
+        if (byIdentity) {
+          matched = byIdentity;
+          break;
+        }
+      }
+    }
+    if (matched) {
+      if (matched !== older) {
+        changed = true;
+      }
+      return matched;
+    }
+
+    if (!downloadsDegraded && isMovingRequestStatus(older.status)) {
+      changed = true;
+      const finishedDownload =
+        older.status === "downloading" ||
+        older.status === "importing" ||
+        Boolean(older.has_file) ||
+        Number(older.progress || 0) >= 100;
+      return {
+        ...older,
+        status: finishedDownload ? ("completed" as const) : ("queued" as const),
+        progress: finishedDownload ? 100 : 0,
+        has_file: finishedDownload ? true : older.has_file,
+        in_library: finishedDownload ? true : older.in_library,
+        download_speed: null,
+        eta: null,
+        stuck_reason: null,
+        stuck_message: null,
+        stuck_for_seconds: null,
+        stuck_detail: null,
+        needs_owner: false,
+      };
+    }
+
+    return older;
+  });
+
+  return changed ? next : retainedOlder;
+}
+
 export function mergeRequestPages(
   firstPage: UserRequestItem[],
   olderItems: UserRequestItem[],
@@ -964,6 +1054,11 @@ export default function RequestsPage() {
         setRequests(data.requests);
         setHasMore(Boolean(data.has_more));
       } else {
+        retainedOlderRequestsRef.current = reconcileRetainedOlderRequests(
+          retainedOlderRequestsRef.current,
+          data.requests,
+          { downloadsDegraded: isDownloadsTelemetryDegraded(data.degraded) },
+        );
         setRequests(mergeRequestPages(data.requests, retainedOlderRequestsRef.current));
       }
       setLoadFailed(false);
@@ -1059,6 +1154,11 @@ export default function RequestsPage() {
         setRequests(res.requests);
         setHasMore(Boolean(res.has_more));
       } else if (loadedLimitRef.current > REQUESTS_PAGE_SIZE) {
+        retainedOlderRequestsRef.current = reconcileRetainedOlderRequests(
+          retainedOlderRequestsRef.current,
+          res.requests,
+          { downloadsDegraded: isDownloadsTelemetryDegraded(res.degraded) },
+        );
         setRequests(mergeRequestPages(res.requests, retainedOlderRequestsRef.current));
       } else {
         setRequests(res.requests);
