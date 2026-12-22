@@ -24,6 +24,8 @@ import "./utils/pwaInstall";
  * macOS Safari is excluded on purpose: its "system body" is 13px, which would
  * read as a request for smaller text.
  */
+let lastTextScale = "1.000";
+
 function applyTextSize() {
   const root = document.documentElement;
   let scale = 1;
@@ -36,15 +38,17 @@ function applyTextSize() {
       probe.remove();
       if (size) scale = size / 17;
     } else {
-      root.style.removeProperty("--dt");
       const size = parseFloat(getComputedStyle(root).fontSize);
       if (size) scale = size / 16;
     }
   } catch {
     /* keep the default scale */
   }
-  scale = Math.min(1.45, Math.max(0.95, scale));
-  root.style.setProperty("--dt", scale.toFixed(3));
+  const next = Math.min(1.45, Math.max(0.95, scale)).toFixed(3);
+  if (next !== lastTextScale) {
+    lastTextScale = next;
+    root.style.setProperty("--dt", next);
+  }
 }
 /** Opening the app counts as having seen what the icon badge was counting. */
 function clearBadge() {
@@ -52,12 +56,25 @@ function clearBadge() {
   nav.clearAppBadge?.().catch(() => undefined);
 }
 
+let pendingTextSizeRaf = 0;
+
 applyTextSize();
 clearBadge();
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") {
-    applyTextSize();
     clearBadge();
+    if (!pendingTextSizeRaf) {
+      if (typeof requestAnimationFrame === "function") {
+        pendingTextSizeRaf = requestAnimationFrame(() => {
+          pendingTextSizeRaf = 0;
+          if (document.visibilityState === "visible") {
+            applyTextSize();
+          }
+        });
+      } else {
+        applyTextSize();
+      }
+    }
   }
 });
 
@@ -89,6 +106,8 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
   </React.StrictMode>,
 );
 
+const SW_UPDATE_COOLDOWN_MS = 15 * 60 * 1000;
+
 // Register PWA service worker for offline shell and installability in production only;
 // in Vite dev, clear any leftover localhost registration so cached SW never hijacks HMR/API.
 if ("serviceWorker" in navigator) {
@@ -100,8 +119,22 @@ if ("serviceWorker" in navigator) {
       navigator.serviceWorker
         .register(swUrl, { scope: swScope })
         .then((reg) => {
+          let swUpdateInFlight = false;
+          let lastSwUpdateCheck = 0;
           const checkForUpdate = () => {
-            reg.update().catch(() => {});
+            const now = Date.now();
+            if (swUpdateInFlight || now - lastSwUpdateCheck < SW_UPDATE_COOLDOWN_MS) return;
+            swUpdateInFlight = true;
+            lastSwUpdateCheck = now;
+            try {
+              Promise.resolve(reg.update())
+                .catch(() => {})
+                .finally(() => {
+                  swUpdateInFlight = false;
+                });
+            } catch {
+              swUpdateInFlight = false;
+            }
           };
           // Check for updates on window focus and on visibility resume (crucial for iOS/Android)
           window.addEventListener("focus", checkForUpdate);
