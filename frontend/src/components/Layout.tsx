@@ -98,7 +98,7 @@ export default function Layout({
   const { t } = useTranslation();
   const { user, sessionExpired } = useAuth();
   const hasStatusBanner = useActiveStatusBanner() !== null;
-  const { owner_name: ownerName, discord_configured: discordConfigured } = useAppConfig();
+  const { owner_name: ownerName } = useAppConfig();
   useEffect(() => {
     setOwnerNameVariable(ownerName);
   }, [ownerName]);
@@ -125,9 +125,7 @@ export default function Layout({
       setReportOpen(false);
       const message =
         result.message ||
-        (discordConfigured
-          ? t("triage.discordSuccess", { owner: ownerName })
-          : t("triage.reportSuccess", { owner: ownerName }));
+        t("triage.reportSuccess", { owner: ownerName });
       setHasShownReportToast(true);
       setReportToast({
         id: `report-${Date.now()}`,
@@ -137,7 +135,7 @@ export default function Layout({
       });
       reportOptions.onSubmitted?.(result);
     },
-    [discordConfigured, ownerName, reportOptions, t],
+    [ownerName, reportOptions, t],
   );
 
   const reportIssueController = useMemo<ReportIssueController>(
@@ -540,7 +538,6 @@ export default function Layout({
               onSubmitted={handleReportSubmitted}
               username={user?.username || ""}
               ownerName={ownerName}
-              discordConfigured={discordConfigured}
               conversationId={reportOptions.conversationId ?? null}
               initialSummary={reportOptions.initialSummary ?? ""}
               fallbackSession={reportOptions.fallbackSession ?? null}

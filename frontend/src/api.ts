@@ -197,8 +197,6 @@ export interface DownloadTelemetry {
 export interface AppConfig {
   app_name: string;
   owner_name: string;
-  discord_invite_url: string | null;
-  discord_configured: boolean;
   default_locale: string;
 }
 

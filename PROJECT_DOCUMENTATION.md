@@ -187,7 +187,7 @@ From `.env.example`, and present in the live `.env`:
 - **Plex:** `PLEX_URL` (`http://192.168.2.166:32400`), `PLEX_TOKEN` **[secret omitted; in `.env`]**, `PLEX_MACHINE_ID`, `ADMIN_PLEX_USER_ID`.
 - **Tautulli:** `TAUTULLI_URL` (`http://192.168.2.166:8181/tautulli`), `TAUTULLI_API_KEY` **[secret omitted; in `.env`]**.
 - **Arr and downloads:** `RADARR_URL` (`:7878`), `RADARR_API_KEY`, `SONARR_URL` (`:8989`), `SONARR_API_KEY`, `PULSARR_URL` (`:3003`), `PULSARR_API_KEY`, `QBITTORRENT_URL` (`:8080`), `QBITTORRENT_USERNAME`, `QBITTORRENT_PASSWORD` **[secrets omitted; in `.env`]**.
-- **Discord:** `DISCORD_WEBHOOK_URL` **[secret omitted; in `.env`]**, `DISCORD_INVITE_URL` (optional).
+- **Discord:** `DISCORD_WEBHOOK_URL` **[secret omitted; in `.env`]**.
 - **Gemini:** `GEMINI_API_KEY` **[secret omitted; in `.env`]**, `GEMINI_MODEL` (`gemini-flash-lite-latest`), `GEMINI_FALLBACK_MODEL` (`gemini-3.1-flash-lite`), `GEMINI_BASE_URL` (`https://generativelanguage.googleapis.com/v1beta`).
 - **Limits:** `RATE_LIMIT_MESSAGES_PER_HOUR` (`40`), `CIRCUIT_BREAKER_THRESHOLD` (`5`), `CIRCUIT_BREAKER_COOLDOWN` (`300` in `.env`; the Ops doc says 60 s by default, which is stale or a different default).
 - **Omnisub (optional):** `OMNISUB_URL`, `OMNISUB_API_KEY` **[secret omitted; in `.env`]**, `OMNISUB_LANGUAGE` (`el`). Also `SUBTITLE_REQUESTS_PER_DAY` (default 10) and `SUBTITLE_POLL_INTERVAL` (default 90 s). These two are commented in `.env.example`.

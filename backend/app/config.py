@@ -77,9 +77,6 @@ class Settings(BaseSettings):
 
     # --- Discord ------------------------------------------------------------
     discord_webhook_url: str | None = None
-    # Public invite users are pointed at when something needs the owner in
-    # person. Optional: without it the UI offers the in-app report instead.
-    discord_invite_url: str | None = None
     # Name the assistant and the UI use when telling someone who to contact.
     owner_display_name: str = "Thanos"
 

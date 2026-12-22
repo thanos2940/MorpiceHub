@@ -481,14 +481,14 @@ def test_requests_me_exposes_stuck_detail_for_admin(
     assert owner_row["stuck_detail"] == raw
 
 
-def test_public_config_exposes_the_discord_link(client: TestClient, monkeypatch):
-    monkeypatch.setattr(settings, "discord_invite_url", "https://discord.gg/example")
+def test_public_config_names_the_owner_without_discord_details(client: TestClient, monkeypatch):
+    monkeypatch.setattr(settings, "discord_webhook_url", "https://discord.com/api/webhooks/1/x")
     monkeypatch.setattr(settings, "owner_display_name", "Thanos")
 
     data = client.get("/api/config").json()
 
-    assert data["discord_invite_url"] == "https://discord.gg/example"
     assert data["owner_name"] == "Thanos"
+    assert not any("discord" in key for key in data)
 
 
 # ---------------------------------------------------------------------------

@@ -74,7 +74,6 @@ import {
   CheckIcon,
   ChevronRight,
   ComposeIcon,
-  DiscordIcon,
   FilmIcon,
   HistoryIcon,
   LightbulbIcon,
@@ -838,7 +837,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const { announce } = useLiveAnnouncer();
   const isAdminRef = useRef(user?.role === "admin");
   isAdminRef.current = user?.role === "admin";
-  const { owner_name: ownerName, discord_configured: discordConfigured } = useAppConfig();
+  const { owner_name: ownerName } = useAppConfig();
   const location = useLocation();
   const navigate = useNavigate();
   const navigationType = useNavigationType();
@@ -3014,7 +3013,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       <ChatStage phase={stagePhase} invokeKey={stageInvokeKey} active={active} />
       {/* Only the title up here: History and New chat sit beside the
           composer, where a thumb reaches them, and the owner is one message
-          to the Assistant away rather than a Discord button in the corner. */}
+          to the Assistant away rather than a button in the corner. */}
       <NavBar title={t("chat.title")} scrolled={!atTop} />
 
       {/* Conversation history lives in the desktop sidebar rather than behind
@@ -3408,7 +3407,6 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   message={message}
                   username={user?.username ?? ""}
                   ownerName={ownerName}
-                  discordConfigured={discordConfigured}
                   attachedStreamContext={
                     message.role === "assistant" && idx > 0
                       ? messages[idx - 1]?.attachedStream
@@ -4336,7 +4334,6 @@ export const MessageBubble = memo(function MessageBubble({
   message,
   username,
   ownerName,
-  discordConfigured = false,
   attachedStreamContext,
   isLatestAssistant = false,
   onConfirm,
@@ -4353,7 +4350,6 @@ export const MessageBubble = memo(function MessageBubble({
   message: ChatMessage;
   username: string;
   ownerName: string;
-  discordConfigured?: boolean;
   attachedStreamContext?: PlaybackSession;
   isLatestAssistant?: boolean;
   onConfirm: (id: string, token: string, ratingKey?: string) => void;
@@ -4603,11 +4599,7 @@ export const MessageBubble = memo(function MessageBubble({
                     : "btn-gray";
             const chipIcon =
               resolvedIntent === "escalate" ? (
-                discordConfigured ? (
-                  <DiscordIcon className="h-4 w-4 shrink-0" />
-                ) : (
-                  <SendIcon className="h-4 w-4 shrink-0" />
-                )
+                <SendIcon className="h-4 w-4 shrink-0" />
               ) : resolvedIntent === "solved" ? (
                 <CheckIcon className="h-4 w-4 shrink-0 [stroke-width:2.4]" />
               ) : resolvedIntent === "failed" ? (

@@ -917,17 +917,17 @@ async def test_search_guides_section_only_same_and_cross_locale(db: Session, mon
 @pytest.mark.parametrize(
     ("locale", "discord_ok", "expected_substr"),
     [
-        ("en", True, "Thanos has been notified on Discord and will look into it shortly!"),
-        ("el", True, "Ο Thanos ενημερώθηκε στο Discord και θα το κοιτάξει σύντομα!"),
+        ("en", True, "Thanos has been notified and will look into it shortly!"),
+        ("el", True, "Ο Thanos ενημερώθηκε και θα το κοιτάξει σύντομα!"),
         (
             "en",
             False,
-            "Your report has been saved and Thanos will see it. The automatic Discord notification did not go through",
+            "Your report has been saved and Thanos will see it. The automatic notification did not go through",
         ),
         (
             "el",
             False,
-            "Η αναφορά σου καταγράφηκε και θα την δει ο Thanos. Η αυτόματη ειδοποίηση στο Discord δεν έφυγε",
+            "Η αναφορά σου καταγράφηκε και θα την δει ο Thanos. Η αυτόματη ειδοποίηση δεν έφυγε",
         ),
     ],
 )

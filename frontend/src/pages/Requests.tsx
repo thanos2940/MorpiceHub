@@ -44,7 +44,6 @@ import {
   CheckIcon,
   ChevronRight,
   ClockIcon,
-  DiscordIcon,
   SendIcon,
   ExternalLinkIcon,
   MoreHorizontalIcon,
@@ -2187,7 +2186,6 @@ export default function RequestsPage() {
     [handleRemoveWatchlist],
   );
 
-  const { owner_name: owner, discord_invite_url: discordInvite } = useAppConfig();
   const [actionsTarget, setActionsTarget] = useState<RequestItemWithKey | null>(null);
   // Kept apart from the target so the sheet keeps its rows while it slides out.
   const [actionsOpen, setActionsOpen] = useState(false);
@@ -2251,9 +2249,6 @@ export default function RequestsPage() {
       subtitlesConfigured &&
       (activeSheetIsCompleted || activeSheetItem.has_file === true) &&
       !activeSheetIsCancelled,
-  );
-  const activeSheetShowDiscordEscalation = Boolean(
-    activeSheetItem?.needs_owner && discordInvite,
   );
   const activeSheetShowRemoveWatchlist = Boolean(activeSheetIsCompleted && activeSheetRatingKey);
   const activeSheetShowCancel = Boolean(
@@ -2669,19 +2664,6 @@ export default function RequestsPage() {
                     </span>
                   </Link>
                 )}
-                {activeSheetShowDiscordEscalation && (
-                  <a
-                    href={discordInvite!}
-                    target="_blank"
-                    rel="noreferrer noopener"
-                    onClick={closeCardActions}
-                    className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
-                  >
-                    <DiscordIcon className="h-4 w-4 shrink-0 text-label-2" />
-                    <span className="flex-1">{t("status.stuck.contactDiscord", { owner })}</span>
-                    <ExternalLinkIcon className="h-4 w-4 shrink-0 text-label-3" />
-                  </a>
-                )}
                 {activeSheetShowRemoveWatchlist ? (
                   <button
                     type="button"
@@ -2918,11 +2900,7 @@ export const RequestCard = memo(function RequestCard({
 }) {
   const { t } = useTranslation();
   const { openReportIssue } = useReportIssue();
-  const {
-    owner_name: owner,
-    discord_invite_url: discordInvite,
-    discord_configured: discordConfigured,
-  } = useAppConfig();
+  const { owner_name: owner } = useAppConfig();
   const isDownloading = item.status === "downloading";
   const isImporting = item.status === "importing";
   const isIdle = isIdleDownload(item);
@@ -2947,9 +2925,7 @@ export const RequestCard = memo(function RequestCard({
   const needsOwner = Boolean(item.needs_owner);
   const canSearchNow = canKickstart(item);
   const stuckSummary = t("requests.stuckCardSummary", { title: item.title });
-  const showDiscordEscalation = needsOwner && Boolean(discordInvite);
   const hasStuckOverflow =
-    showDiscordEscalation ||
     showCancel ||
     showRemoveWatchlist ||
     showSubtitlesAction ||
@@ -3151,11 +3127,7 @@ export const RequestCard = memo(function RequestCard({
                   onClick={() => openReportIssue({ initialSummary: stuckSummary })}
                   className="btn btn-filled btn-wrap min-w-[180px] flex-1 px-4"
                 >
-                  {discordConfigured ? (
-                    <DiscordIcon className="h-4 w-4 shrink-0" />
-                  ) : (
-                    <SendIcon className="h-4 w-4 shrink-0" />
-                  )}
+                  <SendIcon className="h-4 w-4 shrink-0" />
                   <span>{t("status.stuck.reportInApp", { owner })}</span>
                 </button>
               )}

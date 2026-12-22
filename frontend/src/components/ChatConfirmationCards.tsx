@@ -17,14 +17,12 @@ import type {
   SubtitleConfirmation,
   TimingConfirmation,
 } from "../api";
-import { useAppConfig } from "../appConfig";
 import { formatShortDate } from "../utils/dateFormat";
 import { localizeEscalationStatus } from "../utils/widgetI18n";
 import {
   AlertIcon,
   CheckIcon,
   ClockIcon,
-  DiscordIcon,
   FilmIcon,
   SendIcon,
   ShieldIcon,
@@ -176,7 +174,6 @@ export function ConfirmationCard({
   onCheckStatus?: () => void;
 }) {
   const { t, i18n } = useTranslation();
-  const { discord_configured: discordConfigured } = useAppConfig();
   const stuckCopy = useStuckCopy();
   const candidates = confirmation.candidates ?? [];
   const [selected, setSelected] = useState<string | undefined>(
@@ -296,7 +293,7 @@ export function ConfirmationCard({
           </span>
           <p className="min-w-0 flex-1 text-subhead font-medium text-label">
             {confirmation.outcome ||
-              (discordConfigured ? t("triage.discordSuccess") : t("triage.reportSuccess"))}
+              t("triage.reportSuccess")}
           </p>
         </div>
         {/* Right after asking for subtitles is when "tell me when they're
@@ -323,27 +320,23 @@ export function ConfirmationCard({
       <ActionCard
         tile="tile-violet"
         icon={
-          discordConfigured ? (
-            <DiscordIcon className="h-5 w-5" />
-          ) : (
-            <SendIcon className="h-5 w-5" />
-          )
+          <SendIcon className="h-5 w-5" />
         }
-        title={discordConfigured ? t("triage.discordCardTitle") : t("triage.reportCardTitle")}
-        blurb={discordConfigured ? t("triage.discordCardBlurb") : t("triage.reportCardBlurb")}
+        title={t("triage.reportCardTitle")}
+        blurb={t("triage.reportCardBlurb")}
       >
         <div className="group-list mt-4 bg-surface-2">
-          {detailRow(t("triage.discordUserLabel"), username)}
+          {detailRow(t("triage.reportUserLabel"), username)}
           {detailRow(
-            t("triage.discordIssueLabel"),
+            t("triage.reportIssueLabel"),
             confirmation.summary ||
-              t("triage.discordDefaultIssue", { defaultValue: "Technical playback difficulty" }),
+              t("triage.reportDefaultIssue", { defaultValue: "Technical playback difficulty" }),
           )}
           {detailRow(
-            t("triage.discordDeviceLabel"),
+            t("triage.reportDeviceLabel"),
             confirmation.activeStream
-              ? `${confirmation.activeStream.title || t("triage.discordDefaultStream", { defaultValue: "Stream" })} · ${confirmation.activeStream.player || t("triage.discordDefaultPlayer", { defaultValue: "Player" })}`
-              : t("triage.discordNoDevice"),
+              ? `${confirmation.activeStream.title || t("triage.reportDefaultStream", { defaultValue: "Stream" })} · ${confirmation.activeStream.player || t("triage.reportDefaultPlayer", { defaultValue: "Player" })}`
+              : t("triage.reportNoDevice"),
           )}
         </div>
 
@@ -355,19 +348,15 @@ export function ConfirmationCard({
         )}
 
         <ActionButtons
-          confirmLabel={t("triage.discordSendBtn")}
-          sendingLabel={t("triage.discordSendingBtn")}
+          confirmLabel={t("triage.reportSendBtn")}
+          sendingLabel={t("triage.reportSendingBtn")}
           sending={sending}
           isBusy={isBusy}
           onConfirm={() => onConfirm()}
           onCancel={onCancel}
           confirmClass="btn-filled"
           confirmIcon={
-            discordConfigured ? (
-              <DiscordIcon className="h-[18px] w-[18px]" />
-            ) : (
-              <SendIcon className="h-[18px] w-[18px]" />
-            )
+            <SendIcon className="h-[18px] w-[18px]" />
           }
         />
       </ActionCard>

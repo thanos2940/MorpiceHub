@@ -9,11 +9,16 @@ function readSrc(relPath) {
   return fs.readFileSync(path.join(SRC_DIR, relPath), "utf8");
 }
 
-test("AppConfig and DEFAULTS expose discord_configured boolean defaulting to false", () => {
-  const apiTs = readSrc("api.ts");
-  const appConfigTs = readSrc("appConfig.ts");
-  assert.match(apiTs, /interface AppConfig \{[\s\S]*discord_configured:\s*boolean;/);
-  assert.match(appConfigTs, /const DEFAULTS:\s*AppConfig\s*=\s*\{[\s\S]*discord_configured:\s*false,/);
+test("The interface never links to or names Discord", () => {
+  const files = fs
+    .readdirSync(SRC_DIR, { recursive: true })
+    .map(String)
+    .filter((f) => /\.(tsx?|css)$/.test(f))
+    // Recognises "Discord" in quick replies the assistant wrote before.
+    .filter((f) => path.basename(f) !== "chatOptions.ts");
+  assert.ok(files.length > 50);
+  const naming = files.filter((f) => /discord/i.test(readSrc(f)));
+  assert.deepEqual(naming, []);
 });
 
 test("Subtitles.tsx unifies unconfigured empty state with role-aware actions and neutral escalation", () => {
@@ -31,16 +36,14 @@ test("Subtitles.tsx unifies unconfigured empty state with role-aware actions and
   assert.match(subtitlesTsx, /t\("subtitles\.messageOwner", \{ owner \}\)/);
 });
 
-test("Chat.tsx and ChatConfirmationCards.tsx adapt escalation icons and copy to discord_configured", () => {
+test("Chat.tsx and ChatConfirmationCards.tsx reach the owner with neutral icons and copy", () => {
   const chatTsx = readSrc("pages/Chat.tsx");
   const cardsTsx = readSrc("components/ChatConfirmationCards.tsx");
-  assert.match(chatTsx, /discord_configured:\s*discordConfigured/);
-  // No Discord or report button in the chat header: the owner is reached by
+  // No report button in the chat header: the owner is reached by
   // asking the Assistant, starting from the "Message <owner>" chip.
-  assert.doesNotMatch(chatTsx, /<BarButton[\s\S]{0,400}<DiscordIcon/);
+  assert.doesNotMatch(chatTsx, /<BarButton[\s\S]{0,400}<SendIcon/);
   assert.match(chatTsx, /t\("home\.chipMessageOwner", \{ owner: ownerName \}\)/);
   assert.match(chatTsx, /t\("triage\.messageOwnerPrompt", \{ owner: ownerName \}\)/);
-  assert.match(cardsTsx, /discord_configured:\s*discordConfigured/);
   assert.match(cardsTsx, /t\("triage\.reportCardTitle"\)/);
   assert.match(cardsTsx, /t\("triage\.reportCardBlurb"\)/);
   assert.match(cardsTsx, /t\("triage\.reportSuccess"\)/);

@@ -388,20 +388,6 @@ def test_escalate_subtitle_request_discord_and_db(as_viewer, db, viewer, monkeyp
     assert "Please help" in esc.summary
 
 
-def test_public_config_exposes_discord_configured(client, monkeypatch):
-    from app.config import settings
-
-    monkeypatch.setattr(settings, "discord_webhook_url", None)
-    res_off = client.get("/api/config")
-    assert res_off.status_code == 200
-    assert res_off.json()["discord_configured"] is False
-
-    monkeypatch.setattr(settings, "discord_webhook_url", "https://discord.com/api/webhooks/1/tok")
-    res_on = client.get("/api/config")
-    assert res_on.status_code == 200
-    assert res_on.json()["discord_configured"] is True
-
-
 @pytest.mark.parametrize("locale", ["en", "el"])
 def test_escalate_subtitle_request_owner_name_and_discord_states(
     as_viewer, db, viewer, monkeypatch, locale
@@ -457,9 +443,10 @@ def test_escalate_subtitle_request_owner_name_and_discord_states(
     assert body_ok["delivered"] is True
     assert "Maria" in body_ok["message"]
     assert "Thanos" not in body_ok["message"]
-    assert "Discord" in body_ok["message"]
+    assert "Discord" not in body_ok["message"]
+    assert body_ok["message"] != body_unconfigured["message"]
 
-    # 3. Discord configured but delivery fails -> mentions Discord failure with custom owner name
+    # 3. Discord configured but delivery fails -> mentions the failed notification with custom owner name
     async def fake_send_fail(**_kwargs):
         raise IntegrationError("discord", "webhook 500")
 
@@ -473,7 +460,8 @@ def test_escalate_subtitle_request_owner_name_and_discord_states(
     assert body_fail["delivered"] is False
     assert "Maria" in body_fail["message"]
     assert "Thanos" not in body_fail["message"]
-    assert "Discord" in body_fail["message"]
+    assert "Discord" not in body_fail["message"]
+    assert body_fail["message"] not in (body_ok["message"], body_unconfigured["message"])
 
 
 def test_chat_stream_preloads_subtitle_context(as_viewer, db, viewer, monkeypatch):

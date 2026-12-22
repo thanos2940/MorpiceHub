@@ -470,9 +470,9 @@ async def escalate_subtitle_request(
     el = user.locale == "el"
     if delivered:
         msg = (
-            f"✓ Το μήνυμά σου στάλθηκε στον {owner} στο Discord."
+            f"✓ Το μήνυμά σου στάλθηκε στον {owner}."
             if el
-            else f"✓ Your message was sent to {owner} on Discord."
+            else f"✓ Your message was sent to {owner}."
         )
     elif not discord.configured:
         msg = (
@@ -482,9 +482,9 @@ async def escalate_subtitle_request(
         )
     else:
         msg = (
-            f"✓ Η αναφορά σου καταγράφηκε για τον {owner} (η ειδοποίηση Discord δεν έφυγε)."
+            f"✓ Η αναφορά σου καταγράφηκε για τον {owner} (η αυτόματη ειδοποίηση δεν έφυγε)."
             if el
-            else f"✓ Your report was saved for {owner} (Discord notification did not go through)."
+            else f"✓ Your report was saved for {owner} (the automatic notification did not go through)."
         )
     return {
         "ok": True,

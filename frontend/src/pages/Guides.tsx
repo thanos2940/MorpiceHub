@@ -8,13 +8,11 @@ import {
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
-import { useAppConfig } from "../appConfig";
 import { useAuth } from "../auth";
 import {
   AlertIcon,
   ChatIcon,
   ChevronRight,
-  DiscordIcon,
   GuideIcon,
   MonitorIcon,
   PhoneIcon,
@@ -147,7 +145,6 @@ function GuideViewerFallback({
 export default function GuidesPage() {
   const { t, i18n } = useTranslation();
   const { user, setLocale } = useAuth();
-  const { owner_name: owner, discord_invite_url: discordInviteUrl } = useAppConfig();
   const { guideId } = useParams();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -266,7 +263,7 @@ export default function GuidesPage() {
             guest={guest}
             guestHelp={
               !user ? (
-                <GuestHelpSection owner={owner} discordInviteUrl={discordInviteUrl} />
+                <GuestHelpSection />
               ) : undefined
             }
             backTarget={backTarget}
@@ -398,7 +395,7 @@ export default function GuidesPage() {
           </div>
         </section>
 
-        {/* The assistant is the fallback for signed-in users; guests get Discord + Sign in recovery. */}
+        {/* The assistant is the fallback for signed-in users; guests are pointed at signing in. */}
         {user ? (
           <section className="group-list group-list-icons">
             <Link to="/" className="row row-press py-3">
@@ -417,7 +414,7 @@ export default function GuidesPage() {
             </Link>
           </section>
         ) : (
-          <GuestHelpSection owner={owner} discordInviteUrl={discordInviteUrl} />
+          <GuestHelpSection />
         )}
       </div>
     </div>
@@ -465,42 +462,14 @@ function GuestActions({
   );
 }
 
-/** Signed-out recovery actions: Discord invite (when configured) and Sign in with Plex. */
-function GuestHelpSection({
-  owner,
-  discordInviteUrl,
-}: {
-  owner: string;
-  discordInviteUrl: string | null;
-}) {
+/** Signed-out recovery: signing in with Plex opens the assistant. */
+function GuestHelpSection() {
   const { t } = useTranslation();
-  const discordUrl = discordInviteUrl?.trim() || null;
 
   return (
     <section>
       <h2 className="group-header">{t("guides.stillTrouble")}</h2>
       <div className="group-list group-list-icons">
-        {discordUrl && (
-          <a
-            href={discordUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="row row-press py-3"
-          >
-            <span className="icon-tile tile-violet">
-              <DiscordIcon className="h-[18px] w-[18px]" />
-            </span>
-            <span className="min-w-0 flex-1">
-              <span className="block text-body font-medium text-label">
-                {t("guides.guestDiscordTitle", { owner })}
-              </span>
-              <span className="mt-0.5 block text-subhead text-label-2">
-                {t("guides.guestDiscordSub")}
-              </span>
-            </span>
-            <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
-          </a>
-        )}
         <Link to="/login" className="row row-press py-3">
           <span className="icon-tile tile-orange">
             <ChatIcon className="h-[18px] w-[18px] [stroke-width:2]" />

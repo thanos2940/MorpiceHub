@@ -2,7 +2,7 @@ import { useTranslation } from "react-i18next";
 
 import type { StuckReason } from "../api";
 import { useAppConfig } from "../appConfig";
-import { AlertIcon, DiscordIcon, ExternalLinkIcon, SendIcon } from "./Icons";
+import { AlertIcon, SendIcon } from "./Icons";
 import { useReportIssue } from "./Layout";
 
 /**
@@ -71,69 +71,23 @@ export function StuckBadge({ className = "" }: { className?: string }) {
 }
 
 /**
- * The two ways out of a stuck download, in the order they should be tried.
- *
- * The in-app report is first because it arrives with the diagnostics already
- * attached; the Discord invite is the fallback for people who would rather
- * type at a human, and only renders when an invite has been configured.
+ * The way out of a stuck download: an in-app report to the owner, which
+ * arrives with the diagnostics already attached.
  */
-export function ContactOwnerActions({
-  summary,
-  compact = false,
-  mode = "all",
-}: {
-  summary: string;
-  compact?: boolean;
-  mode?: "all" | "primary" | "secondary";
-}) {
+export function ContactOwnerAction({ summary }: { summary: string }) {
   const { t } = useTranslation();
   const { openReportIssue } = useReportIssue();
-  const {
-    owner_name: owner,
-    discord_invite_url: invite,
-    discord_configured: discordConfigured,
-  } = useAppConfig();
-
-  const showPrimary = mode === "all" || mode === "primary";
-  const showSecondary = (mode === "all" || mode === "secondary") && Boolean(invite);
-
-  if (!showPrimary && !showSecondary) return null;
+  const { owner_name: owner } = useAppConfig();
 
   return (
-    // Stacked full-width when compact: these sit inside narrow cards, and two
-    // long Greek labels side by side ran out past the card edge.
-    <div
-      className={
-        compact ? "flex flex-col gap-2" : "flex w-full flex-col gap-2 sm:w-auto sm:flex-row"
-      }
+    <button
+      type="button"
+      onClick={() => openReportIssue({ initialSummary: summary })}
+      className="btn btn-filled h-auto min-h-[44px] w-full whitespace-normal py-2.5 text-center"
     >
-      {showPrimary && (
-        <button
-          type="button"
-          onClick={() => openReportIssue({ initialSummary: summary })}
-          className="btn btn-filled h-auto min-h-[44px] whitespace-normal py-2.5 text-center"
-        >
-          {discordConfigured ? (
-            <DiscordIcon className="h-4 w-4" />
-          ) : (
-            <SendIcon className="h-4 w-4" />
-          )}
-          <span>{t("status.stuck.reportInApp", { owner })}</span>
-        </button>
-      )}
-
-      {showSecondary && invite && (
-        <a
-          href={invite}
-          target="_blank"
-          rel="noreferrer noopener"
-          className="btn btn-gray h-auto min-h-[44px] whitespace-normal py-2.5 text-center"
-        >
-          <ExternalLinkIcon className="h-4 w-4" />
-          <span>{t("status.stuck.contactDiscord", { owner })}</span>
-        </a>
-      )}
-    </div>
+      <SendIcon className="h-4 w-4" />
+      <span>{t("status.stuck.reportInApp", { owner })}</span>
+    </button>
   );
 }
 
@@ -196,7 +150,7 @@ export function StuckReasonBlock({
       {/* Full block width, not the text column: the Greek labels need it. */}
       {!hideActions && (
         <div className="mt-4">
-          <ContactOwnerActions summary={summary} compact />
+          <ContactOwnerAction summary={summary} />
         </div>
       )}
     </div>
@@ -226,7 +180,9 @@ export function StuckBanner({ count, summary }: { count: number; summary: string
             </p>
           </div>
         </div>
-        <ContactOwnerActions summary={summary} />
+        <div className="w-full sm:w-auto">
+          <ContactOwnerAction summary={summary} />
+        </div>
       </div>
     </div>
   );

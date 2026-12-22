@@ -115,8 +115,7 @@ test("GuidesPage falls back to Step 1 for unknown or single-platform ?issue valu
   assert.ok(html.includes("What issue are you experiencing?"));
   assert.ok(html.includes("Still having trouble?"));
   assert.ok(html.includes("Sign in with Plex to ask Assistant"));
-  // Default appConfig has discord_invite_url: null, so Discord row is hidden gracefully.
-  assert.equal(html.includes("Message Thanos on Discord"), false);
+  assert.doesNotMatch(html, /discord/i);
 });
 
 test("InteractiveGuideViewer restores ?device and ?step, shows Copy link button, and shows guest help", async () => {
@@ -135,8 +134,6 @@ test("New copy-link and guest recovery strings exist in both EN and EL catalogs"
     "linkCopiedBody",
     "copyLinkFailedTitle",
     "copyLinkFailedBody",
-    "guestDiscordTitle",
-    "guestDiscordSub",
     "guestSignInTitle",
     "guestSignInSub",
   ];

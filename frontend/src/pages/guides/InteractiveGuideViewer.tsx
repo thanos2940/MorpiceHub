@@ -19,7 +19,6 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  DiscordIcon,
   InfoIcon,
   LinkIcon,
   MonitorIcon,
@@ -183,10 +182,7 @@ export default function InteractiveGuideViewer({
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { t } = useTranslation();
-  const {
-    owner_name: owner,
-    discord_configured: discordConfigured,
-  } = useAppConfig();
+  const { owner_name: owner } = useAppConfig();
 
   // Derive active platform from URL ?device=... if present and valid
   const deviceParam = searchParams.get("device");
@@ -701,11 +697,7 @@ export default function InteractiveGuideViewer({
                 className="row row-press w-full text-left"
               >
                 <span className="icon-tile tile-violet">
-                  {discordConfigured ? (
-                    <DiscordIcon className="h-[18px] w-[18px]" />
-                  ) : (
-                    <SendIcon className="h-[18px] w-[18px]" />
-                  )}
+                  <SendIcon className="h-[18px] w-[18px]" />
                 </span>
                 <span className="min-w-0 flex-1 text-body text-label">
                   {t("guides.notifyOwner", { owner })}

@@ -12,8 +12,6 @@ import { api, type AppConfig } from "./api";
 const DEFAULTS: AppConfig = {
   app_name: "MorpiceHub",
   owner_name: "Thanos",
-  discord_invite_url: null,
-  discord_configured: false,
   default_locale: "el",
 };
 

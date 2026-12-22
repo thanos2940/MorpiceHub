@@ -5094,14 +5094,14 @@ async def execute_contact_owner(ctx: ToolContext, payload: dict) -> dict:
         log.warning("Admin push notification failed for escalation: %s", exc)
 
     owner = settings.owner_display_name
-    # Saying "notified on Discord" when the webhook just failed leaves someone
+    # Saying "notified" when the webhook just failed leaves someone
     # waiting for a reply that was never requested. The report is safe either
     # way — it is in the admin panel — so say which of the two happened.
     if delivered:
         message = (
-            f"✓ Ο {owner} ενημερώθηκε στο Discord και θα το κοιτάξει σύντομα!"
+            f"✓ Ο {owner} ενημερώθηκε και θα το κοιτάξει σύντομα!"
             if ctx.locale == "el"
-            else f"✓ {owner} has been notified on Discord and will look into it shortly!"
+            else f"✓ {owner} has been notified and will look into it shortly!"
         )
     elif not discord.configured:
         message = (
@@ -5111,11 +5111,11 @@ async def execute_contact_owner(ctx: ToolContext, payload: dict) -> dict:
         )
     else:
         message = (
-            f"✓ Η αναφορά σου καταγράφηκε και θα την δει ο {owner}. Η αυτόματη ειδοποίηση στο Discord δεν έφυγε, οπότε μπορεί να αργήσει λίγο παραπάνω."
+            f"✓ Η αναφορά σου καταγράφηκε και θα την δει ο {owner}. Η αυτόματη ειδοποίηση δεν έφυγε, οπότε μπορεί να αργήσει λίγο παραπάνω."
             if ctx.locale == "el"
             else (
                 f"✓ Your report has been saved and {owner} will see it. The automatic "
-                "Discord notification did not go through, so it may take a little longer "
+                "notification did not go through, so it may take a little longer "
                 "than usual."
             )
         )

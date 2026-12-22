@@ -6,7 +6,7 @@ import type { UserQuotaSummary } from "../../api";
 import { useAppConfig } from "../../appConfig";
 import { AlertIcon, ChevronDown } from "../../components/Icons";
 import { ProgressBar } from "../../components/Motion";
-import { ContactOwnerActions, StuckBadge } from "../../components/StuckNotice";
+import { ContactOwnerAction, StuckBadge } from "../../components/StuckNotice";
 import { formatShortDate } from "../../utils/dateFormat";
 
 function formatQuotaCompactSummary(
@@ -190,7 +190,7 @@ export function MobileRequestsAlertStrip({
   initialExpanded?: boolean;
 }) {
   const { t } = useTranslation();
-  const { owner_name: owner, discord_invite_url: discordInvite } = useAppConfig();
+  const { owner_name: owner } = useAppConfig();
   const [expanded, setExpanded] = useState(initialExpanded);
   const panelId = useId();
 
@@ -201,18 +201,14 @@ export function MobileRequestsAlertStrip({
 
   // Stuck downloads always take priority on mobile because they need an owner report.
   if (hasStuck) {
-    const hasSecondaryDiscord = Boolean(discordInvite);
-    const hasDisclosure = hasQuota || hasSecondaryDiscord;
     const quotaTitle = quota?.any_exceeded
       ? t("requests.quotaBannerTitle")
       : t("requests.quotaMeterTitle");
     const quotaCompact = quota ? formatQuotaCompactSummary(quota, t) : null;
-    const disclosureLabel = hasQuota
-      ? t("requests.mobileAlert.secondaryNotice", {
-          count: 1,
-          summary: quotaTitle,
-        })
-      : t("requests.mobileAlert.moreContactOptions", { owner });
+    const disclosureLabel = t("requests.mobileAlert.secondaryNotice", {
+      count: 1,
+      summary: quotaTitle,
+    });
 
     return (
       <section
@@ -233,21 +229,17 @@ export function MobileRequestsAlertStrip({
               </div>
               <p
                 className={`mt-0.5 text-footnote leading-snug text-label-2 ${
-                  !expanded && hasDisclosure ? "line-clamp-2" : ""
+                  !expanded && hasQuota ? "line-clamp-2" : ""
                 }`}
               >
                 {t("status.stuck.bannerBlurb", { owner })}
               </p>
             </div>
           </div>
-          <ContactOwnerActions
-            summary={stuckSummary}
-            compact
-            mode={hasQuota && hasSecondaryDiscord ? "all" : "primary"}
-          />
+          <ContactOwnerAction summary={stuckSummary} />
         </div>
 
-        {hasDisclosure && (
+        {hasQuota && (
           <div className="border-t border-sep">
             <button
               type="button"
@@ -267,7 +259,7 @@ export function MobileRequestsAlertStrip({
                   <span className="block whitespace-normal break-words text-caption font-medium leading-snug text-label">
                     {disclosureLabel}
                   </span>
-                  {hasQuota && quotaCompact && (
+                  {quotaCompact && (
                     <span className="mt-0.5 block text-caption leading-snug text-label-2 tabular-nums">
                       {quotaCompact}
                     </span>
@@ -290,10 +282,7 @@ export function MobileRequestsAlertStrip({
             >
               <div className="overflow-hidden">
                 <div className="space-y-3 border-t border-sep px-3.5 pb-3.5 pt-3">
-                  {!hasQuota && hasSecondaryDiscord && (
-                    <ContactOwnerActions summary={stuckSummary} compact mode="secondary" />
-                  )}
-                  {hasQuota && quota && <QuotaMeterDetails quota={quota} lang={lang} hideTitle />}
+                  {quota && <QuotaMeterDetails quota={quota} lang={lang} hideTitle />}
                 </div>
               </div>
             </div>

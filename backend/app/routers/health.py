@@ -27,12 +27,10 @@ async def public_config() -> dict:
     """The handful of settings the SPA needs before it can render.
 
     Deliberately public and deliberately small: an app name, who to contact,
-    and a Discord invite that is a public link by definition.
+    and the default language.
     """
     return {
         "app_name": settings.app_name,
         "owner_name": settings.owner_display_name,
-        "discord_invite_url": settings.discord_invite_url,
-        "discord_configured": bool(settings.discord_webhook_url),
         "default_locale": settings.default_locale,
     }

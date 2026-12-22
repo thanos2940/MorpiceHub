@@ -50,8 +50,6 @@ function mockPayloadForPath(url) {
     return {
       app_name: "MorpiceHub",
       owner_name: "Thanos",
-      discord_invite_url: "https://discord.gg/example",
-      discord_configured: true,
       default_locale: "el",
     };
   }

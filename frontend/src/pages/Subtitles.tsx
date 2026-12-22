@@ -37,7 +37,6 @@ import {
   CheckIcon,
   ChevronRight,
   ClockIcon,
-  DiscordIcon,
   MoreHorizontalIcon,
   RefreshIcon,
   SearchIcon,
@@ -296,7 +295,7 @@ export default function SubtitlesPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const { user, sessionExpired } = useAuth();
   const isAdmin = user?.role === "admin";
-  const { owner_name: owner, discord_configured: discordConfigured } = useAppConfig();
+  const { owner_name: owner } = useAppConfig();
 
   const [mine, setMine] = useState<MySubtitles | null>(
     () => peekApiCache<MySubtitles>("/subtitles/me") ?? null,
@@ -917,13 +916,13 @@ export default function SubtitlesPage() {
     }
   };
 
-  const openDiscordModal = useCallback(
+  const openReportForRequest = useCallback(
     (req: SubtitleRequestItem) => {
       openReportIssue({
         initialSummary: "",
-        description: t("subtitles.discordSubtitle", { title: req.title, owner }),
-        placeholder: t("subtitles.discordPlaceholder"),
-        successToastTitle: t("subtitles.discordSentTitle"),
+        description: t("subtitles.reportSubtitle", { title: req.title, owner }),
+        placeholder: t("subtitles.reportPlaceholder"),
+        successToastTitle: t("subtitles.reportSentToAdmin"),
         context: {
           title: req.title,
           badge: <StateBadge state={req.status} group="status" />,
@@ -1595,19 +1594,13 @@ export default function SubtitlesPage() {
                   onClick={() => {
                     const target = activeSheetRequest;
                     closeCardActions();
-                    openDiscordModal(target);
+                    openReportForRequest(target);
                   }}
                   className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
                 >
-                  {discordConfigured ? (
-                    <DiscordIcon className="h-4 w-4 shrink-0 text-label-2" />
-                  ) : (
-                    <SendIcon className="h-4 w-4 shrink-0 text-label-2" />
-                  )}
+                  <SendIcon className="h-4 w-4 shrink-0 text-label-2" />
                   <span>
-                    {discordConfigured
-                      ? t("subtitles.messageDiscord")
-                      : t("subtitles.messageOwner", { owner })}
+                    {t("subtitles.messageOwner", { owner })}
                   </span>
                 </button>
                 {activeSheetCanCancel && (

@@ -177,7 +177,7 @@ test("Unmonitored badge is hidden on completed and cancelled items and shown on 
   assert.ok(stuckHtml.includes(i18n.t("requests.unmonitored")), "Stuck unmonitored card must show Unmonitored badge");
 });
 
-test("Requests.tsx deduplicates Search Now from overflow Sheet, gates Discord escalation, and guards empty stuck footer", () => {
+test("Requests.tsx deduplicates Search Now from overflow Sheet and guards empty stuck footer", () => {
   const src = fs.readFileSync("./src/pages/Requests.tsx", "utf-8").replace(/\r\n/g, "\n");
   const cardStart = src.indexOf("export const RequestCard = memo(function RequestCard(");
   assert.ok(cardStart !== -1, "Must find RequestCard");
@@ -193,18 +193,10 @@ test("Requests.tsx deduplicates Search Now from overflow Sheet, gates Discord es
     "Unmonitored badge must be guarded by showUnmonitoredNote",
   );
 
-  // hasStuckOverflow gates Discord on showDiscordEscalation and excludes canSearchNow
+  // hasStuckOverflow excludes canSearchNow
   const overflowMatch = cardSrc.match(/const hasStuckOverflow =([\s\S]*?);/);
   assert.ok(overflowMatch, "Must define hasStuckOverflow");
   assert.ok(!overflowMatch[1].includes("canSearchNow"), "hasStuckOverflow must not include canSearchNow");
-  assert.ok(
-    overflowMatch[1].includes("showDiscordEscalation"),
-    "hasStuckOverflow must gate Discord link on showDiscordEscalation",
-  );
-  assert.ok(
-    cardSrc.includes("const showDiscordEscalation = needsOwner && Boolean(discordInvite);"),
-    "showDiscordEscalation must require needsOwner && Boolean(discordInvite)",
-  );
 
   // Stuck action row is guarded by hasStuckActions
   assert.ok(
@@ -223,10 +215,6 @@ test("Requests.tsx deduplicates Search Now from overflow Sheet, gates Discord es
   assert.ok(sheetMatch, "Must find lifted page-level stuck overflow Sheet");
   assert.ok(!sheetMatch[0].includes("canSearchNow"), "Overflow Sheet must not duplicate canSearchNow");
   assert.ok(!sheetMatch[0].includes("requests.searchNow"), "Overflow Sheet must not duplicate Search Now label");
-  assert.ok(
-    sheetMatch[0].includes("{activeSheetShowDiscordEscalation && ("),
-    "Overflow Sheet Discord link must be gated by activeSheetShowDiscordEscalation",
-  );
 });
 
 test("canKickstart returns false for importing items and RequestCard renders calm blue Importing UI without Search Now", async () => {
@@ -303,7 +291,6 @@ test("EN and EL i18n dictionaries define stuck escalation, search, and unmonitor
     "requests.unmonitored",
     "requests.unmonitoredNote",
     "status.stuck.reportInApp",
-    "status.stuck.contactDiscord",
   ];
   for (const lang of ["en", "el"]) {
     for (const key of keys) {

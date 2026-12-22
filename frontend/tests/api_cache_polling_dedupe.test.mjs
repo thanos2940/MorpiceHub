@@ -553,7 +553,6 @@ describe("API cache payload deduplication and polling stability", () => {
       onSubmitted() {},
       username: "alice",
       ownerName: "Bob",
-      discordConfigured: true,
       conversationId: 42,
       initialSummary: "Playback buffering",
       fallbackSession: {

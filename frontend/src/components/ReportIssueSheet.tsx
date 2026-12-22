@@ -9,7 +9,7 @@ import {
 } from "../api";
 import { useOptionalAuth } from "../auth";
 import { classifyChatActionError, type ChatActionErrorCode } from "../utils/chatErrors";
-import { AlertIcon, DiscordIcon, SendIcon, Spinner, XIcon, ZapIcon } from "./Icons";
+import { AlertIcon, SendIcon, Spinner, XIcon, ZapIcon } from "./Icons";
 import { triggerInPlaceSignIn } from "./SessionExpiredBanner";
 import { Sheet } from "./Sheet";
 
@@ -93,7 +93,6 @@ export interface ReportIssueSheetProps {
   onSubmitted: (result: ReportIssueResult) => void;
   username: string;
   ownerName: string;
-  discordConfigured: boolean;
   conversationId: number | null;
   initialSummary: string;
   fallbackSession?: PlaybackSession | null;
@@ -110,7 +109,6 @@ export default function ReportIssueSheet({
   onSubmitted,
   username,
   ownerName,
-  discordConfigured,
   conversationId,
   initialSummary,
   fallbackSession,
@@ -221,17 +219,13 @@ export default function ReportIssueSheet({
   const deviceAndStreamValue = loadingPreview
     ? t("triage.reportDiagnosticsLoading")
     : activeStream
-      ? `${activeStream.title || t("triage.discordDefaultStream")} · ${activeStream.player || t("triage.discordDefaultPlayer")}`
-      : t("triage.discordNoDevice");
+      ? `${activeStream.title || t("triage.reportDefaultStream")} · ${activeStream.player || t("triage.reportDefaultPlayer")}`
+      : t("triage.reportNoDevice");
 
-  const titleText = discordConfigured
-    ? t("triage.discordCardTitle", { owner: ownerName })
-    : t("triage.reportCardTitle", { owner: ownerName });
+  const titleText = t("triage.reportCardTitle", { owner: ownerName });
   const blurbText =
     description ||
-    (discordConfigured
-      ? t("triage.discordCardBlurb", { owner: ownerName })
-      : t("triage.reportCardBlurb", { owner: ownerName }));
+    t("triage.reportCardBlurb", { owner: ownerName });
   const isUnauthorizedError = errorCode === "unauthorized";
   const showSignIn = isUnauthorizedError && sessionExpired;
   const displayedError = isUnauthorizedError
@@ -250,11 +244,7 @@ export default function ReportIssueSheet({
       header={
         <div className="flex items-start gap-3 pt-3 sm:pt-4">
           <span className="icon-tile tile-violet h-10 w-10 rounded-[11px]">
-            {discordConfigured ? (
-              <DiscordIcon className="h-5 w-5" />
-            ) : (
-              <SendIcon className="h-5 w-5" />
-            )}
+            <SendIcon className="h-5 w-5" />
           </span>
           <div className="min-w-0 flex-1 pt-0.5">
             <h2 id={titleId} className="text-title3 font-bold text-label">
@@ -296,16 +286,12 @@ export default function ReportIssueSheet({
             {submitting ? (
               <>
                 <Spinner className="h-[18px] w-[18px] shrink-0" />
-                <span>{t("triage.discordSendingBtn", { owner: ownerName })}</span>
+                <span>{t("triage.reportSendingBtn", { owner: ownerName })}</span>
               </>
             ) : (
               <>
-                {discordConfigured ? (
-                  <DiscordIcon className="h-[18px] w-[18px] shrink-0" />
-                ) : (
-                  <SendIcon className="h-[18px] w-[18px] shrink-0" />
-                )}
-                <span>{t("triage.discordSendBtn", { owner: ownerName })}</span>
+                <SendIcon className="h-[18px] w-[18px] shrink-0" />
+                <span>{t("triage.reportSendBtn", { owner: ownerName })}</span>
               </>
             )}
           </button>
@@ -332,7 +318,7 @@ export default function ReportIssueSheet({
             htmlFor={inputId}
             className="mb-1.5 block text-footnote font-medium text-label-2"
           >
-            {t("triage.discordIssueLabel")}
+            {t("triage.reportIssueLabel")}
           </label>
           <textarea
             ref={textareaRef}
@@ -361,11 +347,11 @@ export default function ReportIssueSheet({
 
         <div className="group-list">
           <div className="px-3.5 py-2.5">
-            <p className="text-footnote text-label-2">{t("triage.discordUserLabel")}</p>
+            <p className="text-footnote text-label-2">{t("triage.reportUserLabel")}</p>
             <p className="mt-0.5 text-subhead text-label [overflow-wrap:anywhere]">{username}</p>
           </div>
           <div className="px-3.5 py-2.5">
-            <p className="text-footnote text-label-2">{t("triage.discordDeviceLabel")}</p>
+            <p className="text-footnote text-label-2">{t("triage.reportDeviceLabel")}</p>
             <p className="mt-0.5 text-subhead text-label [overflow-wrap:anywhere]">
               {deviceAndStreamValue}
             </p>

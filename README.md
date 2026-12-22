@@ -79,7 +79,6 @@ The fiddliest part. You need:
 | `SONARR_API_KEY` | Sonarr → Settings → General → Security |
 | `PULSARR_API_KEY` | Pulsarr → Utilities → API Keys |
 | `DISCORD_WEBHOOK_URL` | Discord channel → Edit Channel → Integrations → Webhooks |
-| `DISCORD_INVITE_URL` | Optional. Server → Invite People → a permanent invite link. Shown next to a stuck download so people can reach you directly |
 | `GEMINI_API_KEY` | [Google AI Studio](https://aistudio.google.com/apikey) |
 | `OMNISUB_URL` / `OMNISUB_API_KEY` | Optional. Your Omnisub instance and its key (Omnisub → Settings → Security). Enables Greek subtitles on demand |
 

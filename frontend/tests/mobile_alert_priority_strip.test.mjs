@@ -15,8 +15,6 @@ const frontendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
 const defaultAppConfig = {
   app_name: "MorpiceHub",
   owner_name: "Thanos",
-  discord_invite_url: null,
-  discord_configured: false,
   default_locale: "el",
 };
 globalThis.__TEST_APP_CONFIG__ = { ...defaultAppConfig };
@@ -212,72 +210,7 @@ test("MobileRequestsAlertStrip expanded state reveals full movie and series quot
   assert.equal(titleOccurrences, 1, "QuotaMeterDetails must use hideTitle so quotaTitle is not repeated inside expanded panel");
 });
 
-test("MobileRequestsAlertStrip places secondary Discord action above quota divider when both stuck and quota are active", async () => {
-  const discordUrl = "https://discord.gg/morpicehub-test";
-  for (const lang of ["en", "el"]) {
-    const html = await renderEl(
-      React.createElement(MobileRequestsAlertStrip, {
-        quota: sampleQuota,
-        showQuota: true,
-        stuckCount: 1,
-        stuckSummary: "Stopped items: Dune: Part Two",
-        showStuck: true,
-        lang,
-        initialExpanded: true,
-      }),
-      lang,
-      { discord_invite_url: discordUrl, discord_configured: true },
-    );
-
-    const dividerIdx = html.indexOf('class="border-t border-sep"');
-    const discordIdx = html.indexOf(`href="${discordUrl}"`);
-    const lastDiscordIdx = html.lastIndexOf(`href="${discordUrl}"`);
-    const quotaProgressIdx = html.indexOf('role="progressbar"');
-
-    assert.ok(dividerIdx > -1, `Expected quota divider in ${lang}`);
-    assert.ok(discordIdx > -1, `Expected Discord fallback link in ${lang}`);
-    assert.ok(
-      discordIdx < dividerIdx,
-      `Discord fallback action must render inside stuck section above the quota divider in ${lang}`,
-    );
-    assert.equal(
-      discordIdx,
-      lastDiscordIdx,
-      `Discord fallback action must not be duplicated inside the expanded quota panel in ${lang}`,
-    );
-    assert.ok(
-      quotaProgressIdx > dividerIdx,
-      `QuotaMeterDetails must remain inside the expanded panel below the divider in ${lang}`,
-    );
-  }
-});
-
-test("MobileRequestsAlertStrip preserves moreContactOptions disclosure when stuck with Discord but no quota, and unclamps blurb when no disclosure", async () => {
-  const discordUrl = "https://discord.gg/morpicehub-test";
-  const withDiscordHtml = await renderEl(
-    React.createElement(MobileRequestsAlertStrip, {
-      quota: null,
-      showQuota: false,
-      stuckCount: 1,
-      stuckSummary: "Stopped items: Dune: Part Two",
-      showStuck: true,
-      lang: "en",
-      initialExpanded: false,
-    }),
-    "en",
-    { discord_invite_url: discordUrl },
-  );
-
-  const dividerIdx = withDiscordHtml.indexOf('class="border-t border-sep"');
-  const discordIdx = withDiscordHtml.indexOf(`href="${discordUrl}"`);
-
-  assert.ok(
-    withDiscordHtml.includes(i18n.getFixedT("en")("requests.mobileAlert.moreContactOptions", { owner: "Thanos" })),
-    "Expected moreContactOptions disclosure label when stuck with Discord and no quota",
-  );
-  assert.ok(dividerIdx > -1 && discordIdx > dividerIdx, "Discord link must stay inside moreContactOptions disclosure panel when no quota");
-  assert.match(withDiscordHtml, /\bline-clamp-2\b/, "Collapsed blurb with moreContactOptions disclosure should use line-clamp-2");
-
+test("MobileRequestsAlertStrip offers only the in-app report and an unclamped blurb when there is no quota", async () => {
   const stuckOnlyHtml = await renderEl(
     React.createElement(MobileRequestsAlertStrip, {
       quota: null,
@@ -289,11 +222,11 @@ test("MobileRequestsAlertStrip preserves moreContactOptions disclosure when stuc
       initialExpanded: false,
     }),
     "en",
-    { discord_invite_url: null },
   );
 
-  assert.doesNotMatch(stuckOnlyHtml, /aria-expanded=/, "No disclosure row should render when neither quota nor Discord is present");
-  assert.doesNotMatch(stuckOnlyHtml, /\bline-clamp-/, "Stuck blurb must not be clamped when hasDisclosure is false");
+  assert.doesNotMatch(stuckOnlyHtml, /aria-expanded=/, "No disclosure row should render without a quota");
+  assert.doesNotMatch(stuckOnlyHtml, /<a\b/, "The report button is the only way to reach the owner");
+  assert.doesNotMatch(stuckOnlyHtml, /\bline-clamp-/, "Stuck blurb must not be clamped without a disclosure row");
 });
 
 test("MobileRequestsAlertStrip renders compact quota-only strip when no downloads are stuck", async () => {

@@ -87,7 +87,7 @@ test("api.ts exposes read-only escalationPreview and direct submitEscalation end
 
 test("in-thread contact_owner confirmation card is preserved in ChatConfirmationCards.tsx", () => {
   assert.match(cardsSrc, /if \(confirmation\.kind === "contact_owner"\)/);
-  assert.match(cardsSrc, /t\("triage\.discordSendBtn"\)/);
+  assert.match(cardsSrc, /t\("triage\.reportSendBtn"\)/);
 });
 
 test("bilingual i18n keys for ReportIssueSheet exist in both en and el", () => {
@@ -422,7 +422,6 @@ test("ReportIssueSheet preserves draft, preview, and single escalationPreview ca
         onSubmitted: () => {},
         username: "alex",
         ownerName: "Owner",
-        discordConfigured: true,
         conversationId: 42,
         initialSummary: "Initial auto summary",
         fallbackSession: makeSession("Dune", "Apple TV"),
@@ -541,7 +540,6 @@ test("ReportIssueSheet reads latest fallbackSession via ref when escalationPrevi
         onSubmitted: () => {},
         username: "alex",
         ownerName: "Owner",
-        discordConfigured: false,
         conversationId: null,
         initialSummary: "",
         fallbackSession: makeSession("Old Stream", "Old Player"),
@@ -633,7 +631,6 @@ test("ReportIssueSheet locks submission, textarea, and close controls across mid
         },
         username: "alex",
         ownerName: "Owner",
-        discordConfigured: true,
         conversationId: 7,
         initialSummary: "Subtitles missing on episode 3",
         fallbackSession: makeSession("Andor", "Chrome"),
@@ -657,8 +654,8 @@ test("ReportIssueSheet locks submission, textarea, and close controls across mid
       const getTextarea = () => findAll(dom.stubDocument.body, (n) => n.tagName === "TEXTAREA")[0];
       const getSubmitButton = () =>
         getButtons().find((b) =>
-          b.textContent.includes(i18n.t("triage.discordSendBtn", { owner: "Owner" })) ||
-          b.textContent.includes(i18n.t("triage.discordSendingBtn", { owner: "Owner" })),
+          b.textContent.includes(i18n.t("triage.reportSendBtn", { owner: "Owner" })) ||
+          b.textContent.includes(i18n.t("triage.reportSendingBtn", { owner: "Owner" })),
         );
       const getCancelButton = () =>
         getButtons().find((b) => b.textContent.includes(i18n.t("common.cancel")));
@@ -748,7 +745,7 @@ test("ReportIssueSheet stacks mobile footer buttons with btn-wrap and shrink-0 i
   assert.match(sheetSrc, /btn btn-filled btn-wrap w-full sm:min-w-0 sm:flex-1/);
   assert.doesNotMatch(sheetSrc, /\bbtn-md\b/);
   assert.match(sheetSrc, /<Spinner className="h-\[18px\] w-\[18px\] shrink-0" \/>/);
-  assert.match(sheetSrc, /<DiscordIcon className="h-\[18px\] w-\[18px\] shrink-0" \/>/);
+  assert.match(sheetSrc, /<SendIcon className="h-\[18px\] w-\[18px\] shrink-0" \/>/);
   assert.match(sheetSrc, /<SendIcon className="h-\[18px\] w-\[18px\] shrink-0" \/>/);
 });
 
@@ -935,7 +932,6 @@ test("ReportIssueSheet aborts in-flight escalationPreview on close and seeds lat
         onSubmitted: () => {},
         username: "alex",
         ownerName: "Owner",
-        discordConfigured: true,
         conversationId: 12,
         initialSummary: "First draft",
         fallbackSession: makeSession("Dune", "Apple TV"),
@@ -1101,7 +1097,6 @@ test("ReportIssueSheet shows localized 401 inline Sign in recovery in EN and EL,
                     onSubmitted: (res) => submittedResults.push(res),
                     username: "alex",
                     ownerName: "Owner",
-                    discordConfigured: true,
                     conversationId: 42,
                     initialSummary: "",
                   }),
@@ -1118,7 +1113,7 @@ test("ReportIssueSheet shows localized 401 inline Sign in recovery in EN and EL,
           findAll(dom.stubDocument.body, (n) => n.getAttribute("role") === "alert")[0];
         const getSubmitButton = () =>
           findAll(dom.stubDocument.body, (n) => n.tagName === "BUTTON").find((b) =>
-            b.textContent.includes(i18n.t("triage.discordSendBtn", { owner: "Owner", lng })),
+            b.textContent.includes(i18n.t("triage.reportSendBtn", { owner: "Owner", lng })),
           );
 
         const draftText = "Buffering every 15s on Apple TV 4K";

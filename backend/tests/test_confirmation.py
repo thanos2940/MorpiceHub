@@ -294,7 +294,8 @@ def test_confirm_contact_owner_execution_with_discord_configured(
     assert response.status_code == 200
     data = response.json()
     assert data["ok"] is True
-    assert "Discord" in data["message"]
+    assert "Discord" not in data["message"]
+    assert "ενημερώθηκε" in data["message"]
     assert "Thanos" in data["message"]
 
 

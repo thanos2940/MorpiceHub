@@ -147,8 +147,6 @@ test("Status indicators pair non-color icons with localized screen-reader text i
   for (const token of [
     "Skip to main content",
     "Μετάβαση στο κύριο περιεχόμενο",
-    "Message to admin",
-    "Μήνυμα προς τον διαχειριστή",
     "Subtitle progress for {{title}}",
     "Πρόοδος υποτίτλων για {{title}}",
     "Admin sections",
