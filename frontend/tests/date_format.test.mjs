@@ -55,14 +55,14 @@ test("shared formatShortDate replaces local duplicates across all four frontend 
     "components/ChatWidgets.tsx",
     "components/ChatConfirmationCards.tsx",
     "components/QuotaMeterRow.tsx",
-    "pages/Requests.tsx",
+    "pages/requests/QuotaAlerts.tsx",
   ];
   for (const relPath of modules) {
     const source = fs.readFileSync(path.join(srcDir, relPath), "utf8");
     assert.match(
       source,
-      /import\s*\{\s*formatShortDate\s*\}\s*from\s*["']\.\.\/utils\/dateFormat["']/,
-      `${relPath} should import formatShortDate from ../utils/dateFormat`,
+      /import\s*\{\s*formatShortDate\s*\}\s*from\s*["'](?:\.\.\/)+utils\/dateFormat["']/,
+      `${relPath} should import formatShortDate from utils/dateFormat`,
     );
     assert.doesNotMatch(
       source,

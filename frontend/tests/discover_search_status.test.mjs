@@ -267,22 +267,24 @@ test("clearMatchingRequestedKeys removes cancelled entries without touching unre
 
 test("Requests.tsx wires discoverStatusIndex to visibleRequests, syncs requestedKeys, and renders status-specific badges", () => {
   const src = fs.readFileSync("./src/pages/Requests.tsx", "utf-8");
+  const discoverSrc = fs.readFileSync("./src/pages/requests/DiscoverSearchSection.tsx", "utf-8");
 
-  assert.match(src, /const discoverStatusIndex = useMemo\(\s*\(\) => buildDiscoverStatusIndex\(visibleRequests\),\s*\[visibleRequests\],?\s*\)/);
+  assert.match(discoverSrc, /const discoverStatusIndex = useMemo\(\s*\(\) => buildDiscoverStatusIndex\(visibleRequests\),\s*\[visibleRequests\],?\s*\)/);
   assert.ok(!src.includes("requestStatusByNorm"), "Old title-only requestStatusByNorm map must be removed");
-  assert.match(src, /!hiddenWatchlistKeys\.has\(c\.rating_key\)/);
+  assert.ok(!discoverSrc.includes("requestStatusByNorm"), "Old title-only requestStatusByNorm map must be removed");
+  assert.match(discoverSrc, /!hiddenWatchlistKeys\.has\(c\.rating_key\)/);
   assert.match(src, /clearMatchingRequestedKeys\(prev,\s*cancelledItem\)/);
   assert.match(src, /delete next\[payload\.ratingKey\]/);
 
   // Status-specific semantic badge classes & localized labels
-  assert.ok(src.includes('bg-positive/[0.14] text-positive'), "completed/requested badge must use positive token");
-  assert.ok(src.includes('bg-accent/[0.15] text-accent-text'), "downloading badge must use accent token");
-  assert.ok(src.includes('bg-fill-2 text-label-2'), "queued badge must use neutral fill-2/label-2 token");
-  assert.ok(src.includes('bg-warning/[0.14] text-warning'), "stuck badge must use warning token");
-  assert.ok(src.includes('t("requests.status.completed")'));
-  assert.ok(src.includes('t("requests.status.downloading")'));
-  assert.ok(src.includes('t("requests.status.queued")'));
-  assert.ok(src.includes('t("requests.status.stuck")'));
-  assert.ok(src.includes('t("requests.requested")'));
-  assert.ok(src.includes('btn btn-sm shrink-0 disabled:opacity-100'));
+  assert.ok(discoverSrc.includes('bg-positive/[0.14] text-positive'), "completed/requested badge must use positive token");
+  assert.ok(discoverSrc.includes('bg-accent/[0.15] text-accent-text'), "downloading badge must use accent token");
+  assert.ok(discoverSrc.includes('bg-fill-2 text-label-2'), "queued badge must use neutral fill-2/label-2 token");
+  assert.ok(discoverSrc.includes('bg-warning/[0.14] text-warning'), "stuck badge must use warning token");
+  assert.ok(discoverSrc.includes('t("requests.status.completed")'));
+  assert.ok(discoverSrc.includes('t("requests.status.downloading")'));
+  assert.ok(discoverSrc.includes('t("requests.status.queued")'));
+  assert.ok(discoverSrc.includes('t("requests.status.stuck")'));
+  assert.ok(discoverSrc.includes('t("requests.requested")'));
+  assert.ok(discoverSrc.includes('btn btn-sm shrink-0 disabled:opacity-100'));
 });

@@ -302,6 +302,7 @@ test("watchlistKeyIndex and buildWatchlistHeldItems deduplicate by rating_key an
 
 test("Requests.tsx clears requestedKeys on cancel and watchlist removal and renders year/type badges", () => {
   const src = fs.readFileSync("./src/pages/Requests.tsx", "utf-8");
+  const discoverSrc = fs.readFileSync("./src/pages/requests/DiscoverSearchSection.tsx", "utf-8");
 
   // handleConfirmCancel clears requestedKeys
   const cancelBlock = src.match(
@@ -323,11 +324,12 @@ test("Requests.tsx clears requestedKeys on cancel and watchlist removal and rend
 
   // Discover rows use matchDiscoverCandidateStatus instead of title-only requestStatusByNorm
   assert.ok(!src.includes("requestStatusByNorm"), "title-only requestStatusByNorm must be removed");
+  assert.ok(!discoverSrc.includes("requestStatusByNorm"), "title-only requestStatusByNorm must be removed");
   assert.ok(
-    src.includes("matchDiscoverCandidateStatus(c, discoverStatusIndex)"),
+    discoverSrc.includes("matchDiscoverCandidateStatus(c, discoverStatusIndex)"),
     "Discover rows must match via matchDiscoverCandidateStatus",
   );
   // Distinct year and media type badges
-  assert.match(src, /\{(?:c|candidate)\.year != null && \(\s*<span[^>]*>\s*\{(?:c|candidate)\.year\}/);
-  assert.match(src, /<span[^>]*>\s*\{mediaTypeLabel\}/);
+  assert.match(discoverSrc, /\{(?:c|candidate)\.year != null && \(\s*<span[^>]*>\s*\{(?:c|candidate)\.year\}/);
+  assert.match(discoverSrc, /<span[^>]*>\s*\{mediaTypeLabel\}/);
 });

@@ -1,0 +1,255 @@
+import { memo, useMemo } from "react";
+import { useTranslation } from "react-i18next";
+
+import type { RequestSearchCandidate } from "../../api";
+import {
+  AlertIcon,
+  CheckIcon,
+  ClockIcon,
+  SearchIcon,
+  Spinner,
+} from "../../components/Icons";
+import { EmptyState } from "../../components/EmptyState";
+import { Poster } from "../../components/Poster";
+import { SearchRowsSkeleton } from "../../components/Skeleton";
+import {
+  buildDiscoverStatusIndex,
+  matchDiscoverCandidateStatus,
+  normalizeRequestMediaType,
+  type DiscoverRequestStatus,
+  type RequestItemWithKey,
+  type RequestedSessionEntry,
+} from "../Requests";
+
+export type DiscoverSearchType = "all" | "movie" | "show";
+
+export interface DiscoverSearchSectionProps {
+  searchType: DiscoverSearchType;
+  onSearchTypeChange: (next: DiscoverSearchType) => void;
+  searching: boolean;
+  hasSearched: boolean;
+  searchError: boolean;
+  committedQuery: string;
+  candidates: RequestSearchCandidate[];
+  visibleRequests: RequestItemWithKey[];
+  requestingKeys: Record<string, boolean>;
+  requestedKeys: Record<string, RequestedSessionEntry>;
+  hiddenWatchlistKeys: ReadonlySet<string>;
+  onRetrySearch: () => void;
+  onClearSearch: () => void;
+  onRequest: (candidate: RequestSearchCandidate) => void;
+}
+
+const DiscoverCandidateRow = memo(function DiscoverCandidateRow({
+  candidate,
+  existingStatus,
+  isRequesting,
+  isSessionRequested,
+  onRequest,
+}: {
+  candidate: RequestSearchCandidate;
+  existingStatus: DiscoverRequestStatus | null;
+  isRequesting: boolean;
+  isSessionRequested: boolean;
+  onRequest: (candidate: RequestSearchCandidate) => void;
+}) {
+  const { t } = useTranslation();
+  const isRequested = Boolean(existingStatus || isSessionRequested);
+  const mediaTypeLabel =
+    normalizeRequestMediaType(candidate.media_type) === "movie"
+      ? t("subtitles.movie")
+      : t("subtitles.show");
+  const statusToneClass =
+    existingStatus === "completed"
+      ? "bg-positive/[0.14] text-positive"
+      : existingStatus === "downloading" || existingStatus === "importing"
+        ? "bg-accent/[0.15] text-accent-text"
+        : existingStatus === "queued"
+          ? "bg-fill-2 text-label-2"
+          : existingStatus === "stuck"
+            ? "bg-warning/[0.14] text-warning"
+            : isSessionRequested
+              ? "bg-positive/[0.14] text-positive"
+              : "btn-tinted";
+
+  return (
+    <li className="row gap-3.5 py-3">
+      <Poster src={candidate.thumb} alt={candidate.title} className="h-[72px] w-12 rounded-lg" />
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <p
+            className="min-w-0 truncate text-body font-semibold text-label"
+            title={candidate.title}
+          >
+            {candidate.title}
+          </p>
+          {candidate.year != null && (
+            <span className="inline-flex shrink-0 items-center rounded-md bg-fill-2 px-2 py-0.5 text-caption font-medium tabular-nums text-label-2">
+              {candidate.year}
+            </span>
+          )}
+          <span className="inline-flex shrink-0 items-center rounded-md bg-fill-2 px-2 py-0.5 text-caption font-medium text-label-2">
+            {mediaTypeLabel}
+          </span>
+        </div>
+        {candidate.summary && (
+          <p className="mt-1 line-clamp-1 text-footnote text-label-3">
+            {candidate.summary}
+          </p>
+        )}
+      </div>
+      <button
+        type="button"
+        disabled={isRequesting || isRequested}
+        onClick={() => void onRequest(candidate)}
+        className={[
+          "btn btn-sm shrink-0 disabled:opacity-100",
+          statusToneClass,
+        ].join(" ")}
+      >
+        {isRequesting ? (
+          <Spinner className="h-4 w-4" />
+        ) : existingStatus === "completed" ? (
+          <>
+            <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
+            <span>{t("requests.status.completed")}</span>
+          </>
+        ) : existingStatus === "downloading" ? (
+          <>
+            <ClockIcon className="h-4 w-4 [stroke-width:2.2]" />
+            <span>{t("requests.status.downloading")}</span>
+          </>
+        ) : existingStatus === "queued" ? (
+          <>
+            <ClockIcon className="h-4 w-4 [stroke-width:2.2]" />
+            <span>{t("requests.status.queued")}</span>
+          </>
+        ) : existingStatus === "stuck" ? (
+          <>
+            <AlertIcon className="h-4 w-4 [stroke-width:2.2]" />
+            <span>{t("requests.status.stuck")}</span>
+          </>
+        ) : isSessionRequested ? (
+          <>
+            <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
+            <span>{t("requests.requested")}</span>
+          </>
+        ) : (
+          <span>{t("requests.request")}</span>
+        )}
+      </button>
+    </li>
+  );
+});
+
+export default function DiscoverSearchSection({
+  searchType,
+  onSearchTypeChange,
+  searching,
+  hasSearched,
+  searchError,
+  committedQuery,
+  candidates,
+  visibleRequests,
+  requestingKeys,
+  requestedKeys,
+  hiddenWatchlistKeys,
+  onRetrySearch,
+  onClearSearch,
+  onRequest,
+}: DiscoverSearchSectionProps) {
+  const { t } = useTranslation();
+
+  const discoverStatusIndex = useMemo(
+    () => buildDiscoverStatusIndex(visibleRequests),
+    [visibleRequests],
+  );
+  const candidateStatuses = useMemo(
+    () => candidates.map((c) => matchDiscoverCandidateStatus(c, discoverStatusIndex)),
+    [candidates, discoverStatusIndex],
+  );
+
+  return (
+    /* Search results replace the list while a query is typed, as in any
+       iOS search: two stacked lists competed for the same attention. */
+    <section className="animate-fade-in">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap gap-2" role="group" aria-label={t("requests.typeFilterAria")}>
+          {(
+            [
+              { key: "all", label: t("requests.tabs.all") },
+              { key: "movie", label: t("requests.filterMovies") },
+              { key: "show", label: t("requests.filterShows") },
+            ] as const
+          ).map((opt) => (
+            <button
+              key={opt.key}
+              type="button"
+              aria-pressed={searchType === opt.key}
+              onClick={() => onSearchTypeChange(opt.key)}
+              className="pill"
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+        <h2 className="group-header pb-0">
+          {searching && candidates.length === 0
+            ? t("requests.searching")
+            : t("requests.resultsCount", { count: candidates.length })}
+        </h2>
+      </div>
+
+      {candidates.length > 0 ? (
+        <ul className="group-list">
+          {candidates.map((c, idx) => (
+            <DiscoverCandidateRow
+              key={c.rating_key}
+              candidate={c}
+              existingStatus={candidateStatuses[idx] ?? null}
+              isRequesting={Boolean(requestingKeys[c.rating_key])}
+              isSessionRequested={
+                Boolean(requestedKeys[c.rating_key]) && !hiddenWatchlistKeys.has(c.rating_key)
+              }
+              onRequest={onRequest}
+            />
+          ))}
+        </ul>
+      ) : hasSearched && !searching ? (
+        searchError ? (
+          <div role="alert" className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
+            <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
+              <AlertIcon className="h-6 w-6" />
+            </span>
+            <p className="mt-3 text-body font-semibold text-label">{t("requests.searchFailed")}</p>
+            <button
+              type="button"
+              onClick={onRetrySearch}
+              className="btn btn-sm btn-gray mt-4"
+            >
+              {t("common.retry")}
+            </button>
+          </div>
+        ) : (
+          <EmptyState
+            framed
+            icon={<SearchIcon className="h-7 w-7" />}
+            title={t("requests.noCandidatesTitle")}
+            blurb={t("requests.noCandidates", { query: committedQuery })}
+            action={
+              <button
+                type="button"
+                onClick={onClearSearch}
+                className="btn btn-gray"
+              >
+                {t("requests.clearSearch")}
+              </button>
+            }
+          />
+        )
+      ) : (
+        <SearchRowsSkeleton count={4} />
+      )}
+    </section>
+  );
+}

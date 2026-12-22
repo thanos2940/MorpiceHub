@@ -71,7 +71,7 @@ if (!globalThis.localStorage) {
 
 const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
 const i18n = i18nMod.default;
-const { MobileRequestsAlertStrip } = await server.ssrLoadModule("./src/pages/Requests.tsx");
+const { MobileRequestsAlertStrip } = await server.ssrLoadModule("./src/pages/requests/QuotaAlerts.tsx");
 const { MobileChatNoticeSlot } = await server.ssrLoadModule("./src/pages/Chat.tsx");
 
 test.after(() => server.close());
@@ -489,14 +489,15 @@ test("MobileChatNoticeSlot toggles line-clamp-2 for checkup blurbs in EN and EL"
   }
 });
 
-test("Desktop sm+ expanded alert layouts remain preserved in Requests.tsx and Chat.tsx", () => {
+test("Desktop sm+ expanded alert layouts remain preserved in Requests.tsx, QuotaAlerts.tsx, and Chat.tsx", () => {
   const requestsSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Requests.tsx"), "utf8");
+  const quotaAlertsSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/requests/QuotaAlerts.tsx"), "utf8");
   const chatSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Chat.tsx"), "utf8");
 
   assert.match(
-    requestsSrc,
+    quotaAlertsSrc,
     /<div className="hidden sm:block">\s*<QuotaMeterBanner quota=\{quota\} lang=\{lang\} \/>\s*<\/div>/,
-    "Requests.tsx must preserve desktop QuotaMeterBanner on sm+",
+    "QuotaAlerts.tsx must preserve desktop QuotaMeterBanner on sm+",
   );
   assert.match(
     requestsSrc,

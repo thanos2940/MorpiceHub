@@ -121,8 +121,8 @@ test("All 13 error and loading banners across 8 files expose role=alert or role=
   const errorBoundary = readSrc("components/ErrorBoundary.tsx");
   assert.match(errorBoundary, /role="alert"/);
 
-  const subtitles = readSrc("pages/Subtitles.tsx");
-  assert.equal((subtitles.match(/role="alert"/g) ?? []).length >= 2, true, "Subtitles.tsx needs role=alert on notConfigured and searchError");
+  const subtitles = readSrc("pages/Subtitles.tsx") + "\n" + readSrc("pages/subtitles/SubtitleLibraryPicker.tsx");
+  assert.equal((subtitles.match(/role="alert"/g) ?? []).length >= 2, true, "Subtitles.tsx + SubtitleLibraryPicker.tsx need role=alert on notConfigured and searchError");
   const reportSheet = readSrc("components/ReportIssueSheet.tsx");
   assert.match(reportSheet, /role="alert"/, "ReportIssueSheet.tsx needs role=alert on inline submission error");
   const inlineErr = readSrc("components/InlineErrorBanner.tsx");
@@ -132,8 +132,8 @@ test("All 13 error and loading banners across 8 files expose role=alert or role=
   const serverHero = readSrc("pages/admin/StreamsTab.tsx");
   assert.match(serverHero, /role=\{heroIsAlert \? "alert" : "status"\}/);
 
-  const requests = readSrc("pages/Requests.tsx");
-  assert.match(requests, /searchError \? \(\s*<div role="alert"/);
+  const discoverSearch = readSrc("pages/requests/DiscoverSearchSection.tsx");
+  assert.match(discoverSearch, /searchError \? \(\s*<div role="alert"/);
 
   const admin = readSrc("pages/Admin.tsx");
   assert.match(admin, /currentTabError && !loadedTabs\.has\(tab\) \? \(\s*<div role="alert"/);

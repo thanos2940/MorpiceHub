@@ -126,13 +126,14 @@ test("Requests renders EmptyState below degraded warning and in degraded empty L
   );
 
   // Degraded empty Leaving Soon branch renders an amber EmptyState with retry and All tab recovery actions
+  const leavingSoonSrc = readFileSync(path.join(SRC_DIR, "pages/requests/LeavingSoonTab.tsx"), "utf8");
   assert.match(
-    requestsSrc,
-    /\)\s*:\s*hasLeavingDegraded\s*\?\s*\(\s*<EmptyState\s+tone="amber"[\s\S]*?<AlertIcon[\s\S]*?requests\.leavingDegradedWarning[\s\S]*?fetchLeavingSoon\(true\)[\s\S]*?selectTab\("all"\)[\s\S]*?\/>/,
+    leavingSoonSrc,
+    /if \(hasDegraded\)\s*\{\s*return \(\s*<EmptyState\s+tone="amber"[\s\S]*?<AlertIcon[\s\S]*?requests\.leavingDegradedWarning[\s\S]*?onClick=\{onRetry\}[\s\S]*?onClick=\{onShowAll\}[\s\S]*?\/>/,
   );
   assert.doesNotMatch(
-    requestsSrc,
-    /\)\s*:\s*hasLeavingDegraded\s*\?\s*\(\s*<InlineErrorBanner/,
+    leavingSoonSrc,
+    /if \(hasDegraded\)\s*\{\s*return \(\s*<InlineErrorBanner/,
   );
 });
 

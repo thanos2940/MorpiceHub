@@ -153,6 +153,6 @@ test("interactive UI controls reference semantic control-border and focus-ring t
   assert.match(switchTsx, /ring-1 ring-inset ring-control-border/);
   assert.match(switchTsx, /checked \? "translate-x-5 bg-surface-solid"/);
 
-  const guidesTsx = fs.readFileSync(path.join(frontendDir, "src/pages/Guides.tsx"), "utf8");
-  assert.match(guidesTsx, /idx <= safeStepIndex \? "bg-accent" : "bg-control-border"/);
+  const guidesViewerTsx = fs.readFileSync(path.join(frontendDir, "src/pages/guides/InteractiveGuideViewer.tsx"), "utf8");
+  assert.match(guidesViewerTsx, /idx <= safeStepIndex \? "bg-accent" : "bg-control-border"/);
 });

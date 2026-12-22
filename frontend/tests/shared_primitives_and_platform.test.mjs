@@ -164,14 +164,19 @@ test("Sheet, useSmoothReveal, ChatEffects, and Guides reuse shared usePresence a
     );
   }
 
-  const guidesSrc = readSrc("pages/Guides.tsx");
+  const guidesViewerSrc = readSrc("pages/guides/InteractiveGuideViewer.tsx");
   assert.match(
-    guidesSrc,
-    /import\s+\{[^}]*\bscrollElementIntoView\b[^}]*\}\s+from\s+"\.\.\/utils\/scroll"/,
-    "Guides.tsx must import scrollElementIntoView from ../utils/scroll",
+    guidesViewerSrc,
+    /import\s+\{[^}]*\bscrollElementIntoView\b[^}]*\}\s+from\s+"\.\.\/\.\.\/utils\/scroll"/,
+    "InteractiveGuideViewer.tsx must import scrollElementIntoView from ../../utils/scroll",
   );
   assert.doesNotMatch(
-    guidesSrc,
+    guidesViewerSrc,
+    /prefers-reduced-motion:\s*reduce/,
+    "InteractiveGuideViewer.tsx must not inline a prefers-reduced-motion check",
+  );
+  assert.doesNotMatch(
+    readSrc("pages/Guides.tsx"),
     /prefers-reduced-motion:\s*reduce/,
     "Guides.tsx must not inline a prefers-reduced-motion check",
   );

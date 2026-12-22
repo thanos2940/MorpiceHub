@@ -427,12 +427,13 @@ test("Mobile horizontal pill strips use ScrollFadeStrip instead of raw overflow-
   for (const relPath of [
     "pages/Requests.tsx",
     "pages/Subtitles.tsx",
-    "pages/Guides.tsx",
+    "pages/subtitles/SubtitleLibraryPicker.tsx",
+    "pages/guides/InteractiveGuideViewer.tsx",
   ]) {
     const content = readSrc(relPath);
     assert.match(
       content,
-      /import \{ ScrollFadeStrip \} from "\.\.\/components\/ScrollFadeStrip";/,
+      /import \{ ScrollFadeStrip \} from "(?:\.\.\/)+components\/ScrollFadeStrip";/,
       `${relPath} must import ScrollFadeStrip`,
     );
     assert.doesNotMatch(
@@ -441,13 +442,19 @@ test("Mobile horizontal pill strips use ScrollFadeStrip instead of raw overflow-
       `${relPath} must not render raw overflow-x-auto pill containers`,
     );
   }
+  assert.doesNotMatch(
+    readSrc("pages/Guides.tsx"),
+    /overflow-x-auto/,
+    "pages/Guides.tsx must not render raw overflow-x-auto pill containers",
+  );
 
-  const subtitles = readSrc("pages/Subtitles.tsx");
+  const subtitles =
+    readSrc("pages/Subtitles.tsx") + "\n" + readSrc("pages/subtitles/SubtitleLibraryPicker.tsx");
   const subtitleStripMatches = subtitles.match(/<ScrollFadeStrip\b/g) ?? [];
   assert.equal(
     subtitleStripMatches.length,
     2,
-    "Subtitles.tsx must wrap both the season selector and request filter bars with ScrollFadeStrip",
+    "Subtitles.tsx + SubtitleLibraryPicker.tsx must wrap both the season selector and request filter bars with ScrollFadeStrip",
   );
 
   // Admin.tsx uses a grouped desktop SidebarSlot and wrapping mobile selector

@@ -1,13 +1,17 @@
 import {
+  Component,
+  Suspense,
   forwardRef,
+  lazy,
   memo,
   useCallback,
   useEffect,
-  useId,
   useImperativeHandle,
   useMemo,
   useRef,
   useState,
+  type ErrorInfo,
+  type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
@@ -17,7 +21,6 @@ import { useAuth } from "../auth";
 import { usePolling } from "../hooks/usePolling";
 import { useUndoableDelete } from "../hooks/useUndoableDelete";
 import { useAppConfig } from "../appConfig";
-import { formatShortDate } from "../utils/dateFormat";
 import { getActiveDownloadSpeed, humanEtaLabel, isIdleDownloadSpeed } from "../utils/media";
 
 import {
@@ -28,6 +31,7 @@ import {
   peekApiCache,
   RequestTimeoutError,
   subscribeApiCache,
+  subscribeApiTransport,
   type GetRequestOptions,
   type LeavingSoonItem,
   type RequestSearchCandidate,
@@ -40,13 +44,11 @@ import {
   BookmarkIcon,
   ChatIcon,
   CheckIcon,
-  ChevronDown,
   ChevronRight,
   ClockIcon,
   DiscordIcon,
   SendIcon,
   ExternalLinkIcon,
-  HeartIcon,
   MoreHorizontalIcon,
   PlayIcon,
   RefreshIcon,
@@ -68,8 +70,127 @@ import { PullToRefresh } from "../components/PullToRefresh";
 import { isTouchDevice } from "../utils/platform";
 import { RequestCardSkeleton, SearchRowsSkeleton } from "../components/Skeleton";
 import { ConfirmSheet, Sheet } from "../components/Sheet";
-import { ContactOwnerActions, StuckBadge, StuckBanner, StuckReasonBlock } from "../components/StuckNotice";
+import { StuckBanner, StuckReasonBlock } from "../components/StuckNotice";
 import { Toast, type ToastData, type ToastDiagnostic } from "../components/Toast";
+
+// Lazy-load secondary sub-views (Discover search, Leaving Soon tab, and Quota/Mobile
+// alert banners) so default /requests renders without downloading inactive tab or
+// search picker code.
+const createLazyDiscoverSearch = () => lazy(() => import("./requests/DiscoverSearchSection"));
+const createLazyLeavingSoonTab = () => lazy(() => import("./requests/LeavingSoonTab"));
+const createLazyQuotaAlerts = () => lazy(() => import("./requests/QuotaAlerts"));
+
+let LazyDiscoverSearchSection = createLazyDiscoverSearch();
+let LazyLeavingSoonTab = createLazyLeavingSoonTab();
+let LazyQuotaAlerts = createLazyQuotaAlerts();
+
+function resetLazyDiscoverSearch() {
+  LazyDiscoverSearchSection = createLazyDiscoverSearch();
+}
+function resetLazyLeavingSoonTab() {
+  LazyLeavingSoonTab = createLazyLeavingSoonTab();
+}
+function resetLazyQuotaAlerts() {
+  LazyQuotaAlerts = createLazyQuotaAlerts();
+}
+
+function prefetchDiscoverSearch() {
+  void import("./requests/DiscoverSearchSection").catch(() => {
+    /* Chunk load failures are surfaced by RequestsSubViewErrorBoundary with a retry control. */
+  });
+}
+function prefetchLeavingSoonTab() {
+  void import("./requests/LeavingSoonTab").catch(() => {
+    /* Chunk load failures are surfaced by RequestsSubViewErrorBoundary with a retry control. */
+  });
+}
+function prefetchQuotaAlerts() {
+  void import("./requests/QuotaAlerts").catch(() => {
+    /* Chunk load failures are surfaced by RequestsSubViewErrorBoundary with a retry control. */
+  });
+}
+
+interface RequestsSubViewErrorBoundaryProps {
+  resetKey: string;
+  errorTitle: string;
+  retryLabel: string;
+  onRetryChunk: () => void;
+  children: ReactNode;
+}
+
+interface RequestsSubViewErrorBoundaryState {
+  hasError: boolean;
+  retryKey: number;
+}
+
+class RequestsSubViewErrorBoundary extends Component<
+  RequestsSubViewErrorBoundaryProps,
+  RequestsSubViewErrorBoundaryState
+> {
+  state: RequestsSubViewErrorBoundaryState = { hasError: false, retryKey: 0 };
+  private unsubscribeTransport: (() => void) | null = null;
+
+  static getDerivedStateFromError(): Partial<RequestsSubViewErrorBoundaryState> {
+    return { hasError: true };
+  }
+
+  componentDidMount() {
+    this.unsubscribeTransport = subscribeApiTransport((event) => {
+      if (event.type === "reconnect" && this.state.hasError) {
+        this.handleRetry();
+      }
+    });
+  }
+
+  componentWillUnmount() {
+    this.unsubscribeTransport?.();
+    this.unsubscribeTransport = null;
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error("Requests sub-view chunk error caught by RequestsSubViewErrorBoundary:", error, info);
+  }
+
+  componentDidUpdate(prevProps: RequestsSubViewErrorBoundaryProps) {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ hasError: false });
+    }
+  }
+
+  private handleRetry = () => {
+    this.props.onRetryChunk();
+    this.setState((s) => ({ hasError: false, retryKey: s.retryKey + 1 }));
+  };
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div
+          role="alert"
+          className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center"
+        >
+          <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
+            <AlertIcon className="h-6 w-6" />
+          </span>
+          <p className="mt-3 text-body font-semibold text-label">{this.props.errorTitle}</p>
+          <button
+            type="button"
+            onClick={this.handleRetry}
+            className="btn btn-sm btn-gray mt-4"
+          >
+            {this.props.retryLabel}
+          </button>
+        </div>
+      );
+    }
+
+    return (
+      <div key={`${this.props.resetKey}-${this.state.retryKey}`}>
+        {this.props.children}
+      </div>
+    );
+  }
+}
 
 const POLL_INTERVAL = 10_000;
 const IDLE_POLL_INTERVAL = 45_000;
@@ -340,7 +461,7 @@ type TabKey = "all" | "downloading" | "queued" | "watchlist" | "completed" | "st
 type MediaTypeFilter = "all" | "movie" | "show";
 type CardSubtitleState = "available" | "in_progress";
 
-type RequestItemWithKey = UserRequestItem & { rating_key?: string | null };
+export type RequestItemWithKey = UserRequestItem & { rating_key?: string | null };
 
 const ACTIVE_SUB_STATES = new Set([
   "in_progress",
@@ -1719,17 +1840,6 @@ export default function RequestsPage() {
     [requests, hiddenWatchlistKeys],
   );
 
-  // Disambiguated existing request status lookup for Discover search candidates
-  const discoverStatusIndex = useMemo(
-    () => buildDiscoverStatusIndex(visibleRequests),
-    [visibleRequests],
-  );
-
-  const candidateStatuses = useMemo(
-    () => candidates.map((c) => matchDiscoverCandidateStatus(c, discoverStatusIndex)),
-    [candidates, discoverStatusIndex],
-  );
-
   // Single-pass status counts and stuck list over `visibleRequests`
   const { countDownloading, countQueued, countCompleted, stuckRequests } = useMemo(() => {
     let downloading = 0;
@@ -1871,9 +1981,79 @@ export default function RequestsPage() {
     [handleRemoveWatchlist],
   );
 
+  const { owner_name: owner, discord_invite_url: discordInvite } = useAppConfig();
+  const [actionsTarget, setActionsTarget] = useState<RequestItemWithKey | null>(null);
+
+  const handleOpenCardActions = useCallback((item: RequestItemWithKey) => {
+    setActionsTarget(item);
+  }, []);
+
   const handleCardCancel = useCallback((item: RequestItemWithKey) => {
     setItemToCancel(item);
   }, []);
+
+  const showMobileStuck =
+    !loading &&
+    filteredRequests.length > 0 &&
+    activeTab !== "completed" &&
+    activeTab !== "watchlist" &&
+    stuckRequests.length > 0;
+  const shouldRenderQuotaAlerts =
+    activeTab !== "leaving" && ((hasQuotaLimits && Boolean(quota)) || showMobileStuck);
+
+  useEffect(() => {
+    if (activeTab === "leaving") {
+      prefetchLeavingSoonTab();
+    }
+  }, [activeTab]);
+
+  useEffect(() => {
+    if (shouldRenderQuotaAlerts) {
+      prefetchQuotaAlerts();
+    }
+  }, [shouldRenderQuotaAlerts]);
+
+  const activeSheetItem = useMemo(() => {
+    if (!actionsTarget) return null;
+    return (
+      visibleRequests.find((r) => r.id === actionsTarget.id) ??
+      watchlistHeldItems.find((r) => r.id === actionsTarget.id) ??
+      actionsTarget
+    );
+  }, [actionsTarget, visibleRequests, watchlistHeldItems]);
+
+  const activeSheetRatingKey = activeSheetItem ? resolveRatingKey(activeSheetItem) : null;
+  const activeSheetRemovingWatchlist = Boolean(
+    activeSheetRatingKey && inFlightWatchlistKeys.has(activeSheetRatingKey),
+  );
+  const activeSheetSubBadge = activeSheetItem
+    ? matchSubtitleStatusForCard(activeSheetItem, subtitleIndex)
+    : null;
+  const activeSheetIsCompleted = activeSheetItem?.status === "completed";
+  const activeSheetIsCancelled = activeSheetItem?.status === "cancelled";
+  const activeSheetShowPlexLink = Boolean(
+    activeSheetItem?.plex_url &&
+      (activeSheetIsCompleted || activeSheetItem.has_file === true) &&
+      !activeSheetIsCancelled,
+  );
+  const activeSheetShowSubtitlesAction = Boolean(
+    activeSheetItem &&
+      subtitlesConfigured &&
+      (activeSheetIsCompleted || activeSheetItem.has_file === true) &&
+      !activeSheetIsCancelled,
+  );
+  const activeSheetShowDiscordEscalation = Boolean(
+    activeSheetItem?.needs_owner && discordInvite,
+  );
+  const activeSheetShowRemoveWatchlist = Boolean(activeSheetIsCompleted && activeSheetRatingKey);
+  const activeSheetShowCancel = Boolean(
+    activeSheetItem && !activeSheetIsCompleted && !activeSheetIsCancelled,
+  );
+  const activeSheetSubtitlesDeepLink = activeSheetItem
+    ? `/subtitles?title=${encodeURIComponent(activeSheetItem.title)}&type=${encodeURIComponent(
+        activeSheetItem.media_type === "movie" ? "movie" : "show",
+      )}${activeSheetItem.year != null ? `&year=${activeSheetItem.year}` : ""}`
+    : "/subtitles";
 
   const pullRefreshes = isTouchDevice();
 
@@ -1902,92 +2082,37 @@ export default function RequestsPage() {
           onHasQueryChange={handleHasQueryChange}
           onCommitQuery={handleCommitQuery}
           onClear={handleClearSearch}
+          onPrefetch={prefetchDiscoverSearch}
         />
       </NavBar>
 
       <div className="mx-auto w-full max-w-3xl px-5 sm:px-6 lg:px-8">
         {searchActive && (
-          /* Search results replace the list while a query is typed, as in any
-             iOS search: two stacked lists competed for the same attention. */
-          <section className="animate-fade-in">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap gap-2" role="group" aria-label={t("requests.typeFilterAria")}>
-                {(
-                  [
-                    { key: "all", label: t("requests.tabs.all") },
-                    { key: "movie", label: t("requests.filterMovies") },
-                    { key: "show", label: t("requests.filterShows") },
-                  ] as const
-                ).map((opt) => (
-                  <button
-                    key={opt.key}
-                    type="button"
-                    aria-pressed={searchType === opt.key}
-                    onClick={() => setSearchType(opt.key)}
-                    className="pill"
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-              <h2 className="group-header pb-0">
-                {searching && candidates.length === 0
-                  ? t("requests.searching")
-                  : t("requests.resultsCount", { count: candidates.length })}
-              </h2>
-            </div>
-
-            {candidates.length > 0 ? (
-              <ul className="group-list">
-                {candidates.map((c, idx) => (
-                  <DiscoverCandidateRow
-                    key={c.rating_key}
-                    candidate={c}
-                    existingStatus={candidateStatuses[idx] ?? null}
-                    isRequesting={Boolean(requestingKeys[c.rating_key])}
-                    isSessionRequested={
-                      Boolean(requestedKeys[c.rating_key]) && !hiddenWatchlistKeys.has(c.rating_key)
-                    }
-                    onRequest={handleCreateRequest}
-                  />
-                ))}
-              </ul>
-            ) : hasSearched && !searching ? (
-              searchError ? (
-                <div role="alert" className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
-                  <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
-                    <AlertIcon className="h-6 w-6" />
-                  </span>
-                  <p className="mt-3 text-body font-semibold text-label">{t("requests.searchFailed")}</p>
-                  <button
-                    type="button"
-                    onClick={() => setSearchNonce((n) => n + 1)}
-                    className="btn btn-sm btn-gray mt-4"
-                  >
-                    {t("common.retry")}
-                  </button>
-                </div>
-              ) : (
-                <EmptyState
-                  framed
-                  icon={<SearchIcon className="h-7 w-7" />}
-                  title={t("requests.noCandidatesTitle")}
-                  blurb={t("requests.noCandidates", { query: committedQuery })}
-                  action={
-                    <button
-                      type="button"
-                      onClick={handleClearSearch}
-                      className="btn btn-gray"
-                    >
-                      {t("requests.clearSearch")}
-                    </button>
-                  }
-                />
-              )
-            ) : (
-              <SearchRowsSkeleton count={4} />
-            )}
-          </section>
+          <RequestsSubViewErrorBoundary
+            resetKey="discover"
+            errorTitle={t("requests.searchFailed")}
+            retryLabel={t("common.retry")}
+            onRetryChunk={resetLazyDiscoverSearch}
+          >
+            <Suspense fallback={<SearchRowsSkeleton count={4} />}>
+              <LazyDiscoverSearchSection
+                searchType={searchType}
+                onSearchTypeChange={setSearchType}
+                searching={searching}
+                hasSearched={hasSearched}
+                searchError={searchError}
+                committedQuery={committedQuery}
+                candidates={candidates}
+                visibleRequests={visibleRequests}
+                requestingKeys={requestingKeys}
+                requestedKeys={requestedKeys}
+                hiddenWatchlistKeys={hiddenWatchlistKeys}
+                onRetrySearch={() => setSearchNonce((n) => n + 1)}
+                onClearSearch={handleClearSearch}
+                onRequest={handleCreateRequest}
+              />
+            </Suspense>
+          </RequestsSubViewErrorBoundary>
         )}
         <div hidden={searchActive}>
             {/* Filters */}
@@ -1998,6 +2123,8 @@ export default function RequestsPage() {
                     key={tab.key}
                     type="button"
                     aria-pressed={activeTab === tab.key}
+                    onMouseEnter={tab.key === "leaving" ? prefetchLeavingSoonTab : undefined}
+                    onFocus={tab.key === "leaving" ? prefetchLeavingSoonTab : undefined}
                     onClick={() => selectTab(tab.key)}
                     className="pill"
                   >
@@ -2021,94 +2148,44 @@ export default function RequestsPage() {
             )}
 
             <div className="mt-4 sm:mt-5">
-              {activeTab !== "leaving" && (
-                <MobileRequestsAlertStrip
-                  quota={quota}
-                  showQuota={hasQuotaLimits && Boolean(quota)}
-                  stuckCount={stuckRequests.length}
-                  stuckSummary={stuckSummary}
-                  showStuck={
-                    !loading &&
-                    filteredRequests.length > 0 &&
-                    activeTab !== "completed" &&
-                    activeTab !== "watchlist" &&
-                    stuckRequests.length > 0
-                  }
-                  lang={lang}
-                />
-              )}
-              {activeTab !== "leaving" && hasQuotaLimits && quota && (
-                <div className="hidden sm:block">
-                  <QuotaMeterBanner quota={quota} lang={lang} />
-                </div>
+              {shouldRenderQuotaAlerts && (
+                <RequestsSubViewErrorBoundary
+                  resetKey="quota-alerts"
+                  errorTitle={t("requests.loadFailed")}
+                  retryLabel={t("common.retry")}
+                  onRetryChunk={resetLazyQuotaAlerts}
+                >
+                  <Suspense fallback={null}>
+                    <LazyQuotaAlerts
+                      quota={quota}
+                      showQuota={hasQuotaLimits && Boolean(quota)}
+                      stuckCount={stuckRequests.length}
+                      stuckSummary={stuckSummary}
+                      showStuck={showMobileStuck}
+                      lang={lang}
+                    />
+                  </Suspense>
+                </RequestsSubViewErrorBoundary>
               )}
               {activeTab === "leaving" ? (
-                leavingLoading && leavingItems.length === 0 ? (
-                  <RequestCardSkeleton />
-                ) : leavingItems.length > 0 ? (
-                  <div className="space-y-4">
-                    {hasLeavingDegraded && (
-                      <InlineErrorBanner
-                        message={t("requests.leavingDegradedWarning")}
-                        onRetry={() => void fetchLeavingSoon(true)}
-                      />
-                    )}
-                    <p className="text-subhead text-label-2">{t("requests.leavingSoonBlurb")}</p>
-                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                      {leavingItems.map((item) => {
-                        const key = `${item.collection_id}:${item.media_server_id}`;
-                        return (
-                          <LeavingSoonCard
-                            key={key}
-                            item={item}
-                            rescuing={Boolean(rescuingIds[key])}
-                            onRescue={handleRescue}
-                          />
-                        );
-                      })}
-                    </div>
-                  </div>
-                ) : hasLeavingDegraded ? (
-                  <EmptyState
-                    tone="amber"
-                    icon={<AlertIcon className="h-7 w-7" />}
-                    title={t("requests.tabs.leaving")}
-                    blurb={t("requests.leavingDegradedWarning")}
-                    action={
-                      <div className="flex flex-wrap items-center justify-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => void fetchLeavingSoon(true)}
-                          className="btn btn-gray"
-                        >
-                          {t("common.retry")}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => selectTab("all")}
-                          className="btn btn-plain"
-                        >
-                          {t("requests.tabs.all")}
-                        </button>
-                      </div>
-                    }
-                  />
-                ) : (
-                  <EmptyState
-                    icon={<ClockIcon className="h-7 w-7" />}
-                    title={t("requests.leavingEmpty")}
-                    blurb={t("requests.leavingEmptyBlurb")}
-                    action={
-                      <button
-                        type="button"
-                        onClick={() => selectTab("all")}
-                        className="btn btn-gray"
-                      >
-                        {t("requests.tabs.all")}
-                      </button>
-                    }
-                  />
-                )
+                <RequestsSubViewErrorBoundary
+                  resetKey="leaving"
+                  errorTitle={t("requests.leavingDegradedWarning")}
+                  retryLabel={t("common.retry")}
+                  onRetryChunk={resetLazyLeavingSoonTab}
+                >
+                  <Suspense fallback={<RequestCardSkeleton />}>
+                    <LazyLeavingSoonTab
+                      loading={leavingLoading}
+                      items={leavingItems}
+                      hasDegraded={hasLeavingDegraded}
+                      rescuingIds={rescuingIds}
+                      onRetry={() => void fetchLeavingSoon(true)}
+                      onRescue={handleRescue}
+                      onShowAll={() => selectTab("all")}
+                    />
+                  </Suspense>
+                </RequestsSubViewErrorBoundary>
               ) : loading ? (
                 <RequestCardSkeleton />
               ) : (
@@ -2164,6 +2241,8 @@ export default function RequestsPage() {
                               onRemoveWatchlist={handleCardRemoveWatchlist}
                               onAskAssistant={askAssistantForRequest}
                               onCancel={handleCardCancel}
+                              actionsOpen={actionsTarget?.id === item.id}
+                              onOpenActions={handleOpenCardActions}
                             />
                           );
                         })}
@@ -2308,6 +2387,94 @@ export default function RequestsPage() {
         </div>
       </div>
 
+      <Sheet
+        open={activeSheetItem !== null}
+        onClose={() => setActionsTarget(null)}
+        title={
+          activeSheetItem
+            ? t("common.actionsSheetTitle", { title: activeSheetItem.title })
+            : undefined
+        }
+      >
+        {activeSheetItem && (
+          <div className="flex flex-col gap-2.5 pt-1">
+            {activeSheetShowPlexLink && (
+              <a
+                href={activeSheetItem.plex_url!}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => setActionsTarget(null)}
+                className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
+              >
+                <PlayIcon className="h-4 w-4 shrink-0 fill-current text-label-2" />
+                <span className="flex-1">{t("requests.watchOnPlex")}</span>
+                <ExternalLinkIcon className="h-4 w-4 shrink-0 text-label-3" />
+              </a>
+            )}
+            {activeSheetShowSubtitlesAction && (
+              <Link
+                to={activeSheetSubtitlesDeepLink}
+                onClick={() => setActionsTarget(null)}
+                className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
+              >
+                <SubtitlesIcon className="h-4 w-4 shrink-0 text-label-2" />
+                <span>
+                  {activeSheetSubBadge != null
+                    ? t("requests.openSubtitles")
+                    : t("requests.requestSubtitles")}
+                </span>
+              </Link>
+            )}
+            {activeSheetShowDiscordEscalation && (
+              <a
+                href={discordInvite!}
+                target="_blank"
+                rel="noreferrer noopener"
+                onClick={() => setActionsTarget(null)}
+                className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
+              >
+                <DiscordIcon className="h-4 w-4 shrink-0 text-label-2" />
+                <span className="flex-1">{t("status.stuck.contactDiscord", { owner })}</span>
+                <ExternalLinkIcon className="h-4 w-4 shrink-0 text-label-3" />
+              </a>
+            )}
+            {activeSheetShowRemoveWatchlist ? (
+              <button
+                type="button"
+                disabled={activeSheetRemovingWatchlist}
+                onClick={() => {
+                  const target = activeSheetItem;
+                  const rk = activeSheetRatingKey;
+                  setActionsTarget(null);
+                  if (rk) handleCardRemoveWatchlist(target, rk);
+                }}
+                className="btn btn-destructive btn-wrap w-full justify-start gap-3 px-4 text-left"
+              >
+                {activeSheetRemovingWatchlist ? (
+                  <Spinner className="h-4 w-4 shrink-0" />
+                ) : (
+                  <TrashIcon className="h-4 w-4 shrink-0" />
+                )}
+                <span>{t("requests.removeFromWatchlist")}</span>
+              </button>
+            ) : activeSheetShowCancel ? (
+              <button
+                type="button"
+                onClick={() => {
+                  const target = activeSheetItem;
+                  setActionsTarget(null);
+                  handleCardCancel(target);
+                }}
+                className="btn btn-destructive btn-wrap w-full justify-start gap-3 px-4 text-left"
+              >
+                <XIcon className="h-4 w-4 shrink-0" />
+                <span>{t("requests.cancelRequest")}</span>
+              </button>
+            ) : null}
+          </div>
+        )}
+      </Sheet>
+
       <ConfirmSheet
         open={itemToCancel !== null}
         onClose={() => {
@@ -2349,9 +2516,10 @@ const RequestsSearchInput = memo(
       onHasQueryChange: (hasQuery: boolean) => void;
       onCommitQuery: (query: string) => void;
       onClear: () => void;
+      onPrefetch?: () => void;
     }
   >(function RequestsSearchInput(
-    { searching, onHasQueryChange, onCommitQuery, onClear },
+    { searching, onHasQueryChange, onCommitQuery, onClear, onPrefetch },
     ref,
   ) {
     const { t } = useTranslation();
@@ -2388,6 +2556,7 @@ const RequestsSearchInput = memo(
     }, []);
 
     const handleChange = (next: string) => {
+      onPrefetch?.();
       setValue(next);
       const trimmed = next.trim();
       const isNonEmpty = trimmed.length > 0;
@@ -2428,6 +2597,7 @@ const RequestsSearchInput = memo(
           inputMode="search"
           enterKeyHint="search"
           value={value}
+          onFocus={onPrefetch}
           onChange={(e) => handleChange(e.target.value)}
           placeholder={t("requests.searchPlaceholder")}
           aria-label={t("requests.searchPlaceholder")}
@@ -2452,108 +2622,6 @@ const RequestsSearchInput = memo(
   }),
 );
 
-const DiscoverCandidateRow = memo(function DiscoverCandidateRow({
-  candidate,
-  existingStatus,
-  isRequesting,
-  isSessionRequested,
-  onRequest,
-}: {
-  candidate: RequestSearchCandidate;
-  existingStatus: DiscoverRequestStatus | null;
-  isRequesting: boolean;
-  isSessionRequested: boolean;
-  onRequest: (candidate: RequestSearchCandidate) => void;
-}) {
-  const { t } = useTranslation();
-  const isRequested = Boolean(existingStatus || isSessionRequested);
-  const mediaTypeLabel =
-    normalizeRequestMediaType(candidate.media_type) === "movie"
-      ? t("subtitles.movie")
-      : t("subtitles.show");
-  const statusToneClass =
-    existingStatus === "completed"
-      ? "bg-positive/[0.14] text-positive"
-      : existingStatus === "downloading" || existingStatus === "importing"
-        ? "bg-accent/[0.15] text-accent-text"
-        : existingStatus === "queued"
-          ? "bg-fill-2 text-label-2"
-          : existingStatus === "stuck"
-            ? "bg-warning/[0.14] text-warning"
-            : isSessionRequested
-              ? "bg-positive/[0.14] text-positive"
-              : "btn-tinted";
-
-  return (
-    <li className="row gap-3.5 py-3">
-      <Poster src={candidate.thumb} alt={candidate.title} className="h-[72px] w-12 rounded-lg" />
-      <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <p
-            className="min-w-0 truncate text-body font-semibold text-label"
-            title={candidate.title}
-          >
-            {candidate.title}
-          </p>
-          {candidate.year != null && (
-            <span className="inline-flex shrink-0 items-center rounded-md bg-fill-2 px-2 py-0.5 text-caption font-medium tabular-nums text-label-2">
-              {candidate.year}
-            </span>
-          )}
-          <span className="inline-flex shrink-0 items-center rounded-md bg-fill-2 px-2 py-0.5 text-caption font-medium text-label-2">
-            {mediaTypeLabel}
-          </span>
-        </div>
-        {candidate.summary && (
-          <p className="mt-1 line-clamp-1 text-footnote text-label-3">
-            {candidate.summary}
-          </p>
-        )}
-      </div>
-      <button
-        type="button"
-        disabled={isRequesting || isRequested}
-        onClick={() => void onRequest(candidate)}
-        className={[
-          "btn btn-sm shrink-0 disabled:opacity-100",
-          statusToneClass,
-        ].join(" ")}
-      >
-        {isRequesting ? (
-          <Spinner className="h-4 w-4" />
-        ) : existingStatus === "completed" ? (
-          <>
-            <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
-            <span>{t("requests.status.completed")}</span>
-          </>
-        ) : existingStatus === "downloading" ? (
-          <>
-            <ClockIcon className="h-4 w-4 [stroke-width:2.2]" />
-            <span>{t("requests.status.downloading")}</span>
-          </>
-        ) : existingStatus === "queued" ? (
-          <>
-            <ClockIcon className="h-4 w-4 [stroke-width:2.2]" />
-            <span>{t("requests.status.queued")}</span>
-          </>
-        ) : existingStatus === "stuck" ? (
-          <>
-            <AlertIcon className="h-4 w-4 [stroke-width:2.2]" />
-            <span>{t("requests.status.stuck")}</span>
-          </>
-        ) : isSessionRequested ? (
-          <>
-            <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
-            <span>{t("requests.requested")}</span>
-          </>
-        ) : (
-          <span>{t("requests.request")}</span>
-        )}
-      </button>
-    </li>
-  );
-});
-
 const STATUS_TAG: Record<UserRequestItem["status"], string> = {
   stuck: "tag-amber",
   downloading: "tag-orange",
@@ -2576,6 +2644,8 @@ export const RequestCard = memo(function RequestCard({
   onRemoveWatchlist,
   onAskAssistant,
   onCancel,
+  actionsOpen = false,
+  onOpenActions,
 }: {
   item: RequestItemWithKey;
   ratingKey: string | null;
@@ -2589,6 +2659,8 @@ export const RequestCard = memo(function RequestCard({
   onRemoveWatchlist: (item: RequestItemWithKey, ratingKey: string) => void;
   onAskAssistant: (item: RequestItemWithKey) => void;
   onCancel: (item: RequestItemWithKey) => void;
+  actionsOpen?: boolean;
+  onOpenActions?: (item: RequestItemWithKey) => void;
 }) {
   const { t } = useTranslation();
   const { openReportIssue } = useReportIssue();
@@ -2597,7 +2669,6 @@ export const RequestCard = memo(function RequestCard({
     discord_invite_url: discordInvite,
     discord_configured: discordConfigured,
   } = useAppConfig();
-  const [actionsOpen, setActionsOpen] = useState(false);
   const isDownloading = item.status === "downloading";
   const isImporting = item.status === "importing";
   const isIdle = isIdleDownload(item);
@@ -2857,7 +2928,7 @@ export const RequestCard = memo(function RequestCard({
               {hasStuckOverflow && (
                 <button
                   type="button"
-                  onClick={() => setActionsOpen(true)}
+                  onClick={() => onOpenActions?.(item)}
                   aria-haspopup="dialog"
                   aria-expanded={actionsOpen}
                   aria-label={`${t("common.moreActions")} — ${item.title}`}
@@ -2868,84 +2939,6 @@ export const RequestCard = memo(function RequestCard({
                 </button>
               )}
             </div>
-          )}
-          {hasStuckOverflow && (
-            <Sheet
-              open={actionsOpen}
-              onClose={() => setActionsOpen(false)}
-              title={t("common.actionsSheetTitle", { title: item.title })}
-            >
-              <div className="flex flex-col gap-2.5 pt-1">
-                {showPlexLink && (
-                  <a
-                    href={item.plex_url!}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={() => setActionsOpen(false)}
-                    className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
-                  >
-                    <PlayIcon className="h-4 w-4 shrink-0 fill-current text-label-2" />
-                    <span className="flex-1">{t("requests.watchOnPlex")}</span>
-                    <ExternalLinkIcon className="h-4 w-4 shrink-0 text-label-3" />
-                  </a>
-                )}
-                {showSubtitlesAction && (
-                  <Link
-                    to={subtitlesDeepLink}
-                    onClick={() => setActionsOpen(false)}
-                    className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
-                  >
-                    <SubtitlesIcon className="h-4 w-4 shrink-0 text-label-2" />
-                    <span>
-                      {subBadge != null ? t("requests.openSubtitles") : t("requests.requestSubtitles")}
-                    </span>
-                  </Link>
-                )}
-                {showDiscordEscalation && (
-                  <a
-                    href={discordInvite!}
-                    target="_blank"
-                    rel="noreferrer noopener"
-                    onClick={() => setActionsOpen(false)}
-                    className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
-                  >
-                    <DiscordIcon className="h-4 w-4 shrink-0 text-label-2" />
-                    <span className="flex-1">{t("status.stuck.contactDiscord", { owner })}</span>
-                    <ExternalLinkIcon className="h-4 w-4 shrink-0 text-label-3" />
-                  </a>
-                )}
-                {showRemoveWatchlist ? (
-                  <button
-                    type="button"
-                    disabled={removingWatchlist}
-                    onClick={() => {
-                      setActionsOpen(false);
-                      if (ratingKey) onRemoveWatchlist(item, ratingKey);
-                    }}
-                    className="btn btn-destructive btn-wrap w-full justify-start gap-3 px-4 text-left"
-                  >
-                    {removingWatchlist ? (
-                      <Spinner className="h-4 w-4 shrink-0" />
-                    ) : (
-                      <TrashIcon className="h-4 w-4 shrink-0" />
-                    )}
-                    <span>{t("requests.removeFromWatchlist")}</span>
-                  </button>
-                ) : showCancel ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActionsOpen(false);
-                      onCancel(item);
-                    }}
-                    className="btn btn-destructive btn-wrap w-full justify-start gap-3 px-4 text-left"
-                  >
-                    <XIcon className="h-4 w-4 shrink-0" />
-                    <span>{t("requests.cancelRequest")}</span>
-                  </button>
-                ) : null}
-              </div>
-            </Sheet>
           )}
         </>
       )}
@@ -3048,465 +3041,3 @@ export const RequestCard = memo(function RequestCard({
   );
 });
 
-const LeavingSoonCard = memo(function LeavingSoonCard({
-  item,
-  rescuing,
-  onRescue,
-}: {
-  item: LeavingSoonItem;
-  rescuing: boolean;
-  onRescue: (item: LeavingSoonItem) => void;
-}) {
-  const { t } = useTranslation();
-  const countdown =
-    item.days_left <= 0
-      ? t("requests.daysLeftToday")
-      : item.days_left === 1
-        ? t("requests.daysLeftOne")
-        : t("requests.daysLeft", { days: item.days_left });
-  const urgent = item.days_left <= 3;
-
-  return (
-    <article className="flex flex-col rounded-card bg-surface p-4 transition-colors duration-200 hover:bg-surface-2">
-      <div className="flex gap-3.5">
-        <Poster src={item.poster} alt={item.title} className="h-24 w-16 rounded-[10px]" />
-
-        <div className="min-w-0 flex-1">
-          <h2 className="line-clamp-2 text-body font-semibold text-label" title={item.title}>
-            {item.title}
-          </h2>
-          <p className="mt-0.5 text-subhead text-label-2">
-            {[
-              item.year,
-              item.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show"),
-            ]
-              .filter(Boolean)
-              .join(" · ")}
-          </p>
-
-          <div className="mt-2 flex flex-wrap items-center gap-1.5">
-            <span className={`tag ${urgent ? "tag-red" : "tag-amber"}`}>
-              <ClockIcon className="h-3.5 w-3.5" />
-              {countdown}
-            </span>
-          </div>
-        </div>
-      </div>
-
-      <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-sep pt-3">
-        <button
-          type="button"
-          disabled={rescuing}
-          onClick={() => void onRescue(item)}
-          className="btn btn-sm btn-filled gap-1.5"
-        >
-          {rescuing ? <Spinner className="h-4 w-4" /> : <HeartIcon className="h-4 w-4" />}
-          <span>{rescuing ? t("requests.rescuing") : t("requests.rescue")}</span>
-        </button>
-        {item.plex_url && (
-          <a
-            href={item.plex_url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="btn btn-sm btn-gray gap-1.5"
-          >
-            <PlayIcon className="h-3.5 w-3.5 fill-current" />
-            <span>{t("requests.watchOnPlex")}</span>
-            <ExternalLinkIcon className="h-3.5 w-3.5 opacity-80" />
-          </a>
-        )}
-      </div>
-    </article>
-  );
-});
-
-function formatQuotaCompactSummary(
-  quota: UserQuotaSummary,
-  t: TFunction,
-): string | null {
-  const hasMovie = Boolean(quota.movie && quota.movie.limit != null && quota.movie.limit > 0);
-  const hasShow = Boolean(quota.show && quota.show.limit != null && quota.show.limit > 0);
-  if (hasMovie && hasShow && quota.movie && quota.show) {
-    return t("requests.mobileAlert.quotaCompactPair", {
-      mUsed: quota.movie.used,
-      mLimit: quota.movie.limit,
-      sUsed: quota.show.used,
-      sLimit: quota.show.limit,
-    });
-  }
-  if (hasMovie && quota.movie) {
-    return t("requests.quotaBannerMovies", {
-      used: quota.movie.used,
-      limit: quota.movie.limit,
-    });
-  }
-  if (hasShow && quota.show) {
-    return t("requests.quotaBannerShows", {
-      used: quota.show.used,
-      limit: quota.show.limit,
-    });
-  }
-  const watchlistCap = quota.movie?.watchlist_cap ?? quota.show?.watchlist_cap ?? null;
-  const watchlistUsage = quota.movie?.watchlist_usage ?? quota.show?.watchlist_usage ?? null;
-  if (watchlistCap != null && watchlistCap > 0 && watchlistUsage != null) {
-    return t("chat.widgets.watchlistCapCount", {
-      used: watchlistUsage,
-      limit: watchlistCap,
-    });
-  }
-  return null;
-}
-
-function QuotaMeterDetails({
-  quota,
-  lang,
-  hideTitle = false,
-  headingAs = "p",
-}: {
-  quota: UserQuotaSummary;
-  lang: "el" | "en";
-  hideTitle?: boolean;
-  headingAs?: "h2" | "p";
-}) {
-  const { t } = useTranslation();
-  const rawReset = quota.movie?.reset_date || quota.show?.reset_date;
-  const resetDate = formatShortDate(rawReset, lang);
-  const exceeded = Boolean(quota.any_exceeded);
-
-  const movieCap = quota.movie?.watchlist_cap;
-  const movieUsage = quota.movie?.watchlist_usage;
-  const showCap = quota.show?.watchlist_cap;
-  const showUsage = quota.show?.watchlist_usage;
-  const watchlistCap = movieCap ?? showCap ?? null;
-  const watchlistUsage = movieUsage ?? showUsage ?? null;
-
-  const hasMovieBar = Boolean(quota.movie && quota.movie.limit != null && quota.movie.limit > 0);
-  const hasShowBar = Boolean(quota.show && quota.show.limit != null && quota.show.limit > 0);
-  const HeadingTag = headingAs;
-
-  return (
-    <div className="min-w-0 flex-1">
-      {(!hideTitle || (watchlistCap != null && watchlistCap > 0 && watchlistUsage != null) || resetDate) && (
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          {!hideTitle && (
-            <HeadingTag
-              className={
-                exceeded
-                  ? "text-body font-semibold text-label"
-                  : "text-subhead font-semibold text-label"
-              }
-            >
-              {exceeded ? t("requests.quotaBannerTitle") : t("requests.quotaMeterTitle")}
-            </HeadingTag>
-          )}
-          <div className="flex flex-wrap items-center gap-1.5">
-            {watchlistCap != null && watchlistCap > 0 && watchlistUsage != null && (
-              <span
-                className={`tag tabular-nums ${
-                  watchlistUsage >= watchlistCap ? "tag-amber" : "tag-gray"
-                }`}
-              >
-                {t("chat.widgets.watchlistCapCount", {
-                  used: watchlistUsage,
-                  limit: watchlistCap,
-                })}
-              </span>
-            )}
-            {resetDate && (
-              <span className="tag tag-gray">
-                {t("requests.quotaBannerReset", { date: resetDate })}
-              </span>
-            )}
-          </div>
-        </div>
-      )}
-
-      {exceeded && (
-        <p className="mt-1 text-subhead text-label-2">{t("requests.quotaBannerBody")}</p>
-      )}
-
-      {(hasMovieBar || hasShowBar) && (
-        <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-          {hasMovieBar && quota.movie && quota.movie.limit != null && (
-            <div className="space-y-1">
-              <div className="flex items-center justify-between text-caption text-label-2 tabular-nums">
-                <span>{t("chat.widgets.moviesQuota")}</span>
-                <span>
-                  {quota.movie.used}/{quota.movie.limit}
-                </span>
-              </div>
-              <progress
-                className={`hub-progress ${
-                  quota.movie.exceeded || quota.movie.watchlist_cap_exceeded
-                    ? "hub-progress-danger"
-                    : quota.movie.used / quota.movie.limit >= 0.8
-                      ? "hub-progress-warn"
-                      : "hub-progress-ok"
-                }`}
-                value={Math.min(quota.movie.used, quota.movie.limit)}
-                max={quota.movie.limit}
-                aria-label={t("requests.quotaBannerMovies", {
-                  used: quota.movie.used,
-                  limit: quota.movie.limit,
-                })}
-              />
-            </div>
-          )}
-          {hasShowBar && quota.show && quota.show.limit != null && (
-            <div className="space-y-1">
-              <div className="flex items-center justify-between text-caption text-label-2 tabular-nums">
-                <span>{t("chat.widgets.showsQuota")}</span>
-                <span>
-                  {quota.show.used}/{quota.show.limit}
-                </span>
-              </div>
-              <progress
-                className={`hub-progress ${
-                  quota.show.exceeded || quota.show.watchlist_cap_exceeded
-                    ? "hub-progress-danger"
-                    : quota.show.used / quota.show.limit >= 0.8
-                      ? "hub-progress-warn"
-                      : "hub-progress-ok"
-                }`}
-                value={Math.min(quota.show.used, quota.show.limit)}
-                max={quota.show.limit}
-                aria-label={t("requests.quotaBannerShows", {
-                  used: quota.show.used,
-                  limit: quota.show.limit,
-                })}
-              />
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
-export function MobileRequestsAlertStrip({
-  quota,
-  showQuota,
-  stuckCount,
-  stuckSummary,
-  showStuck,
-  lang,
-  initialExpanded = false,
-}: {
-  quota: UserQuotaSummary | null;
-  showQuota: boolean;
-  stuckCount: number;
-  stuckSummary: string;
-  showStuck: boolean;
-  lang: "el" | "en";
-  initialExpanded?: boolean;
-}) {
-  const { t } = useTranslation();
-  const { owner_name: owner, discord_invite_url: discordInvite } = useAppConfig();
-  const [expanded, setExpanded] = useState(initialExpanded);
-  const panelId = useId();
-
-  const hasQuota = showQuota && Boolean(quota);
-  const hasStuck = showStuck && stuckCount > 0;
-
-  if (!hasStuck && !hasQuota) return null;
-
-  // Stuck downloads always take priority on mobile because they need an owner report.
-  if (hasStuck) {
-    const hasSecondaryDiscord = Boolean(discordInvite);
-    const hasDisclosure = hasQuota || hasSecondaryDiscord;
-    const quotaTitle = quota?.any_exceeded
-      ? t("requests.quotaBannerTitle")
-      : t("requests.quotaMeterTitle");
-    const quotaCompact = quota ? formatQuotaCompactSummary(quota, t) : null;
-    const disclosureLabel = hasQuota
-      ? t("requests.mobileAlert.secondaryNotice", {
-          count: 1,
-          summary: quotaTitle,
-        })
-      : t("requests.mobileAlert.moreContactOptions", { owner });
-
-    return (
-      <section
-        aria-label={t("requests.mobileAlert.regionLabel")}
-        className="mb-4 overflow-hidden rounded-card bg-surface ring-1 ring-inset ring-warning/25 animate-fade-down sm:hidden"
-      >
-        <div className="space-y-3 p-3.5">
-          <div className="flex items-start gap-3">
-            <span className="icon-tile tile-amber">
-              <AlertIcon className="h-[18px] w-[18px] [stroke-width:2]" />
-            </span>
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center justify-between gap-1.5">
-                <h2 className="text-subhead font-semibold leading-snug text-label">
-                  {t("status.stuck.bannerTitle", { count: stuckCount })}
-                </h2>
-                <StuckBadge className="shrink-0" />
-              </div>
-              <p
-                className={`mt-0.5 text-footnote leading-snug text-label-2 ${
-                  !expanded && hasDisclosure ? "line-clamp-2" : ""
-                }`}
-              >
-                {t("status.stuck.bannerBlurb", { owner })}
-              </p>
-            </div>
-          </div>
-          <ContactOwnerActions
-            summary={stuckSummary}
-            compact
-            mode={hasQuota && hasSecondaryDiscord ? "all" : "primary"}
-          />
-        </div>
-
-        {hasDisclosure && (
-          <div className="border-t border-sep">
-            <button
-              type="button"
-              aria-expanded={expanded}
-              aria-controls={panelId}
-              onClick={() => setExpanded((v) => !v)}
-              className="flex min-h-[44px] w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left transition-colors hover:bg-fill focus-visible:outline-offset-[-2px]"
-            >
-              <span className="flex min-w-0 flex-1 items-start gap-2">
-                <span
-                  aria-hidden="true"
-                  className={`mt-[0.45em] h-1.5 w-1.5 shrink-0 rounded-full ${
-                    quota?.any_exceeded ? "bg-warning" : "bg-accent"
-                  }`}
-                />
-                <span className="min-w-0 flex-1">
-                  <span className="block whitespace-normal break-words text-caption font-medium leading-snug text-label">
-                    {disclosureLabel}
-                  </span>
-                  {hasQuota && quotaCompact && (
-                    <span className="mt-0.5 block text-caption leading-snug text-label-2 tabular-nums">
-                      {quotaCompact}
-                    </span>
-                  )}
-                </span>
-              </span>
-              <ChevronDown
-                className={`h-4 w-4 shrink-0 text-label-3 transition-transform duration-300 ease-spring ${
-                  expanded ? "rotate-180" : ""
-                }`}
-              />
-            </button>
-
-            <div
-              id={panelId}
-              aria-hidden={!expanded}
-              className={`grid transition-[grid-template-rows,opacity] duration-300 ease-spring ${
-                expanded ? "grid-rows-[1fr] opacity-100" : "invisible grid-rows-[0fr] opacity-0"
-              }`}
-            >
-              <div className="overflow-hidden">
-                <div className="space-y-3 border-t border-sep px-3.5 pb-3.5 pt-3">
-                  {!hasQuota && hasSecondaryDiscord && (
-                    <ContactOwnerActions summary={stuckSummary} compact mode="secondary" />
-                  )}
-                  {hasQuota && quota && <QuotaMeterDetails quota={quota} lang={lang} hideTitle />}
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-      </section>
-    );
-  }
-
-  // Quota-only compact collapsible strip on mobile.
-  if (!quota) return null;
-  const exceeded = Boolean(quota.any_exceeded);
-  const compactCounts = formatQuotaCompactSummary(quota, t);
-  const quotaTitle = exceeded ? t("requests.quotaBannerTitle") : t("requests.quotaMeterTitle");
-
-  return (
-    <section
-      aria-label={quotaTitle}
-      className={`mb-4 overflow-hidden rounded-card bg-surface animate-fade-down sm:hidden ${
-        exceeded ? "ring-1 ring-inset ring-warning/25" : ""
-      }`}
-    >
-      <button
-        type="button"
-        aria-expanded={expanded}
-        aria-controls={panelId}
-        onClick={() => setExpanded((v) => !v)}
-        className="flex min-h-[44px] w-full items-center justify-between gap-2.5 px-3.5 py-2.5 text-left transition-colors hover:bg-fill focus-visible:outline-offset-[-2px]"
-      >
-        <span className="flex min-w-0 flex-1 items-center gap-2.5">
-          {exceeded && (
-            <span className="icon-tile tile-amber shrink-0">
-              <AlertIcon className="h-[18px] w-[18px] [stroke-width:2]" />
-            </span>
-          )}
-          <span className="min-w-0 flex-1">
-            <span className="block whitespace-normal break-words text-subhead font-semibold leading-snug text-label">
-              {quotaTitle}
-            </span>
-            {compactCounts && (
-              <span className="block whitespace-normal break-words text-caption leading-snug text-label-2 tabular-nums">
-                {compactCounts}
-              </span>
-            )}
-          </span>
-        </span>
-        <span className="flex shrink-0 items-center gap-1.5">
-          {exceeded && (
-            <span className="tag tag-amber">{t("requests.mobileAlert.quotaExceededTag")}</span>
-          )}
-          <ChevronDown
-            className={`h-4 w-4 text-label-3 transition-transform duration-300 ease-spring ${
-              expanded ? "rotate-180" : ""
-            }`}
-          />
-        </span>
-      </button>
-
-      <div
-        id={panelId}
-        aria-hidden={!expanded}
-        className={`grid transition-[grid-template-rows,opacity] duration-300 ease-spring ${
-          expanded ? "grid-rows-[1fr] opacity-100" : "invisible grid-rows-[0fr] opacity-0"
-        }`}
-      >
-        <div className="overflow-hidden">
-          <div className="border-t border-sep px-3.5 pb-3.5 pt-3">
-            <QuotaMeterDetails quota={quota} lang={lang} hideTitle />
-          </div>
-        </div>
-      </div>
-    </section>
-  );
-}
-
-function QuotaMeterBanner({
-  quota,
-  lang,
-}: {
-  quota: UserQuotaSummary;
-  lang: "el" | "en";
-}) {
-  const { t } = useTranslation();
-  const exceeded = Boolean(quota.any_exceeded);
-
-  return (
-    <section
-      aria-label={exceeded ? t("requests.quotaBannerTitle") : t("requests.quotaMeterTitle")}
-      className={`mb-4 rounded-card bg-surface animate-fade-down ${
-        exceeded
-          ? "p-4 ring-1 ring-inset ring-warning/25 sm:p-5"
-          : "px-4 py-3.5"
-      }`}
-    >
-      <div className="flex items-start gap-3">
-        {exceeded && (
-          <span className="icon-tile tile-amber">
-            <AlertIcon className="h-[18px] w-[18px] [stroke-width:2]" />
-          </span>
-        )}
-        <QuotaMeterDetails quota={quota} lang={lang} headingAs="h2" />
-      </div>
-    </section>
-  );
-}
