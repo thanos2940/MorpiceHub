@@ -27,6 +27,7 @@ from app.integrations.base import (
     ServiceMaintenanceError,
     ensure_maintenance_state_loaded,
     is_service_in_maintenance,
+    log_integration_failure,
     sanitize_error_message,
 )
 from app.integrations.omnisub import OmnisubError, omnisub
@@ -243,20 +244,27 @@ async def get_server_health(
     if isinstance(approvals_res, ServiceMaintenanceError):
         log.debug("Admin overview skipped Pulsarr approvals (maintenance mode)")
     elif isinstance(approvals_res, Exception):
-        sanitized = sanitize_error_message(approvals_res)
-        log.warning("Admin overview failed to load Pulsarr approvals: %s", sanitized)
+        sanitized = log_integration_failure(
+            log,
+            "Admin overview failed to load Pulsarr approvals",
+            approvals_res,
+        )
         degraded["pulsarr"] = sanitized
 
     if isinstance(downloads_res, ServiceMaintenanceError):
         log.debug("Admin overview skipped downloads (maintenance mode)")
     elif isinstance(downloads_res, Exception):
-        sanitized = sanitize_error_message(downloads_res)
         source = (
             downloads_res.service
             if isinstance(downloads_res, IntegrationError) and downloads_res.service
             else "downloads"
         )
-        log.warning("Admin overview failed to load downloads (%s): %s", source, sanitized)
+        sanitized = log_integration_failure(
+            log,
+            "Admin overview failed to load downloads",
+            downloads_res,
+            service=source,
+        )
         degraded[source] = sanitized
     elif isinstance(downloads_res, dict):
         if isinstance(downloads_res.get("degraded"), dict):
@@ -275,22 +283,31 @@ async def get_server_health(
     if isinstance(activity_res, ServiceMaintenanceError):
         log.debug("Admin overview skipped Tautulli activity (maintenance mode)")
     elif include_activity and isinstance(activity_res, Exception):
-        sanitized = sanitize_error_message(activity_res)
-        log.warning("Admin overview failed to load Tautulli activity: %s", sanitized)
+        sanitized = log_integration_failure(
+            log,
+            "Admin overview failed to load Tautulli activity",
+            activity_res,
+        )
         degraded["tautulli"] = sanitized
 
     if isinstance(services_res, ServiceMaintenanceError):
         log.debug("Admin overview skipped integration probe (maintenance mode)")
     elif isinstance(services_res, Exception):
-        sanitized = sanitize_error_message(services_res)
-        log.warning("Admin overview failed to probe integrations: %s", sanitized)
+        sanitized = log_integration_failure(
+            log,
+            "Admin overview failed to probe integrations",
+            services_res,
+        )
         degraded["integrations"] = sanitized
 
     if isinstance(arr_health_res, ServiceMaintenanceError):
         log.debug("Admin overview skipped Arr health (maintenance mode)")
     elif isinstance(arr_health_res, Exception):
-        sanitized = sanitize_error_message(arr_health_res)
-        log.warning("Admin overview failed to load Arr health: %s", sanitized)
+        sanitized = log_integration_failure(
+            log,
+            "Admin overview failed to load Arr health",
+            arr_health_res,
+        )
         degraded["arr_health"] = sanitized
     elif isinstance(arr_health_res, dict) and isinstance(arr_health_res.get("degraded"), dict):
         for src, err_msg in arr_health_res["degraded"].items():
@@ -650,9 +667,9 @@ async def remediate_download(
         )
         for (client, mtype), result in zip(arr_queries, queue_results):
             if isinstance(result, IntegrationError):
-                log.warning(
-                    "Failed to fetch %s queue during remediation: %s",
-                    client.name,
+                log_integration_failure(
+                    log,
+                    f"Failed to fetch {client.name} queue during remediation",
                     result,
                 )
                 arr_errors.append(result)
@@ -688,6 +705,15 @@ async def remediate_download(
                 matched.append((client, mtype, rec))
 
     if not matched:
+        if arr_errors:
+            detail = "; ".join(exc.public_message for exc in arr_errors)
+            raise AdminOpsError(
+                "upstream",
+                detail,
+                public_message=detail,
+                cause=arr_errors[0],
+                error_code="arr_queue_load_failed",
+            ) from arr_errors[0]
         raise AdminOpsError(
             "not_found", "Matching queue item not found",
             error_code="queue_item_not_found",
@@ -1201,8 +1227,11 @@ async def get_quotas() -> dict[str, Any]:
             pulsarr_in_maintenance = True
             log.debug("Admin quotas skipped Pulsarr user mapping (maintenance mode)")
         except Exception as exc:  # noqa: BLE001
-            sanitized = sanitize_error_message(exc)
-            log.warning("Could not refresh Pulsarr user mappings: %s", sanitized)
+            sanitized = log_integration_failure(
+                log,
+                "Could not refresh Pulsarr user mappings",
+                exc,
+            )
             degraded["pulsarr"] = sanitized
 
     pids = [str(u["pulsarr_user_id"]) for u in user_snapshots if u["pulsarr_user_id"]]
@@ -1217,8 +1246,7 @@ async def get_quotas() -> dict[str, Any]:
             log.debug("Admin quotas skipped bulk quota fetch (Pulsarr in maintenance mode)")
         except Exception as exc:  # noqa: BLE001
             bulk_failed = True
-            sanitized = sanitize_error_message(exc)
-            log.warning("Bulk quota fetch failed: %s", sanitized)
+            sanitized = log_integration_failure(log, "Bulk quota fetch failed", exc)
             degraded["pulsarr"] = sanitized
 
     # Ensure pending_held counts exist even when the bulk endpoint returned raw status only,
@@ -1261,8 +1289,11 @@ async def get_quotas() -> dict[str, Any]:
                         pid,
                     )
                 elif isinstance(hres, Exception):
-                    sanitized = sanitize_error_message(hres)
-                    log.warning("Pending held count failed for Pulsarr user %s: %s", pid, sanitized)
+                    sanitized = log_integration_failure(
+                        log,
+                        f"Pending held count failed for Pulsarr user {pid}",
+                        hres,
+                    )
                     degraded.setdefault("pulsarr", sanitized)
 
     items: list[dict[str, Any]] = []

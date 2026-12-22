@@ -21,6 +21,7 @@ from app.config import settings
 from app.db import get_session
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
+    CircuitBreakerOpenError,
     IntegrationError,
     ServiceClient,
     ServiceMaintenanceError,
@@ -29,7 +30,7 @@ from app.integrations.base import (
     call_integration,
     format_service_unavailable_reason,
     is_service_in_maintenance,
-    sanitize_error_message,
+    log_integration_failure,
 )
 from app.integrations.maintainerr import maintainerr
 from app.integrations.omnisub import omnisub
@@ -38,7 +39,6 @@ from app.integrations.pulsarr import pulsarr
 from app.integrations.qbittorrent import qbittorrent
 from app.integrations.tautulli import normalise_session, tautulli
 from app.models import Escalation, Role, User, ensure_utc
-from app.redaction import redact_secrets
 
 log = logging.getLogger(__name__)
 router = APIRouter(tags=["status"])
@@ -52,6 +52,17 @@ INTEGRATION_CLIENTS: dict[str, ServiceClient] = {
     "qbittorrent": qbittorrent,
     "omnisub": omnisub,
     "maintainerr": maintainerr,
+}
+
+_SERVICE_LABELS: dict[str, str] = {
+    "plex": "Plex",
+    "tautulli": "Tautulli",
+    "radarr": "Radarr",
+    "sonarr": "Sonarr",
+    "pulsarr": "Pulsarr",
+    "qbittorrent": "qBittorrent",
+    "omnisub": "Omnisub",
+    "maintainerr": "Maintainerr",
 }
 
 
@@ -103,8 +114,11 @@ async def get_arr_health_summary() -> dict[str, Any]:
             log.debug("Arr health check skipped for %s (maintenance mode)", source_name)
             continue
         if isinstance(res, Exception):
-            sanitized = sanitize_error_message(res)
-            log.warning("Arr health check failed for %s: %s", source_name, sanitized)
+            sanitized = log_integration_failure(
+                log,
+                f"Arr health check failed for {source_name}",
+                res,
+            )
             degraded[source_name] = sanitized
 
     def _norm(items: Any) -> list[dict[str, Any]]:
@@ -221,7 +235,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
                 maintenance=True,
             )
         except IntegrationError as exc:
-            log.warning("Status unavailable: %s", exc)
+            log_integration_failure(log, "Status unavailable", exc)
             return await _unavailable_server_status(
                 "error",
                 format_service_unavailable_reason("Tautulli", exc),
@@ -262,7 +276,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
             disks=disks_res,
         )
     if isinstance(load_res, IntegrationError):
-        log.warning("Status unavailable: %s", load_res)
+        log_integration_failure(log, "Status unavailable", load_res)
         return await _unavailable_server_status(
             "error",
             format_service_unavailable_reason("Tautulli", load_res),
@@ -283,7 +297,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
     except ServiceMaintenanceError:
         log.debug("Admin sessions lookup skipped (Tautulli in maintenance mode)")
     except Exception as exc:  # noqa: BLE001
-        log.warning("Admin sessions lookup skipped: %s", redact_secrets(str(exc)))
+        log_integration_failure(log, "Admin sessions lookup skipped", exc)
 
     return {
         "available": True,
@@ -314,7 +328,7 @@ async def my_status(user: User = Depends(get_current_user)) -> dict:
     except ServiceMaintenanceError:
         return {"sessions": [], "available": False, "maintenance": True}
     except IntegrationError as exc:
-        log.warning("Could not read sessions for %s: %s", user.username, exc)
+        log_integration_failure(log, f"Could not read sessions for {user.username}", exc)
         return {"sessions": [], "available": False}
 
     return {"available": True, "sessions": sessions}
@@ -359,7 +373,13 @@ async def download_status(user: User = Depends(get_current_user)) -> dict:
     except ServiceMaintenanceError:
         return _no_downloads("Download services are in maintenance mode", maintenance=True)
     except IntegrationError as exc:
-        log.warning("Download status unavailable: %s", exc)
+        log_integration_failure(log, "Download status unavailable", exc)
+        if isinstance(exc, CircuitBreakerOpenError):
+            label = _SERVICE_LABELS.get(
+                (exc.service or "").strip().lower(),
+                "Download service",
+            )
+            return _no_downloads(format_service_unavailable_reason(label, exc))
         return _no_downloads("The download services are not responding")
 
 

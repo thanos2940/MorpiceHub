@@ -26,7 +26,7 @@ from app.integrations.base import (
     ServiceMaintenanceError,
     format_service_unavailable_reason,
     is_service_in_maintenance,
-    sanitize_error_message,
+    log_integration_failure,
 )
 from app.integrations.download_health import (
     diagnose,
@@ -647,9 +647,13 @@ async def get_filtered_download_telemetry(
                 else ServiceMaintenanceError("qbittorrent")
             )
         elif isinstance(transfer_res, IntegrationError):
-            log.warning("qBittorrent unavailable, falling back to *arr queues only: %s", transfer_res)
+            sanitized = log_integration_failure(
+                log,
+                "qBittorrent unavailable, falling back to *arr queues only",
+                transfer_res,
+            )
             degraded_reasons.append(format_service_unavailable_reason("qBittorrent", transfer_res))
-            degraded["qbittorrent"] = sanitize_error_message(transfer_res)
+            degraded["qbittorrent"] = sanitized
             integration_errors.append(transfer_res)
             failed_services += 1
         elif isinstance(transfer_res, Exception):
@@ -668,9 +672,13 @@ async def get_filtered_download_telemetry(
             else ServiceMaintenanceError("radarr")
         )
     elif isinstance(radarr_res, IntegrationError):
-        log.warning("Radarr unavailable during download telemetry: %s", radarr_res)
+        sanitized = log_integration_failure(
+            log,
+            "Radarr unavailable during download telemetry",
+            radarr_res,
+        )
         degraded_reasons.append(format_service_unavailable_reason("Radarr", radarr_res))
-        degraded["radarr"] = sanitize_error_message(radarr_res)
+        degraded["radarr"] = sanitized
         integration_errors.append(radarr_res)
         failed_services += 1
     elif isinstance(radarr_res, Exception):
@@ -689,9 +697,13 @@ async def get_filtered_download_telemetry(
             else ServiceMaintenanceError("sonarr")
         )
     elif isinstance(sonarr_res, IntegrationError):
-        log.warning("Sonarr unavailable during download telemetry: %s", sonarr_res)
+        sanitized = log_integration_failure(
+            log,
+            "Sonarr unavailable during download telemetry",
+            sonarr_res,
+        )
         degraded_reasons.append(format_service_unavailable_reason("Sonarr", sonarr_res))
-        degraded["sonarr"] = sanitize_error_message(sonarr_res)
+        degraded["sonarr"] = sanitized
         integration_errors.append(sonarr_res)
         failed_services += 1
     elif isinstance(sonarr_res, Exception):
@@ -782,9 +794,13 @@ async def get_filtered_download_telemetry(
             all_reasons = [*degraded_reasons, *maintenance_reasons]
             combined_reason = "; ".join(all_reasons) if all_reasons else None
         except IntegrationError as exc:
-            log.warning("qBittorrent unavailable, falling back to *arr queues only: %s", exc)
+            sanitized = log_integration_failure(
+                log,
+                "qBittorrent unavailable, falling back to *arr queues only",
+                exc,
+            )
             degraded_reasons.append(format_service_unavailable_reason("qBittorrent", exc))
-            degraded["qbittorrent"] = sanitize_error_message(exc)
+            degraded["qbittorrent"] = sanitized
             integration_errors.append(exc)
             failed_services += 1
             all_reasons = [*degraded_reasons, *maintenance_reasons]
@@ -929,11 +945,15 @@ async def get_admin_stuck_downloads_summary() -> dict[str, Any]:
             log.debug("qBittorrent skipped during stuck download count (maintenance mode)")
             return {"stuck_count": 0, "needs_owner_count": 0, "degraded": {}}
         except IntegrationError as exc:
-            log.warning("qBittorrent unavailable during stuck download count: %s", exc)
+            sanitized = log_integration_failure(
+                log,
+                "qBittorrent unavailable during stuck download count",
+                exc,
+            )
             return {
                 "stuck_count": 0,
                 "needs_owner_count": 0,
-                "degraded": {"qbittorrent": sanitize_error_message(exc)},
+                "degraded": {"qbittorrent": sanitized},
             }
         verdicts = [
             diagnose(identity=torrent.get("hash") or torrent["name"], torrent=torrent)
@@ -960,10 +980,11 @@ async def get_admin_stuck_downloads_summary() -> dict[str, Any]:
             qb_paused = True
             log.debug("qBittorrent skipped during stuck download count (maintenance mode)")
         elif isinstance(transfer_res, IntegrationError):
-            log.warning(
-                "qBittorrent unavailable during stuck download count: %s", transfer_res
+            degraded["qbittorrent"] = log_integration_failure(
+                log,
+                "qBittorrent unavailable during stuck download count",
+                transfer_res,
             )
-            degraded["qbittorrent"] = sanitize_error_message(transfer_res)
         elif isinstance(transfer_res, Exception):
             raise transfer_res
 
@@ -971,8 +992,11 @@ async def get_admin_stuck_downloads_summary() -> dict[str, Any]:
     if radarr_paused or isinstance(radarr_res, ServiceMaintenanceError):
         log.debug("Radarr skipped during stuck download count (maintenance mode)")
     elif isinstance(radarr_res, IntegrationError):
-        log.warning("Radarr unavailable during stuck download count: %s", radarr_res)
-        degraded["radarr"] = sanitize_error_message(radarr_res)
+        degraded["radarr"] = log_integration_failure(
+            log,
+            "Radarr unavailable during stuck download count",
+            radarr_res,
+        )
     elif isinstance(radarr_res, Exception):
         raise radarr_res
     else:
@@ -982,8 +1006,11 @@ async def get_admin_stuck_downloads_summary() -> dict[str, Any]:
     if sonarr_paused or isinstance(sonarr_res, ServiceMaintenanceError):
         log.debug("Sonarr skipped during stuck download count (maintenance mode)")
     elif isinstance(sonarr_res, IntegrationError):
-        log.warning("Sonarr unavailable during stuck download count: %s", sonarr_res)
-        degraded["sonarr"] = sanitize_error_message(sonarr_res)
+        degraded["sonarr"] = log_integration_failure(
+            log,
+            "Sonarr unavailable during stuck download count",
+            sonarr_res,
+        )
     elif isinstance(sonarr_res, Exception):
         raise sonarr_res
     else:
@@ -1024,10 +1051,11 @@ async def get_admin_stuck_downloads_summary() -> dict[str, Any]:
         except ServiceMaintenanceError:
             log.debug("qBittorrent skipped during stuck download count (maintenance mode)")
         except IntegrationError as exc:
-            log.warning(
-                "qBittorrent unavailable, falling back to *arr queues only: %s", exc
+            degraded["qbittorrent"] = log_integration_failure(
+                log,
+                "qBittorrent unavailable, falling back to *arr queues only",
+                exc,
             )
-            degraded["qbittorrent"] = sanitize_error_message(exc)
 
     torrent_index = _TorrentIndex(torrents)
 

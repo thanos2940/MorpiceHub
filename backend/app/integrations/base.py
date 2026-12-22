@@ -493,9 +493,46 @@ def format_service_unavailable_reason(service_label: str, exc: IntegrationError)
     """Return a safe, user-facing unavailable reason classified by failure type."""
     if isinstance(exc, ServiceMaintenanceError):
         return f"{service_label} is in maintenance mode"
+    if isinstance(exc, CircuitBreakerOpenError):
+        retry_s = max(0, int(exc.retry_after))
+        if retry_s > 0:
+            return f"{service_label} is temporarily unavailable (retry in {retry_s}s)"
+        return f"{service_label} is temporarily unavailable; please retry shortly"
     if exc.status_code in {401, 403}:
         return f"{service_label} authentication failed"
     return f"{service_label} is not responding"
+
+
+def log_integration_failure(
+    logger: logging.Logger,
+    context: str,
+    exc: BaseException,
+    *,
+    service: str | None = None,
+    detail: str | None = None,
+) -> str:
+    """Log an integration failure at DEBUG for maintenance/open-breaker or WARNING otherwise.
+
+    Returns the sanitized error message so callers can reuse it for ``degraded`` maps.
+    """
+    sanitized = detail if detail is not None else sanitize_error_message(exc)
+    svc = (service or "").strip().lower()
+    if isinstance(exc, ServiceMaintenanceError):
+        if svc:
+            logger.debug("%s skipped (%s in maintenance mode)", context, svc)
+        else:
+            logger.debug("%s (maintenance mode)", context)
+    elif isinstance(exc, CircuitBreakerOpenError):
+        if svc:
+            logger.debug("%s skipped (%s circuit breaker open): %s", context, svc, sanitized)
+        else:
+            logger.debug("%s (circuit breaker open): %s", context, sanitized)
+    else:
+        if svc:
+            logger.warning("%s (%s): %s", context, svc, sanitized)
+        else:
+            logger.warning("%s: %s", context, sanitized)
+    return sanitized
 
 
 T = TypeVar("T")
@@ -550,10 +587,11 @@ async def call_integration(
     Checks ``is_service_in_maintenance`` before invoking ``fn`` so paused
     services are skipped cleanly without warning logs or degraded entries.
     In-flight ``ServiceMaintenanceError`` exceptions are likewise logged at
-    ``DEBUG`` and recorded in ``maintenance``; all other exceptions are
-    sanitized with ``sanitize_error_message``, logged at ``WARNING`` (or
-    deduplicated via ``outage_tracker`` when supplied), and recorded in
-    ``degraded``.
+    ``DEBUG`` and recorded in ``maintenance``; ``CircuitBreakerOpenError``
+    exceptions are always logged at ``DEBUG`` and recorded in ``degraded``;
+    all other exceptions are sanitized with ``sanitize_error_message``,
+    logged at ``WARNING`` (or deduplicated via ``outage_tracker`` when
+    supplied), and recorded in ``degraded``.
     """
     key = (service or "").strip().lower()
     active_log = logger or log
@@ -587,28 +625,32 @@ async def call_integration(
             if isinstance(exc, IntegrationError) and exc.service
             else key
         )
-        if outage_tracker is not None:
-            if isinstance(exc, CircuitBreakerOpenError):
-                active_log.debug(
-                    "%s skipped (%s circuit breaker open): %s",
-                    context or "Integration call",
-                    svc,
-                    sanitized,
-                )
-            else:
-                outage_tracker.record_failure(
-                    svc,
-                    active_log,
-                    "%s unavailable (%s): %s",
-                    context or "Integration call",
-                    svc,
-                    sanitized,
-                    repeat_message="%s still unavailable (%s): %s",
-                )
-        elif context:
-            active_log.warning("%s failed (%s): %s", context, svc, sanitized)
+        if isinstance(exc, CircuitBreakerOpenError):
+            log_integration_failure(
+                active_log,
+                context or "Integration call",
+                exc,
+                service=svc,
+                detail=sanitized,
+            )
+        elif outage_tracker is not None:
+            outage_tracker.record_failure(
+                svc,
+                active_log,
+                "%s unavailable (%s): %s",
+                context or "Integration call",
+                svc,
+                sanitized,
+                repeat_message="%s still unavailable (%s): %s",
+            )
         else:
-            active_log.warning("Integration call failed (%s): %s", svc, sanitized)
+            log_integration_failure(
+                active_log,
+                f"{context} failed" if context else "Integration call failed",
+                exc,
+                service=svc,
+                detail=sanitized,
+            )
         if degraded is not None:
             degraded.setdefault(svc, sanitized)
         return IntegrationCallResult(
