@@ -570,16 +570,28 @@ export function isAbortError(error: unknown): boolean {
 }
 
 /** No API call should hang a spinner forever; the hub is on the LAN. */
-const DEFAULT_TIMEOUT_MS = 15_000;
+export const DEFAULT_TIMEOUT_MS = 15_000;
 const CONFIRM_DEFAULT_TIMEOUT_MS = 30_000;
-const PLEX_LIBRARIES_TIMEOUT_MS = 25_000;
-const INVITE_USER_TIMEOUT_MS = 75_000;
+/** Multi-hop mutations chaining Plex Watchlist, Radarr/Sonarr, qBittorrent, or Pulsarr. */
+export const MULTI_HOP_MUTATION_TIMEOUT_MS = 45_000;
+/** Omnisub LOOKUP_TIMEOUT is 60s; allow 10s transport headroom so backend 503s surface cleanly. */
+export const SUBTITLE_LOOKUP_TIMEOUT_MS = 70_000;
+/** Omnisub CREATE_TIMEOUT is 120s; allow 10s transport headroom. */
+export const SUBTITLE_REQUEST_TIMEOUT_MS = 130_000;
+/** Subtitle sync/revert operations can take up to 60s on the backend; allow 10s headroom. */
+export const SUBTITLE_TIMING_TIMEOUT_MS = 70_000;
+export const PLEX_LIBRARIES_TIMEOUT_MS = 25_000;
+export const INVITE_USER_TIMEOUT_MS = 75_000;
+/** Initial SSE fetch connection/TTFB watchdog for /chat/stream. */
+export const CHAT_STREAM_CONNECT_TIMEOUT_MS = 15_000;
+/** Per-chunk SSE idle-read watchdog (2.5x backend SSE_KEEPALIVE_SECONDS = 12s). */
+export const CHAT_STREAM_IDLE_TIMEOUT_MS = 30_000;
 
 const CONFIRM_TIMEOUT_BY_KIND: Partial<Record<ConfirmationKind, number>> = {
-  request_subtitles: 130_000,
-  fix_subtitle_timing: 70_000,
-  admin_revert_subtitle_timing: 70_000,
-  admin_invite_plex_user: 75_000,
+  request_subtitles: SUBTITLE_REQUEST_TIMEOUT_MS,
+  fix_subtitle_timing: SUBTITLE_TIMING_TIMEOUT_MS,
+  admin_revert_subtitle_timing: SUBTITLE_TIMING_TIMEOUT_MS,
+  admin_invite_plex_user: INVITE_USER_TIMEOUT_MS,
 };
 
 export function getConfirmTimeoutMs(kind?: ConfirmationKind): number {
@@ -1665,15 +1677,23 @@ export const api = {
       quota_exceeded?: boolean;
       limit_message?: string | null;
       quota?: UserQuotaSummary | null;
-    }>("/requests/create", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
+    }>(
+      "/requests/create",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+      MULTI_HOP_MUTATION_TIMEOUT_MS,
+    ),
   autoSearch: (payload: AutoSearchPayload) =>
-    request<AutoSearchResult>("/requests/auto-search", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
+    request<AutoSearchResult>(
+      "/requests/auto-search",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+      MULTI_HOP_MUTATION_TIMEOUT_MS,
+    ),
   cancelRequest: (requestId: string | number) =>
     request<{
       ok: boolean;
@@ -1684,9 +1704,13 @@ export const api = {
       failed_services?: string[];
       message_key?: string | null;
       message?: string;
-    }>(`/requests/${requestId}/cancel`, {
-      method: "POST",
-    }),
+    }>(
+      `/requests/${requestId}/cancel`,
+      {
+        method: "POST",
+      },
+      MULTI_HOP_MUTATION_TIMEOUT_MS,
+    ),
 
   // --- subtitles ----------------------------------------------------------
   mySubtitles: (options?: GetRequestOptions) =>
@@ -1711,21 +1735,25 @@ export const api = {
       body: JSON.stringify({ query }),
       signal,
     }),
-  // Omnisub may probe the video files over the network before answering.
+  // Omnisub may probe the video files over the network before answering (60s backend limit + 10s headroom).
   lookupSubtitles: (target: SubtitleTarget, signal?: AbortSignal) =>
     request<SubtitleLookup>(
       "/subtitles/lookup",
       { method: "POST", body: JSON.stringify(target), signal },
-      60_000,
+      SUBTITLE_LOOKUP_TIMEOUT_MS,
     ),
-  // Syncs and probes the requested episodes before answering.
+  // Syncs and probes the requested episodes before answering (120s backend limit + 10s headroom).
   requestSubtitles: (target: SubtitleTarget) =>
     request<{
       ok: boolean;
       duplicate: boolean;
       message: string;
       request: SubtitleRequestItem;
-    }>("/subtitles/request", { method: "POST", body: JSON.stringify(target) }, 130_000),
+    }>(
+      "/subtitles/request",
+      { method: "POST", body: JSON.stringify(target) },
+      SUBTITLE_REQUEST_TIMEOUT_MS,
+    ),
   cancelSubtitles: (requestId: number) =>
     request<{
       ok: boolean;
@@ -1788,10 +1816,14 @@ export const api = {
   adminDownloads: (options?: GetRequestOptions) =>
     request<DownloadTelemetry>("/admin/downloads", undefined, DEFAULT_TIMEOUT_MS, options),
   remediateDownload: (payload: DownloadRemediatePayload) =>
-    request<DownloadRemediateResponse>("/admin/downloads/remediate", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
+    request<DownloadRemediateResponse>(
+      "/admin/downloads/remediate",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+      MULTI_HOP_MUTATION_TIMEOUT_MS,
+    ),
   adminSharedMutations: (options?: GetRequestOptions) =>
     request<{ mutations: SharedMutationItem[] }>(
       "/admin/shared-mutations",
@@ -1803,7 +1835,7 @@ export const api = {
     request<RevertSharedMutationResponse>(
       `/admin/shared-mutations/${auditId}/revert`,
       { method: "POST" },
-      70_000,
+      SUBTITLE_TIMING_TIMEOUT_MS,
     ),
   escalations: (options?: GetRequestOptions) =>
     request<{ escalations: AdminEscalation[] }>(
@@ -2534,152 +2566,260 @@ export async function streamChat(
   }
   if (signal?.aborted) return;
 
-  let response: Response;
-  try {
-    response = await fetch(`${API_PREFIX}/chat/stream`, {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      signal,
-    });
-  } catch (error) {
-    if (signal?.aborted) return;
-    emitApiTransport({ type: "offline" });
-    throw error;
-  }
+  const streamController = new AbortController();
+  let abortedByCaller = false;
+  let connectTimedOut = false;
+  let idleTimedOut = false;
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  let connectTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  let idleTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  let settlePendingRead: (() => void) | null = null;
 
-  if (signal?.aborted) return;
-
-  if (!response.ok) {
-    if (response.status === 401) {
-      clearApiCache();
-      emitApiTransport({ type: "unauthorized", status: 401, path: "/chat/stream" });
-      if (!signal?.aborted) onEvent({ type: "error", code: "unauthorized" });
-      return;
-    }
-    let detail: unknown = null;
-    let bodyError: unknown = null;
-    try {
-      const body = await response.json();
-      detail = body?.detail ?? null;
-      bodyError = body?.error ?? null;
-    } catch {
-      /* ignore */
-    }
-    if (signal?.aborted) return;
-    if (response.status === 503 && bodyError === "offline") {
-      emitApiTransport({ type: "offline" });
-      onEvent({ type: "error", code: "assistant_unreachable" });
-      return;
-    }
-    if (response.status === 429) {
-      const retry =
-        detail && typeof detail === "object" && "retry_after" in detail
-          ? (detail as { retry_after: number }).retry_after
-          : 0;
-      onEvent({ type: "error", code: `rate_limited:${retry}` });
-      return;
-    }
-    if (response.status === 502 || response.status === 503 || response.status === 504) {
-      onEvent({ type: "error", code: "assistant_unreachable" });
-      return;
-    }
-    onEvent({ type: "error", code: "assistant_error" });
-    return;
-  }
-
-  emitApiTransport({ type: "online" });
-
-  const reader = response.body?.getReader();
-  if (!reader) {
-    if (!signal?.aborted) onEvent({ type: "error", code: "assistant_unreachable" });
-    return;
-  }
-
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let sawTerminalEvent = false;
-
-  const processFrame = (frame: string) => {
-    const data = frame
-      .split("\n")
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).trimStart())
-      .join("\n");
-
-    if (data) {
-      try {
-        const parsed = JSON.parse(data) as ChatEvent;
-        if (signal?.aborted) return;
-        if (parsed.type === "done" || parsed.type === "error") {
-          sawTerminalEvent = true;
-        }
-        onEvent(parsed);
-      } catch {
-        /* skip malformed frame rather than killing the stream */
-      }
+  const clearConnectTimer = () => {
+    if (connectTimer !== null) {
+      globalThis.clearTimeout(connectTimer);
+      connectTimer = null;
     }
   };
 
-  const cancelReader = () => {
-    void reader.cancel().catch(() => undefined);
+  const clearIdleTimer = () => {
+    if (idleTimer !== null) {
+      globalThis.clearTimeout(idleTimer);
+      idleTimer = null;
+    }
   };
-  const onAbort = () => {
-    cancelReader();
+
+  const cancelActiveReader = () => {
+    if (activeReader) {
+      void activeReader.cancel().catch(() => undefined);
+    }
+  };
+
+  const isCallerAborted = () => abortedByCaller || Boolean(signal?.aborted);
+
+  const onCallerAbort = () => {
+    abortedByCaller = true;
+    clearConnectTimer();
+    clearIdleTimer();
+    streamController.abort();
+    cancelActiveReader();
+    settlePendingRead?.();
   };
 
   if (signal) {
-    if (signal.aborted) {
-      cancelReader();
-      return;
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
+    signal.addEventListener("abort", onCallerAbort, { once: true });
   }
 
   try {
-    while (true) {
-      if (signal?.aborted) {
-        cancelReader();
+    let response: Response;
+    connectTimer = globalThis.setTimeout(() => {
+      connectTimer = null;
+      connectTimedOut = true;
+      streamController.abort();
+    }, CHAT_STREAM_CONNECT_TIMEOUT_MS);
+
+    try {
+      response = await fetch(`${API_PREFIX}/chat/stream`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: streamController.signal,
+      });
+    } catch (error) {
+      if (isCallerAborted()) return;
+      if (connectTimedOut) {
+        onEvent({ type: "error", code: "assistant_unreachable" });
         return;
       }
-      const { done, value } = await reader.read();
-      if (signal?.aborted) {
-        cancelReader();
+      emitApiTransport({ type: "offline" });
+      throw error;
+    } finally {
+      clearConnectTimer();
+    }
+
+    if (isCallerAborted()) {
+      void response.body?.cancel?.().catch(() => undefined);
+      return;
+    }
+    if (connectTimedOut) {
+      void response.body?.cancel?.().catch(() => undefined);
+      onEvent({ type: "error", code: "assistant_unreachable" });
+      return;
+    }
+
+    if (!response.ok) {
+      if (response.status === 401) {
+        clearApiCache();
+        emitApiTransport({ type: "unauthorized", status: 401, path: "/chat/stream" });
+        if (!isCallerAborted()) onEvent({ type: "error", code: "unauthorized" });
         return;
       }
-      if (done) {
-        buffer += decoder.decode().replace(/\r\n/g, "\n");
-        break;
+      let detail: unknown = null;
+      let bodyError: unknown = null;
+      try {
+        const body = await response.json();
+        detail = body?.detail ?? null;
+        bodyError = body?.error ?? null;
+      } catch {
+        /* ignore */
       }
+      if (isCallerAborted()) return;
+      if (response.status === 503 && bodyError === "offline") {
+        emitApiTransport({ type: "offline" });
+        onEvent({ type: "error", code: "assistant_unreachable" });
+        return;
+      }
+      if (response.status === 429) {
+        const retry =
+          detail && typeof detail === "object" && "retry_after" in detail
+            ? (detail as { retry_after: number }).retry_after
+            : 0;
+        onEvent({ type: "error", code: `rate_limited:${retry}` });
+        return;
+      }
+      if (response.status === 502 || response.status === 503 || response.status === 504) {
+        onEvent({ type: "error", code: "assistant_unreachable" });
+        return;
+      }
+      onEvent({ type: "error", code: "assistant_error" });
+      return;
+    }
 
-      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+    emitApiTransport({ type: "online" });
 
-      // SSE frames are separated by a blank line.
-      let boundary = buffer.indexOf("\n\n");
-      while (boundary !== -1) {
-        if (signal?.aborted) {
-          cancelReader();
+    const reader = response.body?.getReader();
+    if (!reader) {
+      if (!isCallerAborted()) onEvent({ type: "error", code: "assistant_unreachable" });
+      return;
+    }
+    activeReader = reader;
+
+    if (isCallerAborted()) {
+      cancelActiveReader();
+      return;
+    }
+
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let sawTerminalEvent = false;
+
+    const processFrame = (frame: string) => {
+      const data = frame
+        .split("\n")
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).trimStart())
+        .join("\n");
+
+      if (data) {
+        try {
+          const parsed = JSON.parse(data) as ChatEvent;
+          if (isCallerAborted()) return;
+          if (parsed.type === "done" || parsed.type === "error") {
+            sawTerminalEvent = true;
+          }
+          onEvent(parsed);
+        } catch {
+          /* skip malformed frame rather than killing the stream */
+        }
+      }
+    };
+
+    const readNextChunk = (): Promise<ReadableStreamReadResult<Uint8Array>> =>
+      new Promise((resolve, reject) => {
+        let settled = false;
+        const finish = (cb: () => void) => {
+          if (settled) return;
+          settled = true;
+          settlePendingRead = null;
+          clearIdleTimer();
+          cb();
+        };
+
+        settlePendingRead = () => finish(() => resolve({ done: true, value: undefined }));
+
+        idleTimer = globalThis.setTimeout(() => {
+          idleTimer = null;
+          finish(() => {
+            idleTimedOut = true;
+            streamController.abort();
+            cancelActiveReader();
+            resolve({ done: true, value: undefined });
+          });
+        }, CHAT_STREAM_IDLE_TIMEOUT_MS);
+
+        reader.read().then(
+          (result) => finish(() => resolve(result)),
+          (err) => finish(() => reject(err)),
+        );
+      });
+
+    try {
+      while (true) {
+        if (isCallerAborted()) {
+          cancelActiveReader();
           return;
         }
-        const frame = buffer.slice(0, boundary);
-        buffer = buffer.slice(boundary + 2);
-        processFrame(frame);
-        boundary = buffer.indexOf("\n\n");
+        const { done, value } = await readNextChunk();
+        if (isCallerAborted()) {
+          cancelActiveReader();
+          return;
+        }
+        if (idleTimedOut) {
+          cancelActiveReader();
+          onEvent({ type: "error", code: "assistant_unreachable" });
+          return;
+        }
+        if (done) {
+          buffer += decoder.decode().replace(/\r\n/g, "\n");
+          break;
+        }
+
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+
+        // SSE frames are separated by a blank line.
+        let boundary = buffer.indexOf("\n\n");
+        while (boundary !== -1) {
+          if (isCallerAborted()) {
+            cancelActiveReader();
+            return;
+          }
+          const frame = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          processFrame(frame);
+          boundary = buffer.indexOf("\n\n");
+        }
+      }
+    } catch (error) {
+      if (isCallerAborted()) {
+        cancelActiveReader();
+        return;
+      }
+      if (idleTimedOut) {
+        cancelActiveReader();
+        onEvent({ type: "error", code: "assistant_unreachable" });
+        return;
+      }
+      throw error;
+    } finally {
+      clearIdleTimer();
+      settlePendingRead = null;
+      if (isCallerAborted() || idleTimedOut) {
+        cancelActiveReader();
       }
     }
-  } finally {
-    signal?.removeEventListener("abort", onAbort);
-    if (signal?.aborted) {
-      cancelReader();
+
+    if (buffer.trim()) {
+      processFrame(buffer);
     }
-  }
 
-  if (buffer.trim()) {
-    processFrame(buffer);
-  }
-
-  if (!sawTerminalEvent && !signal?.aborted) {
-    onEvent({ type: "error", code: "assistant_unreachable" });
+    if (!sawTerminalEvent && !isCallerAborted()) {
+      onEvent({ type: "error", code: "assistant_unreachable" });
+    }
+  } finally {
+    clearConnectTimer();
+    clearIdleTimer();
+    settlePendingRead = null;
+    signal?.removeEventListener("abort", onCallerAbort);
   }
 }
