@@ -94,7 +94,8 @@ export function useDownloadRemediation({
         return true;
       } catch (err) {
         if (!mountedRef.current) return false;
-        const resolved = resolveAdminError(err, t, t("common.error"));
+        const genericError = t("common.error");
+        const resolved = resolveAdminError(err, t, genericError);
         if (options?.onError) {
           options.onError(resolved.message);
         } else {
@@ -102,10 +103,14 @@ export function useDownloadRemediation({
             id: `remediate-err-${Date.now()}`,
             type: "error",
             title: t("admin.ops.remediateFailedTitle"),
+            // Name the title, and say why when the reason is known (a breaker
+            // cooldown, an unreachable service) rather than only in diagnostics.
             message:
               err instanceof NetworkError || err instanceof RequestTimeoutError
                 ? resolved.message
-                : cleanTitle,
+                : resolved.message === genericError
+                  ? cleanTitle
+                  : `${cleanTitle}: ${resolved.message}`,
             diagnostic: resolved.diagnostic,
           });
         }

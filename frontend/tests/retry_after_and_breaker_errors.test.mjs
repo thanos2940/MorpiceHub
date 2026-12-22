@@ -467,8 +467,8 @@ describe("localized circuit breaker and upstream error resolution in EN and EL",
         await hook.current.remediate(item, "blocklist_and_research");
         await flushMicrotasks();
         assert.equal(
-          toasts.at(-1).diagnostic,
-          t("admin.errors.service_temporarily_unavailable_retry", { seconds: 24 }),
+          toasts.at(-1).message,
+          `Dune: Part Two (2024): ${t("admin.errors.service_temporarily_unavailable_retry", { seconds: 24 })}`,
         );
 
         // Breaker without Retry-After
@@ -478,8 +478,8 @@ describe("localized circuit breaker and upstream error resolution in EN and EL",
         await hook.current.remediate(item, "resume_torrent");
         await flushMicrotasks();
         assert.equal(
-          toasts.at(-1).diagnostic,
-          t("admin.errors.service_temporarily_unavailable"),
+          toasts.at(-1).message,
+          `Dune: Part Two (2024): ${t("admin.errors.service_temporarily_unavailable")}`,
         );
 
         // Upstream unavailable
@@ -488,7 +488,10 @@ describe("localized circuit breaker and upstream error resolution in EN and EL",
         };
         await hook.current.remediate(item, "resume_torrent");
         await flushMicrotasks();
-        assert.equal(toasts.at(-1).diagnostic, t("admin.errors.upstream_unavailable"));
+        assert.equal(
+          toasts.at(-1).message,
+          `Dune: Part Two (2024): ${t("admin.errors.upstream_unavailable")}`,
+        );
       } finally {
         api.remediateDownload = originalRemediate;
         hook.unmount();
