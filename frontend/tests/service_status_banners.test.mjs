@@ -1,0 +1,317 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { I18nextProvider } from "react-i18next";
+import { createServer } from "vite";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const FRONTEND_ROOT = path.resolve(__dirname, "..");
+const SRC_DIR = path.resolve(FRONTEND_ROOT, "src");
+
+if (!globalThis.document) {
+  globalThis.document = { documentElement: { lang: "en" } };
+}
+if (!globalThis.window) {
+  globalThis.window = {
+    location: { pathname: "/", origin: "http://localhost" },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+}
+
+const server = await createServer({
+  root: FRONTEND_ROOT,
+  server: { middlewareMode: true, hmr: false },
+  appType: "custom",
+  logLevel: "silent",
+});
+
+const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
+const i18n = i18nMod.default;
+const { formatServiceNames, formatDegradedServices } = await server.ssrLoadModule(
+  "./src/utils/statusMappers.ts",
+);
+const { ServiceStatusNotice, resolveEmptyStatePrecedence } = await server.ssrLoadModule(
+  "./src/components/ServiceStatusNotice.tsx",
+);
+const { fetchRequestsWindow } = await server.ssrLoadModule("./src/pages/Requests.tsx");
+
+test.after(async () => {
+  await server.close();
+});
+
+async function renderInLang(lang, element) {
+  await i18n.changeLanguage(lang);
+  return renderToStaticMarkup(
+    React.createElement(I18nextProvider, { i18n }, element),
+  );
+}
+
+test("resolveEmptyStatePrecedence enforces error > maintenance > degraded > empty", () => {
+  // Error beats everything
+  assert.equal(
+    resolveEmptyStatePrecedence({
+      hasError: true,
+      maintenance: ["radarr"],
+      degraded: { sonarr: "502" },
+    }),
+    "error",
+  );
+
+  // Maintenance array beats degraded and empty
+  assert.equal(
+    resolveEmptyStatePrecedence({
+      hasError: false,
+      maintenance: ["maintainerr"],
+      degraded: { maintainerr: "paused" },
+    }),
+    "maintenance",
+  );
+
+  // Maintenance boolean beats degraded and empty
+  assert.equal(
+    resolveEmptyStatePrecedence({
+      hasError: false,
+      maintenance: true,
+      degraded: { tautulli: "paused" },
+    }),
+    "maintenance",
+  );
+
+  // Degraded beats empty when no error or maintenance
+  assert.equal(
+    resolveEmptyStatePrecedence({
+      hasError: false,
+      maintenance: [],
+      degraded: { radarr: "503" },
+    }),
+    "degraded",
+  );
+
+  // Empty fallback when all clear
+  assert.equal(
+    resolveEmptyStatePrecedence({
+      hasError: false,
+      maintenance: [],
+      degraded: {},
+    }),
+    "empty",
+  );
+  assert.equal(resolveEmptyStatePrecedence({}), "empty");
+});
+
+test("formatServiceNames formats both degraded maps and maintenance arrays by role in EN and EL", () => {
+  const tEn = i18n.getFixedT("en");
+  const tEl = i18n.getFixedT("el");
+
+  // Maintenance array — admin sees canonical integration names
+  assert.equal(
+    formatServiceNames(["radarr", "sonarr", "maintainerr", "tautulli", "omnisub"], true, tEn),
+    "Radarr, Sonarr, Maintainerr, Tautulli, OmniSub",
+  );
+  assert.equal(
+    formatServiceNames(["radarr", "radarr", "plex_discover"], true, tEn),
+    "Radarr, Plex Discover",
+  );
+
+  // Maintenance array — standard member sees plain localized labels in EN
+  const memberMaintEn = formatServiceNames(
+    ["radarr", "sonarr", "maintainerr", "tautulli", "omnisub"],
+    false,
+    tEn,
+  );
+  assert.equal(
+    memberMaintEn,
+    "movie tracking, TV tracking, cleanup schedule, playback monitoring, subtitle service",
+  );
+  assert.doesNotMatch(memberMaintEn, /Radarr|Sonarr|Maintainerr|Tautulli|OmniSub/i);
+
+  // Maintenance array — standard member sees plain localized labels in EL
+  const memberMaintEl = formatServiceNames(
+    ["radarr", "sonarr", "maintainerr", "tautulli", "omnisub"],
+    false,
+    tEl,
+  );
+  assert.equal(
+    memberMaintEl,
+    "παρακολούθηση ταινιών, παρακολούθηση σειρών, πρόγραμμα εκκαθάρισης, παρακολούθηση αναπαραγωγής, υπηρεσία υποτίτλων",
+  );
+  assert.doesNotMatch(memberMaintEl, /Radarr|Sonarr|Maintainerr|Tautulli|OmniSub/i);
+
+  // Degraded map via formatDegradedServices delegates identically
+  assert.equal(
+    formatDegradedServices({ radarr: "timeout", sonarr: "502" }, false, tEn),
+    "movie tracking, TV tracking",
+  );
+  assert.equal(
+    formatDegradedServices({ radarr: "timeout", sonarr: "502" }, true, tEn),
+    "Radarr, Sonarr",
+  );
+
+  // Empty / null inputs
+  assert.equal(formatServiceNames([], false, tEn), "");
+  assert.equal(formatServiceNames({}, true, tEn), "");
+  assert.equal(formatServiceNames(null, false, tEn), "");
+});
+
+test("ServiceStatusNotice renders distinct maintenance and degraded banners and framed empty states in EN and EL", async () => {
+  for (const lang of ["en", "el"]) {
+    const tFixed = i18n.getFixedT(lang);
+
+    // Maintenance inline banner uses role="status" and amber maintenance styling
+    const maintBanner = await renderInLang(
+      lang,
+      React.createElement(ServiceStatusNotice, {
+        kind: "maintenance",
+        variant: "banner",
+        message: tFixed("subtitles.searchMaintenanceBanner", { services: "Radarr" }),
+        onRetry: () => {},
+      }),
+    );
+    assert.match(maintBanner, /role="status"/);
+    assert.doesNotMatch(maintBanner, /role="alert"/);
+    assert.match(maintBanner, /bg-warning\/\[0\.08\]/);
+    assert.match(maintBanner, new RegExp(tFixed("common.retry")));
+
+    // Degraded inline banner delegates to InlineErrorBanner with role="alert"
+    const degradedBanner = await renderInLang(
+      lang,
+      React.createElement(ServiceStatusNotice, {
+        kind: "degraded",
+        variant: "banner",
+        message: tFixed("subtitles.searchDegradedBanner", { services: "Sonarr" }),
+        onRetry: () => {},
+      }),
+    );
+    assert.match(degradedBanner, /role="alert"/);
+    assert.match(degradedBanner, /bg-warning\/\[0\.1\]/);
+    assert.match(degradedBanner, new RegExp(tFixed("common.retry")));
+
+    // Maintenance framed empty state uses role="status" and amber tone
+    const maintEmpty = await renderInLang(
+      lang,
+      React.createElement(ServiceStatusNotice, {
+        kind: "maintenance",
+        variant: "empty",
+        framed: true,
+        title: tFixed("subtitles.searchMaintenanceTitle"),
+        message: tFixed("subtitles.searchMaintenanceBlurb", { services: "Radarr" }),
+        onRetry: () => {},
+        secondaryAction: React.createElement(
+          "button",
+          { type: "button", className: "btn btn-plain" },
+          tFixed("subtitles.clearSearch"),
+        ),
+      }),
+    );
+    assert.match(maintEmpty, /role="status"/);
+    assert.match(maintEmpty, /card px-6 py-10/);
+    assert.match(maintEmpty, /bg-warning\/\[0\.12\] text-warning/);
+    assert.match(maintEmpty, new RegExp(tFixed("subtitles.searchMaintenanceTitle")));
+    assert.match(maintEmpty, new RegExp(tFixed("subtitles.clearSearch")));
+
+    // Degraded framed empty state uses role="alert" and amber tone
+    const degradedEmpty = await renderInLang(
+      lang,
+      React.createElement(ServiceStatusNotice, {
+        kind: "degraded",
+        variant: "empty",
+        framed: true,
+        title: tFixed("subtitles.searchDegradedTitle"),
+        message: tFixed("subtitles.searchDegradedBlurb", { services: "Sonarr" }),
+        onRetry: () => {},
+      }),
+    );
+    assert.match(degradedEmpty, /role="alert"/);
+    assert.match(degradedEmpty, /bg-warning\/\[0\.12\] text-warning/);
+    assert.match(degradedEmpty, new RegExp(tFixed("subtitles.searchDegradedTitle")));
+  }
+});
+
+test("fetchRequestsWindow merges and deduplicates maintenance arrays across multi-page windows", async () => {
+  const pages = [
+    {
+      requests: [{ id: "1", title: "Movie A", media_type: "movie", status: "queued" }],
+      quota: null,
+      has_more: true,
+      degraded: { radarr: "502" },
+      maintenance: ["pulsarr", "sonarr"],
+    },
+    {
+      requests: [{ id: "2", title: "Movie B", media_type: "movie", status: "completed" }],
+      quota: null,
+      has_more: false,
+      degraded: { qbittorrent: "timeout" },
+      maintenance: ["sonarr", "maintainerr"],
+    },
+  ];
+  let idx = 0;
+  const result = await fetchRequestsWindow(250, undefined, async () => pages[idx++]);
+  assert.deepEqual(result.maintenance, ["pulsarr", "sonarr", "maintainerr"]);
+  assert.deepEqual(result.degraded, { radarr: "502", qbittorrent: "timeout" });
+  assert.equal(result.requests.length, 2);
+});
+
+test("api.ts, Subtitles.tsx, Requests.tsx, and Chat.tsx wire shared service status contracts", () => {
+  const apiSrc = fs.readFileSync(path.join(SRC_DIR, "api.ts"), "utf8");
+  const subtitlesSrc = fs.readFileSync(path.join(SRC_DIR, "pages/Subtitles.tsx"), "utf8");
+  const requestsSrc = fs.readFileSync(path.join(SRC_DIR, "pages/Requests.tsx"), "utf8");
+  const chatSrc = fs.readFileSync(path.join(SRC_DIR, "pages/Chat.tsx"), "utf8");
+
+  // api.ts exports ServiceHealthMeta and attaches it to all five endpoints
+  assert.match(
+    apiSrc,
+    /export interface ServiceHealthMeta \{\s*degraded\?: Record<string, string>;\s*maintenance\?: string\[\];\s*\}/,
+  );
+  assert.match(
+    apiSrc,
+    /myStatus:[\s\S]*?request<\{ available: boolean; sessions: PlaybackSession\[\]; maintenance\?: boolean \}>/,
+  );
+  assert.match(apiSrc, /myRequests:[\s\S]*?\} & ServiceHealthMeta/);
+  assert.match(apiSrc, /leavingSoon:[\s\S]*?\} & ServiceHealthMeta/);
+  assert.match(
+    apiSrc,
+    /recentSubtitles:[\s\S]*?request<\{ items: SubtitleCandidate\[\] \} & ServiceHealthMeta>/,
+  );
+  assert.match(
+    apiSrc,
+    /searchSubtitleTitles:[\s\S]*?request<\{ candidates: SubtitleCandidate\[\] \} & ServiceHealthMeta>/,
+  );
+
+  // Subtitles.tsx tracks search/recent degraded & maintenance and checks them in retryFailedRequest
+  assert.match(subtitlesSrc, /setSearchMaintenance\(res\.maintenance \?\? \[\]\)/);
+  assert.match(subtitlesSrc, /setSearchDegraded\(res\.degraded \?\? \{\}\)/);
+  assert.match(subtitlesSrc, /setRecentMaintenance\(res\.maintenance \?\? \[\]\)/);
+  assert.match(subtitlesSrc, /setRecentDegraded\(res\.degraded \?\? \{\}\)/);
+  assert.match(subtitlesSrc, /subtitles\.retryMaintenanceToast/);
+  assert.match(subtitlesSrc, /subtitles\.retryDegradedToast/);
+  assert.match(subtitlesSrc, /hasSearchMaintenance \? \([\s\S]*?<ServiceStatusNotice/);
+  assert.match(subtitlesSrc, /hasSearchDegraded \? \([\s\S]*?<ServiceStatusNotice/);
+
+  // Requests.tsx tracks maintenance across leaving-soon, myRequests, and handleLoadOlder
+  assert.match(requestsSrc, /setLeavingMaintenance\(res\.maintenance \?\? \[\]\)/);
+  assert.match(requestsSrc, /setRequestsMaintenance\(res\.maintenance \?\? \[\]\)/);
+  assert.match(
+    requestsSrc,
+    /if \(res\.maintenance && res\.maintenance\.length > 0\) \{\s*setRequestsMaintenance\(\(prev\) => Array\.from\(new Set\(\[\.\.\.prev, \.\.\.res\.maintenance!\]\)\)\);/,
+  );
+  assert.match(
+    requestsSrc,
+    /activeTab === "leaving" \|\|\s*\(leavingConfigured &&\s*\(leavingItems\.length > 0 \|\|\s*hasLeavingMaintenance \|\|\s*hasLeavingDegraded/,
+  );
+  assert.match(
+    requestsSrc,
+    /hasLeavingMaintenance \? \([\s\S]*?<ServiceStatusNotice[\s\S]*?requests\.leavingMaintenanceTitle/,
+  );
+
+  // Chat.tsx captures and exposes streamMaintenance from api.myStatus
+  assert.match(chatSrc, /const \[streamMaintenance, setStreamMaintenance\] = useState\(false\)/);
+  assert.match(chatSrc, /const inMaintenance = Boolean\(mineRes\.value\.maintenance\)/);
+  assert.match(chatSrc, /return \{ activeSession, activeDownloads, streamMaintenance, checkTelemetry \}/);
+  assert.match(chatSrc, /home\.streamTelemetryMaintenance/);
+});

@@ -206,11 +206,11 @@ test("Requests tracks leavingLoadFailed with error banner, amber EmptyState, and
   // Keeps Leaving Soon tab pill visible on activeTab === "leaving" (including cold loads) and tracks leavingLoadFailed in tabs & showFilters
   assert.match(
     requestsSrc,
-    /\.\.\.\(activeTab === "leaving" \|\|\s*\(leavingConfigured && \(leavingItems\.length > 0 \|\| hasLeavingDegraded \|\| leavingLoadFailed\)\)/,
+    /\.\.\.\(activeTab === "leaving" \|\|\s*\(leavingConfigured &&\s*\(leavingItems\.length > 0 \|\|\s*hasLeavingMaintenance \|\|\s*hasLeavingDegraded \|\|\s*leavingLoadFailed\)\)/,
   );
   assert.match(
     requestsSrc,
-    /const showFilters =[\s\S]*?\(leavingConfigured && \(leavingItems\.length > 0 \|\| hasLeavingDegraded \|\| leavingLoadFailed\)\)/,
+    /const showFilters =[\s\S]*?\(leavingConfigured &&\s*\(leavingItems\.length > 0 \|\|\s*hasLeavingMaintenance \|\|\s*hasLeavingDegraded \|\|\s*leavingLoadFailed\)\)/,
   );
 
   // Localized copy exists in both EN and EL

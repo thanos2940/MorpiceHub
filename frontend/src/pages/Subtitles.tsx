@@ -21,6 +21,7 @@ import {
   RequestTimeoutError,
   resolveApiErrorCodeMessage,
   subscribeApiCache,
+  type ServiceHealthMeta,
   type SubtitleCandidate,
   type SubtitleEpisode,
   type SubtitleLookup,
@@ -47,6 +48,8 @@ import {
 import { AnimatedProgress, StaggerItem } from "../components/Motion";
 import { EmptyState } from "../components/EmptyState";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
+import { ServiceStatusNotice } from "../components/ServiceStatusNotice";
+import { formatServiceNames } from "../utils/statusMappers";
 import { useReportIssue } from "../components/Layout";
 import { BarButton, NavBar } from "../components/NavBar";
 import { NotifyPrompt } from "../components/Notifications";
@@ -285,6 +288,8 @@ export default function SubtitlesPage() {
   const [searchNonce, setSearchNonce] = useState(0);
   const [hasSearched, setHasSearched] = useState(false);
   const [candidates, setCandidates] = useState<SubtitleCandidate[]>([]);
+  const [searchDegraded, setSearchDegraded] = useState<Record<string, string>>({});
+  const [searchMaintenance, setSearchMaintenance] = useState<string[]>([]);
 
   const [selected, setSelected] = useState<SubtitleCandidate | null>(null);
   const [scope, setScope] = useState<Scope | null>(null);
@@ -300,7 +305,19 @@ export default function SubtitlesPage() {
   const [submitting, setSubmitting] = useState(false);
   const [toast, setToast] = useState<ToastData | null>(null);
   const [recentItems, setRecentItems] = useState<SubtitleCandidate[]>(
-    () => peekApiCache<{ items: SubtitleCandidate[] }>("/subtitles/recent")?.items ?? [],
+    () =>
+      peekApiCache<{ items: SubtitleCandidate[] } & ServiceHealthMeta>("/subtitles/recent")
+        ?.items ?? [],
+  );
+  const [recentDegraded, setRecentDegraded] = useState<Record<string, string>>(
+    () =>
+      peekApiCache<{ items: SubtitleCandidate[] } & ServiceHealthMeta>("/subtitles/recent")
+        ?.degraded ?? {},
+  );
+  const [recentMaintenance, setRecentMaintenance] = useState<string[]>(
+    () =>
+      peekApiCache<{ items: SubtitleCandidate[] } & ServiceHealthMeta>("/subtitles/recent")
+        ?.maintenance ?? [],
   );
 
   const [cancelTarget, setCancelTarget] = useState<SubtitleRequestItem | null>(null);
@@ -337,11 +354,13 @@ export default function SubtitlesPage() {
       setMine(data);
       setMineError(null);
     });
-    const unsubRecent = subscribeApiCache<{ items: SubtitleCandidate[] }>(
+    const unsubRecent = subscribeApiCache<{ items: SubtitleCandidate[] } & ServiceHealthMeta>(
       "/subtitles/recent",
       (data) => {
         if (!data) return;
         setRecentItems(data.items ?? []);
+        setRecentDegraded(data.degraded ?? {});
+        setRecentMaintenance(data.maintenance ?? []);
       },
     );
     return () => {
@@ -494,6 +513,8 @@ export default function SubtitlesPage() {
     setCommittedQuery(titleParam);
     setSelected(null);
     setSearchError(null);
+    setSearchDegraded({});
+    setSearchMaintenance([]);
     setSearching(true);
     searchAbortRef.current?.abort();
     const controller = new AbortController();
@@ -506,6 +527,8 @@ export default function SubtitlesPage() {
         if (seq !== searchSeqRef.current || controller.signal.aborted) return;
         setSearchError(null);
         setCandidates(res.candidates);
+        setSearchDegraded(res.degraded ?? {});
+        setSearchMaintenance(res.maintenance ?? []);
         setHasSearched(true);
         const match = pickBestSubtitleCandidate(
           res.candidates,
@@ -520,6 +543,8 @@ export default function SubtitlesPage() {
       .catch((err) => {
         if (isAbortError(err) || seq !== searchSeqRef.current) return;
         setCandidates([]);
+        setSearchDegraded({});
+        setSearchMaintenance([]);
         setSearchError(resolveSubtitleErrorMessage(err, t, t("subtitles.searchFailed")));
         setHasSearched(true);
       })
@@ -538,21 +563,29 @@ export default function SubtitlesPage() {
     };
   }, [searchParams, location.key, choose, setSearchParams, t]);
 
+  const fetchRecent = useCallback(async (forceOrSignal?: boolean | AbortSignal) => {
+    const force = forceOrSignal === true;
+    const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
+    try {
+      const res = await api.recentSubtitles(force || signal ? { force, signal } : undefined);
+      if (signal?.aborted) return;
+      setRecentItems(res.items ?? []);
+      setRecentDegraded(res.degraded ?? {});
+      setRecentMaintenance(res.maintenance ?? []);
+    } catch (err) {
+      if (isAbortError(err)) return;
+      /* Recent watched quick-pick is supplementary. */
+    }
+  }, []);
+
   useEffect(() => {
     if (!configured) return;
     const controller = new AbortController();
-    void api
-      .recentSubtitles({ signal: controller.signal })
-      .then((res) => {
-        if (!controller.signal.aborted) setRecentItems(res.items ?? []);
-      })
-      .catch(() => {
-        /* Recent watched quick-pick is supplementary. */
-      });
+    void fetchRecent(controller.signal);
     return () => {
       controller.abort();
     };
-  }, [configured]);
+  }, [configured, fetchRecent]);
 
   // Library search: only titles the server actually has (debounced 400 ms in SubtitleSearchInput).
   useEffect(() => {
@@ -566,6 +599,8 @@ export default function SubtitlesPage() {
       searchAbortRef.current = null;
       searchSeqRef.current++;
       setCandidates([]);
+      setSearchDegraded({});
+      setSearchMaintenance([]);
       setHasSearched(false);
       setSearchError(null);
       setSearching(false);
@@ -581,16 +616,22 @@ export default function SubtitlesPage() {
     const seq = ++searchSeqRef.current;
     setSearching(true);
     setSearchError(null);
+    setSearchDegraded({});
+    setSearchMaintenance([]);
     void api
       .searchSubtitleTitles(trimmed, controller.signal)
       .then((res) => {
         if (seq !== searchSeqRef.current || controller.signal.aborted) return;
         setSearchError(null);
         setCandidates(res.candidates);
+        setSearchDegraded(res.degraded ?? {});
+        setSearchMaintenance(res.maintenance ?? []);
       })
       .catch((err) => {
         if (isAbortError(err) || seq !== searchSeqRef.current) return;
         setCandidates([]);
+        setSearchDegraded({});
+        setSearchMaintenance([]);
         setSearchError(resolveSubtitleErrorMessage(err, t, t("subtitles.searchFailed")));
       })
       .finally(() => {
@@ -895,6 +936,26 @@ export default function SubtitlesPage() {
           req.year,
         );
         if (!match) {
+          if (searchRes.maintenance && searchRes.maintenance.length > 0) {
+            const services = formatServiceNames(searchRes.maintenance, isAdmin, t);
+            setToast({
+              id: `sub-retry-maint-${Date.now()}-${req.id}`,
+              type: "warning",
+              title: t("subtitles.failedToast"),
+              message: t("subtitles.retryMaintenanceToast", { services }),
+            });
+            return;
+          }
+          if (searchRes.degraded && Object.keys(searchRes.degraded).length > 0) {
+            const services = formatServiceNames(searchRes.degraded, isAdmin, t);
+            setToast({
+              id: `sub-retry-deg-${Date.now()}-${req.id}`,
+              type: "error",
+              title: t("subtitles.failedToast"),
+              message: t("subtitles.retryDegradedToast", { services }),
+            });
+            return;
+          }
           throw new Error(t("subtitles.lookupFailed"));
         }
         const retryEps =
@@ -940,7 +1001,7 @@ export default function SubtitlesPage() {
         setRetryingId(null);
       }
     },
-    [t, fetchMine],
+    [t, fetchMine, isAdmin],
   );
 
   const handleRetryRequest = useCallback(
@@ -956,6 +1017,30 @@ export default function SubtitlesPage() {
   }, []);
 
   const showUnifiedUnconfigured = !configured && mine !== null && allRequests.length === 0;
+  const hasSearchMaintenance = searchMaintenance.length > 0;
+  const hasSearchDegraded = Object.keys(searchDegraded).length > 0;
+  const searchMaintenanceServices = useMemo(
+    () => formatServiceNames(searchMaintenance, isAdmin, t),
+    [searchMaintenance, isAdmin, t],
+  );
+  const searchDegradedServices = useMemo(
+    () => formatServiceNames(searchDegraded, isAdmin, t),
+    [searchDegraded, isAdmin, t],
+  );
+  const hasRecentMaintenance = recentMaintenance.length > 0;
+  const hasRecentDegraded = Object.keys(recentDegraded).length > 0;
+  const recentMaintenanceServices = useMemo(
+    () => formatServiceNames(recentMaintenance, isAdmin, t),
+    [recentMaintenance, isAdmin, t],
+  );
+  const recentDegradedServices = useMemo(
+    () => formatServiceNames(recentDegraded, isAdmin, t),
+    [recentDegraded, isAdmin, t],
+  );
+  const retrySearch = useCallback(() => {
+    skipNextDebounceRef.current = null;
+    setSearchNonce((n) => n + 1);
+  }, []);
 
   const filteredRequests = useMemo(() => {
     if (requestFilter === "all") return allRequests;
@@ -1057,34 +1142,56 @@ export default function SubtitlesPage() {
         {configured && hasQuery && !selected && (
           <section className="animate-fade-in">
             {candidates.length > 0 ? (
-              <ul className="group-list">
-                {candidates.map((c) => (
-                  <li key={c.key}>
-                    <button
-                      ref={(el) => {
-                        if (el) candidateButtonRefs.current.set(c.key, el);
-                        else candidateButtonRefs.current.delete(c.key);
-                      }}
-                      type="button"
-                      onClick={() => chooseFromUi(c)}
-                      className="row row-press gap-3.5 py-3"
-                    >
-                      <Poster src={c.poster} className="h-[72px] w-12 rounded-lg" />
-                      <span className="min-w-0 flex-1">
-                        <span className="line-clamp-2 text-body font-medium text-label">
-                          {c.title}
+              <div className="space-y-3">
+                {hasSearchMaintenance && (
+                  <ServiceStatusNotice
+                    kind="maintenance"
+                    variant="banner"
+                    message={t("subtitles.searchMaintenanceBanner", {
+                      services: searchMaintenanceServices,
+                    })}
+                    onRetry={retrySearch}
+                  />
+                )}
+                {hasSearchDegraded && (
+                  <ServiceStatusNotice
+                    kind="degraded"
+                    variant="banner"
+                    message={t("subtitles.searchDegradedBanner", {
+                      services: searchDegradedServices,
+                    })}
+                    onRetry={retrySearch}
+                  />
+                )}
+                <ul className="group-list">
+                  {candidates.map((c) => (
+                    <li key={c.key}>
+                      <button
+                        ref={(el) => {
+                          if (el) candidateButtonRefs.current.set(c.key, el);
+                          else candidateButtonRefs.current.delete(c.key);
+                        }}
+                        type="button"
+                        onClick={() => chooseFromUi(c)}
+                        className="row row-press gap-3.5 py-3"
+                      >
+                        <Poster src={c.poster} className="h-[72px] w-12 rounded-lg" />
+                        <span className="min-w-0 flex-1">
+                          <span className="line-clamp-2 text-body font-medium text-label">
+                            {c.title}
+                          </span>
+                          <span className="block text-subhead text-label-2">
+                            {[c.year, c.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show")]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </span>
                         </span>
-                        <span className="block text-subhead text-label-2">
-                          {[c.year, c.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show")]
-                            .filter(Boolean)
-                            .join(" · ")}
-                        </span>
-                      </span>
-                      <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
-                    </button>
-                  </li>
-                ))}
-              </ul>
+                        <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
             ) : hasSearched && !searching && searchError ? (
               <div role="alert" className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
                 <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
@@ -1093,15 +1200,52 @@ export default function SubtitlesPage() {
                 <p className="mt-3 text-body font-semibold text-label">{searchError}</p>
                 <button
                   type="button"
-                  onClick={() => {
-                    skipNextDebounceRef.current = null;
-                    setSearchNonce((n) => n + 1);
-                  }}
+                  onClick={retrySearch}
                   className="btn btn-sm btn-gray mt-4"
                 >
                   {t("common.retry")}
                 </button>
               </div>
+            ) : hasSearched && !searching && hasSearchMaintenance ? (
+              <ServiceStatusNotice
+                kind="maintenance"
+                variant="empty"
+                framed
+                title={t("subtitles.searchMaintenanceTitle")}
+                message={t("subtitles.searchMaintenanceBlurb", {
+                  services: searchMaintenanceServices,
+                })}
+                onRetry={retrySearch}
+                secondaryAction={
+                  <button
+                    type="button"
+                    onClick={handleClearSearch}
+                    className="btn btn-plain"
+                  >
+                    {t("subtitles.clearSearch")}
+                  </button>
+                }
+              />
+            ) : hasSearched && !searching && hasSearchDegraded ? (
+              <ServiceStatusNotice
+                kind="degraded"
+                variant="empty"
+                framed
+                title={t("subtitles.searchDegradedTitle")}
+                message={t("subtitles.searchDegradedBlurb", {
+                  services: searchDegradedServices,
+                })}
+                onRetry={retrySearch}
+                secondaryAction={
+                  <button
+                    type="button"
+                    onClick={handleClearSearch}
+                    className="btn btn-plain"
+                  >
+                    {t("subtitles.clearSearch")}
+                  </button>
+                }
+              />
             ) : hasSearched && !searching ? (
               <EmptyState
                 framed
@@ -1322,45 +1466,94 @@ export default function SubtitlesPage() {
         )}
 
         {/* Recently watched quick-pick */}
-        {configured && !hasQuery && !selected && recentItems.length > 0 && (
-          <section className="animate-fade-in">
-            <div className="mb-2.5">
-              <h2 className="section-title mb-0">{t("subtitles.recentTitle")}</h2>
-              <p className="mt-0.5 text-footnote text-label-2">{t("subtitles.recentSub")}</p>
-            </div>
-            <ul className="group-list">
-              {recentItems.map((item) => (
-                <li key={item.key}>
-                  <button
-                    ref={(el) => {
-                      if (el) candidateButtonRefs.current.set(item.key, el);
-                      else candidateButtonRefs.current.delete(item.key);
-                    }}
-                    type="button"
-                    onClick={() => chooseFromUi(item)}
-                    className="row row-press gap-3.5 py-2.5"
-                  >
-                    <Poster src={item.poster} className="h-14 w-9 rounded-md" />
-                    <span className="min-w-0 flex-1">
-                      <span className="line-clamp-1 text-body font-medium text-label">
-                        {item.title}
-                      </span>
-                      <span className="block text-footnote text-label-2">
-                        {[
-                          item.year,
-                          item.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show"),
-                        ]
-                          .filter(Boolean)
-                          .join(" · ")}
-                      </span>
-                    </span>
-                    <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </section>
-        )}
+        {configured &&
+          !hasQuery &&
+          !selected &&
+          (recentItems.length > 0 || hasRecentMaintenance || hasRecentDegraded) && (
+            <section className="animate-fade-in">
+              <div className="mb-2.5">
+                <h2 className="section-title mb-0">{t("subtitles.recentTitle")}</h2>
+                <p className="mt-0.5 text-footnote text-label-2">{t("subtitles.recentSub")}</p>
+              </div>
+              {recentItems.length > 0 ? (
+                <div className="space-y-3">
+                  {hasRecentMaintenance && (
+                    <ServiceStatusNotice
+                      kind="maintenance"
+                      variant="banner"
+                      message={t("subtitles.recentMaintenanceBanner", {
+                        services: recentMaintenanceServices,
+                      })}
+                      onRetry={() => void fetchRecent(true)}
+                    />
+                  )}
+                  {hasRecentDegraded && (
+                    <ServiceStatusNotice
+                      kind="degraded"
+                      variant="banner"
+                      message={t("subtitles.recentDegradedBanner", {
+                        services: recentDegradedServices,
+                      })}
+                      onRetry={() => void fetchRecent(true)}
+                    />
+                  )}
+                  <ul className="group-list">
+                    {recentItems.map((item) => (
+                      <li key={item.key}>
+                        <button
+                          ref={(el) => {
+                            if (el) candidateButtonRefs.current.set(item.key, el);
+                            else candidateButtonRefs.current.delete(item.key);
+                          }}
+                          type="button"
+                          onClick={() => chooseFromUi(item)}
+                          className="row row-press gap-3.5 py-2.5"
+                        >
+                          <Poster src={item.poster} className="h-14 w-9 rounded-md" />
+                          <span className="min-w-0 flex-1">
+                            <span className="line-clamp-1 text-body font-medium text-label">
+                              {item.title}
+                            </span>
+                            <span className="block text-footnote text-label-2">
+                              {[
+                                item.year,
+                                item.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show"),
+                              ]
+                                .filter(Boolean)
+                                .join(" · ")}
+                            </span>
+                          </span>
+                          <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : hasRecentMaintenance ? (
+                <ServiceStatusNotice
+                  kind="maintenance"
+                  variant="empty"
+                  framed
+                  title={t("subtitles.recentMaintenanceTitle")}
+                  message={t("subtitles.recentMaintenanceBlurb", {
+                    services: recentMaintenanceServices,
+                  })}
+                  onRetry={() => void fetchRecent(true)}
+                />
+              ) : (
+                <ServiceStatusNotice
+                  kind="degraded"
+                  variant="empty"
+                  framed
+                  title={t("subtitles.recentDegradedTitle")}
+                  message={t("subtitles.recentDegradedBlurb", {
+                    services: recentDegradedServices,
+                  })}
+                  onRetry={() => void fetchRecent(true)}
+                />
+              )}
+            </section>
+          )}
 
         {/* The user's own requests — or a single unified notice when unconfigured with no history */}
         {!selected &&
