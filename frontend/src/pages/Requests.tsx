@@ -797,6 +797,7 @@ export default function RequestsPage() {
   const { user, sessionExpired } = useAuth();
   const isAdmin = user?.role === "admin";
   const navigate = useNavigate();
+  const { openReportIssue } = useReportIssue();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -1523,16 +1524,41 @@ export default function RequestsPage() {
       );
       setRequests((prev) => prev.filter((r) => r.id !== cancelledId));
       if (res.partial_failure || res.warning) {
+        const failedServices = Array.isArray(res.failed_services)
+          ? res.failed_services.filter(Boolean).join(", ")
+          : "";
+        const adminDiagnostic = isAdmin
+          ? failedServices || res.warning?.trim() || undefined
+          : undefined;
         setToast({
           id: `cancel-${Date.now()}`,
           type: "warning",
           title: t("requests.cancelPartialTitle"),
-          message: resolveApiMessage(
-            res.message_key,
-            "requests.cancelPartialWarning",
-            t("requests.cancelPartialWarning"),
-            res.warning || res.message,
-          ),
+          message: isAdmin
+            ? t("requests.cancelPartialWarningAdmin", { title: cancelledTitle })
+            : t("requests.cancelPartialWarning", { title: cancelledTitle }),
+          durationMs: 10000,
+          diagnostic: adminDiagnostic,
+          action: isAdmin
+            ? {
+                label: t("requests.cancelPartialOpenDownloads"),
+                onClick: () => {
+                  setToast(null);
+                  navigate("/admin?tab=downloads");
+                },
+              }
+            : {
+                label: t("requests.cancelPartialReportAction"),
+                onClick: () => {
+                  setToast(null);
+                  openReportIssue({
+                    initialSummary: t("requests.cancelPartialReportSummary", {
+                      title: cancelledTitle,
+                    }),
+                    context: { title: cancelledTitle },
+                  });
+                },
+              },
         });
       } else {
         setToast({
