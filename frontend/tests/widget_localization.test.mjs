@@ -504,6 +504,60 @@ test("QuotaWatchlistWidget resolves on-server items to available and localizes r
   assert.doesNotMatch(elHtml, />watchlist<|>synced<|>unknown_future_token</);
 });
 
+test("QuotaWatchlistWidget renders tag-blue Importing badge in EN and EL for importing and importpending items while preserving on_server precedence", async () => {
+  const widget = {
+    kind: "quota_watchlist",
+    limited: false,
+    media_type_limited: null,
+    movie_quota: null,
+    show_quota: null,
+    items: [
+      {
+        title: "Importing Movie",
+        year: 2025,
+        media_type: "movie",
+        rating_key: "rk-imp-1",
+        status: "importing",
+        thumb: null,
+        on_server: false,
+        plex_url: null,
+      },
+      {
+        title: "Import Pending Show",
+        year: 2025,
+        media_type: "show",
+        rating_key: "rk-imp-2",
+        status: "importpending",
+        thumb: null,
+        on_server: false,
+        plex_url: null,
+      },
+      {
+        title: "Stale Importing On Server",
+        year: 2024,
+        media_type: "movie",
+        rating_key: "rk-imp-3",
+        status: "importing",
+        thumb: null,
+        on_server: true,
+        plex_url: null,
+      },
+    ],
+  };
+
+  const enHtml = await renderInLang("en", React.createElement(ChatWidgets, { widgets: [widget] }));
+  assert.match(enHtml, /Importing Movie[\s\S]*?tag tag-wrap tag-blue[^>]*>Importing</);
+  assert.match(enHtml, /Import Pending Show[\s\S]*?tag tag-wrap tag-blue[^>]*>Importing</);
+  assert.match(enHtml, /Stale Importing On Server[\s\S]*?tag tag-wrap tag-green[^>]*>On Plex</);
+  assert.doesNotMatch(enHtml, /In Watchlist/);
+
+  const elHtml = await renderInLang("el", React.createElement(ChatWidgets, { widgets: [widget] }));
+  assert.match(elHtml, /Importing Movie[\s\S]*?tag tag-wrap tag-blue[^>]*>Εισαγωγή</);
+  assert.match(elHtml, /Import Pending Show[\s\S]*?tag tag-wrap tag-blue[^>]*>Εισαγωγή</);
+  assert.match(elHtml, /Stale Importing On Server[\s\S]*?tag tag-wrap tag-green[^>]*>Στο Plex</);
+  assert.doesNotMatch(elHtml, /Στο Watchlist/);
+});
+
 test("MediaStatusWidget and DownloadsWidget render tag-blue Importing badge without pulsing dot in EN and EL", async () => {
   const mediaWidget = {
     kind: "media_status",

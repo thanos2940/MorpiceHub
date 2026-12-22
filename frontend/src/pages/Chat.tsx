@@ -3860,12 +3860,30 @@ function ImageAttachmentPreview({
   );
 }
 
+function isImportingDownloadItem(item: Pick<DownloadItem, "state" | "stuck">): boolean {
+  return (
+    !item.stuck &&
+    ["importing", "importpending"].includes(String(item.state || "").trim().toLowerCase())
+  );
+}
+
+export function resolveStatusCardDownloadPromptKey(
+  downloads: Pick<DownloadItem, "state" | "stuck">[],
+): "chat.downloadsStuckPrompt" | "chat.downloadsImportingPrompt" | "chat.downloadsEtaPrompt" {
+  const stuckCount = downloads.filter((d) => d.stuck).length;
+  if (stuckCount > 0) return "chat.downloadsStuckPrompt";
+  if (downloads.length > 0 && downloads.every(isImportingDownloadItem)) {
+    return "chat.downloadsImportingPrompt";
+  }
+  return "chat.downloadsEtaPrompt";
+}
+
 /**
  * What is happening right now, in one small glass card: the stream being
  * watched (and one button to fix it when it struggles) and what is
  * downloading. Only rendered when there is something to show.
  */
-function StatusCard({
+export function StatusCard({
   session,
   downloads,
   lang,
@@ -3899,8 +3917,12 @@ function StatusCard({
   // Stuck items sort first server-side, so the lead decides what this says.
   const stuckCount = downloads.filter((d) => d.stuck).length;
   const lead = downloads[0];
+  const leadImporting = Boolean(lead && stuckCount === 0 && isImportingDownloadItem(lead));
+  const downloadPromptKey = resolveStatusCardDownloadPromptKey(downloads);
   const leadTime =
-    lead && !lead.stuck && mediaHelpers ? mediaHelpers.humanTimeLeft(lead.eta, lang) : null;
+    lead && !lead.stuck && !leadImporting && mediaHelpers
+      ? mediaHelpers.humanTimeLeft(lead.eta, lang)
+      : null;
   const leadTitle = lead
     ? mediaHelpers
       ? mediaHelpers.getCleanMediaTitle(lead)
@@ -3959,19 +3981,26 @@ function StatusCard({
           type="button"
           onClick={() =>
             onAsk(
-              stuckCount > 0
+              downloadPromptKey === "chat.downloadsStuckPrompt"
                 ? t("chat.downloadsStuckPrompt", {
                     defaultValue:
                       lang === "el"
-                        ? "Γιατί έχουν κολλήσει τα downloads μου;"
+                        ? "Γιατί έχουν κολλήσει οι λήψεις μου;"
                         : "Why are my downloads stuck?",
                   })
-                : t("chat.downloadsEtaPrompt", {
-                    defaultValue:
-                      lang === "el"
-                        ? "Πότε θα είναι έτοιμα αυτά που κατεβαίνουν;"
-                        : "When will the things being downloaded be ready?",
-                  }),
+                : downloadPromptKey === "chat.downloadsImportingPrompt"
+                  ? t("chat.downloadsImportingPrompt", {
+                      defaultValue:
+                        lang === "el"
+                          ? "Πότε θα ολοκληρωθεί η εισαγωγή στη βιβλιοθήκη;"
+                          : "When will the library import finish?",
+                    })
+                  : t("chat.downloadsEtaPrompt", {
+                      defaultValue:
+                        lang === "el"
+                          ? "Πότε θα είναι έτοιμα αυτά που κατεβαίνουν;"
+                          : "When will the things being downloaded be ready?",
+                    }),
             )
           }
           className={`row-press flex min-h-[44px] w-full flex-col justify-center gap-1.5 px-4 py-3 text-left sm:pr-5 ${session ? "sm:pl-[68px]" : "sm:pl-5"}`}
@@ -3985,13 +4014,17 @@ function StatusCard({
                 : t("now.downloadingMany", { count: downloads.length })}
             </span>
             <span
-              className={`min-w-0 break-words tabular-nums ${stuckCount > 0 ? "text-warning" : "text-label-2"}`}
+              className={`min-w-0 break-words tabular-nums ${
+                stuckCount > 0 ? "text-warning" : leadImporting ? "text-info" : "text-label-2"
+              }`}
             >
               {stuckCount > 0
                 ? stuckCount === 1
                   ? t("now.stuckOne")
                   : t("now.stuckMany", { count: stuckCount })
-                : (leadTime ?? `${lead.progress}%`)}
+                : leadImporting
+                  ? t("requests.importingToLibrary")
+                  : (leadTime ?? `${lead.progress}%`)}
             </span>
           </span>
           <span
@@ -4010,9 +4043,11 @@ function StatusCard({
             <span
               aria-hidden="true"
               className={`block h-full rounded-full transition-[width] duration-1000 ease-smooth ${
-                lead.stuck
+                stuckCount > 0 || lead.stuck
                   ? "bg-warning/70"
-                  : "bg-gradient-to-r from-accent to-accent-glow shadow-[0_0_8px_rgb(240_180_130/0.6)]"
+                  : leadImporting
+                    ? "bg-info"
+                    : "bg-gradient-to-r from-accent to-accent-glow shadow-[0_0_8px_rgb(240_180_130/0.6)]"
               }`}
               style={{ width: `${progress}%` }}
             />

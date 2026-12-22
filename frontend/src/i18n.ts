@@ -380,6 +380,7 @@ export const en = {
         stuck: "Stuck",
         available: "On Plex",
         downloading: "Downloading",
+        importing: "Importing",
         queued: "Queued",
         watchlisted: "In Watchlist",
         watchlist: "In Watchlist",
@@ -570,6 +571,7 @@ export const en = {
     assistantReplyReady: "Assistant reply ready.",
     downloadsStuckPrompt: "Why are my downloads stuck?",
     downloadsEtaPrompt: "When will the things being downloaded be ready?",
+    downloadsImportingPrompt: "When will the library import finish?",
   },
   now: {
     playingFine: "Playing normally",
@@ -1724,6 +1726,7 @@ export const el: typeof en = {
         stuck: "Κόλλησε",
         available: "Στο Plex",
         downloading: "Σε λήψη",
+        importing: "Εισαγωγή",
         queued: "Στην ουρά",
         watchlisted: "Στο Watchlist",
         watchlist: "Στο Watchlist",
@@ -1914,6 +1917,7 @@ export const el: typeof en = {
     assistantReplyReady: "Η απάντηση του βοηθού είναι έτοιμη.",
     downloadsStuckPrompt: "Γιατί έχουν κολλήσει οι λήψεις μου;",
     downloadsEtaPrompt: "Πότε θα είναι έτοιμα αυτά που κατεβαίνουν;",
+    downloadsImportingPrompt: "Πότε θα ολοκληρωθεί η εισαγωγή στη βιβλιοθήκη;",
   },
   now: {
     playingFine: "Παίζει κανονικά",
