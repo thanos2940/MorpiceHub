@@ -82,6 +82,7 @@ import {
   Spinner,
   StopIcon,
   TrashIcon,
+  WrenchIcon,
   XIcon,
 } from "../components/Icons";
 // The Markdown renderer (with its in-repo GFM lexer) is kept in an async chunk because the
@@ -720,6 +721,7 @@ export function useChatTelemetry({
 }) {
   const [activeSession, setActiveSession] = useState<PlaybackSession | null>(null);
   const [activeDownloads, setActiveDownloads] = useState<DownloadItem[]>([]);
+  const [streamMaintenance, setStreamMaintenance] = useState(false);
 
   // Poll for active stream session & active torrent downloads
   const checkTelemetry = useCallback(async (signal?: AbortSignal) => {
@@ -733,6 +735,8 @@ export function useChatTelemetry({
       ]);
       if (signal?.aborted) return;
       if (mineRes.status === "fulfilled") {
+        const inMaintenance = Boolean(mineRes.value.maintenance);
+        setStreamMaintenance(inMaintenance);
         const sessions = mineRes.value.sessions ?? [];
         setActiveSession(sessions[0] ?? null);
         setAttachedStream((prev) => {
@@ -750,6 +754,7 @@ export function useChatTelemetry({
         )
       ) {
         setActiveSession(null);
+        setStreamMaintenance(false);
       }
       if (dlRes.status === "fulfilled" && dlRes.value.downloads?.length > 0) {
         setActiveDownloads(dlRes.value.downloads);
@@ -764,6 +769,7 @@ export function useChatTelemetry({
     } catch (err) {
       if (isAbortError(err) || isUnauthorizedError(err) || signal?.aborted) return;
       setActiveSession(null);
+      setStreamMaintenance(false);
       setActiveDownloads((prev) => (prev.length === 0 ? prev : []));
     }
   }, [setAttachedStream, userDetachedRef, externalStreamHandoffRef]);
@@ -778,7 +784,7 @@ export function useChatTelemetry({
     enabled: active && !sessionExpired,
   });
 
-  return { activeSession, activeDownloads, checkTelemetry };
+  return { activeSession, activeDownloads, streamMaintenance, checkTelemetry };
 }
 
 const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean }) {
@@ -860,7 +866,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const userDetachedRef = useRef(false);
   const externalStreamHandoffRef = useRef(false);
 
-  const { activeSession, activeDownloads } = useChatTelemetry({
+  const { activeSession, activeDownloads, streamMaintenance } = useChatTelemetry({
     active,
     sessionExpired,
     setAttachedStream,
@@ -2953,6 +2959,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                     <StatusCard
                       session={activeSession}
                       downloads={activeDownloads}
+                      streamMaintenance={streamMaintenance}
                       lang={lang}
                       onAsk={(prompt, stream) => {
                         const streamOverride = resolveStatusCardAskStream(stream);
@@ -2965,6 +2972,14 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                         void send(prompt, streamOverride);
                       }}
                     />
+                  ) : streamMaintenance ? (
+                    <p
+                      role="status"
+                      className="flex items-center gap-2 text-subhead text-warning"
+                    >
+                      <WrenchIcon className="h-4 w-4 shrink-0" />
+                      <span>{t("home.streamTelemetryMaintenance")}</span>
+                    </p>
                   ) : (
                     <p className="flex items-center gap-2 text-subhead text-label-2">
                       <span className="h-[7px] w-[7px] rounded-full bg-positive" />
@@ -3816,11 +3831,13 @@ function ImageAttachmentPreview({
 function StatusCard({
   session,
   downloads,
+  streamMaintenance = false,
   lang,
   onAsk,
 }: {
   session: PlaybackSession | null;
   downloads: DownloadItem[];
+  streamMaintenance?: boolean;
   lang: "el" | "en";
   onAsk: (prompt: string, stream?: PlaybackSession | null) => void;
 }) {
@@ -3897,6 +3914,16 @@ function StatusCard({
             )}
             <span className="relative">{struggling ? t("home.fix") : t("home.ask")}</span>
           </button>
+        </div>
+      )}
+
+      {!session && streamMaintenance && (
+        <div
+          role="status"
+          className="flex items-center gap-2.5 bg-warning/[0.08] px-4 py-2.5 text-footnote text-warning"
+        >
+          <WrenchIcon className="h-4 w-4 shrink-0" />
+          <span className="min-w-0 break-words">{t("home.streamTelemetryMaintenance")}</span>
         </div>
       )}
 

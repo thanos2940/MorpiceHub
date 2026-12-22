@@ -31,6 +31,7 @@ import {
   type GetRequestOptions,
   type LeavingSoonItem,
   type RequestSearchCandidate,
+  type ServiceHealthMeta,
   type SubtitleRequestItem,
   type UserQuotaSummary,
   type UserRequestItem,
@@ -58,6 +59,8 @@ import {
 } from "../components/Icons";
 import { EmptyState } from "../components/EmptyState";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
+import { ServiceStatusNotice } from "../components/ServiceStatusNotice";
+import { formatDegradedServices, formatServiceNames } from "../utils/statusMappers";
 import { useReportIssue } from "../components/Layout";
 import { AnimatedProgress } from "../components/Motion";
 import { BarButton, NavBar } from "../components/NavBar";
@@ -89,11 +92,10 @@ const mergedRequestsWindowCache = new WeakMap<
   MergedWindowCacheEntry[]
 >();
 
-export interface MyRequestsPageResponse {
+export interface MyRequestsPageResponse extends ServiceHealthMeta {
   requests: UserRequestItem[];
   quota?: UserQuotaSummary | null;
   has_more?: boolean;
-  degraded?: Record<string, string>;
 }
 
 function normalizeMediaKind(mediaType: string | null | undefined): string {
@@ -255,6 +257,7 @@ export async function fetchRequestsWindow(
   let mergedRequests: UserRequestItem[] = [];
   let quota: UserQuotaSummary | null | undefined;
   let degraded: Record<string, string> = {};
+  const maintenanceSet = new Set<string>();
   let hasMore = false;
   const constituentPages: MyRequestsPageResponse[] = [];
   let stoppedEarly = false;
@@ -292,6 +295,11 @@ export async function fetchRequestsWindow(
       if (page.degraded) {
         degraded = { ...degraded, ...page.degraded };
       }
+      if (page.maintenance) {
+        for (const svc of page.maintenance) {
+          maintenanceSet.add(svc);
+        }
+      }
       hasMore = Boolean(page.has_more);
       if (!hasMore || page.requests.length === 0) {
         stoppedEarly = true;
@@ -318,6 +326,7 @@ export async function fetchRequestsWindow(
       quota: quota ?? null,
       has_more: hasMore,
       degraded,
+      maintenance: Array.from(maintenanceSet),
     };
     const nextEntry: MergedWindowCacheEntry = { pages: constituentPages, merged };
     if (cachedEntries) {
@@ -333,6 +342,7 @@ export async function fetchRequestsWindow(
     quota: quota ?? null,
     has_more: hasMore,
     degraded,
+    maintenance: Array.from(maintenanceSet),
   };
 }
 
@@ -752,45 +762,7 @@ export function canKickstart(item: UserRequestItem): boolean {
   return false;
 }
 
-export function formatDegradedServices(
-  map: Record<string, string>,
-  isAdmin: boolean,
-  t: TFunction,
-): string {
-  if (isAdmin) {
-    const adminLabels: Record<string, string> = {
-      qbittorrent: "qBittorrent",
-      radarr: "Radarr",
-      sonarr: "Sonarr",
-      pulsarr: "Pulsarr",
-      plex: "Plex",
-      plex_discover: "Plex Discover",
-      maintainerr: "Maintainerr",
-      downloads: "Downloads",
-      availability: "Library",
-    };
-    return Object.keys(map)
-      .map((k) => adminLabels[k.toLowerCase()] ?? (k.charAt(0).toUpperCase() + k.slice(1)))
-      .join(", ");
-  }
-
-  const userLabels: Record<string, string> = {
-    qbittorrent: t("requests.degradedServices.downloads"),
-    downloads: t("requests.degradedServices.downloads"),
-    radarr: t("requests.degradedServices.movies"),
-    sonarr: t("requests.degradedServices.shows"),
-    pulsarr: t("requests.degradedServices.requests"),
-    plex: t("requests.degradedServices.library"),
-    availability: t("requests.degradedServices.library"),
-    plex_discover: t("requests.degradedServices.search"),
-    maintainerr: t("requests.degradedServices.cleanup"),
-  };
-
-  const labels = Object.keys(map).map(
-    (k) => userLabels[k.toLowerCase()] ?? t("requests.degradedServices.fallback"),
-  );
-  return Array.from(new Set(labels)).join(", ");
-}
+export { formatDegradedServices };
 
 export default function RequestsPage() {
   const { t, i18n } = useTranslation();
@@ -801,17 +773,19 @@ export default function RequestsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
 
   const [initialCache] = useState(() => ({
-    requests: peekApiCache<{
-      requests: UserRequestItem[];
-      quota?: UserQuotaSummary | null;
-      degraded?: Record<string, string>;
-      has_more?: boolean;
-    }>("/requests/me"),
-    leaving: peekApiCache<{
-      configured: boolean;
-      items: LeavingSoonItem[];
-      degraded?: Record<string, string>;
-    }>("/requests/leaving-soon"),
+    requests: peekApiCache<
+      {
+        requests: UserRequestItem[];
+        quota?: UserQuotaSummary | null;
+        has_more?: boolean;
+      } & ServiceHealthMeta
+    >("/requests/me"),
+    leaving: peekApiCache<
+      {
+        configured: boolean;
+        items: LeavingSoonItem[];
+      } & ServiceHealthMeta
+    >("/requests/leaving-soon"),
     subtitles: peekApiCache<{
       configured: boolean;
       language: string;
@@ -932,8 +906,14 @@ export default function RequestsPage() {
   const [requestsDegraded, setRequestsDegraded] = useState<Record<string, string>>(
     () => initialCache.requests?.degraded ?? {},
   );
+  const [requestsMaintenance, setRequestsMaintenance] = useState<string[]>(
+    () => initialCache.requests?.maintenance ?? [],
+  );
   const [leavingDegraded, setLeavingDegraded] = useState<Record<string, string>>(
     () => initialCache.leaving?.degraded ?? {},
+  );
+  const [leavingMaintenance, setLeavingMaintenance] = useState<string[]>(
+    () => initialCache.leaving?.maintenance ?? [],
   );
 
   // Subtitles badge state
@@ -947,12 +927,13 @@ export default function RequestsPage() {
   const lastRequestsPayloadRef = useRef<unknown>(initialCache.requests ?? null);
 
   useEffect(() => {
-    const unsubReq = subscribeApiCache<{
-      requests: UserRequestItem[];
-      quota?: UserQuotaSummary | null;
-      degraded?: Record<string, string>;
-      has_more?: boolean;
-    }>("/requests/me", (data) => {
+    const unsubReq = subscribeApiCache<
+      {
+        requests: UserRequestItem[];
+        quota?: UserQuotaSummary | null;
+        has_more?: boolean;
+      } & ServiceHealthMeta
+    >("/requests/me", (data) => {
       if (!data) {
         lastRequestsPayloadRef.current = null;
         return;
@@ -960,6 +941,7 @@ export default function RequestsPage() {
       lastRequestsPayloadRef.current = data;
       setQuota(data.quota ?? null);
       setRequestsDegraded(data.degraded ?? {});
+      setRequestsMaintenance(data.maintenance ?? []);
       if (loadedLimitRef.current <= REQUESTS_PAGE_SIZE) {
         setRequests(data.requests);
         setHasMore(Boolean(data.has_more));
@@ -969,15 +951,17 @@ export default function RequestsPage() {
       setLoadFailed(false);
       setLoading(false);
     });
-    const unsubLeaving = subscribeApiCache<{
-      configured: boolean;
-      items: LeavingSoonItem[];
-      degraded?: Record<string, string>;
-    }>("/requests/leaving-soon", (data) => {
+    const unsubLeaving = subscribeApiCache<
+      {
+        configured: boolean;
+        items: LeavingSoonItem[];
+      } & ServiceHealthMeta
+    >("/requests/leaving-soon", (data) => {
       if (!data) return;
       setLeavingConfigured(Boolean(data.configured));
       setLeavingItems(data.items ?? []);
       setLeavingDegraded(data.degraded ?? {});
+      setLeavingMaintenance(data.maintenance ?? []);
       setLeavingLoading(false);
     });
     const unsubSubs = subscribeApiCache<{
@@ -1025,6 +1009,7 @@ export default function RequestsPage() {
       setLeavingConfigured(Boolean(res.configured));
       setLeavingItems(res.items ?? []);
       setLeavingDegraded(res.degraded ?? {});
+      setLeavingMaintenance(res.maintenance ?? []);
     } catch (err) {
       if (isAbortError(err)) return;
       /* Leaving Soon is supplementary on the Requests page. */
@@ -1066,6 +1051,7 @@ export default function RequestsPage() {
       }
       setQuota(res.quota ?? null);
       setRequestsDegraded(res.degraded ?? {});
+      setRequestsMaintenance(res.maintenance ?? []);
       setLoadFailed(false);
     } catch (err) {
       if (isAbortError(err) || seq !== requestsSeqRef.current) return;
@@ -1101,6 +1087,9 @@ export default function RequestsPage() {
       }
       if (res.degraded && Object.keys(res.degraded).length > 0) {
         setRequestsDegraded((prev) => ({ ...prev, ...res.degraded }));
+      }
+      if (res.maintenance && res.maintenance.length > 0) {
+        setRequestsMaintenance((prev) => Array.from(new Set([...prev, ...res.maintenance!])));
       }
       setHasMore(Boolean(res.has_more));
     } catch (err) {
@@ -1776,10 +1765,20 @@ export default function RequestsPage() {
   );
 
   const hasRequestsDegraded = Object.keys(requestsDegraded).length > 0;
+  const hasRequestsMaintenance = requestsMaintenance.length > 0;
   const hasLeavingDegraded = Object.keys(leavingDegraded).length > 0;
+  const hasLeavingMaintenance = leavingMaintenance.length > 0;
   const requestsDegradedServices = useMemo(
     () => formatDegradedServices(requestsDegraded, isAdmin, t),
     [requestsDegraded, isAdmin, t],
+  );
+  const requestsMaintenanceServices = useMemo(
+    () => formatServiceNames(requestsMaintenance, isAdmin, t),
+    [requestsMaintenance, isAdmin, t],
+  );
+  const leavingMaintenanceServices = useMemo(
+    () => formatServiceNames(leavingMaintenance, isAdmin, t),
+    [leavingMaintenance, isAdmin, t],
   );
 
   const tabs = useMemo<{ key: TabKey; label: string; count: number; live?: boolean }[]>(
@@ -1797,7 +1796,8 @@ export default function RequestsPage() {
       ...(stuckRequests.length > 0
         ? [{ key: "stuck" as const, label: t("requests.tabs.stuck"), count: stuckRequests.length }]
         : []),
-      ...(leavingConfigured && (leavingItems.length > 0 || hasLeavingDegraded || activeTab === "leaving")
+      ...(leavingConfigured &&
+      (leavingItems.length > 0 || hasLeavingMaintenance || hasLeavingDegraded || activeTab === "leaving")
         ? [{ key: "leaving" as const, label: t("requests.tabs.leaving"), count: leavingItems.length }]
         : []),
     ],
@@ -1811,6 +1811,7 @@ export default function RequestsPage() {
       stuckRequests.length,
       leavingConfigured,
       leavingItems.length,
+      hasLeavingMaintenance,
       hasLeavingDegraded,
       activeTab,
     ],
@@ -1824,7 +1825,8 @@ export default function RequestsPage() {
     !loading &&
     (visibleRequests.length > 0 ||
       watchlistHeldItems.length > 0 ||
-      (leavingConfigured && (leavingItems.length > 0 || hasLeavingDegraded)) ||
+      (leavingConfigured &&
+        (leavingItems.length > 0 || hasLeavingMaintenance || hasLeavingDegraded)) ||
       activeTab !== "all");
 
   const hasQuotaLimits = Boolean(
@@ -2047,6 +2049,16 @@ export default function RequestsPage() {
                   <RequestCardSkeleton />
                 ) : leavingItems.length > 0 ? (
                   <div className="space-y-4">
+                    {hasLeavingMaintenance && (
+                      <ServiceStatusNotice
+                        kind="maintenance"
+                        variant="banner"
+                        message={t("requests.leavingMaintenanceWarning", {
+                          services: leavingMaintenanceServices,
+                        })}
+                        onRetry={() => void fetchLeavingSoon(true)}
+                      />
+                    )}
                     {hasLeavingDegraded && (
                       <InlineErrorBanner
                         message={t("requests.leavingDegradedWarning")}
@@ -2068,6 +2080,26 @@ export default function RequestsPage() {
                       })}
                     </div>
                   </div>
+                ) : hasLeavingMaintenance ? (
+                  <ServiceStatusNotice
+                    kind="maintenance"
+                    variant="empty"
+                    framed={false}
+                    title={t("requests.leavingMaintenanceTitle")}
+                    message={t("requests.leavingMaintenanceWarning", {
+                      services: leavingMaintenanceServices,
+                    })}
+                    onRetry={() => void fetchLeavingSoon(true)}
+                    secondaryAction={
+                      <button
+                        type="button"
+                        onClick={() => selectTab("all")}
+                        className="btn btn-plain"
+                      >
+                        {t("requests.tabs.all")}
+                      </button>
+                    }
+                  />
                 ) : hasLeavingDegraded ? (
                   <EmptyState
                     tone="amber"
@@ -2116,6 +2148,17 @@ export default function RequestsPage() {
                   {loadFailed && requests.length > 0 && (
                     <InlineErrorBanner
                       message={t("requests.loadFailed")}
+                      onRetry={() => void fetchMyRequests(true)}
+                      className="mb-4"
+                    />
+                  )}
+                  {!loadFailed && hasRequestsMaintenance && requests.length > 0 && (
+                    <ServiceStatusNotice
+                      kind="maintenance"
+                      variant="banner"
+                      message={t("requests.maintenanceWarning", {
+                        services: requestsMaintenanceServices,
+                      })}
                       onRetry={() => void fetchMyRequests(true)}
                       className="mb-4"
                     />
@@ -2207,6 +2250,17 @@ export default function RequestsPage() {
                           {t("common.retry")}
                         </button>
                       }
+                    />
+                  ) : hasRequestsMaintenance && requests.length === 0 ? (
+                    <ServiceStatusNotice
+                      kind="maintenance"
+                      variant="empty"
+                      framed={false}
+                      title={t("requests.maintenanceTitle")}
+                      message={t("requests.maintenanceWarning", {
+                        services: requestsMaintenanceServices,
+                      })}
+                      onRetry={() => void fetchMyRequests(true)}
                     />
                   ) : (
                     <EmptyState

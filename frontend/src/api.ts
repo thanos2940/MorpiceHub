@@ -88,6 +88,11 @@ export interface CircuitBreakerStatus {
 
 export type TelemetryState = "online" | "degraded" | "maintenance" | "offline" | "unconfigured" | "error";
 
+export interface ServiceHealthMeta {
+  degraded?: Record<string, string>;
+  maintenance?: string[];
+}
+
 export interface IntegrationDiagnostic {
   configured: boolean;
   reachable: boolean;
@@ -1435,7 +1440,7 @@ export const api = {
   serverStatus: (options?: GetRequestOptions) =>
     request<ServerLoad>("/status", undefined, DEFAULT_TIMEOUT_MS, options),
   myStatus: (options?: GetRequestOptions) =>
-    request<{ available: boolean; sessions: PlaybackSession[] }>(
+    request<{ available: boolean; sessions: PlaybackSession[]; maintenance?: boolean }>(
       "/status/me",
       undefined,
       DEFAULT_TIMEOUT_MS,
@@ -1592,12 +1597,13 @@ export const api = {
     if (offset != null && offset > 0) qs.set("offset", String(offset));
     const suffix = qs.toString();
     const path = suffix ? `/requests/me?${suffix}` : "/requests/me";
-    return request<{
-      requests: UserRequestItem[];
-      quota?: UserQuotaSummary | null;
-      has_more?: boolean;
-      degraded?: Record<string, string>;
-    }>(
+    return request<
+      {
+        requests: UserRequestItem[];
+        quota?: UserQuotaSummary | null;
+        has_more?: boolean;
+      } & ServiceHealthMeta
+    >(
       path,
       undefined,
       DEFAULT_TIMEOUT_MS,
@@ -1618,11 +1624,12 @@ export const api = {
       },
     ),
   leavingSoon: (options?: GetRequestOptions) =>
-    request<{
-      configured: boolean;
-      items: LeavingSoonItem[];
-      degraded?: Record<string, string>;
-    }>(
+    request<
+      {
+        configured: boolean;
+        items: LeavingSoonItem[];
+      } & ServiceHealthMeta
+    >(
       "/requests/leaving-soon",
       undefined,
       DEFAULT_TIMEOUT_MS,
@@ -1696,7 +1703,7 @@ export const api = {
       requests: SubtitleRequestItem[];
     }>("/subtitles/me", undefined, DEFAULT_TIMEOUT_MS, options),
   recentSubtitles: (options?: GetRequestOptions) =>
-    request<{ items: SubtitleCandidate[] }>(
+    request<{ items: SubtitleCandidate[] } & ServiceHealthMeta>(
       "/subtitles/recent",
       undefined,
       DEFAULT_TIMEOUT_MS,
@@ -1706,7 +1713,7 @@ export const api = {
   unseenSubtitles: (options?: GetRequestOptions) =>
     request<{ unseen: number }>("/subtitles/unseen", undefined, DEFAULT_TIMEOUT_MS, options),
   searchSubtitleTitles: (query: string, signal?: AbortSignal) =>
-    request<{ candidates: SubtitleCandidate[] }>("/subtitles/search", {
+    request<{ candidates: SubtitleCandidate[] } & ServiceHealthMeta>("/subtitles/search", {
       method: "POST",
       body: JSON.stringify({ query }),
       signal,

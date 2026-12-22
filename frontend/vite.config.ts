@@ -37,6 +37,7 @@ const UI_SHARED_MODULES = new Set([
   "src/components/PWAInstallPrompt.tsx",
   "src/components/EmptyState.tsx",
   "src/components/InlineErrorBanner.tsx",
+  "src/components/ServiceStatusNotice.tsx",
 ]);
 
 const MEDIA_SHARED_MODULES = new Set([
