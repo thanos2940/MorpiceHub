@@ -366,3 +366,115 @@ def test_requests_me_exposes_rating_key_across_audit_watchlist_and_downloads(
     assert by_title["Dune: Prophecy"]["rating_key"] == "rk-dune-prophecy"
     assert by_title["Download Only Movie"].get("rating_key") is None
 
+
+def test_completed_audit_on_page_2_surfaces_synthetic_cards_on_page_1_without_page_1_duplicates(
+    client: TestClient, paged_user: User, db: Session, monkeypatch
+):
+    """Completed audits on page 2 do not suppress page-1 synthetic dl-*/wl-* cards,
+    while a completed audit rendered on page 1 is reconciled in place without duplication.
+    """
+    base_time = datetime(2026, 3, 1, tzinfo=UTC)
+
+    # Older completed audits sitting on page 2 (offset=50)
+    db.add(
+        RequestAudit(
+            user_id=paged_user.id,
+            media_type="movie",
+            title="Page 2 Re-Watchlisted",
+            external_id="rk-p2-wl",
+            backend="pulsarr",
+            result="completed",
+            created_at=base_time,
+        )
+    )
+    db.add(
+        RequestAudit(
+            user_id=paged_user.id,
+            media_type="movie",
+            title="Page 2 Re-Downloading",
+            external_id="rk-p2-dl",
+            backend="pulsarr",
+            result="completed",
+            created_at=base_time + timedelta(minutes=1),
+        )
+    )
+    # 50 newer completed audits occupying page 1 (newest = Page 1 Film 49)
+    for idx in range(50):
+        db.add(
+            RequestAudit(
+                user_id=paged_user.id,
+                media_type="movie",
+                title=f"Page 1 Film {idx:02d}",
+                external_id=f"rk-p1-{idx:02d}",
+                backend="pulsarr",
+                result="completed",
+                created_at=base_time + timedelta(hours=1, minutes=idx),
+            )
+        )
+    db.commit()
+
+    downloads = [
+        {
+            "hash": "hash-p2-redl",
+            "title": "Page 2 Re-Downloading",
+            "clean_title": "Page 2 Re-Downloading",
+            "base_title": "Page 2 Re-Downloading",
+            "media_type": "movie",
+            "progress": 64.0,
+            "stuck": False,
+        },
+        {
+            "hash": "hash-p1-49",
+            "title": "Page 1 Film 49",
+            "clean_title": "Page 1 Film 49",
+            "base_title": "Page 1 Film 49",
+            "media_type": "movie",
+            "progress": 22.0,
+            "stuck": False,
+        },
+    ]
+    watchlist = [
+        {
+            "rating_key": "rk-p2-wl",
+            "title": "Page 2 Re-Watchlisted",
+            "year": 2020,
+            "media_type": "movie",
+        },
+        {
+            "rating_key": "rk-p1-48",
+            "title": "Page 1 Film 48",
+            "year": 2024,
+            "media_type": "movie",
+        },
+    ]
+    _configure_hermetic_upstreams(monkeypatch, downloads=downloads, watchlist=watchlist)
+
+    client.cookies.set(COOKIE_NAME, issue_session(paged_user.id))
+    resp = client.get("/api/requests/me?limit=50&offset=0")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["has_more"] is True
+
+    items = body["requests"]
+    by_id = {r["id"]: r for r in items}
+
+    # Page-2 completed audits surface as live synthetic cards on page 1
+    assert "dl-hash-p2-redl" in by_id
+    assert by_id["dl-hash-p2-redl"]["status"] == "downloading"
+    assert by_id["dl-hash-p2-redl"]["progress"] == 64.0
+
+    assert "wl-rk-p2-wl" in by_id
+    assert by_id["wl-rk-p2-wl"]["status"] == "queued"
+
+    # Page-1 completed audits are updated in place and NOT duplicated as synthetic cards
+    assert "dl-hash-p1-49" not in by_id
+    assert "wl-rk-p1-48" not in by_id
+    p1_49_matches = [r for r in items if r["title"] == "Page 1 Film 49"]
+    p1_48_matches = [r for r in items if r["title"] == "Page 1 Film 48"]
+    assert len(p1_49_matches) == 1
+    assert p1_49_matches[0]["status"] == "downloading"
+    assert p1_49_matches[0]["progress"] == 22.0
+    assert len(p1_48_matches) == 1
+    assert p1_48_matches[0]["status"] == "queued"
+
+

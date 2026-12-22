@@ -70,6 +70,7 @@ from app.media_requests import (
     is_media_complete_on_server,
     remove_watchlist_request,
     submit_watchlist_request,
+    track_plex_availability_degraded,
     warm_plex_lookups,
 )
 from app.models import RequestAudit, Role, SharedMutationAudit, User, ensure_utc
@@ -765,7 +766,7 @@ def _deduplicate_audit_rows(
 
         if collect_all_keys:
             result = (audit.result or "").strip().lower()
-            if result not in {"cancelled", "rejected"}:
+            if result not in {"cancelled", "rejected", "completed"}:
                 if norm_title:
                     all_audit_titles.add(norm_title)
                 if ext_id:
@@ -1389,7 +1390,9 @@ async def get_my_requests(
         is_available = False
         is_show = (audit.media_type or "").strip().lower() in {"show", "series"}
 
-        is_cancelled_audit = (audit.result or "").strip().lower() in {"cancelled", "rejected"}
+        audit_result_norm = (audit.result or "").strip().lower()
+        is_cancelled_audit = audit_result_norm in {"cancelled", "rejected"}
+        is_completed_audit = audit_result_norm == "completed"
         prematched_dl: dict[str, Any] | None = None
         prematched_queue: dict[str, Any] | None = None
         has_live_signal = False
@@ -1414,36 +1417,39 @@ async def get_my_requests(
             status_val = "cancelled"
         else:
             # Check if already available/downloaded on server (playable file)
-            is_available = await is_media_available_on_server(
-                title=audit.title,
-                year=parsed_year,
-                media_type=audit.media_type,
-                index=availability,
-                tmdb_id=parsed_tmdb_id,
-                tvdb_id=parsed_tvdb_id,
-            )
-            is_complete = (
-                await is_media_complete_on_server(
+            with track_plex_availability_degraded() as plex_degraded_flag:
+                is_available = await is_media_available_on_server(
                     title=audit.title,
                     year=parsed_year,
                     media_type=audit.media_type,
                     index=availability,
-                    season=parsed_season,
                     tmdb_id=parsed_tmdb_id,
                     tvdb_id=parsed_tvdb_id,
                 )
-                if is_show
-                else is_available
-            )
-            if not is_show and (is_complete or audit.result == "completed"):
+                is_complete = (
+                    await is_media_complete_on_server(
+                        title=audit.title,
+                        year=parsed_year,
+                        media_type=audit.media_type,
+                        index=availability,
+                        season=parsed_season,
+                        tmdb_id=parsed_tmdb_id,
+                        tvdb_id=parsed_tvdb_id,
+                    )
+                    if is_show
+                    else is_available
+                )
+                plex_availability_degraded = plex_degraded_flag[0]
+            if not is_show and is_complete:
                 status_val = "completed"
                 progress_val = 100.0
-                if not is_cancelled_audit and audit.result != "completed":
+                if not is_cancelled_audit and not is_completed_audit:
                     audit.result = "completed"
                     if audit.id is not None:
                         completed_audit_ids.append(audit.id)
             else:
-                # Check active downloads first (especially for partial TV shows)
+                # Check active downloads first (especially for partial TV shows
+                # or re-requested completed titles)
                 matched_dl = prematched_dl or download_index.pop_match(audit.title)
 
                 if matched_dl:
@@ -1480,13 +1486,28 @@ async def get_my_requests(
                             status_val = "queued"
                         progress_val = _progress(matched_queue)
                         eta_val = matched_queue.get("timeleft")
-                    elif is_complete or audit.result == "completed":
+                    elif is_complete:
                         status_val = "completed"
                         progress_val = 100.0
-                        if not is_cancelled_audit and audit.result != "completed":
+                        if not is_cancelled_audit and not is_completed_audit:
                             audit.result = "completed"
                             if audit.id is not None:
                                 completed_audit_ids.append(audit.id)
+                    elif is_completed_audit:
+                        arr_source = "sonarr" if is_show else "radarr"
+                        availability_degraded = (
+                            plex_availability_degraded
+                            or "availability" in degraded
+                            or arr_source in degraded
+                            or arr_source in maintenance
+                            or "plex" in degraded
+                            or "plex" in maintenance
+                        )
+                        if wl_match and not availability_degraded:
+                            status_val = "queued"
+                        else:
+                            status_val = "completed"
+                            progress_val = 100.0
                     else:
                         status_val = "queued"
 
@@ -2330,10 +2351,12 @@ async def cancel_request(
                 audit_detail = audit.detail
 
     if audit_id is not None:
-        is_cancelled_audit = (audit_result or "").strip().lower() in {"cancelled", "rejected"}
+        audit_result_norm = (audit_result or "").strip().lower()
+        is_cancelled_audit = audit_result_norm in {"cancelled", "rejected"}
+        is_completed_audit = audit_result_norm == "completed"
         wl_match: dict[str, Any] | None = None
         watchlist_checked = False
-        if is_cancelled_audit and plex_token:
+        if (is_cancelled_audit or is_completed_audit) and plex_token:
             try:
                 wl_items = await plex_discover.get_watchlist(plex_token)
                 watchlist_checked = True
@@ -2393,14 +2416,13 @@ async def cancel_request(
 
         # Reject only when no active queue download exists and the item/season is complete
         if not has_active_queue:
-            if audit_result in {"approved", "completed"}:
-                if audit_result != "completed":
-                    with open_session() as session:
-                        db_audit = session.get(RequestAudit, audit_id)
-                        if db_audit is not None:
-                            db_audit.result = "completed"
-                            session.add(db_audit)
-                            session.commit()
+            if audit_result_norm == "approved":
+                with open_session() as session:
+                    db_audit = session.get(RequestAudit, audit_id)
+                    if db_audit is not None:
+                        db_audit.result = "completed"
+                        session.add(db_audit)
+                        session.commit()
                 raise StructuredHTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     error_code="request_already_completed",
@@ -2414,8 +2436,8 @@ async def cancel_request(
                 tmdb_id=parsed_tmdb_id,
                 tvdb_id=parsed_tvdb_id,
             )
-            if is_complete:
-                if audit_result != "completed":
+            if is_complete or (is_completed_audit and not wl_match):
+                if audit_result_norm != "completed":
                     with open_session() as session:
                         db_audit = session.get(RequestAudit, audit_id)
                         if db_audit is not None:
@@ -2435,7 +2457,9 @@ async def cancel_request(
             else (str(audit_external_id).strip() if audit_external_id else "")
         )
         should_remove_watchlist = bool(watchlist_rk and plex_token) and (
-            not is_cancelled_audit or wl_match is not None or not watchlist_checked
+            not (is_cancelled_audit or is_completed_audit)
+            or wl_match is not None
+            or not watchlist_checked
         )
         if should_remove_watchlist:
             try:
