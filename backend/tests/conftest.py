@@ -156,6 +156,8 @@ def fresh_upstream_caches():
         plex.search,
         plex.get_metadata,
         plex.show_leaves,
+        plex_discover.search,
+        plex_discover.get_watchlist,
         tautulli.get_stream_data,
         qbittorrent.get_transfer_info,
         qbittorrent.get_torrents,
@@ -191,6 +193,8 @@ def fresh_upstream_caches():
         for arr_svc in (radarr, sonarr):
             arr_svc.__dict__.pop("get_user_tag_ids", None)
             arr_svc.__dict__.pop("get_tag_id_for_user", None)
+        for attr in ("search", "get_watchlist", "add_to_watchlist", "remove_from_watchlist"):
+            plex_discover.__dict__.pop(attr, None)
         qbittorrent.reset_auth_backoff()
         watchdog._arr_tag_outages.clear()
         media_requests._availability_outages.clear()
