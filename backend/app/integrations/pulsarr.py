@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 from app.config import settings
@@ -704,19 +705,28 @@ async def ensure_pulsarr_user_id(
     from app.models import User as UserModel
 
     if session is not None:
+        cm = nullcontext(session)
+    elif session_factory is not None:
+        cm = session_factory()
+    else:
+        from app.db import open_session
+
+        cm = open_session()
+
+    with cm as db_session:
         try:
             user.pulsarr_user_id = pid
             db_user = (
-                session.get(UserModel, user.id)
+                db_session.get(UserModel, user.id)
                 if getattr(user, "id", None) is not None
                 else None
             )
             if db_user is not None:
                 db_user.pulsarr_user_id = pid
-                session.add(db_user)
+                db_session.add(db_user)
             else:
-                session.add(user)
-            session.commit()
+                db_session.add(user)
+            db_session.commit()
             return user.pulsarr_user_id
         except Exception as exc:  # noqa: BLE001 - best-effort user resolution
             log.warning(
@@ -725,37 +735,7 @@ async def ensure_pulsarr_user_id(
                 exc,
             )
             try:
-                session.rollback()
-            except Exception:  # noqa: BLE001
-                pass
-        return None
-
-    from app.db import open_session
-
-    cm = session_factory() if session_factory is not None else open_session()
-    with cm as own_session:
-        try:
-            user.pulsarr_user_id = pid
-            db_user = (
-                own_session.get(UserModel, user.id)
-                if getattr(user, "id", None) is not None
-                else None
-            )
-            if db_user is not None:
-                db_user.pulsarr_user_id = pid
-                own_session.add(db_user)
-            else:
-                own_session.add(user)
-            own_session.commit()
-            return user.pulsarr_user_id
-        except Exception as exc:  # noqa: BLE001 - best-effort user resolution
-            log.warning(
-                "Could not persist Pulsarr user id for %s: %s",
-                getattr(user, "username", "?"),
-                exc,
-            )
-            try:
-                own_session.rollback()
+                db_session.rollback()
             except Exception:  # noqa: BLE001
                 pass
     return None
