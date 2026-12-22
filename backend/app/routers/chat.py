@@ -769,6 +769,27 @@ async def conversation_detail(
     page_rows = list(reversed(rows[:limit]))
     next_before_id = page_rows[0].id if has_more and page_rows else None
 
+    def _serialize_confirmations(raw_json: str | None) -> list[dict]:
+        if not raw_json:
+            return []
+        items = json.loads(raw_json)
+        if not isinstance(items, list):
+            return []
+        enriched: list[dict] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("state") == "pending" and isinstance(item.get("token"), str):
+                enriched.append(
+                    {
+                        **item,
+                        "live_status": pending.status(item["token"], user.id or 0),
+                    }
+                )
+            else:
+                enriched.append(item)
+        return enriched
+
     return {
         "id": conversation.id,
         "title": conversation.title,
@@ -782,9 +803,7 @@ async def conversation_detail(
                 "tools": json.loads(m.tool_calls_json) if m.tool_calls_json else [],
                 "widgets": json.loads(m.widgets_json) if m.widgets_json else [],
                 "options": json.loads(m.options_json) if m.options_json else [],
-                "confirmations": (
-                    json.loads(m.confirmations_json) if m.confirmations_json else []
-                ),
+                "confirmations": _serialize_confirmations(m.confirmations_json),
                 "created_at": ensure_utc(m.created_at).isoformat(),
             }
             for m in page_rows

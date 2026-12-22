@@ -1014,4 +1014,110 @@ def test_confirm_endpoint_duplicate_while_running_returns_in_progress_without_cl
         pending.consume(token)
 
 
+def test_pending_confirmations_status_tracks_idle_running_and_expired(monkeypatch):
+    """PendingConfirmations.status() reports idle, running, and expired without claiming."""
+    store = loop_module.PendingConfirmations()
+    now = [1000.0]
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
+
+    token = store.add(user_id=7, conversation_id=10, payload={"kind": "request_subtitles"})
+    assert store.status(token, 7) == "idle"
+    # Different user cannot inspect another user's token
+    assert store.status(token, 999) == "expired"
+
+    # Claiming marks it running
+    assert store.claim(token, 7) is not None
+    assert store.status(token, 7) == "running"
+
+    # Running tokens are not pruned even past CONFIRMATION_TTL
+    now[0] += loop_module.CONFIRMATION_TTL + 5
+    assert store.status(token, 7) == "running"
+
+    # Releasing after a retryable failure returns it to idle (until TTL prune)
+    now[0] = 1000.0 + 10.0
+    store.release(token)
+    assert store.status(token, 7) == "idle"
+
+    # Once past CONFIRMATION_TTL while idle, status prunes and returns expired
+    now[0] = 1000.0 + loop_module.CONFIRMATION_TTL + 1
+    assert store.status(token, 7) == "expired"
+
+    # Consumed or missing tokens also report expired
+    token2 = store.add(user_id=7, conversation_id=10, payload={"kind": "request_subtitles"})
+    assert store.status(token2, 7) == "idle"
+    store.consume(token2)
+    assert store.status(token2, 7) == "expired"
+    assert store.status("nonexistent-token", 7) == "expired"
+
+
+def test_conversation_detail_exposes_live_status_for_pending_confirmations(
+    as_viewer, viewer, db
+):
+    """GET /api/chat/conversations/{id} enriches pending confirmations with live_status."""
+    from app.models import Conversation, Message, MessageRole
+
+    conv = Conversation(user_id=viewer.id or 0, title="Live status check")
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+
+    token_live = pending.add(
+        viewer.id or 0,
+        conv.id or 0,
+        {"kind": "request_subtitles", "title": "Andor"},
+    )
+    token_missing = "expired-or-restarted-token"
+
+    msg = Message(
+        conversation_id=conv.id or 0,
+        role=MessageRole.ASSISTANT,
+        content="Confirm below.",
+        confirmations_json=json.dumps(
+            [
+                {"token": token_live, "kind": "request_subtitles", "payload": {}, "state": "pending"},
+                {"token": token_missing, "kind": "request_subtitles", "payload": {}, "state": "pending"},
+                {
+                    "token": "already-done",
+                    "kind": "request_subtitles",
+                    "payload": {},
+                    "state": "resolved",
+                    "outcome": "Done",
+                },
+            ]
+        ),
+    )
+    db.add(msg)
+    db.commit()
+
+    try:
+        # 1. Idle (unexecuted) + expired + resolved
+        res = as_viewer.get(f"/api/chat/conversations/{conv.id}")
+        assert res.status_code == 200
+        confs = res.json()["messages"][0]["confirmations"]
+        assert confs[0]["live_status"] == "idle"
+        assert confs[1]["live_status"] == "expired"
+        assert "live_status" not in confs[2]
+
+        # 2. Claimed -> running
+        assert pending.claim(token_live, viewer.id or 0) is not None
+        res_running = as_viewer.get(f"/api/chat/conversations/{conv.id}")
+        assert res_running.status_code == 200
+        assert res_running.json()["messages"][0]["confirmations"][0]["live_status"] == "running"
+
+        # 3. Released after retryable error -> idle again
+        pending.release(token_live)
+        res_released = as_viewer.get(f"/api/chat/conversations/{conv.id}")
+        assert res_released.status_code == 200
+        assert res_released.json()["messages"][0]["confirmations"][0]["live_status"] == "idle"
+
+        # 4. Removed / expired -> expired
+        pending.consume(token_live)
+        res_expired = as_viewer.get(f"/api/chat/conversations/{conv.id}")
+        assert res_expired.status_code == 200
+        assert res_expired.json()["messages"][0]["confirmations"][0]["live_status"] == "expired"
+    finally:
+        pending.consume(token_live)
+
+
+
 

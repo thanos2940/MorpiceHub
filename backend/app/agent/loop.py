@@ -16,7 +16,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from datetime import timedelta
-from typing import Any
+from typing import Any, Literal
 
 from sqlmodel import Session, col, func, select
 
@@ -120,6 +120,16 @@ class PendingConfirmations:
             "created": time.monotonic(),
         }
         return token
+
+    def status(self, token: str, user_id: int) -> Literal["running", "idle", "expired"]:
+        """Inspect a token's live in-memory state without claiming or modifying it."""
+        self._prune()
+        entry = self._store.get(token)
+        if entry is None or entry["user_id"] != user_id:
+            return "expired"
+        if entry.get("running"):
+            return "running"
+        return "idle"
 
     def claim_with_status(
         self, token: str, user_id: int

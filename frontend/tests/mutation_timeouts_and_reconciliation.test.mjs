@@ -279,7 +279,7 @@ describe("mutation timeout budgets, RequestTimeoutError, and confirmation reconc
       },
     ];
 
-    // While backend is still running (persisted state still pending), stay reconciling.
+    // Backward compatibility: when live_status is absent, stay reconciling.
     const stillPending = chatConfirmMod.reconcileConfirmationMessages(
       initialMessages,
       "tok-reconcile",
@@ -299,7 +299,98 @@ describe("mutation timeout budgets, RequestTimeoutError, and confirmation reconc
     );
     assert.equal(stillPending.reconciled, false);
     assert.equal(stillPending.persistedState, "pending");
+    assert.equal(stillPending.liveStatus, null);
     assert.equal(stillPending.messages[0].confirmations[0].state, "reconciling");
+
+    // While backend reports live_status === "running", stay reconciling.
+    const stillRunning = chatConfirmMod.reconcileConfirmationMessages(
+      initialMessages,
+      "tok-reconcile",
+      [
+        {
+          confirmations: [
+            {
+              token: "tok-reconcile",
+              kind: "request_subtitles",
+              payload: {},
+              state: "pending",
+              outcome: null,
+              live_status: "running",
+            },
+          ],
+        },
+      ],
+    );
+    assert.equal(stillRunning.reconciled, false);
+    assert.equal(stillRunning.persistedState, "pending");
+    assert.equal(stillRunning.liveStatus, "running");
+    assert.equal(stillRunning.messages[0].confirmations[0].state, "reconciling");
+
+    // When backend reports live_status === "idle" (offline click or released retryable failure),
+    // restore the card to pending with the localized retry notice.
+    const tEn = i18n.getFixedT("en");
+    const recoveredIdle = chatConfirmMod.reconcileConfirmationMessages(
+      initialMessages,
+      "tok-reconcile",
+      [
+        {
+          confirmations: [
+            {
+              token: "tok-reconcile",
+              kind: "request_subtitles",
+              payload: {},
+              state: "pending",
+              outcome: null,
+              live_status: "idle",
+            },
+          ],
+        },
+      ],
+      {
+        idleNotice: tEn("chat.confirm.reconcilingIdle"),
+        expiredNotice: tEn("chat.confirm.reconcilingExpired"),
+      },
+    );
+    assert.equal(recoveredIdle.reconciled, true);
+    assert.equal(recoveredIdle.persistedState, "pending");
+    assert.equal(recoveredIdle.liveStatus, "idle");
+    assert.equal(recoveredIdle.messages[0].confirmations[0].state, "pending");
+    assert.equal(recoveredIdle.messages[0].confirmations[0].outcome, undefined);
+    assert.equal(recoveredIdle.messages[0].confirmations[0].reconcileExhausted, false);
+    assert.equal(recoveredIdle.messages[0].errorText, tEn("chat.confirm.reconcilingIdle"));
+
+    // When backend reports live_status === "expired", close the card as cancelled with expiry notice.
+    const closedExpired = chatConfirmMod.reconcileConfirmationMessages(
+      initialMessages,
+      "tok-reconcile",
+      [
+        {
+          confirmations: [
+            {
+              token: "tok-reconcile",
+              kind: "request_subtitles",
+              payload: {},
+              state: "pending",
+              outcome: null,
+              live_status: "expired",
+            },
+          ],
+        },
+      ],
+      {
+        idleNotice: tEn("chat.confirm.reconcilingIdle"),
+        expiredNotice: tEn("chat.confirm.reconcilingExpired"),
+      },
+    );
+    assert.equal(closedExpired.reconciled, true);
+    assert.equal(closedExpired.persistedState, "pending");
+    assert.equal(closedExpired.liveStatus, "expired");
+    assert.equal(closedExpired.messages[0].confirmations[0].state, "cancelled");
+    assert.equal(
+      closedExpired.messages[0].confirmations[0].outcome,
+      tEn("chat.confirm.reconcilingExpired"),
+    );
+    assert.equal(closedExpired.messages[0].errorText, undefined);
 
     // Once backend commits resolved outcome, reconcile directly to resolved.
     const resolved = chatConfirmMod.reconcileConfirmationMessages(
@@ -326,6 +417,58 @@ describe("mutation timeout budgets, RequestTimeoutError, and confirmation reconc
       resolved.messages[0].confirmations[0].outcome,
       "Greek subtitles requested for Andor.",
     );
+  });
+
+  it("suppresses quick-reply chips while any confirmation is pending, sending, or reconciling", () => {
+    assert.equal(chatConfirmMod.hasActiveConfirmation([{ state: "pending" }]), true);
+    assert.equal(chatConfirmMod.hasActiveConfirmation([{ state: "sending" }]), true);
+    assert.equal(chatConfirmMod.hasActiveConfirmation([{ state: "reconciling" }]), true);
+    assert.equal(chatConfirmMod.hasActiveConfirmation([{ state: "resolved" }]), false);
+    assert.equal(chatConfirmMod.hasActiveConfirmation([{ state: "cancelled" }]), false);
+    assert.equal(chatConfirmMod.hasActiveConfirmation([]), false);
+    assert.equal(chatConfirmMod.hasActiveConfirmation(undefined), false);
+  });
+
+  it("renders poll-exhausted ConfirmationCard recovery UI with warning icon, Cancel, and Check status in EN and EL", async () => {
+    const exhaustedConfirmation = {
+      token: "tok-ui-exhausted",
+      kind: "request_subtitles",
+      state: "reconciling",
+      reconcileExhausted: true,
+      outcome: undefined,
+    };
+
+    for (const lang of ["en", "el"]) {
+      const tLang = i18n.getFixedT(lang);
+      // Verify EN & EL localization parity for all recovery keys
+      for (const key of [
+        "chat.confirm.reconcilingIdle",
+        "chat.confirm.reconcilingExpired",
+        "chat.confirm.reconcilingExhaustedTitle",
+        "chat.confirm.reconcilingExhausted",
+      ]) {
+        const value = tLang(key);
+        assert.ok(value && value !== key, `Missing ${lang} translation for ${key}`);
+      }
+
+      const html = await renderInLang(
+        lang,
+        React.createElement(ConfirmationCard, {
+          confirmation: exhaustedConfirmation,
+          username: "alex",
+          onConfirm: () => {},
+          onCancel: () => {},
+          onCheckStatus: () => {},
+        }),
+      );
+      assert.ok(html.includes("tile-amber"), `Expected warm warning tile in ${lang}`);
+      assert.ok(!html.includes("animate-spin"), `Expected no infinite spinner in ${lang}`);
+      assert.ok(html.includes(tLang("chat.confirm.reconcilingExhaustedTitle")));
+      assert.ok(html.includes(tLang("chat.confirm.reconcilingExhausted")));
+      assert.ok(html.includes(tLang("chat.confirm.checkStatus")));
+      assert.ok(html.includes(tLang("chat.confirm.cancel")));
+      assert.ok(!html.includes(tLang("chat.confirm.subtitleConfirm")));
+    }
   });
 
   it("renders ConfirmationCard reconciling state in EN and EL without a Confirm button and localizes RequestTimeoutError in adminLocalization", async () => {

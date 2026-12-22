@@ -67,6 +67,7 @@ export interface Confirmation {
   revert?: AdminRevertTimingConfirmation;
   state: "pending" | "sending" | "reconciling" | "resolved" | "cancelled";
   outcome?: string;
+  reconcileExhausted?: boolean;
 }
 
 /** Shared frame for the three action cards the assistant can raise. */
@@ -220,34 +221,67 @@ export function ConfirmationCard({
   }
 
   if (confirmation.state === "reconciling") {
+    const exhausted = Boolean(confirmation.reconcileExhausted);
     return (
       <div
         role="status"
         className="rounded-card bg-surface p-4 animate-fade-up sm:p-5"
       >
         <div className="flex items-start gap-3">
-          <span className="icon-tile tile-blue h-10 w-10 shrink-0 rounded-[11px]">
-            <Spinner className="h-[18px] w-[18px]" />
-          </span>
+          {exhausted ? (
+            <span className="icon-tile tile-amber h-10 w-10 shrink-0 rounded-[11px] ring-1 ring-inset ring-warning/30">
+              <AlertIcon className="h-5 w-5" />
+            </span>
+          ) : (
+            <span className="icon-tile tile-blue h-10 w-10 shrink-0 rounded-[11px]">
+              <Spinner className="h-[18px] w-[18px]" />
+            </span>
+          )}
           <div className="min-w-0 flex-1 pt-0.5">
             <p className="text-body font-semibold text-label">
-              {t("chat.confirm.reconcilingTitle")}
+              {exhausted
+                ? t("chat.confirm.reconcilingExhaustedTitle")
+                : t("chat.confirm.reconcilingTitle")}
             </p>
             <p className="mt-0.5 text-subhead text-label-2">
-              {confirmation.outcome || t("chat.confirm.reconcilingTimeout")}
+              {exhausted
+                ? confirmation.outcome || t("chat.confirm.reconcilingExhausted")
+                : confirmation.outcome || t("chat.confirm.reconcilingTimeout")}
             </p>
           </div>
         </div>
-        {onCheckStatus && (
-          <div className="mt-3 flex justify-end">
+        {exhausted ? (
+          <div className="mt-4 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
             <button
               type="button"
-              onClick={onCheckStatus}
-              className="btn btn-gray"
+              onClick={onCancel}
+              disabled={Boolean(isBusy)}
+              className="btn btn-gray btn-wrap w-full sm:w-auto"
             >
-              {t("chat.confirm.checkStatus")}
+              {t("chat.confirm.cancel")}
             </button>
+            {onCheckStatus && (
+              <button
+                type="button"
+                onClick={onCheckStatus}
+                className="btn btn-filled btn-wrap w-full sm:w-auto"
+              >
+                {t("chat.confirm.checkStatus")}
+              </button>
+            )}
           </div>
+        ) : (
+          onCheckStatus && (
+            <div className="mt-3 flex justify-end">
+              <button
+                type="button"
+                onClick={onCheckStatus}
+                className="btn btn-gray"
+              >
+                {t("chat.confirm.checkStatus")}
+              </button>
+            </div>
+          )
         )}
       </div>
     );
