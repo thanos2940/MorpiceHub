@@ -130,6 +130,55 @@ test("resolveProbeError localizes maintenance_mode, http_error, and unreachable 
     code: "unreachable",
     detail: "connection refused",
   });
+
+  // Circuit breaker open -> localized cooldown message in EN and EL (never HTTP 503 or unreachable)
+  const breakerEn = resolveProbeError(
+    {
+      maintenance: false,
+      error_code: "circuit_breaker_open",
+      status_code: null,
+      error: "circuit breaker open (retry in 45s)",
+    },
+    tEn,
+  );
+  assert.equal(breakerEn.message, tEn("admin.integrationDiag.errors.circuit_breaker_open"));
+  assert.notEqual(breakerEn.message, tEn("admin.integrationDiag.errors.unreachable"));
+  assert.notEqual(breakerEn.message, tEn("admin.integrationDiag.errors.http_error_status", { code: 503 }));
+  assert.deepEqual(breakerEn.diagnostic, {
+    code: "circuit_breaker_open",
+    detail: "circuit breaker open (retry in 45s)",
+  });
+
+  const breakerEl = resolveProbeError(
+    {
+      maintenance: false,
+      error_code: "circuit_breaker_open",
+      status_code: 503,
+      error: "circuit breaker open (retry in 45s)",
+    },
+    tEl,
+  );
+  assert.equal(breakerEl.message, tEl("admin.integrationDiag.errors.circuit_breaker_open"));
+  assert.notEqual(breakerEl.message, tEl("admin.integrationDiag.errors.unreachable"));
+  assert.notEqual(breakerEl.message, tEl("admin.integrationDiag.errors.http_error_status", { code: 503 }));
+  assert.deepEqual(breakerEl.diagnostic, {
+    code: "circuit_breaker_open",
+    detail: "circuit breaker open (retry in 45s)",
+  });
+
+  // IntegrationsTab suppresses latency and HTTP status tags when error_code === "circuit_breaker_open"
+  const integrationsSrc = fs.readFileSync(
+    path.join(frontendRoot, "src/pages/admin/IntegrationsTab.tsx"),
+    "utf8",
+  );
+  assert.match(
+    integrationsSrc,
+    /state\.latency_ms != null[\s\S]*?state\.error_code !== "circuit_breaker_open"/,
+  );
+  assert.match(
+    integrationsSrc,
+    /state\.status_code != null[\s\S]*?state\.error_code !== "circuit_breaker_open"/,
+  );
 });
 
 test("integration_maintenance mutation badge and title localize cleanly in EN and EL", () => {

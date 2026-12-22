@@ -972,6 +972,15 @@ class ServiceClient:
                 error_code = "maintenance_mode"
                 self._probe_outages.clear(self.name)
                 log.debug("%s health probe skipped (maintenance mode)", self.name)
+            elif isinstance(exc, CircuitBreakerOpenError):
+                error_code = "circuit_breaker_open"
+                status_code = None
+                latency_ms = None
+                log.debug(
+                    "%s health probe skipped (circuit breaker open): %s",
+                    self.name,
+                    sanitized,
+                )
             else:
                 if status_code is not None:
                     error_code = "http_error"

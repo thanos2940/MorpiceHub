@@ -539,3 +539,49 @@ async def test_probe_emits_structured_error_codes(monkeypatch):
     assert maint["status_code"] == 503
     assert maint["error_code"] == "maintenance_mode"
     assert maint["error"] == "Service is in maintenance mode"
+
+
+def test_status_integrations_reports_circuit_breaker_open_for_standard_and_omnisub(
+    as_owner: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    monkeypatch.setattr(omnisub, "base_url", "http://omnisub.test:9000")
+    monkeypatch.setattr(omnisub, "api_key", "omnisub-key")
+
+    for client in (radarr, omnisub):
+        client.breaker.reset()
+        for _ in range(client.breaker.threshold):
+            client.breaker.record_failure()
+        assert client.breaker.state == "open"
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="app.integrations.base"):
+        resp = as_owner.get("/api/status/integrations?force=true")
+
+    assert resp.status_code == 200
+    data = resp.json()
+
+    for key in ("radarr", "omnisub"):
+        entry = data[key]
+        assert entry["configured"] is True
+        assert entry["reachable"] is False
+        assert entry["maintenance"] is False
+        assert entry["error_code"] == "circuit_breaker_open"
+        assert entry["status_code"] is None
+        assert entry["latency_ms"] is None
+        assert entry["error"] is not None
+        assert entry["circuit_breaker"]["state"] == "open"
+
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+    assert any(
+        r.levelno == logging.DEBUG and "radarr health probe skipped (circuit breaker open)" in r.message
+        for r in caplog.records
+    )
+    assert any(
+        r.levelno == logging.DEBUG and "omnisub health probe skipped (circuit breaker open)" in r.message
+        for r in caplog.records
+    )
+

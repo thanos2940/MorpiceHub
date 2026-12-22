@@ -99,7 +99,9 @@ export function resolveProbeError(
   }
 
   let message: string;
-  if (state.error_code === "http_error") {
+  if (state.error_code === "circuit_breaker_open") {
+    message = t("admin.integrationDiag.errors.circuit_breaker_open");
+  } else if (state.error_code === "http_error") {
     message =
       state.status_code != null
         ? t("admin.integrationDiag.errors.http_error_status", { code: state.status_code })
