@@ -276,14 +276,14 @@ test("Chat.tsx gates loadHistory and playbackCheckup/myEscalations behind active
 
   assert.match(
     chatSrc,
-    /const\s+hasLoadedHistoryRef\s*=\s*useRef\(false\);\s*useEffect\(\(\)\s*=>\s*\{\s*if\s*\(!active\s*\|\|\s*hasLoadedHistoryRef\.current\)\s*return;\s*hasLoadedHistoryRef\.current\s*=\s*true;\s*void\s+loadHistory\(\);\s*\},\s*\[active,\s*loadHistory\]\);/,
-    "loadHistory effect must be gated by active with a one-time ref guard",
+    /const\s+hasLoadedHistoryRef\s*=\s*useRef\(false\);\s*useEffect\(\(\)\s*=>\s*\{\s*if\s*\(!active\s*\|\|\s*!shouldLoadHistory\s*\|\|\s*hasLoadedHistoryRef\.current\)\s*return;\s*hasLoadedHistoryRef\.current\s*=\s*true;\s*void\s+loadHistory\(\);\s*\},\s*\[active,\s*shouldLoadHistory,\s*loadHistory\]\);/,
+    "loadHistory effect must be gated by active and shouldLoadHistory with a one-time ref guard",
   );
 
   assert.match(
     chatSrc,
-    /const\s+hasLoadedAlertsRef\s*=\s*useRef\(false\);\s*useEffect\(\(\)\s*=>\s*\{\s*if\s*\(!active\s*\|\|\s*hasLoadedAlertsRef\.current\)\s*return;\s*hasLoadedAlertsRef\.current\s*=\s*true;\s*void\s+Promise\.allSettled\(\[api\.playbackCheckup\(\),\s*api\.myEscalations\(\)\]\)/,
-    "playbackCheckup/myEscalations effect must be gated by active with a one-time ref guard",
+    /const\s+hasLoadedAlertsRef\s*=\s*useRef\(false\);\s*useEffect\(\(\)\s*=>\s*\{\s*if\s*\(!active\s*\|\|\s*hasLoadedAlertsRef\.current\)\s*return;[\s\S]*?requestIdleCallback\(triggerAlerts[\s\S]*?loadAlerts\(\);/,
+    "playbackCheckup/myEscalations effect must be gated by active with a one-time ref guard and idle deferral",
   );
 });
 

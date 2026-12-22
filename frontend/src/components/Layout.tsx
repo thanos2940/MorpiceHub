@@ -34,7 +34,7 @@ import {
 } from "../hooks/useTabSwipe";
 import { setOwnerNameVariable } from "../i18n";
 import { isIOS } from "../utils/platform";
-import { syncPush } from "../utils/push";
+import { clearPushSyncFingerprint, syncPush } from "../utils/push";
 import { scrollElementTo } from "../utils/scroll";
 import { Ambient } from "./Ambient";
 import { Avatar } from "./Avatar";
@@ -196,23 +196,46 @@ export default function Layout({
   // signed in on it now, and self-heal after SW updates or app resumes.
   useEffect(() => {
     if (!user?.id || sessionExpired) return;
+    const userId = user.id;
+    let cancelled = false;
     let lastSync = Date.now();
-    void syncPush();
+    let idleId: number | undefined;
+    let timerId: number | undefined;
+
+    const triggerInitialSync = () => {
+      if (cancelled) return;
+      lastSync = Date.now();
+      void syncPush({ userId });
+    };
+
+    if (typeof window.requestIdleCallback === "function") {
+      idleId = window.requestIdleCallback(triggerInitialSync, { timeout: 2000 });
+    } else {
+      timerId = window.setTimeout(triggerInitialSync, 1500);
+    }
 
     const onVisible = () => {
       if (document.visibilityState !== "visible") return;
       if (Date.now() - lastSync < 15 * 60 * 1000) return;
       lastSync = Date.now();
-      void syncPush();
+      void syncPush({ userId });
     };
     const onControllerChange = () => {
       lastSync = Date.now();
-      void syncPush();
+      clearPushSyncFingerprint();
+      void syncPush({ userId, force: true });
     };
 
     document.addEventListener("visibilitychange", onVisible);
     navigator.serviceWorker?.addEventListener("controllerchange", onControllerChange);
     return () => {
+      cancelled = true;
+      if (idleId !== undefined && typeof window.cancelIdleCallback === "function") {
+        window.cancelIdleCallback(idleId);
+      }
+      if (timerId !== undefined) {
+        window.clearTimeout(timerId);
+      }
       document.removeEventListener("visibilitychange", onVisible);
       navigator.serviceWorker?.removeEventListener("controllerchange", onControllerChange);
     };
@@ -578,6 +601,7 @@ export function CountBadge({
   );
 }
 
+const BADGE_INITIAL_DELAY_MS = 1_500;
 const BADGE_POLL_MS = 60_000;
 const BADGE_IDLE_POLL_MS = 180_000;
 
@@ -634,6 +658,7 @@ export function useUnseenSubtitles(signedIn: boolean, section: string, paused = 
   usePolling(poll, {
     activeMs: BADGE_POLL_MS,
     enabled: signedIn && !onSubtitles && !paused,
+    initialDelayMs: BADGE_INITIAL_DELAY_MS,
   });
 
   return onSubtitles ? 0 : count;
@@ -741,6 +766,7 @@ export function useAdminAttentionCount(enabled: boolean, section = "", paused = 
     idleMs: BADGE_IDLE_POLL_MS,
     isActive: count > 0,
     enabled: enabled && section !== "admin" && !paused,
+    initialDelayMs: BADGE_INITIAL_DELAY_MS,
   });
 
   return enabled ? count : 0;

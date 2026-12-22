@@ -58,14 +58,18 @@ test("Chat.tsx retries failed history loads in openHistory and historySwipe, and
 
   assert.match(
     chat,
-    /const openHistory = useCallback\(\(\) => \{\s*setHasOpenedHistory\(true\);\s*setShowHistory\(true\);\s*if \(!historyLoadedOkRef\.current && !historyLoadingRef\.current\) \{\s*void loadHistory\(\{ force: true \}\);\s*\}\s*\}, \[loadHistory\]\);/,
-    "openHistory must automatically retry failed loads with { force: true } when no load is active",
+    /const retrying = hasLoadedHistoryRef\.current && !historyLoadedOkRef\.current;[\s\S]*?void loadHistory\(retrying \? \{ force: true \} : undefined\);/,
+    "refreshHistory must go to the network when the last load failed",
   );
-
   assert.match(
     chat,
-    /end:\s*\(commit\)\s*=>\s*\{\s*if \(commit\) \{\s*setShowHistory\(true\);\s*if \(!historyLoadedOkRef\.current && !historyLoadingRef\.current\) \{\s*void loadHistory\(\{ force: true \}\);\s*\}\s*\}\s*setHistoryPeeking\(false\);\s*\}/,
-    "historySwipe.end must also retry failed loads when a swipe-right gesture commits",
+    /const openHistory = useCallback\(\(\) => \{\s*setHasOpenedHistory\(true\);\s*setShowHistory\(true\);\s*refreshHistory\(\);\s*\}, \[refreshHistory\]\);/,
+    "openHistory must load or retry History",
+  );
+  assert.match(
+    chat,
+    /start: \(\) => \{\s*setHasOpenedHistory\(true\);\s*setHistoryPeeking\(true\);\s*refreshHistory\(\);[\s\S]*?end:\s*\(commit\)\s*=>\s*\{\s*if \(commit\) \{\s*setShowHistory\(true\);\s*if \(!historyLoadedOkRef\.current\) refreshHistory\(\);\s*\}\s*setHistoryPeeking\(false\);\s*\}/,
+    "historySwipe must load on pull and retry a failed load when the swipe commits",
   );
 
   assert.match(

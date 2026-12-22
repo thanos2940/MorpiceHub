@@ -12,6 +12,8 @@ const server = await createServer({
 });
 
 globalThis.window ??= globalThis;
+let isDesktop = true;
+globalThis.window.matchMedia = () => ({ matches: isDesktop, addEventListener() {}, removeEventListener() {} });
 const apiMod = await server.ssrLoadModule("./src/api.ts");
 const appConfigMod = await server.ssrLoadModule("./src/appConfig.ts");
 const appMod = await server.ssrLoadModule("./src/App.tsx");
@@ -116,8 +118,6 @@ test(
         "/api/config",
         "/api/subtitles/unseen",
         "/api/chat/conversations",
-        "/api/status/playback-checkup",
-        "/api/status/escalations/mine",
         "/api/status/me",
         "/api/status/downloads",
       ]),
@@ -134,7 +134,7 @@ test(
     await authPromise;
 
     const fetchesAfterRoundTrip1 = allFetches.length;
-    assert.equal(fetchesAfterRoundTrip1, 8);
+    assert.equal(fetchesAfterRoundTrip1, 6);
 
     // Simulate Layout + ChatPage mounting right after auth settles:
     // Every endpoint must be served from warm cache, shared config promise, or one-shot slot.
@@ -142,11 +142,9 @@ test(
     assert.equal(config?.owner_name, "Thanos");
     const unseen = await apiMod.api.unseenSubtitles({ revalidate: "await" });
     assert.equal(unseen.unseen, 2);
-    const convs = apiMod.consumeBootConversations() ?? (await apiMod.api.conversations());
+    const convs = await apiMod.api.conversations();
     assert.equal(convs.conversations.length, 1);
     assert.equal(convs.conversations[0].id, 11);
-    await apiMod.api.playbackCheckup();
-    await apiMod.api.myEscalations();
     await apiMod.api.myStatus({ revalidate: "await" });
     await apiMod.api.downloads({ revalidate: "await" });
 
@@ -156,16 +154,32 @@ test(
       "Mounting Layout and ChatPage after boot must issue zero duplicate GETs (1 serial round trip vs 2)",
     );
 
-    // Verify one-shot semantics: a second conversations load hits the network.
-    const secondConvs = apiMod.consumeBootConversations() ?? (await apiMod.api.conversations());
-    assert.equal(secondConvs.conversations.length, 1);
-    assert.equal(allFetches.length, fetchesAfterRoundTrip1 + 1);
-    assert.equal(apiMod.peekApiCache("/chat/conversations"), undefined);
+    // Landing alerts are not part of boot: ChatPage loads them once idle.
+    assert.equal(allFetches.some((u) => /playback-checkup|escalations/.test(u)), false);
   }),
 );
 
 test(
-  "cold load on / coalesces in-flight conversations when ChatPage mounts before prefetch settles without leaving stale slot",
+  "cold load on / on a phone leaves conversation history for when the drawer opens",
+  withCleanFetch(async () => {
+    const fetches = [];
+    globalThis.fetch = async (url) => {
+      fetches.push(normalizeApiUrl(url));
+      return jsonResponse(mockPayloadForPath(String(url)));
+    };
+    isDesktop = false;
+    try {
+      await appMod.prefetchBootData("/", { signedInHint: true, online: true });
+    } finally {
+      isDesktop = true;
+    }
+    assert.equal(fetches.includes("/api/chat/conversations"), false);
+    assert.ok(fetches.includes("/api/status/me"));
+  }),
+);
+
+test(
+  "cold load on / coalesces in-flight conversations when ChatPage mounts before prefetch settles",
   withCleanFetch(async () => {
     const convGate = createDeferred();
     const fetches = [];
@@ -183,8 +197,6 @@ test(
     assert.equal(fetches.filter((u) => u.endsWith("/api/chat/conversations")).length, 1);
 
     // ChatPage mounts while /api/chat/conversations is still in flight.
-    const fromSlot = apiMod.consumeBootConversations();
-    assert.equal(fromSlot, null);
     const chatLoadPromise = apiMod.api.conversations();
 
     // Coalesced onto the single in-flight fetch.
@@ -193,9 +205,6 @@ test(
     convGate.resolve();
     const [chatResult] = await Promise.all([chatLoadPromise, bootPromise]);
     assert.equal(chatResult.conversations[0].id, 11);
-
-    // Slot must remain empty after in-flight consumption.
-    assert.equal(apiMod.consumeBootConversations(), null);
   }),
 );
 
@@ -312,7 +321,7 @@ test(
 );
 
 test(
-  "expired session (401) with signed-in hint clears cached and one-shot prefetched data with zero unhandled rejections",
+  "expired session (401) with signed-in hint clears cached prefetched data with zero unhandled rejections",
   withCleanFetch(async () => {
     const unhandled = [];
     const onUnhandled = (reason) => unhandled.push(reason);
@@ -338,7 +347,7 @@ test(
 
       assert.equal(settledAuthErr.status, 401);
       assert.equal(apiMod.peekApiCache("/subtitles/unseen"), undefined);
-      assert.equal(apiMod.consumeBootConversations(), null);
+      assert.equal(apiMod.peekApiCache("/chat/conversations"), undefined);
 
       // Give microtasks a tick to surface any unhandled rejections.
       await new Promise((r) => setTimeout(r, 10));
@@ -350,13 +359,14 @@ test(
 );
 
 test(
-  "clearApiCache (signOut) clears the one-shot boot conversations slot",
+  "clearApiCache (signOut) clears prefetched conversations",
   withCleanFetch(async () => {
     globalThis.fetch = async (url) => jsonResponse(mockPayloadForPath(String(url)));
 
-    await apiMod.prefetchBootConversations();
+    await apiMod.api.conversations();
+    assert.ok(apiMod.peekApiCache("/chat/conversations"));
     apiMod.clearApiCache();
-    assert.equal(apiMod.consumeBootConversations(), null);
+    assert.equal(apiMod.peekApiCache("/chat/conversations"), undefined);
   }),
 );
 
@@ -409,9 +419,7 @@ test("round-trip measurement: boot prefetch reduces cold-start serial API rounds
     await Promise.all([
       appConfigMod.prefetchAppConfig(),
       apiMod.api.unseenSubtitles({ revalidate: "await" }),
-      Promise.resolve(apiMod.consumeBootConversations() ?? apiMod.api.conversations()),
-      apiMod.api.playbackCheckup(),
-      apiMod.api.myEscalations(),
+      apiMod.api.conversations(),
       apiMod.api.myStatus({ revalidate: "await" }),
       apiMod.api.downloads({ revalidate: "await" }),
     ]);
@@ -447,19 +455,10 @@ test("round-trip measurement: boot prefetch reduces cold-start serial API rounds
     /export\s+function\s+prefetchAppConfig/,
     "appConfig.ts must export prefetchAppConfig",
   );
-  assert.match(
-    chatSrc,
-    /consumeBootConversations\(\)\s*\?\?\s*\(await\s+api\.conversations\(\)\)/,
-    "Chat.tsx loadHistory must consume the one-shot boot conversations slot before fetching",
-  );
+  assert.match(chatSrc, /peekApiCache<[^\n]*\("\/chat\/conversations"\)/, "Chat must hydrate History from the boot cache");
   assert.match(
     apiSrc,
-    /export\s+function\s+clearApiCache\(\)[\s\S]*?clearBootConversations\(\)/,
-    "api.ts clearApiCache must clear the one-shot boot conversations slot",
-  );
-  assert.doesNotMatch(
-    apiSrc,
-    /["']\/chat\/conversations["']\s*:/,
-    "/chat/conversations must NOT be added to EXACT_CACHE_POLICIES",
+    /sawDone = true;\s*invalidateApiCache\(\["\/chat\/conversations"\]\)/,
+    "a finished reply must drop the cached conversation list",
   );
 });

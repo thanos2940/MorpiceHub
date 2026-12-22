@@ -25,8 +25,8 @@ import { triggerInPlaceSignIn } from "../components/SessionExpiredBanner";
 import {
   api,
   ApiError,
-  consumeBootConversations,
   isAbortError,
+  peekApiCache,
   RequestTimeoutError,
   streamChat,
   subscribeApiTransport,
@@ -813,6 +813,25 @@ export function useChatTelemetry({
   return { activeSession, activeDownloads, streamMaintenance, checkTelemetry };
 }
 
+function useIsDesktop(): boolean {
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(min-width: 1024px)").matches
+      : true,
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(min-width: 1024px)");
+    setIsDesktop(mq.matches);
+    const onChange = (event: MediaQueryListEvent) => setIsDesktop(event.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  return isDesktop;
+}
+
 const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean }) {
   const { t, i18n } = useTranslation();
   const { user, sessionExpired } = useAuth();
@@ -851,8 +870,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     isCurrent: isCurrentRequest,
     finish: finishRequest,
   } = useChatRequestLifecycle();
+  const isDesktop = useIsDesktop();
   const [conversationId, setConversationId] = useState<number | null>(null);
-  const [history, setHistory] = useState<ChatHistoryItem[]>([]);
+  const [history, setHistory] = useState<ChatHistoryItem[]>(
+    () => peekApiCache<{ conversations: ChatHistoryItem[] }>("/chat/conversations")?.conversations ?? [],
+  );
   const [historyLoading, setHistoryLoading] = useState(true);
   const historyRef = useRef<ChatHistoryItem[]>(history);
   historyRef.current = history;
@@ -863,6 +885,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const hasPendingConversationDeleteRef = useRef<() => boolean>(() => false);
   const [showHistory, setShowHistory] = useState(false);
   const [hasOpenedHistory, setHasOpenedHistory] = useState(false);
+  const shouldLoadHistory = isDesktop || hasOpenedHistory;
+  const shouldLoadHistoryRef = useRef(shouldLoadHistory);
+  shouldLoadHistoryRef.current = shouldLoadHistory;
   // Mounted closed while a swipe right on the chat decides whether to open it.
   const [historyPeeking, setHistoryPeeking] = useState(false);
   const historyDrawerRef = useRef<DrawerHandle>(null);
@@ -1033,10 +1058,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     historyLoadingRef.current = true;
     setHistoryLoading(true);
     try {
-      // The first load may already be in memory from startup; a retry never is.
-      const { conversations } =
-        (options?.force ? null : consumeBootConversations()) ??
-        (await api.conversations(options?.force ? { force: true } : undefined));
+      const { conversations } = await api.conversations(
+        options?.force ? { force: true } : undefined,
+      );
       if (!mountedRef.current || requestEpoch !== historyEpochRef.current) return;
       setHistory(
         conversations.filter((c) => !isConversationHiddenRef.current(c.id)),
@@ -1065,10 +1089,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   const hasLoadedHistoryRef = useRef(false);
   useEffect(() => {
-    if (!active || hasLoadedHistoryRef.current) return;
+    if (!active || !shouldLoadHistory || hasLoadedHistoryRef.current) return;
     hasLoadedHistoryRef.current = true;
     void loadHistory();
-  }, [active, loadHistory]);
+  }, [active, shouldLoadHistory, loadHistory]);
 
   const alertsLoadedOkRef = useRef(false);
   const applyAlertsResult = useCallback(
@@ -1101,9 +1125,32 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const hasLoadedAlertsRef = useRef(false);
   useEffect(() => {
     if (!active || hasLoadedAlertsRef.current) return;
-    hasLoadedAlertsRef.current = true;
-    void Promise.allSettled([api.playbackCheckup(), api.myEscalations()]).then(applyAlertsResult);
-  }, [active, applyAlertsResult]);
+    let cancelled = false;
+    let idleId: number | undefined;
+    let timerId: number | undefined;
+
+    const triggerAlerts = () => {
+      if (cancelled || hasLoadedAlertsRef.current) return;
+      hasLoadedAlertsRef.current = true;
+      void loadAlerts();
+    };
+
+    if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+      idleId = window.requestIdleCallback(triggerAlerts, { timeout: 2000 });
+    } else {
+      timerId = window.setTimeout(triggerAlerts, 1200);
+    }
+
+    return () => {
+      cancelled = true;
+      if (idleId !== undefined && typeof window.cancelIdleCallback === "function") {
+        window.cancelIdleCallback(idleId);
+      }
+      if (timerId !== undefined) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [active, loadAlerts]);
   const patchMessageById = useCallback(
     (messageId: string, update: (m: ChatMessage) => ChatMessage) => {
       setMessages((current) =>
@@ -1668,7 +1715,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           conversationIdRef.current = event.conversation_id;
           setConversationId(event.conversation_id);
           syncChatUrl(event.conversation_id, { replace: true });
-          void loadHistory();
+          if (shouldLoadHistoryRef.current) {
+            void loadHistory();
+          }
           break;
 
         case "error":
@@ -1808,7 +1857,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       warmChatWidgets();
       if (isAdminRef.current) warmAdminChatWidgets();
       warmConfirmationCards();
-      void loadMediaHelpers();
+      void loadMediaHelpers().catch(() => undefined);
 
       const assistantId = extra?.retryMessageId ?? nextId();
       if (extra?.retryMessageId) {
@@ -2060,7 +2109,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     warmChatWidgets();
     if (isAdminRef.current) warmAdminChatWidgets();
     warmConfirmationCards();
-    void loadMediaHelpers();
+    void loadMediaHelpers().catch(() => undefined);
     try {
       const conversation = await api.conversation(id);
       if (!isCurrentRequest(epoch)) return;
@@ -2188,10 +2237,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   useEffect(() => {
     return subscribeApiTransport((event) => {
       if (event.type !== "reconnect" || !activeRef.current) return;
-      if (!historyLoadedOkRef.current) {
+      if (shouldLoadHistoryRef.current && !historyLoadedOkRef.current) {
         void loadHistory();
       }
-      if (!alertsLoadedOkRef.current) {
+      if (hasLoadedAlertsRef.current && !alertsLoadedOkRef.current) {
         void loadAlerts();
       }
       const currentLoadError = threadLoadErrorRef.current;
@@ -2746,7 +2795,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
             tools: [],
           },
         ]);
-        void loadHistory();
+        if (shouldLoadHistoryRef.current) {
+          void loadHistory();
+        }
       }
     },
     [loadHistory],
@@ -2825,13 +2876,20 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     void loadHistory({ force: true });
   }, [loadHistory]);
 
+  // Loads History the first time it is needed and freshens it on later opens
+  // (from cache while that is recent). A failed load always goes to the network.
+  const refreshHistory = useCallback(() => {
+    if (historyLoadingRef.current) return;
+    const retrying = hasLoadedHistoryRef.current && !historyLoadedOkRef.current;
+    hasLoadedHistoryRef.current = true;
+    void loadHistory(retrying ? { force: true } : undefined);
+  }, [loadHistory]);
+
   const openHistory = useCallback(() => {
     setHasOpenedHistory(true);
     setShowHistory(true);
-    if (!historyLoadedOkRef.current && !historyLoadingRef.current) {
-      void loadHistory({ force: true });
-    }
-  }, [loadHistory]);
+    refreshHistory();
+  }, [refreshHistory]);
 
   const closeHistory = useCallback(() => setShowHistory(false), []);
 
@@ -2842,19 +2900,18 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       start: () => {
         setHasOpenedHistory(true);
         setHistoryPeeking(true);
+        refreshHistory();
       },
       move: (dx) => historyDrawerRef.current?.dragTo(dx),
       end: (commit) => {
         if (commit) {
           setShowHistory(true);
-          if (!historyLoadedOkRef.current && !historyLoadingRef.current) {
-            void loadHistory({ force: true });
-          }
+          if (!historyLoadedOkRef.current) refreshHistory();
         }
         setHistoryPeeking(false);
       },
     }),
-    [loadHistory],
+    [refreshHistory],
   );
   useTabSwipeLeading(active ? historySwipe : null);
   const handleAttachImageClick = useCallback(() => {

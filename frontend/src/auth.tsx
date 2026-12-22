@@ -21,6 +21,7 @@ import {
   subscribeApiTransport,
   type User,
 } from "./api";
+import { clearPushSyncFingerprint } from "./utils/push";
 import { clearReturnPath, saveReturnPath } from "./utils/returnPath";
 
 export const SIGNED_IN_HINT_KEY = "morpice_signed_in_hint";
@@ -186,6 +187,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     sessionExpiredRef.current = true;
     setSessionExpired(true);
     setUser(null);
+    clearPushSyncFingerprint();
     offlineRef.current = false;
     setOffline(false);
   }, []);
@@ -203,6 +205,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       sessionExpiredRef.current = false;
       setSessionExpired(false);
       clearReturnPath();
+      clearPushSyncFingerprint();
       setUser(null);
     }
   }, []);

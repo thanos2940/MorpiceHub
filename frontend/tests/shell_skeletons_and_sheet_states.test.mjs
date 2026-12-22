@@ -376,9 +376,9 @@ test("ChatHistorySheet distinguishes loading, error with retry (EN & EL), and em
     assert.ok(alertNode, "Error state must render role=alert recovery card");
     assert.ok(alertNode.textContent.includes("Couldn't load chat history."));
     const retryBtn = dom.findAll(
-      (n) => n.tagName === "BUTTON" && n.textContent.includes("Try again"),
+      (n) => n.tagName === "BUTTON" && n.textContent.includes(i18n.t("common.retry")),
     )[0];
-    assert.ok(retryBtn, "Error state must render Try again button");
+    assert.ok(retryBtn, "Error state must render a retry button");
     assert.equal(
       dom.stubDocument.body.textContent.includes("No previous conversations"),
       false,
@@ -416,7 +416,7 @@ test("ChatHistorySheet distinguishes loading, error with retry (EN & EL), and em
     });
     const elAlert = dom.findAll((n) => n.getAttribute?.("role") === "alert")[0];
     assert.ok(elAlert.textContent.includes("Δεν ήταν δυνατή η φόρτωση του ιστορικού συνομιλιών."));
-    assert.ok(elAlert.textContent.includes("Δοκίμασε ξανά"));
+    assert.ok(elAlert.textContent.includes(i18n.t("common.retry")));
 
     // 4. Empty state: only shown when !loading && !error && history.length === 0
     await i18n.changeLanguage("en");

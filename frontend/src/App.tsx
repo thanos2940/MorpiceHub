@@ -2,7 +2,7 @@ import { Suspense, lazy, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 
-import { api, prefetchBootConversations } from "./api";
+import { api } from "./api";
 import { prefetchAppConfig } from "./appConfig";
 import { hasSignedInHint, useAuth } from "./auth";
 import { Ambient } from "./components/Ambient";
@@ -99,6 +99,8 @@ export interface BootDataPrefetchOptions {
  * in parallel with GET /api/auth/me so mounted screens read warm cache entries
  * or join in-flight promises instead of waiting for a second round trip.
  */
+const DESKTOP_MEDIA_QUERY = "(min-width: 1024px)";
+
 export function prefetchBootData(
   pathname: string,
   options: BootDataPrefetchOptions = {},
@@ -118,12 +120,14 @@ export function prefetchBootData(
       }
       if (key === "chat") {
         tasks.push(
-          prefetchBootConversations(),
-          api.playbackCheckup().catch(() => undefined),
-          api.myEscalations().catch(() => undefined),
           api.myStatus().catch(() => undefined),
           api.downloads().catch(() => undefined),
         );
+        // Only the desktop sidebar shows History straight away. Phones load it
+        // when the drawer opens, and the landing alerts wait for idle time.
+        if (typeof window !== "undefined" && window.matchMedia?.(DESKTOP_MEDIA_QUERY).matches) {
+          tasks.push(api.conversations().catch(() => undefined));
+        }
       } else if (key === "requests") {
         tasks.push(
           api.myRequests().catch(() => undefined),

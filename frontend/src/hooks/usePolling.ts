@@ -17,6 +17,8 @@ interface PollingOptions {
    * Defaults to the active cadence (`activeMs` when active, `idleMs` when idle).
    */
   resumeMinElapsedMs?: number;
+  /** Optional startup delay before the first poll tick runs. */
+  initialDelayMs?: number;
 }
 
 /**
@@ -44,7 +46,14 @@ interface PollingOptions {
  */
 export function usePolling(
   poll: (signal: AbortSignal) => Promise<unknown>,
-  { activeMs, idleMs, isActive = false, enabled = true, resumeMinElapsedMs }: PollingOptions,
+  {
+    activeMs,
+    idleMs,
+    isActive = false,
+    enabled = true,
+    resumeMinElapsedMs,
+    initialDelayMs = 0,
+  }: PollingOptions,
 ): void {
   // Held in refs so a re-render with a new callback or a changed cadence does
   // not tear down and restart the timer.
@@ -57,6 +66,9 @@ export function usePolling(
 
   const resumeMinElapsedRef = useRef(resumeMinElapsedMs);
   resumeMinElapsedRef.current = resumeMinElapsedMs;
+
+  const initialDelayRef = useRef(initialDelayMs);
+  initialDelayRef.current = initialDelayMs;
 
   // Shared with the cadence effect below so it can pull a scheduled tick
   // forward without starting a competing chain.
@@ -114,10 +126,25 @@ export function usePolling(
     };
 
     runRef.current = () => void run();
-    void run();
+    const startDelay = Math.max(0, initialDelayRef.current);
+    if (startDelay > 0) {
+      scheduledDelayRef.current = startDelay;
+      timerRef.current = window.setTimeout(() => void run(), startDelay);
+    } else {
+      void run();
+    }
 
     const onVisibilityChange = () => {
-      if (cancelled || document.hidden || running) return;
+      if (cancelled) return;
+      if (document.hidden) {
+        // Hold a poll still waiting out its startup delay until the tab returns.
+        if (isFirstRun && startDelay > 0) {
+          window.clearTimeout(timerRef.current);
+          timerRef.current = undefined;
+        }
+        return;
+      }
+      if (running) return;
       if (lastCompletedAt !== null) {
         const minElapsed = resumeMinElapsedRef.current ?? delayRef.current;
         const elapsed = Math.max(0, Date.now() - lastCompletedAt);
