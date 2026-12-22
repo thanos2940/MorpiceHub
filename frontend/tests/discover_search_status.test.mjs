@@ -193,12 +193,17 @@ test("buildDiscoverStatusIndex excludes cancelled items and hidden watchlist ite
   );
 });
 
-test("matchDiscoverCandidateStatus enforces stuck > downloading > queued > completed precedence", () => {
+test("matchDiscoverCandidateStatus enforces stuck > importing > downloading > queued > completed precedence", () => {
   const requests = [
     { id: "r1", title: "Andor", year: 2022, media_type: "show", status: "completed" },
     { id: "r2", title: "Andor", year: 2022, media_type: "show", status: "queued" },
     { id: "r3", title: "Andor", year: 2022, media_type: "show", status: "downloading" },
+    { id: "r3b", title: "Andor", year: 2022, media_type: "show", status: "importing" },
     { id: "r4", title: "Andor", year: 2022, media_type: "show", status: "stuck" },
+    { id: "r4b", title: "Silo", year: 2023, media_type: "show", status: "completed" },
+    { id: "r4c", title: "Silo", year: 2023, media_type: "show", status: "queued" },
+    { id: "r4d", title: "Silo", year: 2023, media_type: "show", status: "downloading" },
+    { id: "r4e", title: "Silo", year: 2023, media_type: "show", status: "importing" },
     { id: "r5", title: "The Bear", year: 2022, media_type: "show", status: "completed" },
     { id: "r6", title: "The Bear", year: 2022, media_type: "show", status: "downloading" },
     { id: "r7", title: "The Bear", year: 2022, media_type: "show", status: "queued" },
@@ -213,6 +218,13 @@ test("matchDiscoverCandidateStatus enforces stuck > downloading > queued > compl
       index,
     ),
     "stuck",
+  );
+  assert.strictEqual(
+    matchDiscoverCandidateStatus(
+      { rating_key: "rk-silo", title: "Silo", year: 2023, media_type: "show" },
+      index,
+    ),
+    "importing",
   );
   assert.strictEqual(
     matchDiscoverCandidateStatus(
@@ -276,10 +288,12 @@ test("Requests.tsx wires discoverStatusIndex to visibleRequests, syncs requested
 
   // Status-specific semantic badge classes & localized labels
   assert.ok(src.includes('bg-positive/[0.14] text-positive'), "completed/requested badge must use positive token");
+  assert.ok(src.includes('bg-info/[0.14] text-info'), "importing badge must use info token");
   assert.ok(src.includes('bg-accent/[0.15] text-accent-text'), "downloading badge must use accent token");
   assert.ok(src.includes('bg-fill-2 text-label-2'), "queued badge must use neutral fill-2/label-2 token");
   assert.ok(src.includes('bg-warning/[0.14] text-warning'), "stuck badge must use warning token");
   assert.ok(src.includes('t("requests.status.completed")'));
+  assert.ok(src.includes('t("requests.status.importing")'));
   assert.ok(src.includes('t("requests.status.downloading")'));
   assert.ok(src.includes('t("requests.status.queued")'));
   assert.ok(src.includes('t("requests.status.stuck")'));

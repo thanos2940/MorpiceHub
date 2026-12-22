@@ -2474,15 +2474,17 @@ const DiscoverCandidateRow = memo(function DiscoverCandidateRow({
   const statusToneClass =
     existingStatus === "completed"
       ? "bg-positive/[0.14] text-positive"
-      : existingStatus === "downloading" || existingStatus === "importing"
-        ? "bg-accent/[0.15] text-accent-text"
-        : existingStatus === "queued"
-          ? "bg-fill-2 text-label-2"
-          : existingStatus === "stuck"
-            ? "bg-warning/[0.14] text-warning"
-            : isSessionRequested
-              ? "bg-positive/[0.14] text-positive"
-              : "btn-tinted";
+      : existingStatus === "importing"
+        ? "bg-info/[0.14] text-info"
+        : existingStatus === "downloading"
+          ? "bg-accent/[0.15] text-accent-text"
+          : existingStatus === "queued"
+            ? "bg-fill-2 text-label-2"
+            : existingStatus === "stuck"
+              ? "bg-warning/[0.14] text-warning"
+              : isSessionRequested
+                ? "bg-positive/[0.14] text-positive"
+                : "btn-tinted";
 
   return (
     <li className="row gap-3.5 py-3">
@@ -2525,6 +2527,11 @@ const DiscoverCandidateRow = memo(function DiscoverCandidateRow({
           <>
             <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
             <span>{t("requests.status.completed")}</span>
+          </>
+        ) : existingStatus === "importing" ? (
+          <>
+            <ClockIcon className="h-4 w-4 [stroke-width:2.2]" />
+            <span>{t("requests.status.importing")}</span>
           </>
         ) : existingStatus === "downloading" ? (
           <>
