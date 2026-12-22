@@ -22,6 +22,7 @@ from typing import Any
 from app.async_utils import empty_dict, empty_list
 from app.integrations.arr import queue_status, radarr, sonarr
 from app.integrations.base import (
+    CircuitBreakerOpenError,
     IntegrationError,
     ServiceMaintenanceError,
     format_service_unavailable_reason,
@@ -647,7 +648,13 @@ async def get_filtered_download_telemetry(
                 else ServiceMaintenanceError("qbittorrent")
             )
         elif isinstance(transfer_res, IntegrationError):
-            log.warning("qBittorrent unavailable, falling back to *arr queues only: %s", transfer_res)
+            if isinstance(transfer_res, CircuitBreakerOpenError):
+                log.debug(
+                    "qBittorrent skipped (circuit breaker open), falling back to *arr queues only: %s",
+                    transfer_res,
+                )
+            else:
+                log.warning("qBittorrent unavailable, falling back to *arr queues only: %s", transfer_res)
             degraded_reasons.append(format_service_unavailable_reason("qBittorrent", transfer_res))
             degraded["qbittorrent"] = sanitize_error_message(transfer_res)
             integration_errors.append(transfer_res)
@@ -668,7 +675,10 @@ async def get_filtered_download_telemetry(
             else ServiceMaintenanceError("radarr")
         )
     elif isinstance(radarr_res, IntegrationError):
-        log.warning("Radarr unavailable during download telemetry: %s", radarr_res)
+        if isinstance(radarr_res, CircuitBreakerOpenError):
+            log.debug("Radarr skipped during download telemetry (circuit breaker open): %s", radarr_res)
+        else:
+            log.warning("Radarr unavailable during download telemetry: %s", radarr_res)
         degraded_reasons.append(format_service_unavailable_reason("Radarr", radarr_res))
         degraded["radarr"] = sanitize_error_message(radarr_res)
         integration_errors.append(radarr_res)
@@ -689,7 +699,10 @@ async def get_filtered_download_telemetry(
             else ServiceMaintenanceError("sonarr")
         )
     elif isinstance(sonarr_res, IntegrationError):
-        log.warning("Sonarr unavailable during download telemetry: %s", sonarr_res)
+        if isinstance(sonarr_res, CircuitBreakerOpenError):
+            log.debug("Sonarr skipped during download telemetry (circuit breaker open): %s", sonarr_res)
+        else:
+            log.warning("Sonarr unavailable during download telemetry: %s", sonarr_res)
         degraded_reasons.append(format_service_unavailable_reason("Sonarr", sonarr_res))
         degraded["sonarr"] = sanitize_error_message(sonarr_res)
         integration_errors.append(sonarr_res)
@@ -782,7 +795,13 @@ async def get_filtered_download_telemetry(
             all_reasons = [*degraded_reasons, *maintenance_reasons]
             combined_reason = "; ".join(all_reasons) if all_reasons else None
         except IntegrationError as exc:
-            log.warning("qBittorrent unavailable, falling back to *arr queues only: %s", exc)
+            if isinstance(exc, CircuitBreakerOpenError):
+                log.debug(
+                    "qBittorrent skipped (circuit breaker open), falling back to *arr queues only: %s",
+                    exc,
+                )
+            else:
+                log.warning("qBittorrent unavailable, falling back to *arr queues only: %s", exc)
             degraded_reasons.append(format_service_unavailable_reason("qBittorrent", exc))
             degraded["qbittorrent"] = sanitize_error_message(exc)
             integration_errors.append(exc)
