@@ -39,7 +39,8 @@ test("ChatStage unmounts while idle and renders a horizon glow with a dot canvas
   assert.equal(renderToStaticMarkup(React.createElement(ChatStage, { phase: "idle", invokeKey: 0 })), "");
   const html = renderToStaticMarkup(React.createElement(ChatStage, { phase: "thinking", invokeKey: 1 }));
   assert.match(html, /class="chat-stage" data-phase="thinking" aria-hidden="true"/);
-  assert.equal((html.match(/class="chat-stage-lobe /g) ?? []).length, 5);
+  assert.equal((html.match(/class="chat-stage-lobe /g) ?? []).length, 2);
+  assert.doesNotMatch(html, /chat-stage-grain/);
   assert.match(html, /<canvas class="chat-stage-dots" aria-hidden="true">/);
   // The old floating blobs, sparks and edge rim are gone.
   assert.doesNotMatch(html, /chat-stage-orb|chat-stage-spark|chat-stage-rim/);
@@ -111,7 +112,7 @@ test("drawChatDots bounds ctx.fill() calls to the quantized bucket cap across vi
   ];
 
   for (const [width, height, pitch, maxRadius] of [
-    [390, 420, 10, 1.9],
+    [390, 420, 14, 1.9],
     [768, 420, 11, 2.1],
     [990, 420, 11, 2.1],
   ]) {
@@ -136,11 +137,16 @@ test("drawChatDots bounds ctx.fill() calls to the quantized bucket cap across vi
   }
 });
 
-test("ChatStageDots caches size via ResizeObserver, throttles to 30fps, and pauses when settling or inactive", async () => {
-  const { createChatStageDotsController, CHAT_DOTS_FRAME_INTERVAL_MS } = await server.ssrLoadModule(
-    "./src/components/ChatEffects.tsx",
-  );
+test("ChatStageDots caches size via ResizeObserver, applies mobile DPR/pitch/20fps caps under 640px, keeps desktop at 30fps, and pauses when settling or inactive", async () => {
+  const {
+    createChatStageDotsController,
+    CHAT_DOTS_FRAME_INTERVAL_MS,
+    CHAT_DOTS_MOBILE_FRAME_INTERVAL_MS,
+    CHAT_DOTS_MOBILE_BREAKPOINT,
+  } = await server.ssrLoadModule("./src/components/ChatEffects.tsx");
   assert.equal(CHAT_DOTS_FRAME_INTERVAL_MS, 33);
+  assert.equal(CHAT_DOTS_MOBILE_FRAME_INTERVAL_MS, 50);
+  assert.equal(CHAT_DOTS_MOBILE_BREAKPOINT, 640);
 
   const palette = [
     [255, 214, 176],
@@ -227,8 +233,9 @@ test("ChatStageDots caches size via ResizeObserver, throttles to 30fps, and paus
     },
   );
   assert.ok(controller);
-  assert.equal(canvas.width, 780);
-  assert.equal(canvas.height, 840);
+  // Narrow mobile viewport (< 640px) caps canvas DPR to 1.
+  assert.equal(canvas.width, 390);
+  assert.equal(canvas.height, 420);
   assert.equal(clientWidthReads, 1);
   assert.equal(clientHeightReads, 1);
   assert.equal(rafQueue.size, 1);
@@ -247,25 +254,29 @@ test("ChatStageDots caches size via ResizeObserver, throttles to 30fps, and paus
   assert.equal(clientHeightReads, 1);
   assert.equal(rafQueue.size, 1);
 
-  // Tick 16ms later is skipped by the 33ms timestamp gate.
-  stepRaf(1032);
+  // Tick 34ms later is skipped on mobile by the 50ms (20fps) timestamp gate.
+  stepRaf(1050);
   assert.equal(clearCount, 1);
   assert.equal(clientWidthReads, 1);
   assert.equal(clientHeightReads, 1);
 
-  // Tick 34ms after last draw renders the next frame with zero layout reads.
-  stepRaf(1050);
+  // Tick 50ms after last draw renders the next mobile frame with zero layout reads.
+  stepRaf(1066);
   assert.equal(clearCount, 2);
   assert.equal(clientWidthReads, 1);
   assert.equal(clientHeightReads, 1);
 
-  // ResizeObserver updates backing buffer and redraws without reading clientWidth/Height.
+  // ResizeObserver switches to desktop (>= 640px): DPR scales to 2 and cadence becomes 33ms.
   roCallback([{ contentRect: { width: 768, height: 420 } }]);
   assert.equal(canvas.width, 1536);
   assert.equal(canvas.height, 840);
   assert.equal(clearCount, 3);
   assert.equal(clientWidthReads, 1);
   assert.equal(clientHeightReads, 1);
+
+  // Desktop tick 34ms after resize draw renders (33ms cadence).
+  stepRaf(1100);
+  assert.equal(clearCount, 4);
 
   // Entering settling cancels rAF and stops redrawing (CSS fades the last frame).
   controller.update({ phase: "settling", active: true });
@@ -275,7 +286,7 @@ test("ChatStageDots caches size via ResizeObserver, throttles to 30fps, and paus
   // Sending a follow-up while settling restarts the loop immediately.
   controller.update({ phase: "thinking", active: true });
   assert.equal(rafQueue.size, 1);
-  stepRaf(1090);
+  stepRaf(1140);
   assert.equal(clearCount, clearsAtSettling + 1);
 
   // Switching to another tab (active=false) pauses rAF.
@@ -320,15 +331,19 @@ test("stage motion is compositor-only and opt-in under prefers-reduced-motion", 
   const outsideMotion = stageCss.slice(0, motionBlockStart);
   assert.doesNotMatch(outsideMotion, /animation:/, "stage animations must be opt-in");
 
-  // Lights are flat ellipses centred below the screen with a soft falloff.
-  assert.match(cssBlock(".chat-stage-lobe"), /bottom:\s*-\d+%/);
-  for (let i = 1; i <= 5; i += 1) {
+  // Lights are 2 normal-blended flat ellipses centred below the screen with a soft falloff.
+  const lobeBase = cssBlock(".chat-stage-lobe");
+  assert.match(lobeBase, /bottom:\s*-\d+%/);
+  assert.doesNotMatch(lobeBase, /mix-blend-mode:\s*screen/);
+  for (let i = 1; i <= 2; i += 1) {
     const lobe = cssBlock(`.chat-stage-lobe-${i}`);
     assert.ok((lobe.match(/color-mix\(in oklab/g) ?? []).length >= 6, `lobe ${i} needs a gradual falloff`);
   }
+  assert.doesNotMatch(indexCss, /\.chat-stage-lobe-[345]\b/);
+  assert.doesNotMatch(indexCss, /\.chat-stage-grain\b|feTurbulence/);
   assert.match(cssBlock(".chat-stage-glow"), /mask-image:\s*linear-gradient/);
 
-  for (const name of ["chat-glow-swell", "chat-glow-breathe", "chat-lobe-a", "chat-lobe-b", "chat-lobe-c", "chat-stage-in"]) {
+  for (const name of ["chat-glow-swell", "chat-glow-breathe", "chat-lobe-a", "chat-lobe-b", "chat-stage-in"]) {
     const kf = new RegExp(`@keyframes ${name} \\{([\\s\\S]*?)\\n  \\}`).exec(indexCss);
     assert.ok(kf, `missing @keyframes ${name}`);
     const props = [...kf[1].matchAll(/^\s*([a-z-]+):/gm)].map((m) => m[1]);

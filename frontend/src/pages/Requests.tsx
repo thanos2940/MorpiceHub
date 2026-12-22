@@ -59,7 +59,7 @@ import {
 import { EmptyState } from "../components/EmptyState";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { useReportIssue } from "../components/Layout";
-import { AnimatedProgress } from "../components/Motion";
+import { AnimatedProgress, ProgressBar } from "../components/Motion";
 import { BarButton, NavBar } from "../components/NavBar";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { NotifyPrompt } from "../components/Notifications";
@@ -3235,17 +3235,17 @@ function QuotaMeterDetails({
                   {quota.movie.used}/{quota.movie.limit}
                 </span>
               </div>
-              <progress
-                className={`hub-progress ${
+              <ProgressBar
+                toneClass={
                   quota.movie.exceeded || quota.movie.watchlist_cap_exceeded
                     ? "hub-progress-danger"
                     : quota.movie.used / quota.movie.limit >= 0.8
                       ? "hub-progress-warn"
                       : "hub-progress-ok"
-                }`}
+                }
                 value={Math.min(quota.movie.used, quota.movie.limit)}
                 max={quota.movie.limit}
-                aria-label={t("requests.quotaBannerMovies", {
+                ariaLabel={t("requests.quotaBannerMovies", {
                   used: quota.movie.used,
                   limit: quota.movie.limit,
                 })}
@@ -3260,17 +3260,17 @@ function QuotaMeterDetails({
                   {quota.show.used}/{quota.show.limit}
                 </span>
               </div>
-              <progress
-                className={`hub-progress ${
+              <ProgressBar
+                toneClass={
                   quota.show.exceeded || quota.show.watchlist_cap_exceeded
                     ? "hub-progress-danger"
                     : quota.show.used / quota.show.limit >= 0.8
                       ? "hub-progress-warn"
                       : "hub-progress-ok"
-                }`}
+                }
                 value={Math.min(quota.show.used, quota.show.limit)}
                 max={quota.show.limit}
-                aria-label={t("requests.quotaBannerShows", {
+                ariaLabel={t("requests.quotaBannerShows", {
                   used: quota.show.used,
                   limit: quota.show.limit,
                 })}

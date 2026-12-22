@@ -26,7 +26,7 @@ export const StaggerItem = memo(function StaggerItem({
   );
 });
 
-/** Smooth CSS-animated progress bar with optional active shimmer. */
+/** Smooth compositor-only progress bar with optional active shimmer. */
 export function AnimatedProgress({
   value,
   toneClass = "bg-accent",
@@ -40,7 +40,9 @@ export function AnimatedProgress({
   className?: string;
   ariaLabel?: string;
 }) {
-  const clamped = Math.max(0, Math.min(100, value));
+  const safeValue = Number.isFinite(value) ? value : 0;
+  const clamped = Math.max(0, Math.min(100, safeValue));
+  const ratio = clamped / 100;
   return (
     <div
       role="progressbar"
@@ -51,8 +53,8 @@ export function AnimatedProgress({
       className={`progress relative ${className}`}
     >
       <span
-        style={{ width: `${clamped}%` }}
-        className={`relative overflow-hidden ${toneClass}`}
+        style={{ transform: `scaleX(${ratio})` }}
+        className={`relative w-full origin-left overflow-hidden ${toneClass}`}
       >
         {active && clamped > 0 && clamped < 100 && (
           <span
@@ -61,6 +63,46 @@ export function AnimatedProgress({
           />
         )}
       </span>
+    </div>
+  );
+}
+
+/** Shared compositor-only progress bar using transform: scaleX(...) with full ARIA semantics. */
+export function ProgressBar({
+  value,
+  max = 100,
+  toneClass = "",
+  className = "",
+  ariaLabel,
+  "aria-label": ariaLabelAttr,
+}: {
+  value: number;
+  max?: number;
+  toneClass?: string;
+  className?: string;
+  ariaLabel?: string;
+  "aria-label"?: string;
+}) {
+  const safeMax = Number.isFinite(max) && max > 0 ? max : 100;
+  const safeValue = Number.isFinite(value) ? value : 0;
+  const clamped = Math.max(0, Math.min(safeMax, safeValue));
+  const ratio = clamped / safeMax;
+  const valuenow = safeMax === 100 ? Math.round(clamped) : Math.round(clamped * 100) / 100;
+  const resolvedLabel = ariaLabelAttr ?? ariaLabel;
+  return (
+    <div
+      role="progressbar"
+      aria-valuemin={0}
+      aria-valuemax={safeMax}
+      aria-valuenow={valuenow}
+      aria-label={resolvedLabel}
+      className={`hub-progress ${toneClass} ${className}`.trim()}
+    >
+      <span
+        aria-hidden="true"
+        className="hub-progress-fill"
+        style={{ transform: `scaleX(${ratio})` }}
+      />
     </div>
   );
 }

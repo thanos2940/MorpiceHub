@@ -3957,12 +3957,12 @@ function StatusCard({
           >
             <span
               aria-hidden="true"
-              className={`block h-full rounded-full transition-[width] duration-1000 ease-smooth ${
+              className={`block h-full w-full origin-left rounded-full transition-transform duration-1000 ease-smooth ${
                 lead.stuck
                   ? "bg-warning/70"
                   : "bg-gradient-to-r from-accent to-accent-glow shadow-[0_0_8px_rgb(240_180_130/0.6)]"
               }`}
-              style={{ width: `${progress}%` }}
+              style={{ transform: `scaleX(${Math.max(0, Math.min(100, progress)) / 100})` }}
             />
           </span>
         </button>

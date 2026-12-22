@@ -2,6 +2,7 @@ import { useTranslation } from "react-i18next";
 
 import type { QuotaMeter } from "../api";
 import { formatShortDate } from "../utils/dateFormat";
+import { ProgressBar } from "./Motion";
 
 export function progressToneClass(used: number, limit: number, exceeded: boolean): string {
   if (exceeded || used >= limit) return "hub-progress-danger";
@@ -39,12 +40,12 @@ export function QuotaMeterRow({
   const hasCap = meter.watchlist_cap != null && meter.watchlist_cap > 0;
 
   const progressBar = hasLimit && meter.limit != null && (
-    <progress
-      className={`hub-progress ${progressToneClass(
+    <ProgressBar
+      toneClass={progressToneClass(
         meter.used,
         meter.limit,
         meter.exceeded || meter.watchlist_cap_exceeded,
-      )}`}
+      )}
       value={Math.min(meter.used, meter.limit)}
       max={meter.limit}
       aria-label={`${label}: ${meter.used} / ${meter.limit}`}

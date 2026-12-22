@@ -21,6 +21,7 @@ import {
   UserIcon,
   XIcon,
 } from "./Icons";
+import { ProgressBar } from "./Motion";
 import { Poster } from "./Poster";
 import { QuotaMeterRow } from "./QuotaMeterRow";
 
@@ -187,11 +188,12 @@ export function AdminSessionsWidget({
                 </div>
 
                 <div className="mt-2 flex items-center gap-2.5">
-                  <progress
-                    className={`hub-progress flex-1 ${diag?.severity === "problem" ? "hub-progress-danger" : diag?.is_transcoding ? "hub-progress-warn" : "hub-progress-ok"}`}
+                  <ProgressBar
+                    className="flex-1"
+                    toneClass={diag?.severity === "problem" ? "hub-progress-danger" : diag?.is_transcoding ? "hub-progress-warn" : "hub-progress-ok"}
                     value={pct}
                     max={100}
-                    aria-label={`${userName} — ${streamTitle} (${Math.round(pct)}%)`}
+                    ariaLabel={`${userName} — ${streamTitle} (${Math.round(pct)}%)`}
                   />
                   <span className="shrink-0 text-footnote font-semibold tabular-nums text-label-2">
                     {Math.round(pct)}%
@@ -378,11 +380,11 @@ export function AdminHealthWidget({ widget }: { widget: AdminHealthData }) {
                     ({pct}%)
                   </span>
                 </div>
-                <progress
-                  className={`hub-progress ${disk.low ? "hub-progress-danger" : pct >= 85 ? "hub-progress-warn" : "hub-progress-ok"}`}
+                <ProgressBar
+                  toneClass={disk.low ? "hub-progress-danger" : pct >= 85 ? "hub-progress-warn" : "hub-progress-ok"}
                   value={used}
                   max={total}
-                  aria-label={t("chat.widgets.diskUsageLabel", {
+                  ariaLabel={t("chat.widgets.diskUsageLabel", {
                     path: disk.path,
                     defaultValue: `Disk usage for ${disk.path}`,
                   })}

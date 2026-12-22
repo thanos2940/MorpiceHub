@@ -12,6 +12,7 @@ import {
   type StuckReason,
 } from "../api";
 import { useAppConfig } from "../appConfig";
+import { ProgressBar } from "./Motion";
 import { formatShortDate } from "../utils/dateFormat";
 import {
   getActiveDownloadSpeed,
@@ -336,13 +337,12 @@ function MediaStatusWidget({
               {isImportingDl ? 100 : Math.round(pct)}%
             </span>
           </div>
-          <progress
-            className={`hub-progress mt-1.5 ${
-              dl.stuck ? "hub-progress-warn" : isImportingDl ? "hub-progress-info" : ""
-            }`}
+          <ProgressBar
+            className="mt-1.5"
+            toneClass={dl.stuck ? "hub-progress-warn" : isImportingDl ? "hub-progress-info" : ""}
             value={isImportingDl ? 100 : pct}
             max={100}
-            aria-label={t("chat.widgets.progressLabel", { title: widget.title })}
+            ariaLabel={t("chat.widgets.progressLabel", { title: widget.title })}
           />
           {stuckBlurb && (
             <p className="mt-2 text-footnote text-warning">{stuckBlurb}</p>
@@ -775,13 +775,12 @@ function DownloadsWidget({
                 </span>
               </div>
 
-              <progress
-                className={`hub-progress mt-1.5 ${
-                  item.stuck ? "hub-progress-warn" : isImporting ? "hub-progress-info" : ""
-                }`}
+              <ProgressBar
+                className="mt-1.5"
+                toneClass={item.stuck ? "hub-progress-warn" : isImporting ? "hub-progress-info" : ""}
                 value={pct}
                 max={100}
-                aria-label={`${item.title} ${Math.round(pct)}%`}
+                ariaLabel={`${item.title} ${Math.round(pct)}%`}
               />
 
               {stuckBlurb && (

@@ -117,6 +117,8 @@ function readDotPalette(el: Element): Rgb[] {
 }
 
 export const CHAT_DOTS_FRAME_INTERVAL_MS = 33;
+export const CHAT_DOTS_MOBILE_FRAME_INTERVAL_MS = 50;
+export const CHAT_DOTS_MOBILE_BREAKPOINT = 640;
 
 export interface ChatStageDotsControllerEnv {
   reducedMotion?: boolean;
@@ -175,7 +177,8 @@ export function createChatStageDotsController(
   const applySize = (nextW: number, nextH: number): boolean => {
     const w = Math.max(0, Math.round(nextW));
     const h = Math.max(0, Math.round(nextH));
-    const nextDpr = Math.min(2, getDpr());
+    const maxDpr = w < CHAT_DOTS_MOBILE_BREAKPOINT ? 1 : 2;
+    const nextDpr = Math.min(maxDpr, getDpr());
     let resized = false;
     width = w;
     height = h;
@@ -200,9 +203,9 @@ export function createChatStageDotsController(
     level = reduced ? target : level + (target - level) * 0.07;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
-    const wide = width >= 640;
+    const wide = width >= CHAT_DOTS_MOBILE_BREAKPOINT;
     drawChatDots(ctx, width, height, reduced ? 4 : (now - start) / 1000, level, {
-      pitch: wide ? 11 : 10,
+      pitch: wide ? 11 : 14,
       maxRadius: wide ? 2.1 : 1.9,
       palette,
     });
@@ -218,7 +221,11 @@ export function createChatStageDotsController(
   const loop = (now: number) => {
     raf = 0;
     if (!shouldAnimate()) return;
-    if (now - lastDraw >= CHAT_DOTS_FRAME_INTERVAL_MS) {
+    const frameInterval =
+      width < CHAT_DOTS_MOBILE_BREAKPOINT
+        ? CHAT_DOTS_MOBILE_FRAME_INTERVAL_MS
+        : CHAT_DOTS_FRAME_INTERVAL_MS;
+    if (now - lastDraw >= frameInterval) {
       lastDraw = now;
       draw(now);
     }
@@ -417,11 +424,7 @@ export function ChatStage({
           <div className="chat-stage-breath">
             <span className="chat-stage-lobe chat-stage-lobe-1" />
             <span className="chat-stage-lobe chat-stage-lobe-2" />
-            <span className="chat-stage-lobe chat-stage-lobe-3" />
-            <span className="chat-stage-lobe chat-stage-lobe-4" />
-            <span className="chat-stage-lobe chat-stage-lobe-5" />
           </div>
-          <span className="chat-stage-grain" />
         </div>
       </div>
       <ChatStageDots phase={phase} active={active} />
