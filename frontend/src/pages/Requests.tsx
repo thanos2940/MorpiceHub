@@ -511,7 +511,6 @@ export interface DiscoverStatusIndex {
     Array<{ year: number | null; status: DiscoverRequestStatus; ratingKey: string | null }>
   >;
 }
-export type DiscoverRequestIndex = DiscoverStatusIndex;
 export interface RequestedSessionEntry {
   title: string;
   media_type: string;
@@ -610,13 +609,6 @@ export function extractRequestRatingKey(
 function yearsMatchOrNull(a: number | null | undefined, b: number | null | undefined): boolean {
   if (a == null || b == null) return true;
   return Math.abs(a - b) <= 1;
-}
-
-export function buildDiscoverRequestIndex(
-  requests: RequestItemWithKey[],
-  hiddenWatchlistKeys: ReadonlySet<string> = new Set(),
-): DiscoverRequestIndex {
-  return buildDiscoverStatusIndex(requests, hiddenWatchlistKeys);
 }
 
 export type WatchlistKeyIndex = Map<

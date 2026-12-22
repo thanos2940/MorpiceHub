@@ -1176,7 +1176,7 @@ function invalidationTargetsForMutation(path: string, method: string): string[] 
   if (path === "/chat/confirm/cancel") {
     return ["/chat/conversations", "/chat/conversations/"];
   }
-  if (path === "/chat/prepare-escalation" || path === "/chat/escalate") {
+  if (path === "/chat/escalate") {
     return [
       "/status/escalations/mine",
       "/admin/escalations",
@@ -1598,8 +1598,6 @@ export const api = {
   logout: () => request<{ status: string }>("/auth/logout", { method: "POST" }),
 
   // --- status -------------------------------------------------------------
-  serverStatus: (options?: GetRequestOptions) =>
-    request<ServerLoad>("/status", undefined, DEFAULT_TIMEOUT_MS, options),
   myStatus: (options?: GetRequestOptions) =>
     request<{ available: boolean; sessions: PlaybackSession[]; maintenance?: boolean }>(
       "/status/me",
@@ -1702,30 +1700,6 @@ export const api = {
     request<{ ok: boolean; cancelled?: boolean; message: string }>("/chat/confirm/cancel", {
       method: "POST",
       body: JSON.stringify({ token }),
-    }),
-  prepareEscalation: (
-    summary?: string,
-    conversationId?: number | null,
-    signal?: AbortSignal,
-  ) =>
-    request<{
-      token: string;
-      kind: "contact_owner";
-      payload: {
-        summary?: string;
-        severity?: string;
-        session_count?: number;
-        active_stream?: {
-          title?: string;
-          player?: string;
-          is_transcoding?: boolean;
-        };
-      };
-      conversation_id: number;
-    }>("/chat/prepare-escalation", {
-      method: "POST",
-      body: JSON.stringify({ summary: summary ?? null, conversation_id: conversationId ?? null }),
-      signal,
     }),
   escalationPreview: (signal?: AbortSignal) =>
     request<{
