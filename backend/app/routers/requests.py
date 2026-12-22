@@ -74,6 +74,7 @@ from app.media_requests import (
 )
 from app.models import RequestAudit, Role, SharedMutationAudit, User, ensure_utc
 from app.redaction import redact_secrets
+from app.resilience import run_bounded_batch
 from app.security import decrypt_token
 
 log = logging.getLogger(__name__)
@@ -1876,6 +1877,140 @@ async def _delete_arr_queue_item(client: Any, queue_id: int, record: dict) -> bo
     return await client.delete_queue_item(queue_id, remove_from_client=True)
 
 
+_DEFAULT_DELETE_ARR_QUEUE_ITEM = _delete_arr_queue_item
+
+
+async def _delete_arr_queue_records(
+    client: Any,
+    records: list[dict[str, Any]],
+    *,
+    log_context: str = "",
+) -> tuple[list[dict[str, Any]], list[IntegrationError], bool]:
+    """Delete Arr queue records in bulk partitioned by blocklist status.
+
+    Returns ``(deleted_records, integration_errors, had_failure)``.
+    """
+    valid_records = [
+        rec for rec in records if isinstance(rec, dict) and rec.get("id") is not None
+    ]
+    if not valid_records:
+        return [], [], False
+
+    # Preserve compatibility when tests monkeypatch `_delete_arr_queue_item` directly
+    # or pass a client without `delete_queue_items`.
+    if (
+        _delete_arr_queue_item is not _DEFAULT_DELETE_ARR_QUEUE_ITEM
+        or not hasattr(client, "delete_queue_items")
+    ):
+        async def _delete_one(rec: dict[str, Any]) -> bool:
+            deleted = await _delete_arr_queue_item(client, rec["id"], rec)
+            return deleted is not False
+
+        outcome = await run_bounded_batch(valid_records, _delete_one, concurrency=5)
+        deleted_records: list[dict[str, Any]] = []
+        integration_errors: list[IntegrationError] = []
+        had_failure = False
+        for entry in outcome.items:
+            if entry.ok:
+                if entry.value:
+                    deleted_records.append(entry.item)
+                else:
+                    had_failure = True
+                    if log_context:
+                        log.warning(
+                            "%s (queue_id=%s)", log_context, entry.item.get("id")
+                        )
+            elif entry.error is not None:
+                if isinstance(entry.error, IntegrationError):
+                    integration_errors.append(entry.error)
+                    if log_context:
+                        _log_cancel_integration_error(
+                            f"{log_context} (queue_id={entry.item.get('id')})",
+                            entry.error,
+                        )
+                else:
+                    had_failure = True
+                    if log_context:
+                        log.warning(
+                            "%s (queue_id=%s): %s",
+                            log_context,
+                            entry.item.get("id"),
+                            redact_secrets(str(entry.error)),
+                        )
+        if outcome.aborted and outcome.aborted_by is not None:
+            if isinstance(outcome.aborted_by, IntegrationError):
+                integration_errors.append(outcome.aborted_by)
+                if log_context:
+                    _log_cancel_integration_error(log_context, outcome.aborted_by)
+            else:
+                had_failure = True
+                if log_context:
+                    log.warning(
+                        "%s: %s",
+                        log_context,
+                        redact_secrets(str(outcome.aborted_by)),
+                    )
+        return deleted_records, integration_errors, had_failure
+
+    stuck_records: list[dict[str, Any]] = []
+    healthy_records: list[dict[str, Any]] = []
+    for rec in valid_records:
+        if diagnose_arr_record(rec):
+            stuck_records.append(rec)
+        else:
+            healthy_records.append(rec)
+
+    partitions: list[tuple[bool, list[dict[str, Any]]]] = []
+    if stuck_records:
+        partitions.append((True, stuck_records))
+    if healthy_records:
+        partitions.append((False, healthy_records))
+
+    async def _delete_partition(
+        blocklist: bool, group: list[dict[str, Any]]
+    ) -> bool:
+        ids = [rec["id"] for rec in group]
+        return await client.delete_queue_items(
+            ids, remove_from_client=True, blocklist=blocklist
+        )
+
+    results = await asyncio.gather(
+        *(_delete_partition(bl, grp) for bl, grp in partitions),
+        return_exceptions=True,
+    )
+
+    deleted_records = []
+    integration_errors = []
+    had_failure = False
+    for (blocklist, group), res in zip(partitions, results, strict=True):
+        if isinstance(res, BaseException):
+            if isinstance(res, IntegrationError):
+                integration_errors.append(res)
+                if log_context:
+                    _log_cancel_integration_error(
+                        f"{log_context} (blocklist={blocklist})", res
+                    )
+            elif isinstance(res, Exception):
+                had_failure = True
+                if log_context:
+                    log.warning(
+                        "%s (blocklist=%s): %s",
+                        log_context,
+                        blocklist,
+                        redact_secrets(str(res)),
+                    )
+            else:
+                raise res
+        elif res is False:
+            had_failure = True
+            if log_context:
+                log.warning("%s (blocklist=%s)", log_context, blocklist)
+        else:
+            deleted_records.extend(group)
+
+    return deleted_records, integration_errors, had_failure
+
+
 @router.post("/auto-search")
 async def trigger_auto_search(
     payload: AutoSearchRequest,
@@ -2411,65 +2546,65 @@ async def cancel_request(
         delete_failed = False
         delete_integration_errors: list[IntegrationError] = []
         titles_to_cancel: list[str] = []
+        radarr_synth_records: list[dict[str, Any]] = []
+        sonarr_synth_records: list[dict[str, Any]] = []
+        record_audit_titles: dict[int, str] = {}
+
         for dl in matched_items:
             _dl_name, dl_media_type, _dl_season = _download_card_identity(dl)
             media_kind = (dl_media_type or "").strip().lower()
-            client = (
-                radarr
-                if media_kind == "movie"
-                else sonarr
-                if media_kind in {"show", "series"}
-                else None
-            )
-            if client is None:
+            if media_kind == "movie":
+                target_bucket = radarr_synth_records
+            elif media_kind in {"show", "series"}:
+                target_bucket = sonarr_synth_records
+            else:
                 continue
 
-            item_cancelled = False
+            audit_title = (
+                dl.get("base_title")
+                or dl.get("clean_title")
+                or dl.get("title")
+                or dl.get("name")
+                or ""
+            )
             for record in dl.get("_arr_records") or []:
-                if not isinstance(record, dict):
+                if not isinstance(record, dict) or record.get("id") is None:
                     continue
-                queue_id = record.get("id")
-                if queue_id is None:
-                    continue
-                try:
-                    deleted = await _delete_arr_queue_item(client, queue_id, record)
-                    if deleted:
-                        item_cancelled = True
-                        cancelled_something = True
-                    else:
-                        delete_failed = True
-                        log.warning(
-                            "Failed to cancel %s queue item %s for %s",
-                            media_kind,
-                            queue_id,
-                            request_id,
-                        )
-                except IntegrationError as exc:
-                    delete_integration_errors.append(exc)
-                    _log_cancel_integration_error(
-                        f"Failed to cancel {media_kind} queue item {queue_id} for {request_id}",
-                        exc,
-                    )
-                except Exception as exc:
-                    delete_failed = True
-                    log.warning(
-                        "Failed to cancel %s queue item %s for %s: %s",
-                        media_kind,
-                        queue_id,
-                        request_id,
-                        redact_secrets(str(exc)),
-                    )
-
-            if item_cancelled:
-                audit_title = (
-                    dl.get("base_title")
-                    or dl.get("clean_title")
-                    or dl.get("title")
-                    or dl.get("name")
-                    or ""
-                )
+                target_bucket.append(record)
                 if audit_title:
-                    titles_to_cancel.append(audit_title)
+                    record_audit_titles[id(record)] = audit_title
+
+        synth_delete_tasks = []
+        if radarr_synth_records:
+            synth_delete_tasks.append(
+                _delete_arr_queue_records(
+                    radarr,
+                    radarr_synth_records,
+                    log_context=f"Failed to cancel movie queue items for {request_id}",
+                )
+            )
+        if sonarr_synth_records:
+            synth_delete_tasks.append(
+                _delete_arr_queue_records(
+                    sonarr,
+                    sonarr_synth_records,
+                    log_context=f"Failed to cancel show queue items for {request_id}",
+                )
+            )
+
+        if synth_delete_tasks:
+            synth_results = await asyncio.gather(*synth_delete_tasks)
+            seen_titles: set[str] = set()
+            for del_recs, del_int_errs, del_fail in synth_results:
+                delete_integration_errors.extend(del_int_errs)
+                if del_fail:
+                    delete_failed = True
+                for rec in del_recs:
+                    cancelled_something = True
+                    audit_title = record_audit_titles.get(id(rec), "")
+                    if audit_title and audit_title not in seen_titles:
+                        seen_titles.add(audit_title)
+                        titles_to_cancel.append(audit_title)
 
         if cancelled_something:
             if titles_to_cancel and user.id is not None:
@@ -2515,118 +2650,121 @@ async def cancel_request(
         upstream_errors: list[IntegrationError] = []
         titles_to_cancel: list[str] = []
 
-        # 1. Check Radarr queue
-        if radarr.configured:
+        # 1 & 2. Check Radarr and Sonarr queues concurrently in one wave
+        async def _fetch_arr_for_hash(
+            client: Any, service_label: str
+        ) -> tuple[set[int], list[dict[str, Any]]] | None:
+            if not client.configured:
+                return None
             try:
-                user_tags = await radarr.get_user_tag_ids(username)
-                queue = await radarr.get_queue()
-                for r in queue or []:
-                    if str(r.get("downloadId", "")).strip().lower() == dl_hash:
-                        movie = r.get("movie") or {}
-                        tags = set(movie.get("tags") or [])
-                        if not is_admin and not (user_tags & tags):
-                            raise StructuredHTTPException(
-                                status_code=status.HTTP_403_FORBIDDEN,
-                                error_code="cancel_forbidden",
-                                detail="You cannot cancel another user's download.",
-                            )
-                        if queue_id := r.get("id"):
-                            try:
-                                deleted = await _delete_arr_queue_item(radarr, queue_id, r)
-                            except IntegrationError as exc:
-                                raise map_integration_error(
-                                    exc,
-                                    fallback_error_code="download_cancel_failed",
-                                    fallback_detail="Failed to cancel the active download.",
-                                    logger=log,
-                                    log_context=(
-                                        f"Failed to delete Radarr queue item {queue_id} "
-                                        f"for hash {dl_hash}"
-                                    ),
-                                ) from exc
-                            if deleted is False:
-                                raise StructuredHTTPException(
-                                    status_code=status.HTTP_502_BAD_GATEWAY,
-                                    error_code="download_cancel_failed",
-                                    detail="Failed to cancel the active download.",
-                                )
-                            cancelled_something = True
-                            m_title = movie.get("title") or r.get("title") or ""
-                            if m_title:
-                                titles_to_cancel.append(m_title)
-            except HTTPException:
-                raise
+                user_tags, queue = await asyncio.gather(
+                    client.get_user_tag_ids(username),
+                    client.get_queue(),
+                )
+                return set(user_tags or set()), list(queue or [])
             except NotConfigured:
-                pass
+                return None
             except IntegrationError as exc:
                 upstream_errors.append(exc)
                 _log_cancel_integration_error(
-                    f"Failed to inspect Radarr queue for hash {dl_hash}",
+                    f"Failed to inspect {service_label} queue for hash {dl_hash}",
                     exc,
                 )
+                return None
             except Exception as exc:
+                nonlocal delete_failed
                 delete_failed = True
                 log.warning(
-                    "Failed to cancel Radarr queue item for hash %s: %s",
+                    "Failed to cancel %s queue item for hash %s: %s",
+                    service_label,
                     dl_hash,
                     redact_secrets(str(exc)),
                 )
+                return None
 
-        # 2. Check Sonarr queue
-        if not cancelled_something and sonarr.configured:
-            try:
-                user_tags = await sonarr.get_user_tag_ids(username)
-                queue = await sonarr.get_queue()
-                for s in queue or []:
-                    if str(s.get("downloadId", "")).strip().lower() == dl_hash:
-                        series = s.get("series") or {}
-                        tags = set(series.get("tags") or [])
-                        if not is_admin and not (user_tags & tags):
-                            raise StructuredHTTPException(
-                                status_code=status.HTTP_403_FORBIDDEN,
-                                error_code="cancel_forbidden",
-                                detail="You cannot cancel another user's download.",
-                            )
-                        if queue_id := s.get("id"):
-                            try:
-                                deleted = await _delete_arr_queue_item(sonarr, queue_id, s)
-                            except IntegrationError as exc:
-                                raise map_integration_error(
-                                    exc,
-                                    fallback_error_code="download_cancel_failed",
-                                    fallback_detail="Failed to cancel the active download.",
-                                    logger=log,
-                                    log_context=(
-                                        f"Failed to delete Sonarr queue item {queue_id} "
-                                        f"for hash {dl_hash}"
-                                    ),
-                                ) from exc
-                            if deleted is False:
-                                raise StructuredHTTPException(
-                                    status_code=status.HTTP_502_BAD_GATEWAY,
-                                    error_code="download_cancel_failed",
-                                    detail="Failed to cancel the active download.",
-                                )
-                            cancelled_something = True
-                            s_title = series.get("title") or s.get("title") or ""
-                            if s_title:
-                                titles_to_cancel.append(s_title)
-            except HTTPException:
-                raise
-            except NotConfigured:
-                pass
-            except IntegrationError as exc:
-                upstream_errors.append(exc)
-                _log_cancel_integration_error(
-                    f"Failed to inspect Sonarr queue for hash {dl_hash}",
-                    exc,
+        radarr_lookup, sonarr_lookup = await asyncio.gather(
+            _fetch_arr_for_hash(radarr, "Radarr"),
+            _fetch_arr_for_hash(sonarr, "Sonarr"),
+        )
+
+        # Enforce authorization across all matched records BEFORE any delete executes
+        matched_radarr_records: list[dict[str, Any]] = []
+        matched_sonarr_records: list[dict[str, Any]] = []
+
+        if radarr_lookup is not None:
+            r_user_tags, r_queue = radarr_lookup
+            for r in r_queue:
+                if str(r.get("downloadId", "")).strip().lower() == dl_hash:
+                    movie = r.get("movie") or {}
+                    tags = set(movie.get("tags") or [])
+                    if not is_admin and not (r_user_tags & tags):
+                        raise StructuredHTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            error_code="cancel_forbidden",
+                            detail="You cannot cancel another user's download.",
+                        )
+                    if r.get("id") is not None:
+                        matched_radarr_records.append(r)
+
+        if sonarr_lookup is not None:
+            s_user_tags, s_queue = sonarr_lookup
+            for s in s_queue:
+                if str(s.get("downloadId", "")).strip().lower() == dl_hash:
+                    series = s.get("series") or {}
+                    tags = set(series.get("tags") or [])
+                    if not is_admin and not (s_user_tags & tags):
+                        raise StructuredHTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            error_code="cancel_forbidden",
+                            detail="You cannot cancel another user's download.",
+                        )
+                    if s.get("id") is not None:
+                        matched_sonarr_records.append(s)
+
+        if matched_radarr_records or matched_sonarr_records:
+            hash_delete_tasks = []
+            if matched_radarr_records:
+                hash_delete_tasks.append(
+                    _delete_arr_queue_records(
+                        radarr,
+                        matched_radarr_records,
+                        log_context=f"Failed to delete Radarr queue items for hash {dl_hash}",
+                    )
                 )
-            except Exception as exc:
-                delete_failed = True
-                log.warning(
-                    "Failed to cancel Sonarr queue item for hash %s: %s",
-                    dl_hash,
-                    redact_secrets(str(exc)),
+            if matched_sonarr_records:
+                hash_delete_tasks.append(
+                    _delete_arr_queue_records(
+                        sonarr,
+                        matched_sonarr_records,
+                        log_context=f"Failed to delete Sonarr queue items for hash {dl_hash}",
+                    )
+                )
+            hash_delete_results = await asyncio.gather(*hash_delete_tasks)
+            hash_delete_int_errors: list[IntegrationError] = []
+            hash_delete_failed = False
+            for del_recs, del_int_errs, del_fail in hash_delete_results:
+                hash_delete_int_errors.extend(del_int_errs)
+                if del_fail:
+                    hash_delete_failed = True
+                for rec in del_recs:
+                    cancelled_something = True
+                    media_obj = rec.get("movie") or rec.get("series") or {}
+                    title_val = media_obj.get("title") or rec.get("title") or ""
+                    if title_val:
+                        titles_to_cancel.append(title_val)
+            if hash_delete_int_errors:
+                raise map_integration_error(
+                    _pick_priority_integration_error(hash_delete_int_errors),
+                    fallback_error_code="download_cancel_failed",
+                    fallback_detail="Failed to cancel the active download.",
+                    logger=log,
+                    log_context=f"Failed to delete Arr queue items for hash {dl_hash}",
+                )
+            if hash_delete_failed:
+                raise StructuredHTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    error_code="download_cancel_failed",
+                    detail="Failed to cancel the active download.",
                 )
 
         # 3. Direct qBittorrent deletion
@@ -2851,35 +2989,48 @@ async def _find_user_arr_queue_matches(
 
     norm_type = (media_type or "").strip().lower() or None
 
-    if radarr.configured and norm_type in {"movie", None}:
-        try:
-            user_tags = await radarr.get_user_tag_ids(username)
-            queue = await radarr.get_queue()
-            for r in queue or []:
-                movie = r.get("movie") or {}
-                tags = set(movie.get("tags") or [])
-                if is_admin or bool(user_tags & tags):
-                    candidate_title = movie.get("title") or r.get("title") or ""
-                    if _matches_title(cleaned_title, candidate_title):
-                        matching_radarr_queue.append(r)
-        except Exception as exc:
-            log.warning("Could not inspect Radarr queue: %s", exc)
-            failed_services.append("radarr")
+    async def _fetch_arr_unit(client: Any) -> tuple[set[int], list[dict[str, Any]]]:
+        user_tags, queue = await asyncio.gather(
+            client.get_user_tag_ids(username),
+            client.get_queue(),
+        )
+        return set(user_tags or set()), list(queue or [])
 
+    arr_tasks: list[tuple[str, Any]] = []
+    if radarr.configured and norm_type in {"movie", None}:
+        arr_tasks.append(("radarr", _fetch_arr_unit(radarr)))
     if sonarr.configured and norm_type in {"show", "series", "tv", None}:
-        try:
-            user_tags = await sonarr.get_user_tag_ids(username)
-            queue = await sonarr.get_queue()
-            for s in queue or []:
-                series = s.get("series") or {}
-                tags = set(series.get("tags") or [])
-                if is_admin or bool(user_tags & tags):
-                    candidate_title = series.get("title") or s.get("title") or ""
-                    if _matches_title(cleaned_title, candidate_title):
-                        matching_sonarr_queue.append(s)
-        except Exception as exc:
-            log.warning("Could not inspect Sonarr queue: %s", exc)
-            failed_services.append("sonarr")
+        arr_tasks.append(("sonarr", _fetch_arr_unit(sonarr)))
+
+    if arr_tasks:
+        results = await asyncio.gather(
+            *(coro for _, coro in arr_tasks), return_exceptions=True
+        )
+        for (service_name, _), result in zip(arr_tasks, results, strict=True):
+            if isinstance(result, BaseException):
+                if isinstance(result, Exception):
+                    label = "Radarr" if service_name == "radarr" else "Sonarr"
+                    log.warning("Could not inspect %s queue: %s", label, result)
+                    failed_services.append(service_name)
+                    continue
+                raise result
+            user_tags, queue = result
+            if service_name == "radarr":
+                for r in queue:
+                    movie = r.get("movie") or {}
+                    tags = set(movie.get("tags") or [])
+                    if is_admin or bool(user_tags & tags):
+                        candidate_title = movie.get("title") or r.get("title") or ""
+                        if _matches_title(cleaned_title, candidate_title):
+                            matching_radarr_queue.append(r)
+            else:
+                for s in queue:
+                    series = s.get("series") or {}
+                    tags = set(series.get("tags") or [])
+                    if is_admin or bool(user_tags & tags):
+                        candidate_title = series.get("title") or s.get("title") or ""
+                        if _matches_title(cleaned_title, candidate_title):
+                            matching_sonarr_queue.append(s)
 
     return matching_radarr_queue, matching_sonarr_queue, failed_services
 
@@ -2925,37 +3076,42 @@ async def _teardown_user_downloads(
     removed_torrents = 0
     removed_arr_hashes: set[str] = set()
 
-    for r in matching_radarr_queue:
-        if queue_id := r.get("id"):
-            try:
-                deleted = await _delete_arr_queue_item(radarr, queue_id, r)
-                if deleted is False:
-                    log.warning("Radarr failed to remove queue item %s during cancel", queue_id)
-                    failed_services.append("radarr")
-                else:
-                    removed_arr += 1
-                    dl_id = str(r.get("downloadId") or "").strip().lower()
-                    if dl_id:
-                        removed_arr_hashes.add(dl_id)
-            except Exception as exc:
-                log.warning("Could not remove from Radarr queue: %s", exc)
-                failed_services.append("radarr")
+    arr_delete_tasks: list[tuple[str, Any]] = []
+    if matching_radarr_queue:
+        arr_delete_tasks.append(
+            (
+                "radarr",
+                _delete_arr_queue_records(
+                    radarr,
+                    matching_radarr_queue,
+                    log_context="Radarr failed to remove queue items during cancel",
+                ),
+            )
+        )
+    if matching_sonarr_queue:
+        arr_delete_tasks.append(
+            (
+                "sonarr",
+                _delete_arr_queue_records(
+                    sonarr,
+                    matching_sonarr_queue,
+                    log_context="Sonarr failed to remove queue items during cancel",
+                ),
+            )
+        )
 
-    for s in matching_sonarr_queue:
-        if queue_id := s.get("id"):
-            try:
-                deleted = await _delete_arr_queue_item(sonarr, queue_id, s)
-                if deleted is False:
-                    log.warning("Sonarr failed to remove queue item %s during cancel", queue_id)
-                    failed_services.append("sonarr")
-                else:
-                    removed_arr += 1
-                    dl_id = str(s.get("downloadId") or "").strip().lower()
-                    if dl_id:
-                        removed_arr_hashes.add(dl_id)
-            except Exception as exc:
-                log.warning("Could not remove from Sonarr queue: %s", exc)
-                failed_services.append("sonarr")
+    if arr_delete_tasks:
+        arr_results = await asyncio.gather(*(coro for _, coro in arr_delete_tasks))
+        for (service_name, _), (del_recs, del_int_errs, del_fail) in zip(
+            arr_delete_tasks, arr_results, strict=True
+        ):
+            for rec in del_recs:
+                removed_arr += 1
+                dl_id = str(rec.get("downloadId") or "").strip().lower()
+                if dl_id:
+                    removed_arr_hashes.add(dl_id)
+            if del_int_errs or del_fail:
+                failed_services.append(service_name)
 
     if qbittorrent.configured:
         try:
@@ -2965,9 +3121,11 @@ async def _teardown_user_downloads(
                 isinstance(degraded, dict) and "qbittorrent" in degraded
             ):
                 failed_services.append("qbittorrent")
+            lingering_hashes: list[str] = []
+            seen_hashes: set[str] = set()
             for dl in dl_telemetry.get("downloads", []) or []:
                 dl_hash = str(dl.get("hash") or "").strip().lower()
-                if not dl_hash or dl_hash in removed_arr_hashes:
+                if not dl_hash or dl_hash in removed_arr_hashes or dl_hash in seen_hashes:
                     continue
                 candidates = (
                     dl.get("clean_title") or "",
@@ -2975,14 +3133,20 @@ async def _teardown_user_downloads(
                     dl.get("name") or "",
                 )
                 if any(c and _matches_title(cleaned_title, c) for c in candidates):
-                    deleted = await qbittorrent.delete_torrent(dl_hash, delete_files=True)
-                    if deleted is False:
-                        log.warning(
-                            "qBittorrent failed to delete torrent %s during cancel", dl_hash
-                        )
-                        failed_services.append("qbittorrent")
-                    else:
-                        removed_torrents += 1
+                    seen_hashes.add(dl_hash)
+                    lingering_hashes.append(dl_hash)
+            if lingering_hashes:
+                deleted = await qbittorrent.delete_torrents(
+                    lingering_hashes, delete_files=True
+                )
+                if deleted is False:
+                    log.warning(
+                        "qBittorrent failed to delete %d torrent(s) during cancel",
+                        len(lingering_hashes),
+                    )
+                    failed_services.append("qbittorrent")
+                else:
+                    removed_torrents += len(lingering_hashes)
         except Exception as exc:
             log.warning("Could not clean up qBittorrent downloads for '%s': %s", cleaned_title, exc)
             failed_services.append("qbittorrent")

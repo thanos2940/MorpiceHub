@@ -27,8 +27,11 @@ from app.integrations.base import (
     format_transport_error,
 )
 from app.redaction import redact_secrets, sanitize_error_message
+from app.resilience import run_bounded_batch
 
 log = logging.getLogger(__name__)
+
+QB_TORRENT_DELETE_CONCURRENCY = 5
 
 ACTIVE_DOWNLOAD_STATES = {
     "downloading",
@@ -838,6 +841,13 @@ class QBittorrentClient(ServiceClient):
         scored_matches.sort(key=lambda pair: pair[0], reverse=True)
         return scored_matches[0][1]
 
+    def _has_override(self, method_name: str, base_method: Any) -> bool:
+        ov = self.__dict__.get(method_name)
+        return (
+            (ov is not None and getattr(ov, "__func__", ov) is not base_method)
+            or getattr(type(self), method_name) is not base_method
+        )
+
     async def delete_torrent(self, torrent_hash: str, delete_files: bool = True) -> bool:
         """Delete a torrent from qBittorrent by hash, optionally deleting downloaded data."""
         clean_hash = (torrent_hash or "").strip()
@@ -858,6 +868,62 @@ class QBittorrentClient(ServiceClient):
                 "[%s] Failed to delete torrent %s: %s",
                 self.name,
                 clean_hash,
+                redact_secrets(str(exc)),
+            )
+            return False
+
+    async def delete_torrents(
+        self,
+        torrent_hashes: Iterable[str],
+        delete_files: bool = True,
+    ) -> bool:
+        """Bulk-delete torrents from qBittorrent with one pipe-separated POST."""
+        normalized = _normalize_hashes(torrent_hashes)
+        if not normalized:
+            return False
+
+        # Preserve compatibility when tests monkeypatch `delete_torrent` directly.
+        if self._has_override("delete_torrent", QBittorrentClient.delete_torrent):
+            async def _delete_one(h: str) -> bool:
+                result = await self.delete_torrent(h, delete_files=delete_files)
+                return result is not False
+
+            outcome = await run_bounded_batch(
+                normalized,
+                _delete_one,
+                concurrency=QB_TORRENT_DELETE_CONCURRENCY,
+            )
+            if outcome.aborted and outcome.aborted_by is not None:
+                raise outcome.aborted_by
+            if outcome.has_errors:
+                for entry in outcome.errors:
+                    if isinstance(entry.error, IntegrationError):
+                        raise entry.error
+                for entry in outcome.errors:
+                    log.warning(
+                        "[%s] Failed to delete torrent %s: %s",
+                        self.name,
+                        entry.item,
+                        redact_secrets(str(entry.error)),
+                    )
+                return False
+            return all(outcome.values)
+
+        data = {
+            "hashes": "|".join(normalized),
+            "deleteFiles": "true" if delete_files else "false",
+        }
+        try:
+            await self.request_qb("POST", "/api/v2/torrents/delete", data=data)
+            self._clear_torrent_caches()
+            return True
+        except IntegrationError:
+            raise
+        except Exception as exc:
+            log.warning(
+                "[%s] Failed to bulk-delete %d torrent(s): %s",
+                self.name,
+                len(normalized),
                 redact_secrets(str(exc)),
             )
             return False

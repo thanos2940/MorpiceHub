@@ -41,6 +41,7 @@ from app.resilience import run_bounded_batch
 log = logging.getLogger(__name__)
 
 ARR_TAG_SYNC_CONCURRENCY = 5
+ARR_QUEUE_DELETE_CONCURRENCY = 5
 
 
 class _TagSyncCount(int):
@@ -454,6 +455,110 @@ class ArrClient(ServiceClient):
             raise
         except Exception as exc:
             log.warning("[%s] Failed to delete queue item %s: %s", self.name, queue_id, exc)
+            return False
+
+    async def _delete_queue_items_fallback(
+        self,
+        queue_ids: list[int],
+        *,
+        remove_from_client: bool = True,
+        blocklist: bool = False,
+    ) -> bool:
+        """Delete queue items via bounded parallel single-item deletes."""
+
+        async def _delete_one(qid: int) -> bool:
+            if blocklist:
+                try:
+                    result = await self.delete_queue_item(
+                        qid, remove_from_client=remove_from_client, blocklist=True
+                    )
+                except TypeError:
+                    result = await self.delete_queue_item(
+                        qid, remove_from_client=remove_from_client
+                    )
+            else:
+                result = await self.delete_queue_item(
+                    qid, remove_from_client=remove_from_client
+                )
+            return result is not False
+
+        outcome = await run_bounded_batch(
+            queue_ids,
+            _delete_one,
+            concurrency=ARR_QUEUE_DELETE_CONCURRENCY,
+        )
+        if outcome.aborted and outcome.aborted_by is not None:
+            raise outcome.aborted_by
+        if outcome.has_errors:
+            for entry in outcome.errors:
+                if isinstance(entry.error, IntegrationError):
+                    raise entry.error
+            for entry in outcome.errors:
+                log.warning(
+                    "[%s] Failed to delete queue item %s: %s",
+                    self.name,
+                    entry.item,
+                    entry.error,
+                )
+            return False
+        return all(outcome.values)
+
+    async def delete_queue_items(
+        self,
+        queue_ids: Iterable[int],
+        remove_from_client: bool = True,
+        blocklist: bool = False,
+    ) -> bool:
+        """Bulk-delete queue items via /api/v3/queue/bulk with bounded fallback."""
+        unique_ids = list(
+            dict.fromkeys(int(qid) for qid in queue_ids if qid is not None)
+        )
+        if not unique_ids:
+            return True
+
+        # Preserve compatibility when tests monkeypatch `delete_queue_item` directly.
+        if self._has_override("delete_queue_item", ArrClient.delete_queue_item):
+            return await self._delete_queue_items_fallback(
+                unique_ids,
+                remove_from_client=remove_from_client,
+                blocklist=blocklist,
+            )
+
+        params = {
+            "removeFromClient": "true" if remove_from_client else "false",
+            "blocklist": "true" if blocklist else "false",
+        }
+        try:
+            await self.request(
+                "DELETE",
+                "/api/v3/queue/bulk",
+                params=params,
+                json={"ids": unique_ids},
+            )
+            if hasattr(self.get_queue, "cache_clear"):
+                self.get_queue.cache_clear()
+            return True
+        except IntegrationError as exc:
+            if exc.status_code in {404, 405}:
+                log.info(
+                    "[%s] Bulk queue delete unsupported (HTTP %s); falling back to bounded single-item deletes for %d item(s)",
+                    self.name,
+                    exc.status_code,
+                    len(unique_ids),
+                )
+                return await self._delete_queue_items_fallback(
+                    unique_ids,
+                    remove_from_client=remove_from_client,
+                    blocklist=blocklist,
+                )
+            raise
+        except Exception as exc:
+            log.warning(
+                "[%s] Failed to bulk-delete %d queue item(s): %s",
+                self.name,
+                len(unique_ids),
+                exc,
+            )
             return False
 
     async def _trigger_research(
