@@ -124,7 +124,7 @@ export const ChatHistorySheet = memo(
                   <button
                     type="button"
                     onClick={() => onRemoveConversation(conversation.id)}
-                    className="flex h-12 w-12 shrink-0 items-center justify-center text-label-3 transition-colors hover:text-danger"
+                    className="flex h-12 w-12 shrink-0 items-center justify-center rounded-[14px] text-label-3 transition-colors hover:text-danger active:bg-danger/[0.14] active:text-danger-text"
                     aria-label={`${t("chat.delete", { defaultValue: lang === "el" ? "Διαγραφή" : "Delete" })} ${conversation.title}`}
                   >
                     <TrashIcon className="h-[18px] w-[18px]" />

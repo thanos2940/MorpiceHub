@@ -1259,7 +1259,7 @@ export default function AdminPage() {
             <button
               type="button"
               onClick={() => selectTab("integrations")}
-              className="hit-44 shrink-0 rounded-full bg-warning/15 px-2.5 py-1 text-caption font-semibold text-warning transition-colors hover:bg-warning/25"
+              className="hit-44 shrink-0 rounded-full bg-warning/15 px-2.5 py-1 text-caption font-semibold text-warning transition-colors hover:bg-warning/25 active:bg-warning/30"
             >
               {t("admin.degradedBannerAction")}
             </button>
@@ -1651,7 +1651,7 @@ export const EscalationCard = memo(function EscalationCard({
             aria-label={t("admin.replyPlaceholder")}
             className="field resize-none"
           />
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap gap-3">
             <button
               type="button"
               disabled={saving}

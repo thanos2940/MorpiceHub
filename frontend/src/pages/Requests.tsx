@@ -3554,7 +3554,7 @@ export function MobileRequestsAlertStrip({
               aria-expanded={expanded}
               aria-controls={panelId}
               onClick={() => setExpanded((v) => !v)}
-              className="flex min-h-[44px] w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left transition-colors hover:bg-fill focus-visible:outline-offset-[-2px]"
+              className="row-press flex min-h-[44px] w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left focus-visible:outline-offset-[-2px]"
             >
               <span className="flex min-w-0 flex-1 items-start gap-2">
                 <span
@@ -3621,7 +3621,7 @@ export function MobileRequestsAlertStrip({
         aria-expanded={expanded}
         aria-controls={panelId}
         onClick={() => setExpanded((v) => !v)}
-        className="flex min-h-[44px] w-full items-center justify-between gap-2.5 px-3.5 py-2.5 text-left transition-colors hover:bg-fill focus-visible:outline-offset-[-2px]"
+        className="row-press flex min-h-[44px] w-full items-center justify-between gap-2.5 px-3.5 py-2.5 text-left focus-visible:outline-offset-[-2px]"
       >
         <span className="flex min-w-0 flex-1 items-center gap-2.5">
           {exceeded && (

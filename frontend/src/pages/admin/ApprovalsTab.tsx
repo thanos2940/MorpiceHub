@@ -195,7 +195,7 @@ const ApprovalCard = memo(function ApprovalCard({
           aria-label={t("admin.ops.approvalNotesPlaceholder")}
           className="field"
         />
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap gap-3">
           <button
             type="button"
             disabled={busy}

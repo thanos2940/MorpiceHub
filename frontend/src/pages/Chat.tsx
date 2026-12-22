@@ -3847,7 +3847,7 @@ function ImageAttachmentPreview({
             type="button"
             onClick={onDismissError}
             aria-label={t("common.close")}
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-danger-text hover:bg-danger/[0.14]"
+            className="flex h-11 w-11 shrink-0 items-center justify-center transition-colors rounded-full text-danger-text hover:bg-danger/[0.14] active:bg-danger/[0.22]"
           >
             <XIcon className="h-4 w-4" />
           </button>
@@ -3872,7 +3872,7 @@ function ImageAttachmentPreview({
             aria-label={t("chat.removeImage", {
               defaultValue: lang === "el" ? "Αφαίρεση εικόνας" : "Remove image",
             })}
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-colors hover:bg-fill-2 hover:text-label"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-colors hover:bg-fill-2 hover:text-label active:bg-fill-3 active:text-label"
           >
             <XIcon className="h-4 w-4" />
           </button>
@@ -4470,7 +4470,7 @@ function CopyMessageButton({ text }: { text: string }) {
         type="button"
         onClick={() => void handleCopy()}
         aria-label={t("chat.copyMessage", { defaultValue: "Copy reply" })}
-        className="btn-sm inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-fill px-3 text-footnote font-medium text-label-2 transition-colors hover:bg-fill-2 hover:text-label"
+        className="btn btn-sm gap-1.5 bg-fill px-3 text-footnote font-medium text-label-2 hover:bg-fill-2 hover:text-label active:bg-fill-3 active:text-label"
       >
         {status === "copied" ? (
           <CheckIcon className="h-3.5 w-3.5 text-positive [stroke-width:2.5]" />
