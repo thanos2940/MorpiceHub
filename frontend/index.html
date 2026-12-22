@@ -65,6 +65,17 @@
     -->
     <script>
       if (!/iPhone|iPad|iPod|Macintosh/.test(navigator.userAgent)) {
+        var preconnectApi = document.createElement("link");
+        preconnectApi.rel = "preconnect";
+        preconnectApi.href = "https://fonts.googleapis.com";
+        document.head.appendChild(preconnectApi);
+
+        var preconnectStatic = document.createElement("link");
+        preconnectStatic.rel = "preconnect";
+        preconnectStatic.href = "https://fonts.gstatic.com";
+        preconnectStatic.crossOrigin = "anonymous";
+        document.head.appendChild(preconnectStatic);
+
         var fontLink = document.createElement("link");
         fontLink.rel = "stylesheet";
         fontLink.href =
