@@ -2939,7 +2939,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                 onScroll={handleLandingContextScroll}
                 className="min-h-0 flex-1 touch-pan-y overflow-y-auto overflow-x-hidden overscroll-contain [-webkit-overflow-scrolling:touch] sm:flex-none sm:overflow-visible"
               >
-                <div className="mx-auto flex w-full max-w-3xl flex-col gap-3.5 px-4 pb-4 pt-1.5 sm:gap-7 sm:px-0 sm:pb-0 sm:pt-0">
+                <div className="mx-auto flex w-full max-w-3xl flex-col gap-3.5 px-4 pb-11 pt-1.5 sm:gap-7 sm:px-0 sm:pb-0 sm:pt-0">
                   <div className="min-w-0 px-0.5">
                     <p className="break-words [overflow-wrap:anywhere] text-subhead text-label-2 sm:text-body">{greeting}</p>
                     <h2 className="headline-gradient mt-1 text-[calc(31px*var(--dt,1))] font-bold leading-[1.15] tracking-[-0.026em] sm:mt-1.5 sm:text-large md:text-[calc(44px*var(--dt,1))]">
@@ -3109,28 +3109,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   />
                   <div className="flex flex-col gap-2">
                     {attachedStream && (
-                      <div className="flex items-center justify-between gap-2 px-2 text-footnote text-label-3 animate-fade-in">
-                        <p className="flex min-w-0 items-center gap-1.5">
-                          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
-                          <span className="min-w-0 truncate">
-                            {t("now.askingAbout")}{" "}
-                            <span className="font-medium text-label">
-                              {attachedStream.title?.trim() || t("chat.attachedStream.defaultTitle")}
-                            </span>
-                          </span>
-                        </p>
-                        <button
-                          type="button"
-                          onClick={handleDetachStream}
-                          aria-label={`${t("chat.attachedStream.detach")}: ${attachedStream.title?.trim() || t("chat.attachedStream.defaultTitle")}`}
-                          className="group -my-2 -mr-1 inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-end px-1 text-caption1 font-medium text-label-2 transition-[transform,color] active:scale-95"
-                        >
-                          <span className="inline-flex items-center gap-1 rounded-full bg-surface-2 px-2.5 py-1 ring-1 ring-inset ring-sep transition-colors group-hover:bg-surface-3 group-hover:text-label">
-                            <XIcon className="h-3 w-3 shrink-0" />
-                            <span>{t("chat.attachedStream.detach")}</span>
-                          </span>
-                        </button>
-                      </div>
+                      <AttachedStreamBar
+                        attachedStream={attachedStream}
+                        onDetach={handleDetachStream}
+                        className="px-2"
+                      />
                     )}
                     <div className="flex items-end gap-2">
                       <ComposerSideButton label={t("chat.history")} onClick={openHistory}>
@@ -3316,20 +3299,15 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           />
         </div>
 
-        {/* The stream the next answer will be about: a film button inside the
-            field that lights up when attached, and one quiet line naming it.
-            The old full-width chip row cost a line of screen on every small
-            phone; a placeholder could not hold the title without clipping it. */}
+        {/* The stream the next answer will be about: shared across landing and
+            active threads so users can always see the attached title and detach
+            it in one tap, synced with the film button inside ChatComposer. */}
         {attachedStream && (
-          <p className="mx-auto mb-2 flex w-full max-w-3xl items-center gap-1.5 px-4 text-footnote text-label-2 animate-fade-in">
-            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
-            <span className="min-w-0 truncate">
-              {t("now.askingAbout")}{" "}
-              <span className="text-label-2">
-                {attachedStream.title?.trim() || t("chat.attachedStream.defaultTitle")}
-              </span>
-            </span>
-          </p>
+          <AttachedStreamBar
+            attachedStream={attachedStream}
+            onDetach={handleDetachStream}
+            className="mx-auto mb-2 w-full max-w-3xl px-2"
+          />
         )}
         <div className="mx-auto flex w-full max-w-3xl items-end gap-2">
           <ComposerSideButton label={t("chat.history")} onClick={openHistory}>
@@ -3398,6 +3376,50 @@ function ComposerSideButton({
     </button>
   );
 }
+
+interface AttachedStreamBarProps {
+  attachedStream: PlaybackSession;
+  onDetach: () => void;
+  className?: string;
+}
+
+/**
+ * Shared stream context bar rendered above both the landing and active thread
+ * composers when a Plex stream is attached.
+ */
+export const AttachedStreamBar = memo(function AttachedStreamBar({
+  attachedStream,
+  onDetach,
+  className = "",
+}: AttachedStreamBarProps) {
+  const { t } = useTranslation();
+  const title = attachedStream.title?.trim() || t("chat.attachedStream.defaultTitle");
+
+  return (
+    <div
+      className={`flex items-center justify-between gap-2 text-footnote text-label-2 animate-fade-in ${className}`.trim()}
+    >
+      <p className="flex min-w-0 items-center gap-1.5">
+        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
+        <span className="min-w-0 truncate">
+          {t("now.askingAbout")}{" "}
+          <span className="font-medium text-label">{title}</span>
+        </span>
+      </p>
+      <button
+        type="button"
+        onClick={onDetach}
+        aria-label={`${t("chat.attachedStream.detach")}: ${title}`}
+        className="group -my-2 -mr-1 inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-end px-1 text-caption1 font-medium text-label-2 transition-[transform,color] active:scale-95"
+      >
+        <span className="inline-flex items-center gap-1 rounded-full bg-surface-2 px-2.5 py-1 ring-1 ring-inset ring-sep transition-colors group-hover:bg-surface-3 group-hover:text-label">
+          <XIcon className="h-3 w-3 shrink-0" />
+          <span>{t("chat.attachedStream.detach")}</span>
+        </span>
+      </button>
+    </div>
+  );
+});
 
 interface ChatComposerProps {
   variant: "landing" | "thread";

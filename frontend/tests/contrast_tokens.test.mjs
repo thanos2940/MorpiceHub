@@ -526,10 +526,15 @@ test("source assertions lock in all seven dark-theme contrast fixes and reject o
   assert.match(badgeFnBlock, /selected\s*\?\s*"bg-accent text-accent-on"/);
 
   const chatSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Chat.tsx"), "utf8");
-  const attachedMatch = /\{attachedStream && \(\s*<p\s+className="([^"]+)"/.exec(chatSrc);
-  assert.ok(attachedMatch, "Expected thread attachedStream caption <p> in Chat.tsx");
-  assert.doesNotMatch(attachedMatch[1], /\btext-label-3\b/);
-  assert.match(attachedMatch[1], /\btext-label-2\b/);
+  const attachedBarStart = chatSrc.indexOf("export const AttachedStreamBar = memo(");
+  const composerStart = chatSrc.indexOf("export const ChatComposer = memo(");
+  assert.ok(
+    attachedBarStart !== -1 && composerStart > attachedBarStart,
+    "Expected shared AttachedStreamBar in Chat.tsx",
+  );
+  const attachedBarSrc = chatSrc.slice(attachedBarStart, composerStart);
+  assert.doesNotMatch(attachedBarSrc, /\btext-label-3\b/);
+  assert.match(attachedBarSrc, /\btext-label-2\b/);
 
   const indexCss = fs.readFileSync(path.join(frontendDir, "src/index.css"), "utf8");
   const btnPlainMatch = /\.btn-plain\s*\{([^}]*)\}/.exec(indexCss);

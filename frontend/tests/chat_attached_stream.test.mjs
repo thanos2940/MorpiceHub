@@ -36,6 +36,7 @@ let viteServer;
 let reconcileAttachedStream;
 let resolveQuickAskStream;
 let resolveStatusCardAskStream;
+let AttachedStreamBar;
 let ChatComposer;
 let i18n;
 
@@ -52,6 +53,7 @@ before(async () => {
   reconcileAttachedStream = chatMod.reconcileAttachedStream;
   resolveQuickAskStream = chatMod.resolveQuickAskStream;
   resolveStatusCardAskStream = chatMod.resolveStatusCardAskStream;
+  AttachedStreamBar = chatMod.AttachedStreamBar;
   ChatComposer = chatMod.ChatComposer;
   i18n = i18nMod.default;
 });
@@ -242,24 +244,49 @@ describe("Chat.tsx attached stream contracts and localized composer fallbacks", 
     assert.match(chatSrc, /externalStreamHandoffRef\.current\s*=\s*false/);
   });
 
-  it("passes attachedStream, activeSession, and onToggleStream to landing ChatComposer and renders a 44px Detach button", () => {
+  it("passes attachedStream, activeSession, and onToggleStream to landing and thread ChatComposers and shares AttachedStreamBar with a 44px Detach button", () => {
     const landingComposerMatch = chatSrc.match(/<ChatComposer[\s\S]*?variant="landing"[\s\S]*?\/>/);
     assert.ok(landingComposerMatch, "Landing ChatComposer JSX should exist");
     assert.match(landingComposerMatch[0], /attachedStream=\{attachedStream\}/);
     assert.match(landingComposerMatch[0], /activeSession=\{activeSession\}/);
     assert.match(landingComposerMatch[0], /onToggleStream=\{handleToggleStream\}/);
 
-    const landingBannerStart = chatSrc.indexOf("{attachedStream && (");
-    const landingComposerIdx = chatSrc.indexOf('variant="landing"');
-    assert.ok(
-      landingBannerStart !== -1 && landingBannerStart < landingComposerIdx,
-      "Landing should render the attached stream indicator row above the landing ChatComposer",
+    const threadComposerMatch = chatSrc.match(/<ChatComposer[\s\S]*?variant="thread"[\s\S]*?\/>/);
+    assert.ok(threadComposerMatch, "Thread ChatComposer JSX should exist");
+    assert.match(threadComposerMatch[0], /attachedStream=\{attachedStream\}/);
+    assert.match(threadComposerMatch[0], /activeSession=\{activeSession\}/);
+    assert.match(threadComposerMatch[0], /onToggleStream=\{handleToggleStream\}/);
+
+    const barUsages = [
+      ...chatSrc.matchAll(
+        /<AttachedStreamBar[\s\S]*?attachedStream=\{attachedStream\}[\s\S]*?onDetach=\{handleDetachStream\}[\s\S]*?\/>/g,
+      ),
+    ];
+    assert.equal(
+      barUsages.length,
+      2,
+      "Both landing and active thread composers should render the shared AttachedStreamBar wired to handleDetachStream",
     );
-    const landingBannerSrc = chatSrc.slice(landingBannerStart, landingComposerIdx);
-    assert.match(landingBannerSrc, /t\("now\.askingAbout"\)/);
-    assert.match(landingBannerSrc, /onClick=\{handleDetachStream\}/);
-    assert.match(landingBannerSrc, /t\("chat\.attachedStream\.detach"\)/);
-    assert.match(landingBannerSrc, /min-h-\[44px\] min-w-\[44px\]/);
+
+    const landingComposerIdx = chatSrc.indexOf('variant="landing"');
+    const threadComposerIdx = chatSrc.indexOf('variant="thread"');
+    assert.ok(
+      barUsages[0].index < landingComposerIdx,
+      "Landing AttachedStreamBar should render above the landing ChatComposer",
+    );
+    assert.ok(
+      barUsages[1].index > landingComposerIdx && barUsages[1].index < threadComposerIdx,
+      "Thread AttachedStreamBar should render above the active thread ChatComposer",
+    );
+
+    const barDefStart = chatSrc.indexOf("export const AttachedStreamBar = memo(");
+    const composerStart = chatSrc.indexOf("export const ChatComposer = memo(");
+    assert.ok(barDefStart !== -1 && composerStart > barDefStart);
+    const barDefSrc = chatSrc.slice(barDefStart, composerStart);
+    assert.match(barDefSrc, /t\("now\.askingAbout"\)/);
+    assert.match(barDefSrc, /onClick=\{onDetach\}/);
+    assert.match(barDefSrc, /t\("chat\.attachedStream\.detach"\)/);
+    assert.match(barDefSrc, /min-h-\[44px\] min-w-\[44px\]/);
   });
 
   it("routes non-stream quick-asks and StatusCard downloads through explicit null stream resolvers", () => {
@@ -360,5 +387,43 @@ describe("ChatComposer landing stream toggle rendering", () => {
       }),
     );
     assert.doesNotMatch(idleHtml, /aria-pressed=/);
+  });
+});
+
+describe("AttachedStreamBar shared stream context rendering", () => {
+  it("renders amber indicator, localized Asking about label, truncated title, and 44x44px Detach pill in EN", async () => {
+    await i18n.changeLanguage("en");
+    const session = makeSession({ title: "Severance — S02E04 Woe's Hollow" });
+    const html = renderToStaticMarkup(
+      React.createElement(AttachedStreamBar, {
+        attachedStream: session,
+        onDetach: () => {},
+        className: "mx-auto mb-2 w-full max-w-3xl px-2",
+      }),
+    );
+
+    assert.match(html, /bg-warning/);
+    assert.match(html, /Asking about/);
+    assert.match(html, /Severance — S02E04 Woe(?:&#x27;|')s Hollow/);
+    assert.match(html, /min-h-\[44px\] min-w-\[44px\]/);
+    assert.match(html, />Detach<\/span>/);
+    assert.match(html, /aria-label="Detach: Severance — S02E04 Woe(?:&#x27;|')s Hollow"/);
+  });
+
+  it("renders Greek labels and localized fallback title when stream title is blank", async () => {
+    await i18n.changeLanguage("el");
+    const session = makeSession({ title: "   " });
+    const html = renderToStaticMarkup(
+      React.createElement(AttachedStreamBar, {
+        attachedStream: session,
+        onDetach: () => {},
+      }),
+    );
+
+    assert.match(html, /Ρωτάς για/);
+    assert.match(html, /Ροή Plex/);
+    assert.match(html, />Αφαίρεση<\/span>/);
+    assert.match(html, /aria-label="Αφαίρεση: Ροή Plex"/);
+    assert.match(html, /min-h-\[44px\] min-w-\[44px\]/);
   });
 });

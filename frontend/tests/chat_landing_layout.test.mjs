@@ -24,6 +24,11 @@ test("empty-conversation landing layout docks composer and quick prompts above -
     /style=\{\{\s*paddingBottom:\s*"max\(var\(--tabbar-space\), 12px\)"\s*\}\}/,
     "Docked landing action region should reserve --tabbar-space with a 12px fallback for open keyboards",
   );
+  assert.match(
+    chatSrc,
+    /ref=\{landingScrollRef\}[\s\S]*?<div className="mx-auto flex w-full max-w-3xl flex-col gap-3\.5 px-4 pb-11 pt-1\.5 sm:gap-7 sm:px-0 sm:pb-0 sm:pt-0">/,
+    "Mobile landing scroll stack should apply pb-11 (44px) bottom clearance above the -top-7 h-7 (28px) composer gradient fade while preserving sm:pb-0 on desktop",
+  );
 });
 
 test("StatusCard removes mobile left indent on download row/divider and allows flex-wrap without truncating counts", () => {
