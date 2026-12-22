@@ -227,7 +227,7 @@ test("Chat, ChatWidgets, AdminChatWidgets, and Requests use canonical caption/wa
 
   assert.match(
     chatSrc,
-    /onClick=\{handleDetachStream\}[\s\S]{0,300}min-h-\[44px\] min-w-\[44px\][\s\S]{0,120}text-caption/,
+    /onClick=\{onDetach\}[\s\S]{0,300}min-h-\[44px\] min-w-\[44px\][\s\S]{0,120}text-caption/,
     "Chat stream detach button must keep its 44px touch target and use text-caption",
   );
 
