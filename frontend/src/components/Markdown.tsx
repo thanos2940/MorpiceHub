@@ -1,5 +1,6 @@
 import { Fragment, memo, useMemo, type ReactNode } from "react";
 import { useNavigate, type NavigateFunction } from "react-router-dom";
+import { MarkdownTableScroll } from "./MarkdownTableScroll";
 import {
   lexMarkdown,
   type BlockToken,
@@ -350,36 +351,38 @@ function renderBlockTokens(
       case "table": {
         const tableToken = token as TableToken;
         out.push(
-          <table key={i}>
-            <thead>
-              <tr>
-                {tableToken.header.map((cell, cIdx) => {
-                  const align = tableToken.align[cIdx];
-                  return (
-                    <th key={cIdx} style={align ? { textAlign: align } : undefined}>
-                      {renderInlineTokens(cell.tokens, navigate, animate)}
-                    </th>
-                  );
-                })}
-              </tr>
-            </thead>
-            {tableToken.rows.length > 0 && (
-              <tbody>
-                {tableToken.rows.map((row, rIdx) => (
-                  <tr key={rIdx}>
-                    {row.map((cell, cIdx) => {
-                      const align = tableToken.align[cIdx];
-                      return (
-                        <td key={cIdx} style={align ? { textAlign: align } : undefined}>
-                          {renderInlineTokens(cell.tokens, navigate, animate)}
-                        </td>
-                      );
-                    })}
-                  </tr>
-                ))}
-              </tbody>
-            )}
-          </table>,
+          <MarkdownTableScroll key={i}>
+            <table>
+              <thead>
+                <tr>
+                  {tableToken.header.map((cell, cIdx) => {
+                    const align = tableToken.align[cIdx];
+                    return (
+                      <th key={cIdx} style={align ? { textAlign: align } : undefined}>
+                        {renderInlineTokens(cell.tokens, navigate, animate)}
+                      </th>
+                    );
+                  })}
+                </tr>
+              </thead>
+              {tableToken.rows.length > 0 && (
+                <tbody>
+                  {tableToken.rows.map((row, rIdx) => (
+                    <tr key={rIdx}>
+                      {row.map((cell, cIdx) => {
+                        const align = tableToken.align[cIdx];
+                        return (
+                          <td key={cIdx} style={align ? { textAlign: align } : undefined}>
+                            {renderInlineTokens(cell.tokens, navigate, animate)}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              )}
+            </table>
+          </MarkdownTableScroll>,
         );
         break;
       }
