@@ -38,7 +38,7 @@ from app.integrations.pulsarr import pulsarr
 from app.integrations.qbittorrent import qbittorrent
 from app.integrations.tautulli import tautulli
 from app.models import PushSubscription, RequestAudit, Role, User, WatchdogStateEntry, utcnow
-from app.resilience import OutageTracker
+from app.resilience import OutageTracker, run_bounded_batch
 
 log = logging.getLogger(__name__)
 
@@ -267,6 +267,13 @@ def _norm_title(title: str | None) -> str:
     return _TITLE_NON_WORD_RE.sub(" ", cleaned.lower()).strip()
 
 
+def _all_degraded_are_circuit_breakers(degraded: dict[str, Any]) -> bool:
+    """Return True when every degraded service message indicates an open circuit breaker."""
+    if not degraded:
+        return False
+    return all("circuit breaker open" in str(msg).lower() for msg in degraded.values())
+
+
 async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
     active_download_services = (
         (radarr.configured and not is_service_in_maintenance("radarr"))
@@ -275,6 +282,11 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
     )
     if not active_download_services:
         return 0
+    any_service_in_maintenance = (
+        (radarr.configured and is_service_in_maintenance("radarr"))
+        or (sonarr.configured and is_service_in_maintenance("sonarr"))
+        or (qbittorrent.configured and is_service_in_maintenance("qbittorrent"))
+    )
     sent = 0
     try:
         admin_user = User(
@@ -285,11 +297,41 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
             role=Role.ADMIN,
         )
         telemetry = await get_filtered_download_telemetry(admin_user, include_tags=True)
-        state.outages.record_recovery(
-            "stuck_downloads",
-            log,
-            "Watchdog stuck download notification pass recovered",
-        )
+        available = telemetry.get("available", True)
+        maintenance = bool(telemetry.get("maintenance"))
+        raw_degraded = telemetry.get("degraded")
+        degraded: dict[str, Any] = raw_degraded if isinstance(raw_degraded, dict) else {}
+
+        if not available:
+            if maintenance:
+                log.debug("Watchdog stuck download notification pass skipped (maintenance mode)")
+                return 0
+            detail = (
+                "; ".join(f"{svc}: {msg}" for svc, msg in degraded.items())
+                or str(telemetry.get("reason") or "download telemetry unavailable")
+            )
+            if _all_degraded_are_circuit_breakers(degraded):
+                log.debug(
+                    "Watchdog stuck download notification pass skipped (circuit breaker open): %s",
+                    detail,
+                )
+                return 0
+            state.outages.record_failure(
+                "stuck_downloads",
+                log,
+                "Watchdog stuck download notification pass failed: %s",
+                detail,
+                repeat_message="Watchdog stuck download notification pass still failing: %s",
+            )
+            return 0
+
+        telemetry_complete = not degraded and not any_service_in_maintenance
+        if telemetry_complete:
+            state.outages.record_recovery(
+                "stuck_downloads",
+                log,
+                "Watchdog stuck download notification pass recovered",
+            )
         downloads = telemetry.get("downloads") or []
         stuck_downloads = [dl for dl in downloads if dl.get("stuck")]
         active_admin_stuck: set[str] = set()
@@ -303,7 +345,8 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
             if key not in state.notified_admin_stuck:
                 newly_admin_stuck.append(dl)
 
-        state.notified_admin_stuck &= active_admin_stuck
+        if telemetry_complete:
+            state.notified_admin_stuck &= active_admin_stuck
         if newly_admin_stuck:
             for dl in newly_admin_stuck:
                 ident = str(dl.get("hash") or dl.get("title") or dl.get("name") or "unknown")
@@ -336,7 +379,8 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
                     log.warning("Watchdog stuck download Discord alert failed: %s", exc)
 
         if not stuck_downloads:
-            state.notified_user_stuck.clear()
+            if telemetry_complete:
+                state.notified_user_stuck.clear()
             return sent
 
         with Session(engine) as session:
@@ -357,64 +401,87 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
 
         radarr_tags_by_user: dict[str, set[int]] = {}
         sonarr_tags_by_user: dict[str, set[int]] = {}
+        tag_lookups_complete = telemetry_complete
         if arr_configured and eligible_users and candidate_downloads:
             usernames = [u.username for u in eligible_users if (u.username or "").strip()]
-            need_radarr = (
-                radarr.configured
-                and not is_service_in_maintenance("radarr")
-                and any(dl.get("media_type") in {"movie", None} for dl, _ in candidate_downloads)
+            need_radarr = radarr.configured and any(
+                dl.get("media_type") in {"movie", None} for dl, _ in candidate_downloads
             )
-            need_sonarr = (
-                sonarr.configured
-                and not is_service_in_maintenance("sonarr")
-                and any(dl.get("media_type") in {"show", None} for dl, _ in candidate_downloads)
+            need_sonarr = sonarr.configured and any(
+                dl.get("media_type") in {"show", None} for dl, _ in candidate_downloads
             )
             if need_radarr and usernames:
-                try:
-                    radarr_tags_by_user = await radarr.get_user_tag_ids_map(usernames)
-                    state.outages.record_recovery(
-                        "stuck_downloads:radarr_tags",
-                        log,
-                        "Watchdog Radarr tag lookup recovered",
-                    )
-                except ServiceMaintenanceError:
+                if is_service_in_maintenance("radarr"):
+                    tag_lookups_complete = False
                     log.debug("Watchdog Radarr tag lookup skipped (maintenance mode)")
-                except CircuitBreakerOpenError as exc:
+                elif not radarr.is_available():
+                    tag_lookups_complete = False
                     log.debug(
-                        "Watchdog Radarr tag lookup skipped (circuit breaker open): %s",
-                        exc,
+                        "Watchdog Radarr tag lookup skipped (%s)",
+                        radarr.unavailable_reason(),
                     )
-                except Exception as exc:  # noqa: BLE001
-                    state.outages.record_failure(
-                        "stuck_downloads:radarr_tags",
-                        log,
-                        "Watchdog Radarr tag lookup failed: %s",
-                        exc,
-                        repeat_message="Watchdog Radarr tag lookup still failing: %s",
-                    )
+                else:
+                    try:
+                        radarr_tags_by_user = await radarr.get_user_tag_ids_map(usernames)
+                        state.outages.record_recovery(
+                            "stuck_downloads:radarr_tags",
+                            log,
+                            "Watchdog Radarr tag lookup recovered",
+                        )
+                    except ServiceMaintenanceError:
+                        tag_lookups_complete = False
+                        log.debug("Watchdog Radarr tag lookup skipped (maintenance mode)")
+                    except CircuitBreakerOpenError as exc:
+                        tag_lookups_complete = False
+                        log.debug(
+                            "Watchdog Radarr tag lookup skipped (circuit breaker open): %s",
+                            exc,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        tag_lookups_complete = False
+                        state.outages.record_failure(
+                            "stuck_downloads:radarr_tags",
+                            log,
+                            "Watchdog Radarr tag lookup failed: %s",
+                            exc,
+                            repeat_message="Watchdog Radarr tag lookup still failing: %s",
+                        )
             if need_sonarr and usernames:
-                try:
-                    sonarr_tags_by_user = await sonarr.get_user_tag_ids_map(usernames)
-                    state.outages.record_recovery(
-                        "stuck_downloads:sonarr_tags",
-                        log,
-                        "Watchdog Sonarr tag lookup recovered",
-                    )
-                except ServiceMaintenanceError:
+                if is_service_in_maintenance("sonarr"):
+                    tag_lookups_complete = False
                     log.debug("Watchdog Sonarr tag lookup skipped (maintenance mode)")
-                except CircuitBreakerOpenError as exc:
+                elif not sonarr.is_available():
+                    tag_lookups_complete = False
                     log.debug(
-                        "Watchdog Sonarr tag lookup skipped (circuit breaker open): %s",
-                        exc,
+                        "Watchdog Sonarr tag lookup skipped (%s)",
+                        sonarr.unavailable_reason(),
                     )
-                except Exception as exc:  # noqa: BLE001
-                    state.outages.record_failure(
-                        "stuck_downloads:sonarr_tags",
-                        log,
-                        "Watchdog Sonarr tag lookup failed: %s",
-                        exc,
-                        repeat_message="Watchdog Sonarr tag lookup still failing: %s",
-                    )
+                else:
+                    try:
+                        sonarr_tags_by_user = await sonarr.get_user_tag_ids_map(usernames)
+                        state.outages.record_recovery(
+                            "stuck_downloads:sonarr_tags",
+                            log,
+                            "Watchdog Sonarr tag lookup recovered",
+                        )
+                    except ServiceMaintenanceError:
+                        tag_lookups_complete = False
+                        log.debug("Watchdog Sonarr tag lookup skipped (maintenance mode)")
+                    except CircuitBreakerOpenError as exc:
+                        tag_lookups_complete = False
+                        log.debug(
+                            "Watchdog Sonarr tag lookup skipped (circuit breaker open): %s",
+                            exc,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        tag_lookups_complete = False
+                        state.outages.record_failure(
+                            "stuck_downloads:sonarr_tags",
+                            log,
+                            "Watchdog Sonarr tag lookup failed: %s",
+                            exc,
+                            repeat_message="Watchdog Sonarr tag lookup still failing: %s",
+                        )
 
         active_user_stuck: set[str] = set()
         for u in eligible_users:
@@ -431,6 +498,7 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
                         sonarr_user_tags=user_sonarr_tags,
                     )
                 except Exception as exc:  # noqa: BLE001
+                    tag_lookups_complete = False
                     log.debug("Watchdog user download check skipped for %s: %s", u.username, exc)
                     break
                 if not can_see:
@@ -446,7 +514,8 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
                         str(dl.get("title") or dl.get("name") or "Download"),
                         reason,
                     )
-        state.notified_user_stuck &= active_user_stuck
+        if telemetry_complete and tag_lookups_complete:
+            state.notified_user_stuck &= active_user_stuck
     except ServiceMaintenanceError:
         log.debug("Watchdog stuck download notification pass skipped (maintenance mode)")
     except CircuitBreakerOpenError as exc:
@@ -588,20 +657,56 @@ async def _check_leaving_soon_notifications(state: WatchdogState) -> int:
             if user_id is not None and title:
                 titles_by_user.setdefault(user_id, set()).add(_norm_title(title))
 
-        sem = asyncio.Semaphore(HOUSEKEEPING_CONCURRENCY)
-
-        async def _process_user(user_id: int, pulsarr_user_id: str | None) -> tuple[set[str], int]:
-            user_titles = set(titles_by_user.get(user_id, set()))
-            if pulsarr.configured and not is_service_in_maintenance("pulsarr") and pulsarr_user_id:
-                try:
-                    async with sem:
-                        wl = await pulsarr.get_user_watchlist(pulsarr_user_id)
+        incomplete_users: set[int] = set()
+        watchlist_users = [(uid, puid) for uid, puid in user_rows if puid]
+        if pulsarr.configured and watchlist_users:
+            if not pulsarr.is_available():
+                log.debug(
+                    "Watchdog leaving-soon Pulsarr watchlist lookups skipped (%s)",
+                    pulsarr.unavailable_reason(),
+                )
+                incomplete_users.update(uid for uid, _ in watchlist_users)
+            else:
+                async def _fetch_watchlist(entry: tuple[int, str]) -> tuple[int, set[str]]:
+                    uid, puid = entry
+                    wl = await pulsarr.get_user_watchlist(puid)
+                    wl_titles: set[str] = set()
                     for w in wl or []:
                         wt = w.get("title") or w.get("contentTitle")
                         if wt:
-                            user_titles.add(_norm_title(str(wt)))
-                except Exception:  # noqa: BLE001
-                    pass
+                            wl_titles.add(_norm_title(str(wt)))
+                    return uid, wl_titles
+
+                watchlist_outcome = await run_bounded_batch(
+                    watchlist_users,
+                    _fetch_watchlist,
+                    concurrency=HOUSEKEEPING_CONCURRENCY,
+                )
+                if watchlist_outcome.aborted:
+                    log.debug(
+                        "Watchdog leaving-soon Pulsarr watchlist batch aborted (%s), skipped=%d",
+                        watchlist_outcome.aborted_by,
+                        watchlist_outcome.skipped_count,
+                    )
+                for item_outcome in watchlist_outcome.items:
+                    uid = item_outcome.item[0]
+                    if item_outcome.ok and item_outcome.value is not None:
+                        _, wl_titles = item_outcome.value
+                        if wl_titles:
+                            titles_by_user.setdefault(uid, set()).update(wl_titles)
+                    else:
+                        incomplete_users.add(uid)
+                        if item_outcome.error is not None:
+                            log.debug(
+                                "Watchdog leaving-soon watchlist fetch failed for user %s: %s",
+                                uid,
+                                item_outcome.error,
+                            )
+
+        sem = asyncio.Semaphore(HOUSEKEEPING_CONCURRENCY)
+
+        async def _process_user(user_id: int) -> tuple[set[str], int]:
+            user_titles = set(titles_by_user.get(user_id, set()))
             if not user_titles:
                 return set(), 0
 
@@ -635,18 +740,28 @@ async def _check_leaving_soon_notifications(state: WatchdogState) -> int:
 
         active_leaving: set[str] = set()
         results = await asyncio.gather(
-            *(_process_user(uid, puid) for uid, puid in user_rows),
+            *(_process_user(uid) for uid, _ in user_rows),
             return_exceptions=True,
         )
-        for res in results:
+        for (uid, _), res in zip(user_rows, results, strict=True):
             if isinstance(res, Exception):
+                incomplete_users.add(uid)
                 log.warning("Watchdog leaving-soon user pass failed: %s", res)
                 continue
             user_active, user_sent = res
             active_leaving |= user_active
             sent += user_sent
 
-        state.notified_user_leaving &= active_leaving
+        if incomplete_users:
+            preserved_prefixes = tuple(f"{uid}:" for uid in incomplete_users)
+            stale_keys = {
+                key
+                for key in state.notified_user_leaving
+                if key not in active_leaving and not key.startswith(preserved_prefixes)
+            }
+            state.notified_user_leaving -= stale_keys
+        else:
+            state.notified_user_leaving &= active_leaving
     except ServiceMaintenanceError:
         log.debug("Watchdog leaving-soon notification pass skipped (maintenance mode)")
     except CircuitBreakerOpenError as exc:
@@ -1056,7 +1171,10 @@ async def check_quality_coach_once(
     now_utc: datetime | None = None,
 ) -> int:
     """Daily check: send a one-time Greek Web Push (30d cooldown) to users repeatedly hitting 720p caps or SRT burn-in."""
-    if not tautulli.configured or is_service_in_maintenance("tautulli"):
+    if not tautulli.is_available():
+        reason = tautulli.unavailable_reason()
+        if reason and reason != "not_configured":
+            log.debug("Quality coach pass skipped (%s)", reason)
         return 0
     now = now_utc or utcnow()
     cooldown_cutoff = now - timedelta(days=QUALITY_COACH_COOLDOWN_DAYS)
@@ -1115,15 +1233,9 @@ async def check_quality_coach_once(
     if not eligible:
         return 0
 
-    sem = asyncio.Semaphore(HOUSEKEEPING_CONCURRENCY)
-
-    async def _check_user(uid: int, uname: str, tid: str, kv_key: str) -> str | None:
-        async with sem:
-            try:
-                history = await tautulli.get_user_history(tid, length=20)
-            except Exception as exc:  # noqa: BLE001
-                log.debug("Quality coach history fetch failed for %s: %s", uname, exc)
-                return None
+    async def _check_user(entry: tuple[int, str, str, str]) -> str | None:
+        uid, _uname, tid, kv_key = entry
+        history = await tautulli.get_user_history(tid, length=20)
 
         cap_count = 0
         sub_count = 0
@@ -1144,22 +1256,29 @@ async def check_quality_coach_once(
 
         if cap_count >= QUALITY_COACH_MIN_PLAYS or sub_count >= QUALITY_COACH_MIN_PLAYS:
             reason = "cap" if cap_count >= sub_count else "subtitle_burn"
-            async with sem:
-                delivered = await push.notify_user_quality_coach(uid, reason=reason)
+            delivered = await push.notify_user_quality_coach(uid, reason=reason)
             if delivered > 0:
                 return kv_key
         return None
 
-    results = await asyncio.gather(
-        *(_check_user(uid, uname, tid, kv_key) for uid, uname, tid, kv_key in eligible),
-        return_exceptions=True,
+    outcome = await run_bounded_batch(
+        eligible,
+        _check_user,
+        concurrency=HOUSEKEEPING_CONCURRENCY,
     )
-    notified_keys: list[str] = []
-    for res in results:
-        if isinstance(res, Exception):
-            log.debug("Quality coach user task failed: %s", res)
-        elif isinstance(res, str):
-            notified_keys.append(res)
+    if outcome.aborted:
+        log.debug(
+            "Quality coach pass aborted (%s), skipped=%d",
+            outcome.aborted_by,
+            outcome.skipped_count,
+        )
+    for err_entry in outcome.errors:
+        log.debug(
+            "Quality coach user task failed for %s: %s",
+            err_entry.item[1],
+            err_entry.error,
+        )
+    notified_keys = [val for val in outcome.values if isinstance(val, str)]
 
     if notified_keys:
         _set_kv_many({key: now.isoformat() for key in notified_keys})
