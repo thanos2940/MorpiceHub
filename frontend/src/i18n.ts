@@ -1390,6 +1390,10 @@ export const en = {
     blurb: "Try loading the view again or reloading the app. If it keeps happening, let {{owner}} know.",
     retry: "Try again",
     reload: "Reload app",
+    chunkLoadTitle: "Couldn't load this view",
+    chunkLoadFailed: "Couldn't load this section right now. Check your connection and try again.",
+    chunkLoading: "Loading…",
+    dismiss: "Close",
   },
 };
 
@@ -2718,6 +2722,10 @@ export const el: typeof en = {
     blurb: "Δοκίμασε ξανά να φορτώσεις την οθόνη ή κάνε ανανέωση. Αν συνεχίζει, πες το στον {{owner}}.",
     retry: "Δοκίμασε ξανά",
     reload: "Επαναφόρτωση",
+    chunkLoadTitle: "Αδυναμία φόρτωσης",
+    chunkLoadFailed: "Δεν ήταν δυνατή η φόρτωση αυτής της ενότητας αυτή τη στιγμή. Έλεγξε τη σύνδεσή σου και δοκίμασε ξανά.",
+    chunkLoading: "Φόρτωση…",
+    dismiss: "Κλείσιμο",
   },
 };
 

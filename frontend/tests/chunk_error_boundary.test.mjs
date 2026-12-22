@@ -1,0 +1,704 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import React, { Suspense, act, forwardRef, useImperativeHandle } from "react";
+import { createRoot } from "react-dom/client";
+import { createServer } from "vite";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const frontendDir = path.resolve(__dirname, "..");
+
+function readSrc(relPath) {
+  return fs.readFileSync(path.join(frontendDir, "src", relPath), "utf8");
+}
+
+function createFakeDom() {
+  class FakeNode {
+    constructor(nodeType, nodeName) {
+      this.nodeType = nodeType;
+      this.nodeName = nodeName;
+      this.parentNode = null;
+      this.childNodes = [];
+      this.ownerDocument = null;
+    }
+
+    get firstChild() {
+      return this.childNodes[0] ?? null;
+    }
+
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
+    }
+
+    appendChild(child) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      child.ownerDocument = this.ownerDocument;
+      this.childNodes.push(child);
+      return child;
+    }
+
+    insertBefore(child, ref) {
+      if (!ref) return this.appendChild(child);
+      if (child.parentNode) child.parentNode.removeChild(child);
+      const idx = this.childNodes.indexOf(ref);
+      child.parentNode = this;
+      child.ownerDocument = this.ownerDocument;
+      if (idx === -1) this.childNodes.push(child);
+      else this.childNodes.splice(idx, 0, child);
+      return child;
+    }
+
+    removeChild(child) {
+      const idx = this.childNodes.indexOf(child);
+      if (idx !== -1) {
+        this.childNodes.splice(idx, 1);
+        child.parentNode = null;
+      }
+      return child;
+    }
+  }
+
+  class FakeText extends FakeNode {
+    constructor(data) {
+      super(3, "#text");
+      this._data = String(data);
+    }
+
+    get nodeValue() {
+      return this._data;
+    }
+
+    set nodeValue(val) {
+      this._data = String(val);
+    }
+
+    get textContent() {
+      return this._data;
+    }
+
+    set textContent(val) {
+      this._data = String(val);
+    }
+  }
+
+  class FakeElement extends FakeNode {
+    constructor(tagName) {
+      super(1, tagName.toUpperCase());
+      this.tagName = tagName.toUpperCase();
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.style = {};
+      this.disabled = false;
+      this.type = "";
+    }
+
+    get className() {
+      return this.attributes.get("class") ?? "";
+    }
+
+    set className(val) {
+      this.attributes.set("class", String(val ?? ""));
+    }
+
+    get textContent() {
+      return this.childNodes.map((c) => c.textContent ?? "").join("");
+    }
+
+    set textContent(val) {
+      for (const c of this.childNodes) c.parentNode = null;
+      this.childNodes = [];
+      if (val !== "" && val != null) {
+        const text = new FakeText(String(val));
+        text.ownerDocument = this.ownerDocument;
+        this.appendChild(text);
+      }
+    }
+
+    setAttribute(name, val) {
+      this.attributes.set(name, String(val));
+      if (name === "disabled") this.disabled = true;
+    }
+
+    getAttribute(name) {
+      return this.attributes.has(name) ? this.attributes.get(name) : null;
+    }
+
+    removeAttribute(name) {
+      this.attributes.delete(name);
+      if (name === "disabled") this.disabled = false;
+    }
+
+    hasAttribute(name) {
+      return this.attributes.has(name);
+    }
+
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+
+    removeEventListener(type, fn) {
+      this.listeners.get(type)?.delete(fn);
+    }
+
+    dispatchEvent(event) {
+      event.target = event.target ?? this;
+      event.currentTarget = this;
+      let cur = this;
+      while (cur) {
+        const fns = cur.listeners?.get(event.type);
+        if (fns) {
+          for (const fn of [...fns]) fn.call(cur, event);
+        }
+        if (!event.bubbles) break;
+        cur = cur.parentNode;
+      }
+      return !event.defaultPrevented;
+    }
+
+    click() {
+      const event = {
+        type: "click",
+        bubbles: true,
+        cancelable: true,
+        defaultPrevented: false,
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+        stopPropagation() {},
+      };
+      this.dispatchEvent(event);
+    }
+  }
+
+  const doc = {
+    nodeType: 9,
+    nodeName: "#document",
+    activeElement: null,
+    defaultView: null,
+    listeners: new Map(),
+    createElement(tag) {
+      const el = new FakeElement(tag);
+      el.ownerDocument = doc;
+      return el;
+    },
+    createElementNS(_ns, tag) {
+      const el = new FakeElement(tag);
+      el.ownerDocument = doc;
+      return el;
+    },
+    createTextNode(text) {
+      const node = new FakeText(text);
+      node.ownerDocument = doc;
+      return node;
+    },
+    createComment(text) {
+      const node = new FakeNode(8, "#comment");
+      node.nodeValue = String(text);
+      node.ownerDocument = doc;
+      return node;
+    },
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      this.listeners.get(type)?.delete(fn);
+    },
+  };
+
+  doc.documentElement = doc.createElement("html");
+  doc.body = doc.createElement("body");
+  doc.documentElement.appendChild(doc.body);
+
+  const win = {
+    document: doc,
+    HTMLElement: FakeElement,
+    HTMLIFrameElement: class FakeIFrame extends FakeElement {},
+    Element: FakeElement,
+    Node: FakeNode,
+    location: { href: "http://localhost/hub/", pathname: "/hub/" },
+    navigator: { userAgent: "node-test" },
+    addEventListener() {},
+    removeEventListener() {},
+    setTimeout,
+    clearTimeout,
+  };
+  doc.defaultView = win;
+
+  function findAll(root, pred, out = []) {
+    if (!root) return out;
+    if (root.nodeType === 1 && pred(root)) out.push(root);
+    for (const child of root.childNodes ?? []) {
+      findAll(child, pred, out);
+    }
+    return out;
+  }
+
+  return { doc, win, FakeElement, FakeNode, findAll };
+}
+
+async function withDom(fn) {
+  const dom = createFakeDom();
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLIFrameElement: globalThis.HTMLIFrameElement,
+    Element: globalThis.Element,
+    Node: globalThis.Node,
+    IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+  };
+  globalThis.window = dom.win;
+  globalThis.document = dom.doc;
+  globalThis.HTMLElement = dom.FakeElement;
+  globalThis.HTMLIFrameElement = dom.win.HTMLIFrameElement;
+  globalThis.Element = dom.FakeElement;
+  globalThis.Node = dom.FakeNode;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+  const container = dom.doc.createElement("div");
+  dom.doc.body.appendChild(container);
+  const root = createRoot(container);
+
+  const origConsoleError = console.error;
+  console.error = () => {};
+
+  try {
+    return await fn({ dom, container, root });
+  } finally {
+    console.error = origConsoleError;
+    try {
+      await act(async () => {
+        root.unmount();
+      });
+    } catch {
+      // Ignore teardown warnings from synthetic DOM
+    }
+    globalThis.window = prev.window;
+    globalThis.document = prev.document;
+    globalThis.HTMLElement = prev.HTMLElement;
+    globalThis.HTMLIFrameElement = prev.HTMLIFrameElement;
+    globalThis.Element = prev.Element;
+    globalThis.Node = prev.Node;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prev.IS_REACT_ACT_ENVIRONMENT;
+  }
+}
+
+let viteServer;
+async function getModules() {
+  if (!viteServer) {
+    viteServer = await createServer({
+      root: frontendDir,
+      server: { middlewareMode: true, hmr: false, ws: false },
+      optimizeDeps: { noDiscovery: true },
+      appType: "custom",
+      logLevel: "silent",
+    });
+  }
+  const chunkMod = await viteServer.ssrLoadModule("/src/components/ChunkErrorBoundary.tsx");
+  const errorBoundaryMod = await viteServer.ssrLoadModule("/src/components/ErrorBoundary.tsx");
+  const liveAnnouncerMod = await viteServer.ssrLoadModule("/src/components/LiveAnnouncer.tsx");
+  const apiMod = await viteServer.ssrLoadModule("/src/api.ts");
+  const i18nMod = await viteServer.ssrLoadModule("/src/i18n.ts");
+  return {
+    ...chunkMod,
+    ErrorBoundary: errorBoundaryMod.default,
+    LiveAnnouncerProvider: liveAnnouncerMod.LiveAnnouncerProvider,
+    emitConnectivityRecovery: apiMod.emitConnectivityRecovery,
+    i18n: i18nMod.default,
+  };
+}
+
+test.after(async () => {
+  await viteServer?.close();
+});
+
+test("retryableLazy clears rejected dynamic imports on reset() and forwards ref when resolved", async () => {
+  const { ChunkErrorBoundary, retryableLazy, i18n } = await getModules();
+  await i18n.changeLanguage("en");
+
+  let attempts = 0;
+  let capturedHandle = null;
+
+  const Inner = forwardRef((props, ref) => {
+    useImperativeHandle(ref, () => ({ ping: () => `ok:${props.label}` }), [props.label]);
+    return React.createElement("div", { "data-loaded": "true" }, `Loaded ${props.label}`);
+  });
+
+  const FlakyLazy = retryableLazy(() => {
+    attempts += 1;
+    if (attempts === 1) {
+      return Promise.reject(new Error("503 Offline"));
+    }
+    return Promise.resolve({ default: Inner });
+  });
+
+  await withDom(async ({ dom, container, root }) => {
+    const refObj = { current: null };
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ChunkErrorBoundary,
+          { variant: "overlay", onRetry: FlakyLazy.reset },
+          React.createElement(
+            Suspense,
+            { fallback: React.createElement("div", { role: "status" }, "Loading...") },
+            React.createElement(FlakyLazy, { ref: refObj, label: "History" }),
+          ),
+        ),
+      );
+    });
+
+    // Wait a tick for the rejected import promise to settle into the boundary.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    assert.equal(attempts, 1);
+    const alerts = dom.findAll(container, (el) => el.getAttribute("role") === "alert");
+    assert.equal(alerts.length, 1, "overlay alert fallback should render on rejection");
+    assert.match(alerts[0].textContent, /Couldn't load this view/);
+    assert.doesNotMatch(alerts[0].textContent, /503 Offline/, "must not expose raw error text");
+
+    // Click Retry button -> resets lazy wrapper and reloads cleanly.
+    const retryBtn = dom.findAll(
+      container,
+      (el) => el.tagName === "BUTTON" && el.textContent.includes("Try again"),
+    )[0];
+    assert.ok(retryBtn, "Retry button should be rendered");
+
+    await act(async () => {
+      retryBtn.click();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    assert.equal(attempts, 2, "reset() must trigger a fresh dynamic import");
+    const loaded = dom.findAll(container, (el) => el.getAttribute("data-loaded") === "true");
+    assert.equal(loaded.length, 1);
+    assert.equal(loaded[0].textContent, "Loaded History");
+    capturedHandle = refObj.current;
+    assert.equal(capturedHandle?.ping(), "ok:History", "ref must forward through retryableLazy");
+  });
+});
+
+test("ChunkErrorBoundary auto-retries on subscribeApiTransport reconnect and supports onDismiss + resetKey", async () => {
+  const { ChunkErrorBoundary, retryableLazy, emitConnectivityRecovery, i18n } = await getModules();
+  await i18n.changeLanguage("en");
+
+  let attempts = 0;
+  const FlakySheet = retryableLazy(() => {
+    attempts += 1;
+    if (attempts === 1) {
+      return Promise.reject(new Error("ChunkLoadError"));
+    }
+    return Promise.resolve({
+      default: () => React.createElement("div", { "data-sheet": "ready" }, "Sheet ready"),
+    });
+  });
+
+  await withDom(async ({ dom, container, root }) => {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ChunkErrorBoundary,
+          { variant: "overlay", resetKey: "open-1", onRetry: FlakySheet.reset },
+          React.createElement(
+            Suspense,
+            { fallback: null },
+            React.createElement(FlakySheet),
+          ),
+        ),
+      );
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    assert.equal(attempts, 1);
+    assert.equal(
+      dom.findAll(container, (el) => el.getAttribute("role") === "alert").length,
+      1,
+    );
+
+    // Emit transport reconnect -> boundary auto-retries and mounts the recovered chunk.
+    await act(async () => {
+      emitConnectivityRecovery();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    assert.equal(attempts, 2, "reconnect event should auto-retry the failed lazy chunk");
+    assert.equal(
+      dom.findAll(container, (el) => el.getAttribute("data-sheet") === "ready").length,
+      1,
+    );
+  });
+
+  // Verify onDismiss and resetKey reset behavior.
+  let dismissCalls = 0;
+  let shouldThrow = true;
+  function ToggleThrow() {
+    if (shouldThrow) throw new Error("Boom");
+    return React.createElement("div", { "data-recovered": "true" }, "Recovered");
+  }
+
+  await withDom(async ({ dom, container, root }) => {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ChunkErrorBoundary,
+          {
+            variant: "overlay",
+            resetKey: "k1",
+            onDismiss: () => {
+              dismissCalls += 1;
+            },
+          },
+          React.createElement(ToggleThrow),
+        ),
+      );
+    });
+
+    const closeBtn = dom.findAll(
+      container,
+      (el) => el.tagName === "BUTTON" && el.textContent === "Close",
+    )[0];
+    assert.ok(closeBtn, "Close button should render when onDismiss is provided");
+
+    shouldThrow = false;
+    await act(async () => {
+      closeBtn.click();
+    });
+    assert.equal(dismissCalls, 1);
+
+    // Trigger error again and verify resetKey clears it without clicking Retry.
+    shouldThrow = true;
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ChunkErrorBoundary,
+          { variant: "compact", resetKey: "k2" },
+          React.createElement(ToggleThrow),
+        ),
+      );
+    });
+    assert.equal(dom.findAll(container, (el) => el.getAttribute("role") === "alert").length, 1);
+
+    shouldThrow = false;
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ChunkErrorBoundary,
+          { variant: "compact", resetKey: "k3" },
+          React.createElement(ToggleThrow),
+        ),
+      );
+    });
+    assert.equal(
+      dom.findAll(container, (el) => el.getAttribute("data-recovered") === "true").length,
+      1,
+      "changing resetKey must reset ChunkErrorBoundary",
+    );
+  });
+});
+
+test("SilentToastAnnouncer announces toast text via LiveAnnouncer when LazyToast fails", async () => {
+  const { ChunkErrorBoundary, SilentToastAnnouncer, LiveAnnouncerProvider, i18n } =
+    await getModules();
+  await i18n.changeLanguage("en");
+
+  function BrokenToast() {
+    throw new Error("Toast chunk 503");
+  }
+
+  await withDom(async ({ dom, container, root }) => {
+    const toast = {
+      id: "t1",
+      type: "success",
+      title: "Report sent",
+      message: "Thanks for letting us know.",
+    };
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          LiveAnnouncerProvider,
+          null,
+          React.createElement("div", { "data-shell": "intact" }, "App shell"),
+          React.createElement(
+            ChunkErrorBoundary,
+            {
+              variant: "silent",
+              resetKey: toast.id,
+              fallback: React.createElement(SilentToastAnnouncer, { toast }),
+            },
+            React.createElement(BrokenToast),
+          ),
+        ),
+      );
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    assert.equal(
+      dom.findAll(container, (el) => el.getAttribute("data-shell") === "intact").length,
+      1,
+      "App shell must stay mounted when LazyToast fails",
+    );
+    const politeRegion = dom.findAll(
+      container,
+      (el) => el.getAttribute("data-live-announcer") === "polite",
+    )[0];
+    assert.ok(politeRegion);
+    assert.equal(politeRegion.textContent, "Report sent. Thanks for letting us know.");
+  });
+});
+
+test("ChunkOverlayLoading renders an accessible role=status loading indicator in EN and EL", async () => {
+  const { ChunkOverlayLoading, i18n } = await getModules();
+
+  await withDom(async ({ dom, container, root }) => {
+    await i18n.changeLanguage("en");
+    await act(async () => {
+      root.render(React.createElement(ChunkOverlayLoading));
+    });
+    let status = dom.findAll(container, (el) => el.getAttribute("role") === "status");
+    assert.equal(status.length, 1);
+    assert.match(status[0].textContent, /Loading/);
+
+    await i18n.changeLanguage("el");
+    await act(async () => {
+      root.render(React.createElement(ChunkOverlayLoading));
+    });
+    status = dom.findAll(container, (el) => el.getAttribute("role") === "status");
+    assert.equal(status.length, 1);
+    assert.match(status[0].textContent, /Φόρτωση/);
+  });
+});
+
+test("Root ErrorBoundary catches render errors thrown inside Layout and renders bilingual recovery UI", async () => {
+  const { ErrorBoundary, i18n } = await getModules();
+  await i18n.changeLanguage("en");
+
+  function BrokenLayout() {
+    throw new Error("Layout render crash");
+  }
+
+  await withDom(async ({ dom, container, root }) => {
+    await act(async () => {
+      root.render(
+        React.createElement(ErrorBoundary, null, React.createElement(BrokenLayout)),
+      );
+    });
+
+    const alert = dom.findAll(container, (el) => el.getAttribute("role") === "alert")[0];
+    assert.ok(alert, "Root ErrorBoundary must render role=alert fallback");
+    assert.match(alert.textContent, /Something broke on this screen/);
+    assert.match(alert.textContent, /Try again/);
+    assert.match(alert.textContent, /Reload app/);
+  });
+});
+
+test("main.tsx, Layout.tsx, ChatWidgets.tsx, Chat.tsx, PWAInstallPrompt.tsx, Admin.tsx, and Guides.tsx wire boundaries cleanly", () => {
+  const mainSrc = readSrc("main.tsx");
+  const layoutSrc = readSrc("components/Layout.tsx");
+  const chatWidgetsSrc = readSrc("components/ChatWidgets.tsx");
+  const chatSrc = readSrc("pages/Chat.tsx");
+  const pwaPromptSrc = readSrc("components/PWAInstallPrompt.tsx");
+  const adminSrc = readSrc("pages/Admin.tsx");
+  const guidesSrc = readSrc("pages/Guides.tsx");
+  const chunkBoundarySrc = readSrc("components/ChunkErrorBoundary.tsx");
+
+  // Root guard in main.tsx
+  assert.match(
+    mainSrc,
+    /<ErrorBoundary>[\s\S]*?<LiveAnnouncerProvider>[\s\S]*?<AuthProvider>[\s\S]*?<App \/>[\s\S]*?<\/ErrorBoundary>/,
+    "main.tsx must wrap App tree in root ErrorBoundary",
+  );
+
+  // Layout.tsx wraps ReportIssueSheet and LazyToast
+  assert.match(
+    layoutSrc,
+    /<ChunkErrorBoundary[\s\S]*?variant="overlay"[\s\S]*?onRetry=\{ReportIssueSheet\.reset\}[\s\S]*?onDismiss=\{closeReportIssue\}[\s\S]*?<Suspense fallback=\{reportOpen \? <ChunkOverlayLoading \/> : null\}>[\s\S]*?<ReportIssueSheet/,
+    "Layout.tsx must wrap ReportIssueSheet with ChunkErrorBoundary and ChunkOverlayLoading",
+  );
+  assert.match(
+    layoutSrc,
+    /<ChunkErrorBoundary[\s\S]*?variant="silent"[\s\S]*?onRetry=\{LazyToast\.reset\}[\s\S]*?SilentToastAnnouncer[\s\S]*?<LazyToast/,
+    "Layout.tsx must wrap LazyToast with silent ChunkErrorBoundary and SilentToastAnnouncer",
+  );
+
+  // ChatWidgets.tsx wraps AdminChatWidget
+  assert.match(
+    chatWidgetsSrc,
+    /<ChunkErrorBoundary[\s\S]*?variant="compact"[\s\S]*?onRetry=\{AdminChatWidget\.reset\}[\s\S]*?<Suspense fallback=\{<AdminWidgetFallback \/>\}>[\s\S]*?<AdminChatWidget/,
+    "ChatWidgets.tsx must wrap AdminChatWidget in compact ChunkErrorBoundary",
+  );
+
+  // Chat.tsx wraps ChatHistorySheet, PWAInstallBanner, and LazyToast
+  assert.match(
+    chatSrc,
+    /<ChunkErrorBoundary[\s\S]*?variant="overlay"[\s\S]*?onRetry=\{ChatHistorySheet\.reset\}[\s\S]*?onDismiss=\{closeHistory\}[\s\S]*?<Suspense fallback=\{showHistory \? <ChunkOverlayLoading \/> : null\}>[\s\S]*?<ChatHistorySheet/,
+    "Chat.tsx must wrap ChatHistorySheet in overlay ChunkErrorBoundary with ChunkOverlayLoading",
+  );
+  assert.match(
+    chatSrc,
+    /<ChunkErrorBoundary[\s\S]*?variant="silent"[\s\S]*?onRetry=\{PWAInstallBanner\.reset\}[\s\S]*?<PWAInstallBanner/,
+    "Chat.tsx must wrap PWAInstallBanner in silent ChunkErrorBoundary",
+  );
+  assert.match(
+    chatSrc,
+    /<ChunkErrorBoundary[\s\S]*?variant="silent"[\s\S]*?onRetry=\{LazyToast\.reset\}[\s\S]*?SilentToastAnnouncer[\s\S]*?<LazyToast/,
+    "Chat.tsx must wrap LazyToast in silent ChunkErrorBoundary with SilentToastAnnouncer",
+  );
+
+  // PWAInstallPrompt.tsx wraps PWAInstallModal
+  assert.match(
+    pwaPromptSrc,
+    /<ChunkErrorBoundary[\s\S]*?variant="silent"[\s\S]*?onRetry=\{PWAInstallModal\.reset\}[\s\S]*?<PWAInstallModal/,
+    "PWAInstallPrompt.tsx must wrap PWAInstallModal in ChunkErrorBoundary",
+  );
+
+  // Admin.tsx and Guides.tsx reuse ChunkErrorBoundary
+  assert.match(
+    adminSrc,
+    /class AdminTabErrorBoundary extends Component[\s\S]*?<ChunkErrorBoundary/,
+    "AdminTabErrorBoundary must reuse ChunkErrorBoundary",
+  );
+  assert.match(
+    guidesSrc,
+    /function DeviceFrameErrorBoundary[\s\S]*?<ChunkErrorBoundary/,
+    "DeviceFrameErrorBoundary must reuse ChunkErrorBoundary",
+  );
+
+  // Guardrail: ChunkErrorBoundary must not statically import any UI_SHARED_MODULES at runtime.
+  for (const forbidden of [
+    "Sheet",
+    "InlineErrorBanner",
+    "useModalDialog",
+    "ScrollFadeStrip",
+    "PullToRefresh",
+    "Notifications",
+    "Switch",
+    "Motion",
+    "PWAInstallModal",
+    "PWAInstallPrompt",
+    "EmptyState",
+  ]) {
+    assert.doesNotMatch(
+      chunkBoundarySrc,
+      new RegExp(`^\\s*import\\s+(?!type\\b)[^;]*["'][^"']*${forbidden}["']`, "m"),
+      `ChunkErrorBoundary.tsx must not statically import ${forbidden}`,
+    );
+  }
+  assert.doesNotMatch(
+    chunkBoundarySrc,
+    /^\s*import\s+(?!type\b)[^;]*["']\.\/Toast["']/m,
+    "ChunkErrorBoundary.tsx must only type-import Toast",
+  );
+});

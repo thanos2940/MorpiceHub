@@ -9,7 +9,6 @@ import {
   useRef,
   useState,
   type ComponentType,
-  type ErrorInfo,
   type KeyboardEvent,
   type MutableRefObject,
   type ReactNode,
@@ -17,6 +16,8 @@ import {
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useSearchParams } from "react-router-dom";
+
+import { ChunkErrorBoundary } from "../components/ChunkErrorBoundary";
 
 import {
   api,
@@ -186,78 +187,24 @@ interface AdminTabErrorBoundaryProps {
   children: ReactNode;
 }
 
-interface AdminTabErrorBoundaryState {
-  hasError: boolean;
-  retryKey: number;
-}
-
-class AdminTabErrorBoundary extends Component<
-  AdminTabErrorBoundaryProps,
-  AdminTabErrorBoundaryState
-> {
-  state: AdminTabErrorBoundaryState = { hasError: false, retryKey: 0 };
-  private unsubscribeTransport: (() => void) | null = null;
-
-  static getDerivedStateFromError(): Partial<AdminTabErrorBoundaryState> {
-    return { hasError: true };
-  }
-
-  componentDidMount() {
-    this.unsubscribeTransport = subscribeApiTransport((event) => {
-      if (event.type === "reconnect" && this.state.hasError) {
-        this.handleRetry();
-      }
-    });
-  }
-
-  componentWillUnmount() {
-    this.unsubscribeTransport?.();
-    this.unsubscribeTransport = null;
-  }
-
-  componentDidCatch(error: Error, info: ErrorInfo) {
-    console.error("Admin tab chunk error caught by AdminTabErrorBoundary:", error, info);
-  }
-
-  componentDidUpdate(prevProps: AdminTabErrorBoundaryProps) {
-    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
-      this.setState({ hasError: false });
-    }
-  }
-
+class AdminTabErrorBoundary extends Component<AdminTabErrorBoundaryProps> {
   private handleRetry = () => {
     if (this.props.resetKey !== "escalations") {
       this.props.onRetryChunk(this.props.resetKey);
     }
-    this.setState((s) => ({ hasError: false, retryKey: s.retryKey + 1 }));
   };
 
   render() {
-    if (this.state.hasError) {
-      return (
-        <div
-          role="alert"
-          className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center"
-        >
-          <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
-            <AlertIcon className="h-6 w-6" />
-          </span>
-          <p className="mt-3 text-body font-semibold text-label">{this.props.errorTitle}</p>
-          <button
-            type="button"
-            onClick={this.handleRetry}
-            className="btn btn-sm btn-gray mt-4"
-          >
-            {this.props.retryLabel}
-          </button>
-        </div>
-      );
-    }
-
     return (
-      <div key={`${this.props.resetKey}-${this.state.retryKey}`}>
+      <ChunkErrorBoundary
+        variant="card"
+        resetKey={this.props.resetKey}
+        title={this.props.errorTitle}
+        retryLabel={this.props.retryLabel}
+        onRetry={this.handleRetry}
+      >
         {this.props.children}
-      </div>
+      </ChunkErrorBoundary>
     );
   }
 }

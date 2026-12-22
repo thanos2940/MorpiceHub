@@ -4,6 +4,7 @@ import { BrowserRouter } from "react-router-dom";
 
 import App from "./App";
 import { AuthProvider } from "./auth";
+import ErrorBoundary from "./components/ErrorBoundary";
 import { LiveAnnouncerProvider } from "./components/LiveAnnouncer";
 import { isIOS } from "./utils/platform";
 import "./i18n";
@@ -80,11 +81,13 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
       basename={basename}
       future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
     >
-      <LiveAnnouncerProvider>
-        <AuthProvider>
-          <App />
-        </AuthProvider>
-      </LiveAnnouncerProvider>
+      <ErrorBoundary>
+        <LiveAnnouncerProvider>
+          <AuthProvider>
+            <App />
+          </AuthProvider>
+        </LiveAnnouncerProvider>
+      </ErrorBoundary>
     </BrowserRouter>
   </React.StrictMode>,
 );
