@@ -4,6 +4,10 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { I18nextProvider } from "react-i18next";
+import { StaticRouter } from "react-router-dom/server.js";
 import { createServer } from "vite";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -25,8 +29,11 @@ const {
   isIdleDownloadSpeed,
   isIdleDownloadState,
   parseOptions,
+  resolveDownloadPresentation,
   stripDiacritics,
 } = await server.ssrLoadModule("./src/utils/media.ts");
+const { default: i18n } = await server.ssrLoadModule("./src/i18n.ts");
+const { ChatWidgets } = await server.ssrLoadModule("./src/components/ChatWidgets.tsx");
 const { classifyOptionIntent, isOtherOption, matchesOwnerOption, resolveEscalationPrompt } =
   await server.ssrLoadModule("./src/utils/chatOptions.ts");
 const {
@@ -601,4 +608,158 @@ test("MediaStatusWidget and DownloadsWidget wrap download ETA and speed metadata
     /<span className=\{`shrink-0 font-semibold tabular-nums/,
     "DownloadsWidget percentage readout should remain shrink-0",
   );
+});
+
+test("resolveDownloadPresentation enforces stuck > importing > idle > active priority and EN/EL idle copy", () => {
+  const tEn = i18n.getFixedT("en");
+  const tEl = i18n.getFixedT("el");
+
+  // Idle downloading, empty, and unknown states use waitingToStart / waitingForDownload in EN and EL
+  for (const state of ["downloading", "", "mystery_state", null]) {
+    const en = resolveDownloadPresentation(
+      { progress: 0, speed: "0 B/s", state, stuck: false },
+      tEn,
+    );
+    assert.equal(en.phase, "idle");
+    assert.equal(en.isIdle, true);
+    assert.equal(en.badgeClass, "tag-gray");
+    assert.equal(en.badgeLabel, tEn("requests.waitingToStart"));
+    assert.equal(en.sublineFallback, tEn("requests.waitingForDownload"));
+    assert.equal(en.progress, 0);
+    assert.equal(en.hasActiveGlow, false);
+
+    const el = resolveDownloadPresentation(
+      { progress: 0, speed: 0, state, stuck: false },
+      tEl,
+    );
+    assert.equal(el.phase, "idle");
+    assert.equal(el.badgeClass, "tag-gray");
+    assert.equal(el.badgeLabel, tEl("requests.waitingToStart"));
+    assert.equal(el.sublineFallback, tEl("requests.waitingForDownload"));
+    assert.equal(el.progress, 0);
+    assert.equal(el.hasActiveGlow, false);
+  }
+
+  // Operator mode preserves explicit queued/paused labels while replacing idle downloading/empty/unknown
+  const opQueued = resolveDownloadPresentation(
+    { progress: 0, speed: "0 B/s", state: "queued", stuck: false },
+    tEn,
+    { preserveExplicitIdleState: true },
+  );
+  assert.equal(opQueued.phase, "idle");
+  assert.equal(opQueued.badgeLabel, tEn("status.stateQueued"));
+  assert.equal(opQueued.sublineFallback, tEn("status.stateQueued"));
+
+  const opPausedEl = resolveDownloadPresentation(
+    { progress: 0, speed: "0 B/s", state: "paused", stuck: false },
+    tEl,
+    { preserveExplicitIdleState: true },
+  );
+  assert.equal(opPausedEl.phase, "idle");
+  assert.equal(opPausedEl.badgeLabel, tEl("status.statePaused"));
+  assert.equal(opPausedEl.sublineFallback, tEl("status.statePaused"));
+
+  const opIdleDownloading = resolveDownloadPresentation(
+    { progress: 0, speed: "0 B/s", state: "downloading", stuck: false },
+    tEn,
+    { preserveExplicitIdleState: true },
+  );
+  assert.equal(opIdleDownloading.phase, "idle");
+  assert.equal(opIdleDownloading.badgeLabel, tEn("requests.waitingToStart"));
+  assert.equal(opIdleDownloading.sublineFallback, tEn("requests.waitingForDownload"));
+
+  // Priority: stuck > importing > idle > active
+  const stuckAtZero = resolveDownloadPresentation(
+    { progress: 0, speed: "0 B/s", state: "importing", stuck: true },
+    tEn,
+  );
+  assert.equal(stuckAtZero.phase, "stuck");
+  assert.equal(stuckAtZero.badgeClass, "tag-amber");
+  assert.equal(stuckAtZero.isIdle, false);
+  assert.equal(stuckAtZero.hasActiveGlow, false);
+
+  const importingAtZero = resolveDownloadPresentation(
+    { progress: 0, speed: "0 B/s", state: "importPending", stuck: false },
+    tEn,
+  );
+  assert.equal(importingAtZero.phase, "importing");
+  assert.equal(importingAtZero.badgeClass, "tag-blue");
+  assert.equal(importingAtZero.isIdle, false);
+  assert.equal(importingAtZero.hasActiveGlow, false);
+
+  const activeAtZeroWithSpeed = resolveDownloadPresentation(
+    { progress: 0, speed: "2.4 MB/s", state: "downloading", stuck: false },
+    tEn,
+    { minActiveProgress: 2 },
+  );
+  assert.equal(activeAtZeroWithSpeed.phase, "active");
+  assert.equal(activeAtZeroWithSpeed.badgeClass, "tag-orange");
+  assert.equal(activeAtZeroWithSpeed.progress, 2);
+  assert.equal(activeAtZeroWithSpeed.hasActiveGlow, true);
+});
+
+test("DownloadsWidget and MediaStatusWidget render unified idle copy and 0% bar in EN and EL", async () => {
+  const renderWidgets = async (lang, widgets) => {
+    await i18n.changeLanguage(lang);
+    return renderToStaticMarkup(
+      React.createElement(
+        StaticRouter,
+        { location: "/" },
+        React.createElement(
+          I18nextProvider,
+          { i18n },
+          React.createElement(ChatWidgets, { widgets }),
+        ),
+      ),
+    );
+  };
+
+  const downloadsWidget = {
+    kind: "downloads",
+    total_download_speed: "0 B/s",
+    items: [
+      {
+        title: "Dune: Part Two",
+        progress_percent: 0,
+        speed: "0 B/s",
+        eta: null,
+        state: "downloading",
+        stuck: false,
+      },
+    ],
+  };
+
+  const mediaStatusWidget = {
+    kind: "media_status",
+    title: "Dune: Part Two",
+    year: 2024,
+    media_type: "movie",
+    poster: null,
+    on_server: false,
+    in_library: true,
+    downloading: {
+      progress_percent: 0,
+      speed: "0 B/s",
+      eta: null,
+      status: "downloading",
+      stuck: false,
+    },
+  };
+
+  for (const lang of ["en", "el"]) {
+    const t = i18n.getFixedT(lang);
+    const downloadsHtml = await renderWidgets(lang, [downloadsWidget]);
+    assert.match(downloadsHtml, /tag shrink-0 tag-gray/);
+    assert.ok(downloadsHtml.includes(t("requests.waitingToStart")));
+    assert.ok(downloadsHtml.includes(t("requests.waitingForDownload")));
+    assert.ok(!downloadsHtml.includes(`>${t("status.stateDownloading")}<`));
+    assert.match(downloadsHtml, /aria-valuenow="0"/);
+
+    const mediaHtml = await renderWidgets(lang, [mediaStatusWidget]);
+    assert.match(mediaHtml, /tag tag-gray/);
+    assert.ok(mediaHtml.includes(t("requests.waitingToStart")));
+    assert.ok(mediaHtml.includes(t("requests.waitingForDownload")));
+    assert.match(mediaHtml, /aria-valuenow="0"/);
+  }
+  await i18n.changeLanguage("en");
 });

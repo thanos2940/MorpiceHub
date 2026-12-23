@@ -17,7 +17,13 @@ import { useAuth } from "../auth";
 import { usePolling } from "../hooks/usePolling";
 import { useUndoableDelete } from "../hooks/useUndoableDelete";
 import { useAppConfig } from "../appConfig";
-import { getActiveDownloadSpeed, humanEtaLabel, isIdleDownloadSpeed } from "../utils/media";
+import {
+  getActiveDownloadSpeed,
+  humanEtaLabel,
+  isIdleDownloadSpeed,
+  isIdleDownloadState,
+  resolveDownloadPresentation,
+} from "../utils/media";
 import { UNDO_DELETE_DURATION_MS } from "../utils/undo";
 
 import {
@@ -913,8 +919,11 @@ export function isIdleDownload(item: UserRequestItem): boolean {
   if (item.status !== "downloading") {
     return false;
   }
-  const isZeroProgress = Number(item.progress || 0) === 0;
-  return isZeroProgress && isIdleDownloadSpeed(item.download_speed as string | number | null | undefined);
+  return isIdleDownloadState({
+    progress: item.progress,
+    speed: item.download_speed as string | number | null | undefined,
+    stuck: false,
+  });
 }
 
 export function canKickstart(item: UserRequestItem): boolean {
@@ -2921,8 +2930,23 @@ export const RequestCard = memo(function RequestCard({
   const { owner_name: owner } = useAppConfig();
   const isDownloading = item.status === "downloading";
   const isImporting = item.status === "importing";
-  const isIdle = isIdleDownload(item);
-  const isActivelyDownloading = isDownloading && !isIdle;
+  const downloadPresentation = isDownloading
+    ? resolveDownloadPresentation(
+        {
+          progress: item.progress,
+          speed: item.download_speed as string | number | null | undefined,
+          state: item.status,
+          stuck: false,
+        },
+        t,
+        {
+          activeBadgeLabel: t("requests.status.downloading"),
+          minActiveProgress: 2,
+        },
+      )
+    : null;
+  const isIdle = Boolean(downloadPresentation?.isIdle);
+  const isActivelyDownloading = Boolean(downloadPresentation?.hasActiveGlow);
   const isCompleted = item.status === "completed";
   const isCancelled = item.status === "cancelled";
   const isStuck = item.status === "stuck";
@@ -2997,7 +3021,9 @@ export const RequestCard = memo(function RequestCard({
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
             <span
               className={`tag ${
-                isIdle ? "tag-gray" : (STATUS_TAG[item.status] ?? "tag-gray")
+                downloadPresentation
+                  ? downloadPresentation.badgeClass
+                  : (STATUS_TAG[item.status] ?? "tag-gray")
               }`}
             >
               {isActivelyDownloading && (
@@ -3006,7 +3032,9 @@ export const RequestCard = memo(function RequestCard({
                   className="dot-live h-1.5 w-1.5 rounded-full bg-current"
                 />
               )}
-              {isIdle ? t("requests.waitingToStart") : t(`requests.status.${item.status}`)}
+              {downloadPresentation
+                ? downloadPresentation.badgeLabel
+                : t(`requests.status.${item.status}`)}
             </span>
             {subBadge === "in_progress" && (
               <span className="tag tag-orange">
@@ -3045,7 +3073,7 @@ export const RequestCard = memo(function RequestCard({
           <div className="flex items-baseline justify-between gap-3 text-footnote">
             <span className="min-w-0 break-words leading-snug text-label-2">
               {isIdle
-                ? t("requests.waitingForDownload")
+                ? downloadPresentation?.sublineFallback
                 : eta
                   ? t("now.timeLeft", { time: eta })
                   : t("requests.status.downloading")}
@@ -3058,7 +3086,7 @@ export const RequestCard = memo(function RequestCard({
             </span>
           </div>
           <AnimatedProgress
-            value={isIdle ? 0 : Math.max(2, progress)}
+            value={downloadPresentation?.progress ?? 0}
             active={isActivelyDownloading}
             className="mt-1.5"
             toneClass="bg-accent"

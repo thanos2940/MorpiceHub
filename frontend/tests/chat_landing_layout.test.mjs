@@ -292,3 +292,44 @@ test("resolveStatusCardDownloadPromptKey selects importing prompt only when all 
     "chat.downloadsStuckPrompt",
   );
 });
+
+test("StatusCard renders waitingToStart, 0% track width, and no orange glow for idle lead downloads in EN and EL before lazy helpers load", async () => {
+  const idleDownload = makeDownload({
+    hash: "dl-idle",
+    state: "downloading",
+    raw_state: "downloading",
+    progress: 0,
+    download_speed: 0,
+    download_speed_human: "0 B/s",
+    eta: null,
+    eta_human: "",
+    stuck: false,
+  });
+
+  const enHtml = await renderStatusCard("en", [idleDownload]);
+  assert.match(enHtml, /text-label-2[^>]*>Waiting to start<\/span>/);
+  assert.doesNotMatch(enHtml, />0%<\/span>/);
+  assert.match(enHtml, /scaleX\(0\)/);
+  assert.doesNotMatch(enHtml, /from-accent to-accent-glow/);
+  assert.doesNotMatch(enHtml, /shadow-\[0_0_8px_rgb\(240_180_130\/0\.6\)\]/);
+
+  const elHtml = await renderStatusCard("el", [idleDownload]);
+  assert.match(elHtml, /text-label-2[^>]*>Αναμονή εκκίνησης<\/span>/);
+  assert.doesNotMatch(elHtml, />0%<\/span>/);
+  assert.match(elHtml, /scaleX\(0\)/);
+  assert.doesNotMatch(elHtml, /from-accent to-accent-glow/);
+
+  // Non-zero speed at 0% is active and keeps the 2% minimum glowing bar
+  const activeZeroPct = await renderStatusCard("en", [
+    makeDownload({
+      hash: "dl-starting",
+      state: "downloading",
+      progress: 0,
+      download_speed: 102400,
+      download_speed_human: "100 KB/s",
+      stuck: false,
+    }),
+  ]);
+  assert.match(activeZeroPct, /from-accent to-accent-glow/);
+  assert.match(activeZeroPct, /scaleX\(0\.02\)/);
+});

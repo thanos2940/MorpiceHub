@@ -1,4 +1,7 @@
+import type { TFunction } from "i18next";
+
 import type { DownloadItem } from "../api";
+import { localizeDownloadState } from "./statusMappers";
 
 /**
  * Clean a raw torrent release name into a proper media title.
@@ -233,5 +236,143 @@ export function isIdleDownloadState(params: {
   const progress = Number(params.progress ?? 0);
   const isZeroProgress = !Number.isFinite(progress) || progress <= 0;
   return isZeroProgress && isIdleDownloadSpeed(params.speed);
+}
+
+export type DownloadPresentationPhase = "stuck" | "importing" | "idle" | "active";
+
+export interface DownloadPresentationInput {
+  progress?: number | null;
+  speed?: string | number | null;
+  state?: string | null;
+  stuck?: boolean | null;
+}
+
+export interface DownloadPresentationOptions {
+  /**
+   * Operator mode: keep explicit localized state labels (`Queued`, `Paused`)
+   * for idle items instead of replacing them with `Waiting to start`, while
+   * still replacing misleading `downloading`, empty, or unknown states.
+   */
+  preserveExplicitIdleState?: boolean;
+  /** Override badge label for stuck items (defaults to `chat.widgets.stuckLabel`). */
+  stuckBadgeLabel?: string;
+  /** Override badge label for active items (defaults to localized download state). */
+  activeBadgeLabel?: string;
+  /** Override subline fallback for importing items (defaults to `requests.importingToLibrary`). */
+  importingSublineFallback?: string;
+  /** Minimum visible progress width for active transfers (defaults to `0`). */
+  minActiveProgress?: number;
+  /** Clamp progress to 100 while importing (defaults to `false`). */
+  importingFullProgress?: boolean;
+}
+
+export interface DownloadPresentation {
+  phase: DownloadPresentationPhase;
+  isStuck: boolean;
+  isImporting: boolean;
+  isIdle: boolean;
+  isActive: boolean;
+  badgeClass: "tag-amber" | "tag-blue" | "tag-gray" | "tag-orange";
+  badgeLabel: string;
+  sublineFallback: string;
+  stateLabel: string;
+  pct: number;
+  progress: number;
+  hasActiveGlow: boolean;
+}
+
+const IMPORTING_DOWNLOAD_STATES = new Set(["importing", "importpending"]);
+const EXPLICIT_IDLE_DOWNLOAD_STATES = new Set(["queued", "delay", "paused"]);
+
+/**
+ * Resolve a normalized download item into a consistent presentation contract
+ * shared across Chat widgets, Chat StatusCard, Requests, and Admin Downloads.
+ *
+ * Priority order: `stuck` -> `importing` -> `idle` -> `active`.
+ */
+export function resolveDownloadPresentation(
+  item: DownloadPresentationInput,
+  t: TFunction,
+  options?: DownloadPresentationOptions,
+): DownloadPresentation {
+  const normalizedState = String(item.state || "").trim().toLowerCase();
+  const stateLabel = localizeDownloadState(item.state, t);
+  const rawPct = Number(item.progress ?? 0);
+  const pct = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, rawPct)) : 0;
+
+  const isStuck = Boolean(item.stuck);
+  const isImporting = !isStuck && IMPORTING_DOWNLOAD_STATES.has(normalizedState);
+  const isIdle =
+    !isStuck &&
+    !isImporting &&
+    isIdleDownloadState({
+      progress: item.progress,
+      speed: item.speed,
+      stuck: item.stuck,
+    });
+  const isActive = !isStuck && !isImporting && !isIdle;
+
+  const phase: DownloadPresentationPhase = isStuck
+    ? "stuck"
+    : isImporting
+      ? "importing"
+      : isIdle
+        ? "idle"
+        : "active";
+
+  const badgeClass: DownloadPresentation["badgeClass"] = isStuck
+    ? "tag-amber"
+    : isImporting
+      ? "tag-blue"
+      : isIdle
+        ? "tag-gray"
+        : "tag-orange";
+
+  const preserveExplicitIdle = Boolean(
+    options?.preserveExplicitIdleState && EXPLICIT_IDLE_DOWNLOAD_STATES.has(normalizedState),
+  );
+
+  const badgeLabel = isStuck
+    ? (options?.stuckBadgeLabel ?? t("chat.widgets.stuckLabel"))
+    : isImporting
+      ? stateLabel
+      : isIdle
+        ? preserveExplicitIdle
+          ? stateLabel
+          : t("requests.waitingToStart")
+        : (options?.activeBadgeLabel ?? stateLabel);
+
+  const sublineFallback = isImporting
+    ? (options?.importingSublineFallback ?? t("requests.importingToLibrary"))
+    : isIdle
+      ? preserveExplicitIdle
+        ? stateLabel
+        : t("requests.waitingForDownload")
+      : stateLabel;
+
+  const minActiveProgress = options?.minActiveProgress ?? 0;
+  const progress =
+    isImporting && options?.importingFullProgress
+      ? 100
+      : isIdle
+        ? 0
+        : isActive && minActiveProgress > 0
+          ? Math.max(minActiveProgress, pct)
+          : pct;
+
+  return {
+    phase,
+    isStuck,
+    isImporting,
+    isIdle,
+    isActive,
+    badgeClass,
+    badgeLabel,
+    sublineFallback,
+    stateLabel,
+    pct,
+    progress,
+    hasActiveGlow: isActive,
+  };
 }
 

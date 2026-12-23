@@ -331,6 +331,58 @@ test("getAdminDownloadDisplay formats active, idle, stuck, and missing-metadata 
   assert.equal(emptyMetaEl.badgeLabel, tEl("status.statePaused"));
   assert.equal(emptyMetaEl.metadataLine, tEl("status.statePaused"));
 
+  // Idle downloading/empty/unknown item shows Waiting to start badge and Waiting for download fallback
+  const idleDownloadingEn = getAdminDownloadDisplay(
+    {
+      progress: 0,
+      download_speed_human: "0 B/s",
+      eta_human: "unknown",
+      size_human: "",
+      state: "downloading",
+      stuck: false,
+    },
+    "en",
+    tEn,
+  );
+  assert.equal(idleDownloadingEn.isIdle, true);
+  assert.equal(idleDownloadingEn.badgeClass, "tag-gray");
+  assert.equal(idleDownloadingEn.badgeLabel, tEn("requests.waitingToStart"));
+  assert.equal(idleDownloadingEn.metadataLine, tEn("requests.waitingForDownload"));
+
+  const idleDownloadingWithSizeEl = getAdminDownloadDisplay(
+    {
+      progress: 0,
+      download_speed_human: "0 B/s",
+      eta_human: "unknown",
+      size_human: "6.4 GB",
+      state: "downloading",
+      stuck: false,
+    },
+    "el",
+    tEl,
+  );
+  assert.equal(idleDownloadingWithSizeEl.isIdle, true);
+  assert.equal(idleDownloadingWithSizeEl.badgeClass, "tag-gray");
+  assert.equal(idleDownloadingWithSizeEl.badgeLabel, tEl("requests.waitingToStart"));
+  assert.equal(idleDownloadingWithSizeEl.metadataLine, "6.4 GB");
+
+  const idleUnknownEl = getAdminDownloadDisplay(
+    {
+      progress: 0,
+      download_speed_human: "0 B/s",
+      eta_human: "",
+      size_human: "",
+      state: "",
+      stuck: false,
+    },
+    "el",
+    tEl,
+  );
+  assert.equal(idleUnknownEl.isIdle, true);
+  assert.equal(idleUnknownEl.badgeClass, "tag-gray");
+  assert.equal(idleUnknownEl.badgeLabel, tEl("requests.waitingToStart"));
+  assert.equal(idleUnknownEl.metadataLine, tEl("requests.waitingForDownload"));
+
   // Active download rounds percentage and localizes ETA in EN and EL
   const activeEn = getAdminDownloadDisplay(
     {
@@ -423,7 +475,7 @@ test("Admin.tsx wires shared download helpers and guards empty download action f
   const downloadsSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/admin/DownloadsTab.tsx"), "utf8");
   assert.match(displaySrc, /getActiveDownloadSpeed/);
   assert.match(displaySrc, /humanEtaLabel/);
-  assert.match(displaySrc, /isIdleDownloadState/);
+  assert.match(displaySrc, /resolveDownloadPresentation/);
   assert.match(displaySrc, /localizeDownloadState/);
   assert.match(downloadsSrc, /const hasDownloadActions =\s*canBlocklistDownload\(item\) \|\| canResumeDownload\(item\);/);
   assert.match(downloadsSrc, /\{hasDownloadActions && \(\s*<div className="mt-3 flex flex-col gap-3 border-t border-sep pt-3 sm:flex-row sm:flex-wrap">/);

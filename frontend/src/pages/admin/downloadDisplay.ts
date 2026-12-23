@@ -4,7 +4,7 @@ import type { DownloadItem } from "../../api";
 import {
   getActiveDownloadSpeed,
   humanEtaLabel,
-  isIdleDownloadState,
+  resolveDownloadPresentation,
 } from "../../utils/media";
 import { localizeDownloadState } from "../../utils/statusMappers";
 
@@ -16,34 +16,29 @@ export function getAdminDownloadDisplay(
   lang: "el" | "en",
   t: TFunction,
 ) {
-  const pct = Math.max(0, Math.min(100, Number(item.progress || 0)));
   const activeSpeed = getActiveDownloadSpeed(item.download_speed_human);
   const eta = humanEtaLabel(item.eta_human, lang);
-  const stateLabel = localizeDownloadState(item.state, t);
-  const isImporting =
-    !item.stuck &&
-    ["importing", "importpending"].includes(String(item.state || "").trim().toLowerCase());
-  const isIdle =
-    !isImporting &&
-    isIdleDownloadState({
+  const rawPct = Number(item.progress || 0);
+  const clampedPct = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, rawPct)) : 0;
+  const presentation = resolveDownloadPresentation(
+    {
       progress: item.progress,
       speed: item.download_speed_human,
+      state: item.state,
       stuck: item.stuck,
-    });
+    },
+    t,
+    {
+      preserveExplicitIdleState: true,
+      stuckBadgeLabel: t("status.stuck.badge"),
+      activeBadgeLabel: `${Math.round(clampedPct)}%`,
+      importingSublineFallback: localizeDownloadState(item.state, t),
+    },
+  );
+  const { pct, stateLabel, isImporting, isIdle, badgeClass, badgeLabel, sublineFallback } =
+    presentation;
   const metadataLine =
-    [activeSpeed, eta, item.size_human].filter(Boolean).join(" · ") || stateLabel;
-  const badgeClass = item.stuck
-    ? "tag-amber"
-    : isImporting
-      ? "tag-blue"
-      : isIdle
-        ? "tag-gray"
-        : "tag-orange";
-  const badgeLabel = item.stuck
-    ? t("status.stuck.badge")
-    : isImporting || isIdle
-      ? stateLabel
-      : `${Math.round(pct)}%`;
+    [activeSpeed, eta, item.size_human].filter(Boolean).join(" · ") || sublineFallback;
 
   return {
     pct,
