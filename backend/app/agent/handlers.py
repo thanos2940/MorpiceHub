@@ -2879,18 +2879,27 @@ async def get_my_requests(ctx: ToolContext) -> dict:
         }
 
     req_res, limit_res = await asyncio.gather(
-        pulsarr.get_user_requests(pid),
+        pulsarr.get_user_requests_with_status(pid),
         pulsarr.get_user_limit_summary(pid),
         return_exceptions=True,
     )
     if isinstance(req_res, TRANSIENT_SERVICE_ERRORS):
         raise req_res
     if isinstance(req_res, IntegrationError):
-        log.warning("Pulsarr requests failed: %s", req_res)
+        log.warning("Pulsarr requests failed: %s", sanitize_error_message(req_res))
         return {"error": "The request system is not responding right now."}
     if isinstance(req_res, Exception):
-        log.warning("Pulsarr requests failed unexpectedly: %s", req_res)
+        log.warning("Pulsarr requests failed unexpectedly: %s", sanitize_error_message(req_res))
         return {"error": "The request system is not responding right now."}
+
+    if isinstance(req_res, dict):
+        req_items = req_res.get("items") if isinstance(req_res.get("items"), list) else []
+        req_degraded = bool(req_res.get("degraded"))
+        req_degraded_reason = req_res.get("degraded_reason")
+    else:
+        req_items = req_res if isinstance(req_res, list) else []
+        req_degraded = False
+        req_degraded_reason = None
 
     limit_summary: dict[str, Any] | None = (
         limit_res if isinstance(limit_res, dict) else None
@@ -2898,13 +2907,18 @@ async def get_my_requests(ctx: ToolContext) -> dict:
     degraded: dict[str, str] = {}
     limit_maintenance = False
     limit_breaker: CircuitBreakerOpenError | None = None
+    if req_degraded:
+        sanitized_req_err = sanitize_error_message(
+            req_degraded_reason or "Pulsarr request data is partially unavailable"
+        )
+        degraded["pulsarr"] = sanitized_req_err
     if isinstance(limit_res, ServiceMaintenanceError):
         limit_maintenance = True
-        degraded["pulsarr"] = sanitize_error_message(limit_res)
+        degraded.setdefault("pulsarr", sanitize_error_message(limit_res))
         log.info("Pulsarr limit summary skipped for %s: service in maintenance mode", pid)
     elif isinstance(limit_res, CircuitBreakerOpenError):
         limit_breaker = limit_res
-        degraded["pulsarr"] = sanitize_error_message(limit_res)
+        degraded.setdefault("pulsarr", sanitize_error_message(limit_res))
         log.info(
             "Pulsarr limit summary skipped for %s: circuit breaker open (retry in %ds)",
             pid,
@@ -2912,13 +2926,13 @@ async def get_my_requests(ctx: ToolContext) -> dict:
         )
     elif isinstance(limit_res, Exception):
         sanitized_limit_err = sanitize_error_message(limit_res)
-        degraded["pulsarr"] = sanitized_limit_err
+        degraded.setdefault("pulsarr", sanitized_limit_err)
         log.warning("Pulsarr limit summary failed for %s: %s", pid, sanitized_limit_err)
     elif isinstance(limit_summary, dict) and limit_summary.get("degraded"):
         sanitized_partial_err = sanitize_error_message(
             limit_summary.get("degraded_reason") or "Pulsarr quota data is partially unavailable"
         )
-        degraded["pulsarr"] = sanitized_partial_err
+        degraded.setdefault("pulsarr", sanitized_partial_err)
         log.warning("Partial Pulsarr limit summary failure for %s: %s", pid, sanitized_partial_err)
 
     raw_watchlist = list((limit_summary or {}).get("watchlist_items") or [])
@@ -2972,6 +2986,16 @@ async def get_my_requests(ctx: ToolContext) -> dict:
                     "degraded. Summarize their requests and watchlist concisely and let them "
                     "know quota details could not be loaded right now."
                 )
+        elif req_degraded and not (isinstance(limit_summary, dict) and limit_summary.get("degraded")):
+            note = (
+                f"{note} Some pending requests or watchlist items may be incomplete because part of "
+                "the request system is currently degraded; warn the user that some items could not be loaded."
+            )
+        elif req_degraded:
+            note = (
+                f"{note} Some requests and quota details may be incomplete because part of the "
+                "request system is currently degraded; warn the user that some items could not be loaded."
+            )
         else:
             note = (
                 f"{note} Quota or held status may be incomplete because part of the request "
@@ -2991,7 +3015,7 @@ async def get_my_requests(ctx: ToolContext) -> dict:
             }.items()
             if v is not None
         }
-        for r in (req_res or [])[:20]
+        for r in req_items[:20]
         if isinstance(r, dict)
     ]
     compact_quota = (

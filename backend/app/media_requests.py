@@ -37,6 +37,7 @@ from app.integrations.base import (
     async_ttl_cache,
     call_integration,
     is_service_in_maintenance,
+    log_integration_failure,
 )
 from app.integrations.plex import plex
 from app.integrations.plex_discover import plex_discover
@@ -1118,11 +1119,22 @@ async def _fetch_pulsarr_limit_summary(
 ) -> dict[str, Any] | None:
     if not pulsarr.configured:
         return None
+    if is_service_in_maintenance("pulsarr"):
+        log.debug(
+            "Skipping Pulsarr limit summary for %s (pulsarr in maintenance mode)",
+            user.username,
+        )
+        return None
     try:
         if pid := await ensure_pulsarr_user_id(user, session):
             return await pulsarr.get_user_limit_summary(pid)
     except Exception as exc:  # noqa: BLE001 - best-effort limit lookup
-        log.warning("Could not fetch Pulsarr limit summary for %s: %s", user.username, exc)
+        log_integration_failure(
+            log,
+            f"Could not fetch Pulsarr limit summary for {user.username}",
+            exc,
+            service="pulsarr",
+        )
     return None
 
 
@@ -1496,11 +1508,21 @@ async def remove_watchlist_request(
 
     limit_summary: dict[str, Any] | None = None
     if refresh_quota and pulsarr.configured:
-        try:
-            if pid := await ensure_pulsarr_user_id(user, session):
-                limit_summary = await pulsarr.get_user_limit_summary(pid)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("Could not refresh Pulsarr quota after watchlist removal: %s", exc)
+        if is_service_in_maintenance("pulsarr"):
+            log.debug(
+                "Skipping Pulsarr quota refresh after watchlist removal (pulsarr in maintenance mode)"
+            )
+        else:
+            try:
+                if pid := await ensure_pulsarr_user_id(user, session):
+                    limit_summary = await pulsarr.get_user_limit_summary(pid)
+            except Exception as exc:  # noqa: BLE001
+                log_integration_failure(
+                    log,
+                    "Could not refresh Pulsarr quota after watchlist removal",
+                    exc,
+                    service="pulsarr",
+                )
 
     return {
         "ok": True,
