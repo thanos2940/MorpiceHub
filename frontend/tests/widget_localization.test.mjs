@@ -137,6 +137,70 @@ test("admin remediation and escalation confirmation cards localize stuck reason 
   assert.doesNotMatch(remEl, /no_space/);
   assert.match(remEl, /Ο server γέμισε/);
 
+  const remEn = await renderInLang(
+    "en",
+    React.createElement(ConfirmationCard, {
+      confirmation: remConf,
+      username: "admin",
+      onConfirm: () => {},
+      onCancel: () => {},
+    }),
+  );
+  assert.doesNotMatch(remEn, /no_space/);
+  assert.match(remEn, /The server has run out of space/);
+
+  const rawDiagConf = {
+    ...remConf,
+    token: "tok-rem-raw",
+    remediation: {
+      ...remConf.remediation,
+      reason: "No files found are eligible for import in /downloads/Dune",
+    },
+  };
+  const rawDiagEn = await renderInLang(
+    "en",
+    React.createElement(ConfirmationCard, {
+      confirmation: rawDiagConf,
+      username: "admin",
+      onConfirm: () => {},
+      onCancel: () => {},
+    }),
+  );
+  assert.match(rawDiagEn, /No files found are eligible for import in \/downloads\/Dune/);
+  assert.doesNotMatch(rawDiagEn, /Something is wrong with this one/);
+
+  const rawDiagEl = await renderInLang(
+    "el",
+    React.createElement(ConfirmationCard, {
+      confirmation: rawDiagConf,
+      username: "admin",
+      onConfirm: () => {},
+      onCancel: () => {},
+    }),
+  );
+  assert.match(rawDiagEl, /No files found are eligible for import in \/downloads\/Dune/);
+  assert.doesNotMatch(rawDiagEl, /Κάτι δεν πάει καλά με αυτό/);
+
+  const blankReasonConf = {
+    ...remConf,
+    token: "tok-rem-blank",
+    remediation: {
+      ...remConf.remediation,
+      reason: "   ",
+    },
+  };
+  const blankReasonEn = await renderInLang(
+    "en",
+    React.createElement(ConfirmationCard, {
+      confirmation: blankReasonConf,
+      username: "admin",
+      onConfirm: () => {},
+      onCancel: () => {},
+    }),
+  );
+  assert.doesNotMatch(blankReasonEn, /Something is wrong with this one/);
+  assert.doesNotMatch(blankReasonEn, /Movie · /);
+
   const escConf = {
     token: "tok-esc",
     kind: "admin_reply_escalation",
