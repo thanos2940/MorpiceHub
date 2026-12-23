@@ -41,7 +41,6 @@ import { Avatar } from "./Avatar";
 import {
   ChunkErrorBoundary,
   ChunkOverlayLoading,
-  SilentToastAnnouncer,
   retryableLazy as lazy,
 } from "./ChunkErrorBoundary";
 import { BookIcon, BookmarkIcon, ChatIcon, ShieldIcon, SubtitlesIcon } from "./Icons";
@@ -49,12 +48,9 @@ import type { ReportIssueContext, ReportIssueResult } from "./ReportIssueSheet";
 import { SidebarSlotProvider } from "./SidebarSlot";
 import { SkipToContentLink } from "./SkipToContentLink";
 import { StatusBannerSlot, useActiveStatusBanner } from "./StatusBannerSlot";
-import type { ToastData } from "./Toast";
+import { useToast } from "./ToastProvider";
 
 const ReportIssueSheet = lazy(() => import("./ReportIssueSheet"));
-const LazyToast = lazy(() =>
-  import("./Toast").then((m) => ({ default: m.Toast })),
-);
 
 export interface OpenReportIssueOptions {
   initialSummary?: string;
@@ -106,8 +102,7 @@ export default function Layout({
   const [hasOpenedReport, setHasOpenedReport] = useState(false);
   const [reportRequestKey, setReportRequestKey] = useState(0);
   const [reportOptions, setReportOptions] = useState<OpenReportIssueOptions>({});
-  const [reportToast, setReportToast] = useState<ToastData | null>(null);
-  const [hasShownReportToast, setHasShownReportToast] = useState(false);
+  const { showToast } = useToast();
 
   const openReportIssue = useCallback((options: OpenReportIssueOptions = {}) => {
     setReportOptions(options);
@@ -126,8 +121,7 @@ export default function Layout({
       const message =
         result.message ||
         t("triage.reportSuccess", { owner: ownerName });
-      setHasShownReportToast(true);
-      setReportToast({
+      showToast({
         id: `report-${Date.now()}`,
         type: "success",
         title: reportOptions.successToastTitle || t("triage.reportSentTitle"),
@@ -135,7 +129,7 @@ export default function Layout({
       });
       reportOptions.onSubmitted?.(result);
     },
-    [ownerName, reportOptions, t],
+    [ownerName, reportOptions, showToast, t],
   );
 
   const reportIssueController = useMemo<ReportIssueController>(
@@ -547,19 +541,6 @@ export default function Layout({
               onSubmit={reportOptions.onSubmit}
               requestKey={reportRequestKey}
             />
-          </Suspense>
-        </ChunkErrorBoundary>
-      )}
-
-      {hasShownReportToast && (
-        <ChunkErrorBoundary
-          variant="silent"
-          resetKey={reportToast?.id ?? "none"}
-          onRetry={LazyToast.reset}
-          fallback={<SilentToastAnnouncer toast={reportToast} />}
-        >
-          <Suspense fallback={null}>
-            <LazyToast toast={reportToast} onClose={() => setReportToast(null)} />
           </Suspense>
         </ChunkErrorBoundary>
       )}

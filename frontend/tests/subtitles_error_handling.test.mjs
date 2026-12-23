@@ -123,6 +123,15 @@ test("Subtitles.tsx wires typed error resolution across action handlers, list lo
   assert.match(src, /setLookupError\(resolveSubtitleErrorMessage\(err,\s*t,\s*t\("subtitles\.lookupFailed"\)\)\)/);
   assert.match(src, /setCancelError\(resolveSubtitleErrorMessage\(err,\s*t,\s*t\("subtitles\.cancelFailedToast"\)\)\)/);
   assert.match(src, /diagnostic:\s*resolved\.diagnostic/, "Error toasts must attach ToastDiagnostic");
-  assert.match(src, /<Toast\s+toast=\{toast\}\s+showDiagnostics=\{isAdmin\}/, "Toast must pass showDiagnostics={isAdmin}");
+  const toastProviderSrc = fs.readFileSync(
+    path.join(FRONTEND_ROOT, "src/components/ToastProvider.tsx"),
+    "utf8",
+  );
+  assert.match(src, /\buseToast\(\)/, "Subtitles.tsx must emit toasts through root useToast()");
+  assert.match(
+    toastProviderSrc,
+    /const showDiagnostics = auth\?\.user\?\.role === "admin";[\s\S]*?<LazyToastSlot[\s\S]*?showDiagnostics=\{showDiagnostics\}/,
+    "Root ToastProvider must derive showDiagnostics from admin role",
+  );
   assert.match(src, /if\s*\(isAbortError\(err\)\)/, "fetchMine must preserve isAbortError filtering");
 });

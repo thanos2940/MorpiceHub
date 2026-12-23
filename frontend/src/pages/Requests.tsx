@@ -58,7 +58,6 @@ import {
 import {
   ChunkErrorBoundary,
   LazySheetSlot,
-  LazyToastSlot,
   retryableLazy as lazy,
 } from "../components/ChunkErrorBoundary";
 import { EmptyState } from "../components/EmptyState";
@@ -80,7 +79,8 @@ import {
   type MobileAlertStripSkeletonVariant,
 } from "../components/Skeleton";
 import { StuckBanner, StuckReasonBlock } from "../components/StuckNotice";
-import type { ToastData, ToastDiagnostic } from "../components/Toast";
+import type { ToastDiagnostic } from "../components/Toast";
+import { useToast } from "../components/ToastProvider";
 
 const NotifyPrompt = lazy(() =>
   import("../components/Notifications").then((m) => ({ default: m.NotifyPrompt })),
@@ -90,9 +90,6 @@ const ConfirmSheet = lazy(() =>
 );
 const Sheet = lazy(() =>
   import("../components/Sheet").then((m) => ({ default: m.Sheet })),
-);
-const Toast = lazy(() =>
-  import("../components/Toast").then((m) => ({ default: m.Toast })),
 );
 
 // Lazy-load secondary sub-views (Discover search, Leaving Soon tab, and Quota/Mobile
@@ -1107,13 +1104,7 @@ export default function RequestsPage() {
   const [autoSearchingKeys, setAutoSearchingKeys] = useState<Record<string, boolean>>({});
   const [kickstartCooldownKeys, setKickstartCooldownKeys] = useState<Record<string, boolean>>({});
   const [postKickstartFastPoll, setPostKickstartFastPoll] = useState(false);
-  const [toast, setToast] = useState<ToastData | null>(null);
-  const [hasShownToast, setHasShownToast] = useState(false);
-  const toastRef = useRef<ToastData | null>(toast);
-  toastRef.current = toast;
-  useEffect(() => {
-    if (toast) setHasShownToast(true);
-  }, [toast]);
+  const { showToast, dismissToast } = useToast();
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -1408,7 +1399,7 @@ export default function RequestsPage() {
     async (item: LeavingSoonItem) => {
       const key = `${item.collection_id}:${item.media_server_id}`;
       setRescuingIds((prev) => ({ ...prev, [key]: true }));
-      setToast(null);
+      dismissToast();
       try {
         await api.rescueLeavingSoon({
           media_server_id: item.media_server_id,
@@ -1421,7 +1412,7 @@ export default function RequestsPage() {
               !(x.collection_id === item.collection_id && x.media_server_id === item.media_server_id),
           ),
         );
-        setToast({
+        showToast({
           id: `rescue-${Date.now()}-${item.media_server_id}`,
           type: "success",
           title: t("requests.rescuedTitle"),
@@ -1433,7 +1424,7 @@ export default function RequestsPage() {
           t,
           t("requests.rescueFailedToast"),
         );
-        setToast({
+        showToast({
           id: `rescue-err-${Date.now()}-${item.media_server_id}`,
           type: "error",
           title: t("common.error"),
@@ -1444,7 +1435,7 @@ export default function RequestsPage() {
         setRescuingIds((prev) => ({ ...prev, [key]: false }));
       }
     },
-    [t],
+    [t, showToast, dismissToast],
   );
 
   // A page full of settled requests changes about as often as the library
@@ -1575,7 +1566,7 @@ export default function RequestsPage() {
       const id = keyId || ratingKey || title;
       if (autoSearchingKeysRef.current[id] || kickstartCooldownKeysRef.current[id]) return;
       setAutoSearchingKeys((prev) => ({ ...prev, [id]: true }));
-      setToast(null);
+      dismissToast();
       try {
         const res = await api.autoSearch({
           title,
@@ -1613,7 +1604,7 @@ export default function RequestsPage() {
           const isMonitored = res.monitored !== false;
 
           if (!isMonitored || res.warning) {
-            setToast({
+            showToast({
               id: `${Date.now()}-${id}`,
               type: "error",
               title: t("requests.kickstartMonitorWarningTitle"),
@@ -1623,7 +1614,7 @@ export default function RequestsPage() {
               diagnostic: res.diagnostic || res.warning || undefined,
             });
           } else {
-            setToast({
+            showToast({
               id: `${Date.now()}-${id}`,
               type: "success",
               title: isCreatedNew
@@ -1646,7 +1637,7 @@ export default function RequestsPage() {
           res.status === "quota_exceeded" ||
           res.reason_code === "quota_exceeded"
         ) {
-          setToast({
+          showToast({
             id: `${Date.now()}-${id}`,
             type: "warning",
             title: t("requests.quotaBannerTitle"),
@@ -1658,7 +1649,7 @@ export default function RequestsPage() {
             ),
           });
         } else if (res.status === "watchlist_only" || res.reason_code === "watchlist_only") {
-          setToast({
+          showToast({
             id: `${Date.now()}-${id}`,
             type: "info",
             title: t("requests.watchlistOnlyTitle"),
@@ -1677,7 +1668,7 @@ export default function RequestsPage() {
             t("requests.errors.auto_search_failed"),
             res.message,
           );
-          setToast({
+          showToast({
             id: `${Date.now()}-${id}`,
             type: "error",
             title: t("requests.kickstartFailedTitle"),
@@ -1693,7 +1684,7 @@ export default function RequestsPage() {
           t("requests.errors.auto_search_failed"),
         );
 
-        setToast({
+        showToast({
           id: `${Date.now()}-${id}`,
           type: "error",
           title: t("requests.kickstartFailedTitle"),
@@ -1704,13 +1695,13 @@ export default function RequestsPage() {
         setAutoSearchingKeys((prev) => ({ ...prev, [id]: false }));
       }
     },
-    [t, resolveApiMessage, startKickstartCooldown, activatePostKickstartFastPoll, fetchMyRequests],
+    [t, resolveApiMessage, startKickstartCooldown, activatePostKickstartFastPoll, fetchMyRequests, showToast, dismissToast],
   );
 
   const handleCreateRequest = useCallback(
     async (candidate: RequestSearchCandidate) => {
       setRequestingKeys((prev) => ({ ...prev, [candidate.rating_key]: true }));
-      setToast(null);
+      dismissToast();
       try {
         const res = await api.createRequest({
           rating_key: candidate.rating_key,
@@ -1731,7 +1722,7 @@ export default function RequestsPage() {
           },
         }));
         if (res.quota_exceeded || res.reason_code === "quota_exceeded") {
-          setToast({
+          showToast({
             id: `${Date.now()}-${candidate.rating_key}`,
             type: "warning",
             title: t("requests.requestQuotaTitle"),
@@ -1753,7 +1744,7 @@ export default function RequestsPage() {
             t("requests.requestSuccess"),
             res.message,
           );
-          setToast({
+          showToast({
             id: `${Date.now()}-${candidate.rating_key}`,
             type: "success",
             title: t("requests.requestCreatedTitle"),
@@ -1769,7 +1760,7 @@ export default function RequestsPage() {
           t,
           t("requests.failedToRequest"),
         );
-        setToast({
+        showToast({
           id: `${Date.now()}-${candidate.rating_key}`,
           type: "error",
           title: t("requests.requestFailedTitle"),
@@ -1780,7 +1771,7 @@ export default function RequestsPage() {
         setRequestingKeys((prev) => ({ ...prev, [candidate.rating_key]: false }));
       }
     },
-    [t, resolveApiMessage, fetchMyRequests],
+    [t, resolveApiMessage, fetchMyRequests, showToast, dismissToast],
   );
 
   const handleConfirmCancel = async () => {
@@ -1805,8 +1796,9 @@ export default function RequestsPage() {
         const adminDiagnostic = isAdmin
           ? failedServices || res.warning?.trim() || undefined
           : undefined;
-        setToast({
-          id: `cancel-${Date.now()}`,
+        const cancelToastId = `cancel-${Date.now()}`;
+        showToast({
+          id: cancelToastId,
           type: "warning",
           title: t("requests.cancelPartialTitle"),
           message: isAdmin
@@ -1818,14 +1810,14 @@ export default function RequestsPage() {
             ? {
                 label: t("requests.cancelPartialOpenDownloads"),
                 onClick: () => {
-                  setToast(null);
+                  dismissToast(cancelToastId);
                   navigate("/admin?tab=downloads");
                 },
               }
             : {
                 label: t("requests.cancelPartialReportAction"),
                 onClick: () => {
-                  setToast(null);
+                  dismissToast(cancelToastId);
                   openReportIssue({
                     initialSummary: t("requests.cancelPartialReportSummary", {
                       title: cancelledTitle,
@@ -1836,7 +1828,7 @@ export default function RequestsPage() {
               },
         });
       } else if (res.maintenance_services && res.maintenance_services.length > 0) {
-        setToast({
+        showToast({
           id: `cancel-${Date.now()}`,
           type: "info",
           title: t("requests.cancelMaintenanceTitle"),
@@ -1848,7 +1840,7 @@ export default function RequestsPage() {
           ),
         });
       } else {
-        setToast({
+        showToast({
           id: `cancel-${Date.now()}`,
           type: "success",
           title: resolveApiMessage(
@@ -1880,7 +1872,7 @@ export default function RequestsPage() {
 
   const commitWatchlistRemove = useCallback(
     async (
-      payload: { ratingKey: string; title: string },
+      payload: { ratingKey: string; title: string; toastId: string },
       options: { keepalive: boolean },
     ) => {
       const res = await api.removeWatchlistItem(payload.ratingKey, payload.title, {
@@ -1907,8 +1899,8 @@ export default function RequestsPage() {
   );
 
   const handleWatchlistCommitError = useCallback(
-    (payload: { ratingKey: string; title: string }, err: unknown) => {
-      if (!mountedRef.current || hasPendingWatchlistDeleteRef.current()) return;
+    (payload: { ratingKey: string; title: string; toastId: string }, err: unknown) => {
+      if (hasPendingWatchlistDeleteRef.current()) return;
       const errorCode = err instanceof ApiError ? err.errorCode?.trim() || undefined : undefined;
       const errMsg =
         err instanceof RequestTimeoutError
@@ -1924,7 +1916,7 @@ export default function RequestsPage() {
                   t("requests.watchlistRemoveFailed"),
                 )
               : t("requests.watchlistRemoveFailed");
-      setToast({
+      showToast({
         id: `wl-rm-err-${Date.now()}-${payload.ratingKey}`,
         type: "error",
         title: t("common.error"),
@@ -1936,29 +1928,36 @@ export default function RequestsPage() {
             : undefined,
       });
     },
-    [t],
+    [showToast, t],
   );
 
-  const handleWatchlistFlush = useCallback((toastId: string) => {
-    setToast((cur) => (cur?.id === toastId ? null : cur));
-  }, []);
+  const handleWatchlistFlush = useCallback(
+    (toastId: string) => {
+      dismissToast(toastId);
+    },
+    [dismissToast],
+  );
+
+  const handleWatchlistUndo = useCallback(
+    (payload: { ratingKey: string; title: string; toastId: string }) => {
+      dismissToast(payload.toastId);
+    },
+    [dismissToast],
+  );
 
   const {
     hiddenKeys: hiddenWatchlistKeys,
     inFlightKeys: inFlightWatchlistKeys,
     schedule: scheduleWatchlistDelete,
     undo: undoWatchlistDelete,
-    flushIfToast: flushWatchlistDeleteIfToast,
-    setToastPaused: setWatchlistToastPaused,
     hasPending: hasPendingWatchlistDelete,
-  } = useUndoableDelete<string, { ratingKey: string; title: string }>({
+  } = useUndoableDelete<string, { ratingKey: string; title: string; toastId: string }>({
+    scope: "watchlist",
     durationMs: UNDO_DELETE_DURATION_MS,
     commit: commitWatchlistRemove,
     onCommitError: handleWatchlistCommitError,
     onFlush: handleWatchlistFlush,
-    onUndo: () => {
-      setToast(null);
-    },
+    onUndo: handleWatchlistUndo,
   });
   hasPendingWatchlistDeleteRef.current = hasPendingWatchlistDelete;
 
@@ -1977,10 +1976,10 @@ export default function RequestsPage() {
         (item.id.startsWith("wl-") ? item.id.replace(/^wl-/, "") : "");
       if (!ratingKey) return;
       const toastId = `wl-rm-${Date.now()}-${ratingKey}`;
-      if (!scheduleWatchlistDelete(ratingKey, { ratingKey, title: item.title }, toastId)) {
+      if (!scheduleWatchlistDelete(ratingKey, { ratingKey, title: item.title, toastId }, toastId)) {
         return;
       }
-      setToast({
+      showToast({
         id: toastId,
         type: "info",
         title: t("requests.watchlistRemovedTitle"),
@@ -1990,16 +1989,8 @@ export default function RequestsPage() {
         onUndo: () => undoWatchlistRemove(ratingKey),
       });
     },
-    [scheduleWatchlistDelete, t, undoWatchlistRemove],
+    [scheduleWatchlistDelete, showToast, t, undoWatchlistRemove],
   );
-
-  const handleToastClose = useCallback(() => {
-    const currentToast = toastRef.current;
-    if (currentToast) {
-      flushWatchlistDeleteIfToast(currentToast.id);
-    }
-    setToast(null);
-  }, [flushWatchlistDeleteIfToast]);
 
   // Index watchlist rating_keys from `quota.watchlist_items` / `quota.pending_items`
   // by (media_type, normalized_title, year) so remakes and movie/show pairs never collide.
@@ -2740,18 +2731,6 @@ export default function RequestsPage() {
             onConfirm={() => void handleConfirmCancel()}
           />
         </LazySheetSlot>
-      )}
-
-      {/* Floating Viewport-Sticky Toast Notification */}
-      {(hasShownToast || toast !== null) && (
-        <LazyToastSlot chunk={Toast} toast={toast}>
-          <Toast
-            toast={toast}
-            showDiagnostics={isAdmin}
-            onClose={handleToastClose}
-            onPauseChange={setWatchlistToastPaused}
-          />
-        </LazyToastSlot>
       )}
     </div>
   );

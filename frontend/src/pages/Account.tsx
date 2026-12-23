@@ -16,6 +16,7 @@ import { CountBadge, useAdminAttentionCounts } from "../components/Layout";
 import { NavBar } from "../components/NavBar";
 import { NotificationSettings } from "../components/Notifications";
 import { Segmented } from "../components/Segmented";
+import { useToast } from "../components/ToastProvider";
 import { usePWAInstall } from "../utils/pwaInstall";
 
 const PWAInstallModal = lazy(() =>
@@ -35,12 +36,12 @@ const ConfirmSheet = lazy(() =>
 export default function AccountPage() {
   const { t, i18n } = useTranslation();
   const { user, signOut, setLocale } = useAuth();
+  const { showToast } = useToast();
   const { isStandalone } = usePWAInstall();
   const [showInstall, setShowInstall] = useState(false);
   const [hasOpenedInstall, setHasOpenedInstall] = useState(false);
   const [confirmSignOut, setConfirmSignOut] = useState(false);
   const [hasOpenedSignOut, setHasOpenedSignOut] = useState(false);
-  const [localeSyncFailed, setLocaleSyncFailed] = useState(false);
   const localeReqRef = useRef(0);
 
   useEffect(() => {
@@ -84,10 +85,14 @@ export default function AccountPage() {
             value={language}
             onChange={(code) => {
               const reqId = ++localeReqRef.current;
-              setLocaleSyncFailed(false);
               void setLocale(code).then((saved) => {
                 if (reqId === localeReqRef.current && !saved) {
-                  setLocaleSyncFailed(true);
+                  showToast({
+                    id: `locale-sync-failed-${Date.now()}`,
+                    type: "error",
+                    title: t("common.error"),
+                    message: t("account.languageSyncFailed"),
+                  });
                 }
               });
             }}
@@ -96,11 +101,6 @@ export default function AccountPage() {
               { value: "en", label: "English" },
             ]}
           />
-          {localeSyncFailed && (
-            <p className="group-footer" aria-live="polite">
-              {t("account.languageSyncFailed")}
-            </p>
-          )}
         </section>
 
         <NotificationSettings onRequestInstall={() => setShowInstall(true)} />

@@ -1,5 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 
+import {
+  UndoCoordinator,
+  useUndoCoordinator,
+  type UndoScopeHandlers,
+} from "../components/ToastProvider";
 import { UNDO_DELETE_DURATION_MS } from "../utils/undo";
 
 export interface PendingUndoableDelete<TKey extends string | number, TPayload> {
@@ -9,6 +14,12 @@ export interface PendingUndoableDelete<TKey extends string | number, TPayload> {
 }
 
 export interface UseUndoableDeleteOptions<TPayload> {
+  /**
+   * Stable coordinator scope (e.g. `"watchlist"` or `"conversation"`).
+   * When provided inside `ToastProvider`, pending deletes and commit timers
+   * live in the root `UndoCoordinator` and survive page unmounts / tab switches.
+   */
+  scope?: string;
   durationMs?: number;
   /**
    * When false (e.g. an inactive kept-alive tab), any pending delete is flushed
@@ -20,8 +31,8 @@ export interface UseUndoableDeleteOptions<TPayload> {
   onCommitSuccess?: (payload: TPayload) => void;
   onCommitError?: (payload: TPayload, error: unknown) => void;
   /**
-   * Called synchronously when a pending item transitions to committing while
-   * mounted (e.g. timer expiry or explicit flush), allowing the caller to clear
+   * Called synchronously when a pending item transitions to committing
+   * (e.g. timer expiry or explicit flush), allowing the caller to clear
    * a matching Undo toast without clobbering unrelated toasts.
    */
   onFlush?: (toastId: string) => void;
@@ -42,18 +53,20 @@ export interface UseUndoableDeleteResult<TKey extends string | number, TPayload>
 }
 
 const DEFAULT_DURATION_MS = UNDO_DELETE_DURATION_MS;
+const LOCAL_SCOPE = "local";
 
 /**
  * Shared undoable-delete state machine decoupled from Toast visibility.
  *
- * Owns:
- * - A single pending undoable delete with an independent commit timer
- * - A set of in-flight delete keys so background polls/reloads never resurrect items
- * - Synchronized pause/resume only while the matching Undo toast is hovered, focused, or dragged
- * - Guaranteed at-most-once flushing on timer expiry, next delete, tab deactivation,
- *   component unmount, and `pagehide` (with `keepalive: true`).
+ * When given a `scope` inside `ToastProvider`, delegates pending state, timers,
+ * pause/resume, `pagehide` flushing, and sign-out cleanup to the root
+ * `UndoCoordinator` so pending deletes keep their full 10-second Undo window
+ * across tab switches and page unmounts. Without a `scope` or outside
+ * `ToastProvider`, falls back to a hook-local coordinator that flushes on
+ * unmount and `pagehide`.
  */
 export function useUndoableDelete<TKey extends string | number, TPayload>({
+  scope,
   durationMs = DEFAULT_DURATION_MS,
   active = true,
   commit,
@@ -62,17 +75,16 @@ export function useUndoableDelete<TKey extends string | number, TPayload>({
   onCommitError,
   onFlush,
 }: UseUndoableDeleteOptions<TPayload>): UseUndoableDeleteResult<TKey, TPayload> {
-  const [pending, setPending] = useState<PendingUndoableDelete<TKey, TPayload> | null>(null);
-  const [inFlightKeys, setInFlightKeys] = useState<ReadonlySet<TKey>>(() => new Set());
+  const rootCoordinator = useUndoCoordinator();
+  const isRootScoped = Boolean(rootCoordinator && scope);
 
-  const pendingRef = useRef<PendingUndoableDelete<TKey, TPayload> | null>(null);
-  const inFlightCountsRef = useRef<Map<TKey, number>>(new Map());
-  const mountedRef = useRef(true);
+  const localCoordinatorRef = useRef<UndoCoordinator | null>(null);
+  if (!isRootScoped && !localCoordinatorRef.current) {
+    localCoordinatorRef.current = new UndoCoordinator();
+  }
 
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const timerStartedAtRef = useRef(0);
-  const remainingMsRef = useRef(durationMs);
-  const pausedRef = useRef(false);
+  const coordinator = (isRootScoped ? rootCoordinator : localCoordinatorRef.current)!;
+  const resolvedScope = isRootScoped ? scope! : LOCAL_SCOPE;
 
   const durationMsRef = useRef(durationMs);
   durationMsRef.current = durationMs;
@@ -87,180 +99,101 @@ export function useUndoableDelete<TKey extends string | number, TPayload>({
   const onFlushRef = useRef(onFlush);
   onFlushRef.current = onFlush;
 
-  const clearCommitTimer = useCallback(() => {
-    if (timerRef.current !== null) {
-      globalThis.clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    timerStartedAtRef.current = 0;
-  }, []);
+  const snapshot = useSyncExternalStore(
+    useCallback(
+      (listener) => coordinator.subscribe(resolvedScope, listener),
+      [coordinator, resolvedScope],
+    ),
+    useCallback(
+      () => coordinator.getSnapshot<TKey, TPayload>(resolvedScope),
+      [coordinator, resolvedScope],
+    ),
+    useCallback(
+      () => coordinator.getSnapshot<TKey, TPayload>(resolvedScope),
+      [coordinator, resolvedScope],
+    ),
+  );
 
-  const syncInFlightState = useCallback(() => {
-    if (!mountedRef.current) return;
-    setInFlightKeys(new Set(inFlightCountsRef.current.keys()));
-  }, []);
+  // Keep live handlers registered while mounted so mounted pages receive
+  // state updates, and clear them on unmount so the coordinator falls back to
+  // the route-independent handlers captured at schedule time.
+  useEffect(() => {
+    const liveHandlers: UndoScopeHandlers<TPayload> = {
+      commit: (payload, options) => commitRef.current(payload, options),
+      onUndo: (payload) => onUndoRef.current?.(payload),
+      onCommitSuccess: (payload) => onCommitSuccessRef.current?.(payload),
+      onCommitError: (payload, error) => onCommitErrorRef.current?.(payload, error),
+      onFlush: (toastId) => onFlushRef.current?.(toastId),
+    };
+    coordinator.setLiveHandlers(resolvedScope, liveHandlers);
+    return () => {
+      coordinator.setLiveHandlers(resolvedScope, null);
+    };
+  }, [coordinator, resolvedScope]);
 
   const flush = useCallback(
     (options?: { keepalive?: boolean }): boolean => {
-      const current = pendingRef.current;
-      if (!current) return false;
-
-      // Clear pending synchronously before invoking commit so concurrent
-      // `pagehide` + React unmount can never double-commit the same item.
-      clearCommitTimer();
-      pendingRef.current = null;
-      pausedRef.current = false;
-      remainingMsRef.current = durationMsRef.current;
-
-      const keepalive = Boolean(options?.keepalive);
-      const nextCount = (inFlightCountsRef.current.get(current.key) ?? 0) + 1;
-      inFlightCountsRef.current.set(current.key, nextCount);
-
-      if (mountedRef.current) {
-        setPending(null);
-        syncInFlightState();
-        if (!keepalive) {
-          onFlushRef.current?.(current.toastId);
-        }
-      }
-
-      Promise.resolve()
-        .then(() => commitRef.current(current.payload, { keepalive }))
-        .then(() => {
-          if (mountedRef.current) {
-            onCommitSuccessRef.current?.(current.payload);
-          }
-        })
-        .catch((err) => {
-          if (mountedRef.current) {
-            onCommitErrorRef.current?.(current.payload, err);
-          }
-        })
-        .finally(() => {
-          const remaining = (inFlightCountsRef.current.get(current.key) ?? 1) - 1;
-          if (remaining <= 0) {
-            inFlightCountsRef.current.delete(current.key);
-          } else {
-            inFlightCountsRef.current.set(current.key, remaining);
-          }
-          syncInFlightState();
-        });
-
-      return true;
+      return coordinator.flush(resolvedScope, options);
     },
-    [clearCommitTimer, syncInFlightState],
-  );
-
-  const startCommitTimer = useCallback(
-    (ms: number) => {
-      clearCommitTimer();
-      const delay = Math.max(0, ms);
-      remainingMsRef.current = delay;
-      if (delay <= 0) {
-        flush({ keepalive: false });
-        return;
-      }
-      timerStartedAtRef.current = Date.now();
-      timerRef.current = globalThis.setTimeout(() => {
-        timerRef.current = null;
-        timerStartedAtRef.current = 0;
-        remainingMsRef.current = 0;
-        flush({ keepalive: false });
-      }, delay);
-    },
-    [clearCommitTimer, flush],
+    [coordinator, resolvedScope],
   );
 
   const schedule = useCallback(
     (key: TKey, payload: TPayload, toastId: string): boolean => {
-      if (pendingRef.current) {
-        if (pendingRef.current.key === key) return false;
-        flush({ keepalive: false });
-      }
-      const next: PendingUndoableDelete<TKey, TPayload> = { key, payload, toastId };
-      pendingRef.current = next;
-      pausedRef.current = false;
-      remainingMsRef.current = durationMsRef.current;
-      if (mountedRef.current) {
-        setPending(next);
-      }
-      startCommitTimer(durationMsRef.current);
-      return true;
+      const capturedHandlers: UndoScopeHandlers<TPayload> = {
+        commit: commitRef.current,
+        onUndo: onUndoRef.current,
+        onCommitSuccess: onCommitSuccessRef.current,
+        onCommitError: onCommitErrorRef.current,
+        onFlush: onFlushRef.current,
+      };
+      return coordinator.schedule(
+        resolvedScope,
+        key,
+        payload,
+        toastId,
+        durationMsRef.current,
+        capturedHandlers,
+      );
     },
-    [flush, startCommitTimer],
+    [coordinator, resolvedScope],
   );
 
   const undo = useCallback(
     (key?: TKey): boolean => {
-      const current = pendingRef.current;
-      if (!current) return false;
-      if (key !== undefined && current.key !== key) return false;
-
-      clearCommitTimer();
-      pendingRef.current = null;
-      pausedRef.current = false;
-      remainingMsRef.current = durationMsRef.current;
-      if (mountedRef.current) {
-        setPending(null);
-      }
-      onUndoRef.current?.(current.payload);
-      return true;
+      return coordinator.undo(resolvedScope, key);
     },
-    [clearCommitTimer],
+    [coordinator, resolvedScope],
   );
 
   const flushIfToast = useCallback(
     (toastId: string | null | undefined): boolean => {
-      if (!toastId || pendingRef.current?.toastId !== toastId) return false;
-      return flush({ keepalive: false });
+      return coordinator.flushIfToast(resolvedScope, toastId);
     },
-    [flush],
+    [coordinator, resolvedScope],
   );
 
   const setToastPaused = useCallback(
     (paused: boolean, toastId: string | null) => {
-      const current = pendingRef.current;
-      if (!current) {
-        pausedRef.current = false;
-        return;
-      }
-
-      const matchesPending = toastId !== null && toastId === current.toastId;
-      if (paused && matchesPending) {
-        if (pausedRef.current) return;
-        pausedRef.current = true;
-        if (timerRef.current !== null) {
-          globalThis.clearTimeout(timerRef.current);
-          timerRef.current = null;
-          if (timerStartedAtRef.current > 0) {
-            const elapsed = Date.now() - timerStartedAtRef.current;
-            remainingMsRef.current = Math.max(0, remainingMsRef.current - elapsed);
-            timerStartedAtRef.current = 0;
-          }
-        }
-        return;
-      }
-
-      // Resume when unpaused OR when a competing toast replaces the matching Undo toast.
-      if (pausedRef.current) {
-        pausedRef.current = false;
-        startCommitTimer(remainingMsRef.current);
-      }
+      coordinator.setToastPaused(paused, toastId, resolvedScope);
     },
-    [startCommitTimer],
+    [coordinator, resolvedScope],
   );
 
-  const isHidden = useCallback((key: TKey): boolean => {
-    return pendingRef.current?.key === key || inFlightCountsRef.current.has(key);
-  }, []);
+  const isHidden = useCallback(
+    (key: TKey): boolean => coordinator.isHidden(resolvedScope, key),
+    [coordinator, resolvedScope],
+  );
 
-  const isInFlight = useCallback((key: TKey): boolean => {
-    return inFlightCountsRef.current.has(key);
-  }, []);
+  const isInFlight = useCallback(
+    (key: TKey): boolean => coordinator.isInFlight(resolvedScope, key),
+    [coordinator, resolvedScope],
+  );
 
-  const hasPending = useCallback((): boolean => {
-    return pendingRef.current !== null;
-  }, []);
+  const hasPending = useCallback(
+    (): boolean => coordinator.hasPending(resolvedScope),
+    [coordinator, resolvedScope],
+  );
 
   useEffect(() => {
     if (!active) {
@@ -268,8 +201,10 @@ export function useUndoableDelete<TKey extends string | number, TPayload>({
     }
   }, [active, flush]);
 
+  // Only standalone (non-root-scoped) hooks own their own pagehide and unmount flush.
+  // Root-scoped hooks rely on ToastProvider's global pagehide and sign-out flushes.
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    if (isRootScoped || typeof window === "undefined") return;
     const onPageHide = () => {
       flush({ keepalive: true });
     };
@@ -277,15 +212,16 @@ export function useUndoableDelete<TKey extends string | number, TPayload>({
     return () => {
       window.removeEventListener("pagehide", onPageHide);
     };
-  }, [flush]);
+  }, [isRootScoped, flush]);
 
   useEffect(() => {
-    mountedRef.current = true;
+    if (isRootScoped) return;
     return () => {
-      mountedRef.current = false;
       flush({ keepalive: false });
     };
-  }, [flush]);
+  }, [isRootScoped, flush]);
+
+  const { pending, inFlightKeys } = snapshot;
 
   const hiddenKeys = useMemo<ReadonlySet<TKey>>(() => {
     if (!pending && inFlightKeys.size === 0) return inFlightKeys;

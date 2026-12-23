@@ -71,7 +71,7 @@ test("Admin.tsx keeps background polls toast-free and clears tabErrors on succes
 
   assert.match(
     admin,
-    /if \(force\) \{\s*setToast\(/,
+    /if \(force\) \{\s*showToast\(/,
     "loadTab must only emit error toasts when force is true",
   );
 

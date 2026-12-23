@@ -26,12 +26,12 @@ const cardsSrc = fs.readFileSync(path.join(frontendDir, "src/components/ChatConf
 const apiSrc = fs.readFileSync(path.join(frontendDir, "src/api.ts"), "utf8");
 const i18nSrc = fs.readFileSync(path.join(frontendDir, "src/i18n.ts"), "utf8");
 
-test("Layout.tsx provides global useReportIssue hook with lazy-loaded ReportIssueSheet and Toast", () => {
+test("Layout.tsx provides global useReportIssue hook with lazy-loaded ReportIssueSheet and shared useToast", () => {
   assert.match(layoutSrc, /const ReportIssueSheet = lazy\(\(\) => import\("\.\/ReportIssueSheet"\)\)/);
-  assert.match(layoutSrc, /const LazyToast = lazy\(/);
+  assert.match(layoutSrc, /useToast\(\)/);
   assert.match(layoutSrc, /export function useReportIssue\(/);
   assert.match(layoutSrc, /<ReportIssueSheet[\s\S]*onSubmitted=\{handleReportSubmitted\}/);
-  assert.match(layoutSrc, /<LazyToast toast=\{reportToast\}/);
+  assert.match(layoutSrc, /showToast\(\{/);
 });
 
 test("Chat.tsx routes escalation chips and widgets to global report sheet without prepareEscalation or location.state.escalate", () => {

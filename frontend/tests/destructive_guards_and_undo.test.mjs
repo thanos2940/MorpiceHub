@@ -242,16 +242,21 @@ test("Admin.tsx guards reject, blocklist_and_research, and revert_mutation with 
   assert.doesNotMatch(blocklistBtn[1], /\bbtn-filled\b/);
 });
 
-test("Chat.tsx and Requests.tsx implement delayed commit with 10s undo, flush on dismiss/leave/unmount, and error restoration", () => {
+test("Chat.tsx and Requests.tsx implement delayed commit with 10s undo via root ToastProvider and UndoCoordinator", () => {
+  const toastProviderSrc = readSrc("components/ToastProvider.tsx");
+  assert.match(toastProviderSrc, /coordinator\.flushByToastId\(current\.id\)/);
+  assert.match(toastProviderSrc, /onClose=\{handleClose\}/);
+  assert.match(toastProviderSrc, /onPauseChange=\{handlePauseChange\}/);
+
   const chatSrc = readSrc("pages/Chat.tsx");
   assert.match(chatSrc, /import \{ UNDO_DELETE_DURATION_MS \} from "\.\.\/utils\/undo"/);
   assert.match(chatSrc, /useUndoableDelete/);
+  assert.match(chatSrc, /scope:\s*"conversation"/);
   assert.match(chatSrc, /undoConversationDelete/);
-  assert.match(chatSrc, /flushConversationDeleteIfToast/);
   assert.equal(
     (chatSrc.match(/durationMs:\s*UNDO_DELETE_DURATION_MS/g) ?? []).length >= 2,
     true,
-    "Chat.tsx must pass UNDO_DELETE_DURATION_MS to both useUndoableDelete and setToast",
+    "Chat.tsx must pass UNDO_DELETE_DURATION_MS to both useUndoableDelete and showToast",
   );
   assert.doesNotMatch(
     chatSrc,
@@ -259,17 +264,16 @@ test("Chat.tsx and Requests.tsx implement delayed commit with 10s undo, flush on
     "Chat.tsx must not pass 5000 to useUndoableDelete",
   );
   assert.match(chatSrc, /undoLabel:\s*t\("common\.undo"\)/);
-  assert.match(chatSrc, /onClose=\{handleToastClose\}/);
 
   const reqSrc = readSrc("pages/Requests.tsx");
   assert.match(reqSrc, /import \{ UNDO_DELETE_DURATION_MS \} from "\.\.\/utils\/undo"/);
   assert.match(reqSrc, /useUndoableDelete/);
+  assert.match(reqSrc, /scope:\s*"watchlist"/);
   assert.match(reqSrc, /undoWatchlistRemove/);
-  assert.match(reqSrc, /flushWatchlistDeleteIfToast/);
   assert.equal(
     (reqSrc.match(/durationMs:\s*UNDO_DELETE_DURATION_MS/g) ?? []).length >= 2,
     true,
-    "Requests.tsx must pass UNDO_DELETE_DURATION_MS to both useUndoableDelete and setToast",
+    "Requests.tsx must pass UNDO_DELETE_DURATION_MS to both useUndoableDelete and showToast",
   );
   assert.doesNotMatch(
     reqSrc,
@@ -277,7 +281,6 @@ test("Chat.tsx and Requests.tsx implement delayed commit with 10s undo, flush on
     "Requests.tsx must not pass 5000 to useUndoableDelete",
   );
   assert.match(reqSrc, /undoLabel:\s*t\("common\.undo"\)/);
-  assert.match(reqSrc, /onClose=\{handleToastClose\}/);
 });
 
 test("i18n.ts defines EN and EL translations for all new admin confirm and undo keys", async () => {
@@ -546,12 +549,12 @@ test("Requests.tsx wires role-aware partial-failure cancel toast actions, diagno
   );
   assert.match(
     block,
-    /t\("requests\.cancelPartialOpenDownloads"\)[\s\S]*?setToast\(null\)[\s\S]*?navigate\("\/admin\?tab=downloads"\)/,
+    /t\("requests\.cancelPartialOpenDownloads"\)[\s\S]*?dismissToast\(cancelToastId\)[\s\S]*?navigate\("\/admin\?tab=downloads"\)/,
     "Admin action must close the toast and navigate to /admin?tab=downloads",
   );
   assert.match(
     block,
-    /t\("requests\.cancelPartialReportAction"\)[\s\S]*?setToast\(null\)[\s\S]*?openReportIssue\(\{[\s\S]*?initialSummary:\s*t\("requests\.cancelPartialReportSummary",\s*\{[\s\S]*?title:\s*cancelledTitle[\s\S]*?\}\)[\s\S]*?context:\s*\{\s*title:\s*cancelledTitle\s*\}/,
+    /t\("requests\.cancelPartialReportAction"\)[\s\S]*?dismissToast\(cancelToastId\)[\s\S]*?openReportIssue\(\{[\s\S]*?initialSummary:\s*t\("requests\.cancelPartialReportSummary",\s*\{[\s\S]*?title:\s*cancelledTitle[\s\S]*?\}\)[\s\S]*?context:\s*\{\s*title:\s*cancelledTitle\s*\}/,
     "Member action must close the toast and open ReportIssueSheet with initialSummary and title context",
   );
 
