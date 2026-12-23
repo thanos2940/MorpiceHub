@@ -590,3 +590,80 @@ async def test_polling_and_multi_tool_workload_reduces_upstream_http_calls(monke
     )
     assert watchlist_gets_after_mutation == 2
 
+
+async def test_mutate_watchlist_enforces_12s_monotonic_deadline(monkeypatch):
+    clock = [7000.0]
+    monkeypatch.setattr(base_module.time, "monotonic", lambda: clock[0])
+
+    async def fake_sleep(delay: float) -> None:
+        clock[0] += delay
+
+    monkeypatch.setattr(base_module.asyncio, "sleep", fake_sleep)
+
+    discover = PlexDiscoverClient()
+    seen_deadlines: list[float | None] = []
+    real_send = discover._send
+
+    async def spy_send(*args, **kwargs):
+        seen_deadlines.append(kwargs.get("deadline"))
+        return await real_send(*args, **kwargs)
+
+    monkeypatch.setattr(discover, "_send", spy_send)
+
+    attempt = [0]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        attempt[0] += 1
+        if attempt[0] <= 2:
+            # Simulate two 3.0s connect timeouts before the final attempt.
+            clock[0] += 3.0
+            raise httpx.ConnectTimeout("connect timed out", request=req)
+        return httpx.Response(200, text="")
+
+    stub = _StubHttpClient(handler)
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    assert await discover.remove_from_watchlist("rk-99", "token-a") is True
+    assert seen_deadlines == [pytest.approx(7012.0)]
+    assert len(stub.calls) == 3
+
+    # After 2x 3.0s connect timeouts + 0.3s + 0.6s backoffs = 6.9s elapsed,
+    # the third attempt must have its read timeout capped to 5.1s (remaining of 12.0s).
+    third_timeout = stub.calls[2]["kwargs"]["timeout"]
+    assert isinstance(third_timeout, httpx.Timeout)
+    assert third_timeout.read == pytest.approx(5.1)
+    assert third_timeout.connect == pytest.approx(3.0)
+
+
+async def test_mutate_watchlist_fails_cleanly_when_deadline_exhausted(monkeypatch):
+    clock = [8000.0]
+    monkeypatch.setattr(base_module.time, "monotonic", lambda: clock[0])
+
+    async def fake_sleep(delay: float) -> None:
+        clock[0] += delay
+
+    monkeypatch.setattr(base_module.asyncio, "sleep", fake_sleep)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        # First connect hangs until 11.8s elapsed; remaining (0.2s) <= 0.3s backoff, so no retry.
+        clock[0] += 11.8
+        raise httpx.ConnectTimeout("slow connect", request=req)
+
+    stub = _StubHttpClient(handler)
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    discover = PlexDiscoverClient()
+    with pytest.raises(IntegrationError, match="timed out"):
+        await discover.add_to_watchlist("rk-slow", "token-a")
+
+    assert len(stub.calls) == 1
+
+
