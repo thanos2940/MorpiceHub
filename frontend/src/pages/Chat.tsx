@@ -12,7 +12,6 @@ import {
   type ClipboardEvent,
   type ReactNode,
 } from "react";
-import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { Link, useLocation, useNavigate, useNavigationType } from "react-router-dom";
@@ -106,8 +105,8 @@ const LazyToast = retryableLazy(() =>
 const InlineErrorBanner = retryableLazy(() =>
   import("../components/InlineErrorBanner").then((m) => ({ default: m.InlineErrorBanner })),
 );
-const ChatHistorySheet = retryableLazy(() =>
-  import("../components/ChatHistorySheet").then((m) => ({ default: m.ChatHistorySheet })),
+const ChatHistoryContent = retryableLazy(() =>
+  import("../components/ChatHistorySheet").then((m) => ({ default: m.ChatHistoryContent })),
 );
 const PWAInstallBanner = retryableLazy(() =>
   import("../components/PWAInstallPrompt").then((m) => ({ default: m.PWAInstallBanner })),
@@ -127,7 +126,7 @@ import {
 import type { Confirmation } from "../components/ChatConfirmationCards";
 import type { ChatHistoryItem } from "../components/ChatHistorySheet";
 import { ChatThreadSkeleton } from "../components/ChatThreadSkeleton";
-import type { DrawerHandle } from "../components/Drawer";
+import { Drawer, type DrawerHandle } from "../components/Drawer";
 import { RowsSkeleton } from "../components/RowsSkeleton";
 import type { ReportIssueResult } from "../components/ReportIssueSheet";
 import {
@@ -3128,36 +3127,49 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         />
       )}
 
-      {/* History sheet (phones and tablets) */}
-      {hasOpenedHistory && (
-        <ChunkErrorBoundary
-          variant="overlay"
-          active={showHistory}
-          resetKey={showHistory ? "open" : "closed"}
-          title={t("chat.errors.chunk_history_failed")}
-          onRetry={ChatHistorySheet.reset}
-          onDismiss={closeHistory}
+      {/* History drawer shell (phones and tablets): mounted eagerly so the
+          very first right swipe tracks the finger at 60fps; the closed shell
+          renders null and adds zero DOM nodes, while the inner list chunk
+          loads lazily inside. */}
+      {!isDesktop && (
+        <Drawer
+          ref={historyDrawerRef}
+          open={showHistory}
+          peeking={historyPeeking}
+          onClose={closeHistory}
+          title={t("chat.history")}
+          footer={
+            <p className="pb-1 text-center text-footnote text-label-3 [@media(hover:hover)]:hidden">
+              {t("chat.historySwipeClose")}
+            </p>
+          }
         >
-          <Suspense
-            fallback={<ChatHistorySheetFallback open={showHistory} onClose={closeHistory} />}
-          >
-            <ChatHistorySheet
-              ref={historyDrawerRef}
-              open={showHistory}
-              peeking={historyPeeking}
-              onClose={closeHistory}
-              history={history}
-              loading={historyLoading}
-              error={historyError}
-              onRetry={retryHistory}
-              conversationId={conversationId}
-              lang={lang}
-              onNewChat={startNewChat}
-              onOpenConversation={openConversation}
-              onRemoveConversation={removeConversation}
-            />
-          </Suspense>
-        </ChunkErrorBoundary>
+          {hasOpenedHistory && (
+            <ChunkErrorBoundary
+              variant="card"
+              active={showHistory || historyPeeking}
+              resetKey={showHistory || historyPeeking ? "open" : "closed"}
+              title={t("chat.errors.chunk_history_failed")}
+              onRetry={ChatHistoryContent.reset}
+              onDismiss={closeHistory}
+            >
+              <Suspense fallback={<ChatHistoryBodySkeleton />}>
+                <ChatHistoryContent
+                  onClose={closeHistory}
+                  history={history}
+                  loading={historyLoading}
+                  error={historyError}
+                  onRetry={retryHistory}
+                  conversationId={conversationId}
+                  lang={lang}
+                  onNewChat={startNewChat}
+                  onOpenConversation={openConversation}
+                  onRemoveConversation={removeConversation}
+                />
+              </Suspense>
+            </ChunkErrorBoundary>
+          )}
+        </Drawer>
       )}
 
       <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
@@ -3987,56 +3999,14 @@ export const ChatComposer = memo(
 
 const NOOP_RETRY = () => {};
 
-function ChatHistorySheetFallback({
-  open,
-  onClose,
-}: {
-  open: boolean;
-  onClose: () => void;
-}) {
-  const { t } = useTranslation();
-  if (!open || typeof document === "undefined") return null;
-
-  return createPortal(
-    <div className="fixed inset-0 z-[60]">
-      <div
-        aria-hidden="true"
-        onClick={onClose}
-        className="absolute inset-0 bg-black/55"
-      />
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={t("chat.history")}
-        className="absolute inset-y-0 left-0 flex w-[min(320px,86vw)] flex-col border-r border-sep bg-surface-solid shadow-[10px_0_40px_rgb(0_0_0/0.45)] outline-none"
-        style={{
-          paddingTop: "calc(var(--safe-top) + 12px)",
-          paddingBottom: "max(var(--safe-bottom), 16px)",
-          paddingLeft: "var(--safe-left)",
-        }}
-      >
-        <div className="flex min-h-[52px] shrink-0 items-center gap-3 px-4">
-          <h2 className="min-w-0 flex-1 text-title2 font-bold text-label">
-            {t("chat.history")}
-          </h2>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label={t("common.close")}
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-fill-2 text-label transition-transform active:scale-90"
-          >
-            <XIcon className="h-[18px] w-[18px]" />
-          </button>
-        </div>
-        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-3 pt-2">
-          <div className="skeleton h-12 w-full rounded-full" aria-hidden="true" />
-          <div className="mt-4">
-            <RowsSkeleton count={4} />
-          </div>
-        </div>
+function ChatHistoryBodySkeleton() {
+  return (
+    <>
+      <div className="skeleton h-12 w-full rounded-full" aria-hidden="true" />
+      <div className="mt-4">
+        <RowsSkeleton count={4} />
       </div>
-    </div>,
-    document.body,
+    </>
   );
 }
 
