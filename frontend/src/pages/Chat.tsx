@@ -839,6 +839,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const { announce } = useLiveAnnouncer();
   const isAdminRef = useRef(user?.role === "admin");
   isAdminRef.current = user?.role === "admin";
+  const canRequestMedia = Boolean(user && (user.role === "admin" || user.can_request));
   const { owner_name: ownerName } = useAppConfig();
   const location = useLocation();
   const navigate = useNavigate();
@@ -3427,6 +3428,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   onActionPrompt={handleWidgetActionPrompt}
                   onEscalate={handleWidgetEscalate}
                   onRetry={handleRetryMessage}
+                  canRequest={canRequestMedia}
                   resolvedApprovalIds={
                     message.widgets?.some((w) => w.kind === "admin_approvals")
                       ? resolvedApprovalIds
@@ -4360,6 +4362,7 @@ export const MessageBubble = memo(function MessageBubble({
   onRetry,
   resolvedApprovalIds,
   resolvedEscalations,
+  canRequest = false,
   isBusy,
 }: {
   message: ChatMessage;
@@ -4376,6 +4379,7 @@ export const MessageBubble = memo(function MessageBubble({
   onRetry?: (message: ChatMessage) => void;
   resolvedApprovalIds?: ReadonlySet<string>;
   resolvedEscalations?: ReadonlyMap<string, ResolvedEscalationState>;
+  canRequest?: boolean;
   isBusy?: boolean;
 }) {
   const { t } = useTranslation();
@@ -4593,6 +4597,7 @@ export const MessageBubble = memo(function MessageBubble({
               onEscalate={onEscalate}
               resolvedApprovalIds={resolvedApprovalIds}
               resolvedEscalations={resolvedEscalations}
+              canRequest={canRequest}
               disabled={isBusy}
             />
           </Suspense>
