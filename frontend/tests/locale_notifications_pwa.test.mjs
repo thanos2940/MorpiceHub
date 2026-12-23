@@ -206,12 +206,12 @@ test("PWAInstallModal uses browser-neutral fallback steps without Chrome-specifi
   assert.doesNotMatch(elCopy, /⋮/);
 });
 
-test("getDeniedCopyKey selects mobile vs desktop copy and both locales define denial/retry keys", async () => {
+test("getDeniedCopyKey selects standalone iOS vs browser copy and both locales define denial/retry keys", async () => {
   const { en, el } = i18nMod;
   const notifMod = await server.ssrLoadModule("./src/components/Notifications.tsx");
   const { getDeniedCopyKey } = notifMod;
 
-  // Verify EN and EL dictionaries include all new keys with distinct mobile/desktop denied guidance.
+  // Verify EN and EL dictionaries include all new keys with distinct standalone iOS / browser denied guidance.
   for (const catalog of [en.push, el.push]) {
     assert.ok(catalog.denied.length > 0);
     assert.ok(catalog.deniedDesktop.length > 0);
@@ -227,27 +227,127 @@ test("getDeniedCopyKey selects mobile vs desktop copy and both locales define de
   const prevWindow = globalThis.window;
   const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
 
-  const setEnv = (userAgent, coarsePointer) => {
+  const setEnv = ({
+    userAgent,
+    coarsePointer = false,
+    maxTouchPoints = coarsePointer ? 5 : 0,
+    displayModeStandalone = false,
+    navigatorStandalone = false,
+    omitNavigator = false,
+    omitMatchMedia = false,
+  }) => {
+    const nav = {
+      userAgent,
+      maxTouchPoints,
+      ...(navigatorStandalone ? { standalone: true } : {}),
+    };
     Object.defineProperty(globalThis, "navigator", {
       configurable: true,
-      value: { userAgent, maxTouchPoints: coarsePointer ? 5 : 0 },
+      value: nav,
     });
-    globalThis.window = {
-      matchMedia: (query) => ({
-        matches: query === "(pointer: coarse)" ? coarsePointer : false,
-      }),
-    };
+    const win = {};
+    if (!omitMatchMedia) {
+      win.matchMedia = (query) => ({
+        matches:
+          query === "(pointer: coarse)"
+            ? coarsePointer
+            : query === "(display-mode: standalone)"
+              ? displayModeStandalone
+              : false,
+      });
+    }
+    if (!omitNavigator) {
+      win.navigator = nav;
+    }
+    globalThis.window = win;
   };
 
   try {
-    setEnv("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)", false);
+    // Standalone iPhone via display-mode media query
+    setEnv({
+      userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)",
+      coarsePointer: true,
+      displayModeStandalone: true,
+    });
     assert.equal(getDeniedCopyKey(), "push.denied");
 
-    setEnv("Mozilla/5.0 (Linux; Android 14; Pixel 8)", true);
+    // Standalone iPhone via legacy navigator.standalone
+    setEnv({
+      userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)",
+      coarsePointer: true,
+      navigatorStandalone: true,
+    });
     assert.equal(getDeniedCopyKey(), "push.denied");
 
-    setEnv("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0", false);
+    // Standalone iPadOS (reports Macintosh UA with touch points > 1)
+    setEnv({
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15",
+      maxTouchPoints: 5,
+      displayModeStandalone: true,
+    });
+    assert.equal(getDeniedCopyKey(), "push.denied");
+
+    // Non-standalone iOS tabs fall back to browser copy
+    setEnv({
+      userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)",
+      coarsePointer: true,
+      displayModeStandalone: false,
+      navigatorStandalone: false,
+    });
     assert.equal(getDeniedCopyKey(), "push.deniedDesktop");
+
+    setEnv({
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15",
+      maxTouchPoints: 5,
+      displayModeStandalone: false,
+      navigatorStandalone: false,
+    });
+    assert.equal(getDeniedCopyKey(), "push.deniedDesktop");
+
+    // Android mobile browser and Android standalone PWA use browser site settings copy
+    setEnv({
+      userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel 8)",
+      coarsePointer: true,
+      displayModeStandalone: false,
+    });
+    assert.equal(getDeniedCopyKey(), "push.deniedDesktop");
+
+    setEnv({
+      userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel 8)",
+      coarsePointer: true,
+      displayModeStandalone: true,
+    });
+    assert.equal(getDeniedCopyKey(), "push.deniedDesktop");
+
+    // Touch laptop with coarse pointer uses browser site settings copy
+    setEnv({
+      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0",
+      coarsePointer: true,
+      maxTouchPoints: 10,
+    });
+    assert.equal(getDeniedCopyKey(), "push.deniedDesktop");
+
+    // Desktop browser uses browser site settings copy
+    setEnv({
+      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0",
+      coarsePointer: false,
+    });
+    assert.equal(getDeniedCopyKey(), "push.deniedDesktop");
+
+    // Partial window mocks (missing navigator or matchMedia) do not throw
+    setEnv({
+      userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)",
+      omitNavigator: true,
+      omitMatchMedia: true,
+    });
+    assert.equal(getDeniedCopyKey(), "push.deniedDesktop");
+
+    setEnv({
+      userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)",
+      omitMatchMedia: true,
+      navigatorStandalone: true,
+    });
+    assert.equal(getDeniedCopyKey(), "push.denied");
   } finally {
     if (prevWindow === undefined) delete globalThis.window;
     else globalThis.window = prevWindow;

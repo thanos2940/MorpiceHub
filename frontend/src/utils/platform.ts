@@ -9,10 +9,12 @@ export function isIOS(): boolean {
 /** Running from the home screen rather than in a browser tab. */
 export function isStandalone(): boolean {
   if (typeof window === "undefined") return false;
-  return (
-    window.matchMedia("(display-mode: standalone)").matches ||
-    (window.navigator as { standalone?: boolean }).standalone === true
-  );
+  const mediaMatch =
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(display-mode: standalone)").matches;
+  const navStandalone =
+    (window.navigator as { standalone?: boolean } | undefined)?.standalone === true;
+  return mediaMatch || navStandalone;
 }
 
 export function isTouchDevice(): boolean {
