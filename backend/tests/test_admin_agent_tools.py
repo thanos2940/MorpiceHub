@@ -95,11 +95,11 @@ async def test_admin_get_server_health_happy_path_and_locale(owner, viewer, db, 
     }
     assert res_en["disks"] == [{"label": "Media"}]
     assert res_en["_widgets"][0]["kind"] == "admin_health"
-    assert res_en["_widgets"][0]["title"] == "Server health"
+    assert "title" not in res_en["_widgets"][0]
 
     owner.locale = "el"
     res_el = await admin_get_server_health(ToolContext(user=owner, session=db))
-    assert res_el["_widgets"][0]["title"] == "Υγεία διακομιστή"
+    assert "title" not in res_el["_widgets"][0]
 
 
 @pytest.mark.asyncio
@@ -254,7 +254,9 @@ async def test_admin_get_pulsarr_approvals_non_admin_and_unconfigured(
     res = await admin_get_pulsarr_approvals(ToolContext(user=owner, session=db))
     assert res["configured"] is False
     assert res["count"] == 0
-    assert res["_widgets"][0]["title"] == "Αιτήματα έγκρισης"
+    assert res["_widgets"][0]["kind"] == "admin_approvals"
+    assert res["_widgets"][0]["configured"] is False
+    assert "title" not in res["_widgets"][0]
 
 
 @pytest.mark.asyncio
@@ -297,6 +299,8 @@ async def test_admin_get_pulsarr_approvals_pending_filtered_and_error(
     assert res_pending["count"] == 1
     assert res_pending["items"][0]["id"] == "req-1"
     assert res_pending["_widgets"][0]["kind"] == "admin_approvals"
+    assert res_pending["_widgets"][0]["configured"] is True
+    assert "title" not in res_pending["_widgets"][0]
 
     res_approved = await admin_get_pulsarr_approvals(
         ToolContext(user=owner, session=db), status="approved"
@@ -761,6 +765,54 @@ async def test_execute_admin_fix_stuck_download_torrent_and_arr_paths(
     assert res_bl["ok"] is True
     assert deleted_extras == [(502, True, True)]
     assert "Blocklisted" in res_bl["message"]
+
+    # Partial outcome: blocklist succeeded, but replacement search did not start (EN & EL).
+    async def fake_blocklist_not_searched(qid, *, item_id=None, episode_ids=None):
+        return {
+            "ok": True,
+            "deleted": True,
+            "searched": False,
+            "queue_id": qid,
+            "item_id": item_id,
+        }
+
+    monkeypatch.setattr(handlers.sonarr, "blocklist_and_research", fake_blocklist_not_searched)
+
+    owner.locale = "en"
+    res_partial_en = await execute_admin_fix_stuck_download(
+        ctx,
+        {
+            "action": "blocklist_and_research",
+            "title": "Severance",
+            "media_type": "show",
+            "queue_id": 501,
+            "queue_ids": [501, 502],
+        },
+    )
+    assert res_partial_en["ok"] is True
+    assert res_partial_en["result"]["searched"] is False
+    assert "could not start" in res_partial_en["message"]
+    assert "triggered a fresh search" not in res_partial_en["message"]
+    assert "manual search" in res_partial_en["message"].lower()
+
+    owner.locale = "el"
+    res_partial_el = await execute_admin_fix_stuck_download(
+        ctx,
+        {
+            "action": "blocklist_and_research",
+            "title": "Severance",
+            "media_type": "show",
+            "queue_id": 501,
+            "queue_ids": [501, 502],
+        },
+    )
+    assert res_partial_el["ok"] is True
+    assert res_partial_el["result"]["searched"] is False
+    assert "δεν ξεκίνησε νέα αναζήτηση" in res_partial_el["message"]
+    assert "και ξεκίνησε νέα αναζήτηση" not in res_partial_el["message"]
+    assert "χειροκίνητη αναζήτηση" in res_partial_el["message"]
+
+    owner.locale = "en"
 
     async def fake_blocklist_false(*_args, **_kwargs):
         return {"ok": False}

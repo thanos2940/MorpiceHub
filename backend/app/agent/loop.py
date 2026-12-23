@@ -15,6 +15,7 @@ import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Literal
 
@@ -22,6 +23,7 @@ from sqlmodel import Session, col, func, select
 
 from app.agent.gemini import (
     HEALTHY_INTERACTION_STATUSES,
+    InteractionResult,
     function_result_payload,
     gemini,
 )
@@ -89,6 +91,15 @@ SESSION_TOUCHING_TOOLS = frozenset(
         "admin_get_escalations",
     }
 ) | WRITE_TOOLS
+
+
+@dataclass
+class _StreamOutcome:
+    result: InteractionResult | None = None
+    error_code: str | None = None
+    stale_retried: bool = False
+    unhealthy_status: str | None = None
+    user_input: str | list[dict] = ""
 
 
 class PendingConfirmations:
@@ -847,17 +858,27 @@ async def run_turn(
                 image_notice=retry_image_notice,
             )
 
-    try:
-        while round_index < MAX_TOOL_ROUNDS:
-            result = None
+    async def _stream_with_stale_retry(
+        *,
+        user_input: str | list[dict],
+        stream_tools: list[dict] | None,
+        allow_stale_retry: bool,
+        outcome: _StreamOutcome,
+        is_wrap_up: bool = False,
+    ) -> AsyncIterator[dict[str, Any]]:
+        stream_input: str | list[dict] = user_input
+        outcome.user_input = stream_input
+        local_stale_retried = False
+
+        while True:
+            result: InteractionResult | None = None
             retry_stale = False
-            synthesis_failed = False
-            round_tools = None if confirmation_emitted else tools
+            error_code: str | None = None
 
             async for event in gemini.stream(
-                user_input=current_input,
+                user_input=stream_input,
                 system_instruction=system_instruction,
-                tools=round_tools,
+                tools=stream_tools,
                 previous_interaction_id=conversation.gemini_interaction_id,
                 previous_interaction_model=conversation.gemini_interaction_model,
                 fallback_input_builder=_build_fallback_input,
@@ -871,55 +892,106 @@ async def run_turn(
                     if (
                         event.text == "stale_interaction"
                         and conversation.gemini_interaction_id
-                        and not stale_retried
+                        and allow_stale_retry
+                        and not local_stale_retried
                     ):
-                        stale_retried = True
+                        local_stale_retried = True
+                        outcome.stale_retried = True
                         retry_stale = True
-                        log.info(
-                            "Clearing stale interaction_id %s for conversation %s and retrying from DB transcript",
-                            conversation.gemini_interaction_id,
-                            conversation.id,
-                        )
+                        if is_wrap_up:
+                            log.info(
+                                "Clearing stale interaction_id %s for conversation %s during wrap-up and retrying from DB transcript",
+                                conversation.gemini_interaction_id,
+                                conversation.id,
+                            )
+                        else:
+                            log.info(
+                                "Clearing stale interaction_id %s for conversation %s and retrying from DB transcript",
+                                conversation.gemini_interaction_id,
+                                conversation.id,
+                            )
                         _clear_interaction_state(conversation)
                         _persist_cleared_interaction_state()
-                        current_input = _build_fallback_input()
+                        stream_input = _build_fallback_input()
+                        outcome.user_input = stream_input
                         break
-                    if confirmation_emitted:
-                        # A confirmation was prepared during tool rounds: finish
-                        # the turn normally so the card is persisted with the
-                        # fallback "tap the button" text, committed, and then
-                        # activated and streamed instead of erroring.
-                        log.warning(
-                            "Post-confirmation synthesis failed (%s) for conversation %s; keeping the confirmation",
-                            event.text,
-                            conversation.id,
-                        )
-                        _clear_interaction_state(conversation)
-                        synthesis_failed = True
-                        break
-                    err_code = (
-                        "assistant_error"
-                        if event.text == "stale_interaction"
-                        else event.text
-                    )
-                    if ctx.session is not None:
-                        ctx.session.rollback()
-                    turn_finished = True
-                    yield {"type": "error", "code": err_code}
-                    return
+                    error_code = event.text
+                    result = None
+                    break
                 elif event.kind == "complete":
                     result = event.result
 
             if retry_stale:
                 continue
 
+            if error_code is not None:
+                outcome.error_code = error_code
+                outcome.result = None
+                return
+
             if result is not None and result.status not in HEALTHY_INTERACTION_STATUSES:
-                log.warning(
-                    "Gemini returned non-healthy completion status %r for conversation %s",
-                    result.status,
-                    conversation.id,
-                )
-                result = None
+                if is_wrap_up:
+                    log.warning(
+                        "Gemini returned non-healthy wrap-up completion status %r for conversation %s",
+                        result.status,
+                        conversation.id,
+                    )
+                else:
+                    log.warning(
+                        "Gemini returned non-healthy completion status %r for conversation %s",
+                        result.status,
+                        conversation.id,
+                    )
+                outcome.unhealthy_status = result.status
+                outcome.result = None
+                return
+
+            outcome.result = result
+            return
+
+    try:
+        while round_index < MAX_TOOL_ROUNDS:
+            round_tools = None if confirmation_emitted else tools
+            outcome = _StreamOutcome(user_input=current_input)
+            async for sse_event in _stream_with_stale_retry(
+                user_input=current_input,
+                stream_tools=round_tools,
+                allow_stale_retry=not stale_retried,
+                outcome=outcome,
+            ):
+                yield sse_event
+
+            if outcome.stale_retried:
+                stale_retried = True
+                current_input = outcome.user_input
+
+            synthesis_failed = False
+            if outcome.error_code is not None:
+                if confirmation_emitted:
+                    # A confirmation was prepared during tool rounds: finish
+                    # the turn normally so the card is persisted with the
+                    # fallback "tap the button" text, committed, and then
+                    # activated and streamed instead of erroring.
+                    log.warning(
+                        "Post-confirmation synthesis failed (%s) for conversation %s; keeping the confirmation",
+                        outcome.error_code,
+                        conversation.id,
+                    )
+                    _clear_interaction_state(conversation)
+                    synthesis_failed = True
+                else:
+                    err_code = (
+                        "assistant_error"
+                        if outcome.error_code == "stale_interaction"
+                        else outcome.error_code
+                    )
+                    if ctx.session is not None:
+                        ctx.session.rollback()
+                    turn_finished = True
+                    yield {"type": "error", "code": err_code}
+                    return
+
+            result = outcome.result
 
             if result is None and confirmation_emitted:
                 _clear_interaction_state(conversation)
@@ -1086,60 +1158,21 @@ async def run_turn(
             hit_round_cap = True
             # Give the model one final tool-less turn to synthesize an answer from
             # the tool results already gathered instead of throwing them away.
-            wrap_result = None
-            wrap_input: str | list[dict] = current_input
-            wrap_stale_retried = False
-            while True:
-                retry_wrap_stale = False
-                async for event in gemini.stream(
-                    user_input=wrap_input,
-                    system_instruction=system_instruction,
-                    tools=None,
-                    previous_interaction_id=conversation.gemini_interaction_id,
-                    previous_interaction_model=conversation.gemini_interaction_model,
-                    fallback_input_builder=_build_fallback_input,
-                ):
-                    if event.kind == "text":
-                        collected_text.append(event.text)
-                        yield {"type": "text", "text": event.text}
-                    elif event.kind == "thinking":
-                        yield {"type": "thinking"}
-                    elif event.kind == "error":
-                        if (
-                            event.text == "stale_interaction"
-                            and conversation.gemini_interaction_id
-                            and not wrap_stale_retried
-                        ):
-                            wrap_stale_retried = True
-                            retry_wrap_stale = True
-                            log.info(
-                                "Clearing stale interaction_id %s for conversation %s during wrap-up and retrying from DB transcript",
-                                conversation.gemini_interaction_id,
-                                conversation.id,
-                            )
-                            _clear_interaction_state(conversation)
-                            _persist_cleared_interaction_state()
-                            wrap_input = _build_fallback_input()
-                            break
-                        _clear_interaction_state(conversation)
-                        wrap_result = None
-                        break
-                    elif event.kind == "complete":
-                        wrap_result = event.result
-
-                if not retry_wrap_stale:
-                    break
+            wrap_outcome = _StreamOutcome(user_input=current_input)
+            async for sse_event in _stream_with_stale_retry(
+                user_input=current_input,
+                stream_tools=None,
+                allow_stale_retry=True,
+                outcome=wrap_outcome,
+                is_wrap_up=True,
+            ):
+                yield sse_event
 
             awaiting_function_results = False
-            if (
-                wrap_result is not None
-                and wrap_result.status not in HEALTHY_INTERACTION_STATUSES
-            ):
-                log.warning(
-                    "Gemini returned non-healthy wrap-up completion status %r for conversation %s",
-                    wrap_result.status,
-                    conversation.id,
-                )
+            if wrap_outcome.error_code is not None:
+                _clear_interaction_state(conversation)
+                wrap_result = None
+            elif wrap_outcome.unhealthy_status is not None:
                 if confirmation_emitted:
                     _clear_interaction_state(conversation)
                     wrap_result = None
@@ -1149,6 +1182,8 @@ async def run_turn(
                     turn_finished = True
                     yield {"type": "error", "code": "assistant_error"}
                     return
+            else:
+                wrap_result = wrap_outcome.result
 
             if (
                 wrap_result is not None

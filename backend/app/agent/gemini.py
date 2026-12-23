@@ -672,6 +672,7 @@ class GeminiClient:
             has_custom_functions and self.is_google_search_enabled(model)
         )
         search_attempts = (True, False) if should_combine_search else (False,)
+        deferred_search_incompat = False
 
         for attempt_with_search in search_attempts:
             effective_tools = list(tools) if tools else None
@@ -961,9 +962,9 @@ class GeminiClient:
                     return
 
                 if status_code == 400 and google_search_added:
-                    self._mark_google_search_incompatible(model)
+                    deferred_search_incompat = True
                     log.warning(
-                        "Gemini HTTP 400 rejected combined tools/google_search on %s; caching incompatibility and retrying without google_search",
+                        "Gemini HTTP 400 with combined tools/google_search on %s; retrying without google_search before caching incompatibility",
                         model,
                     )
                     continue
@@ -1022,6 +1023,13 @@ class GeminiClient:
             if result.status == "unknown":
                 result.status = (
                     "requires_action" if result.function_calls else "completed"
+                )
+
+            if deferred_search_incompat:
+                self._mark_google_search_incompatible(model)
+                log.warning(
+                    "Gemini retry without google_search succeeded on %s after HTTP 400; caching incompatibility",
+                    model,
                 )
 
             breaker.record_success()

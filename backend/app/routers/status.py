@@ -458,6 +458,20 @@ async def _analyze_playback_checkup_rows(rows: list[dict[str, Any]] | None) -> d
         return_exceptions=True,
     )
 
+    first_breaker_err: CircuitBreakerOpenError | None = None
+    first_integration_err: IntegrationError | None = None
+    for info in stream_infos:
+        if isinstance(info, ServiceMaintenanceError):
+            raise info
+        if isinstance(info, CircuitBreakerOpenError) and first_breaker_err is None:
+            first_breaker_err = info
+        elif isinstance(info, IntegrationError) and first_integration_err is None:
+            first_integration_err = info
+    if first_breaker_err is not None:
+        raise first_breaker_err
+    if first_integration_err is not None:
+        raise first_integration_err
+
     downscale_devices: list[tuple[str, str, str]] = []
     burn_devices: list[str] = []
     web_devices: list[str] = []
@@ -521,7 +535,7 @@ async def _analyze_playback_checkup_rows(rows: list[dict[str, Any]] | None) -> d
     return None
 
 
-@async_ttl_cache(ttl=TTL_METADATA)
+@async_ttl_cache(ttl=TTL_METADATA, service="tautulli")
 async def _compute_playback_checkup(tautulli_user_id: str) -> dict | None:
     rows = await tautulli.get_user_history(tautulli_user_id, length=10, grouping=0)
     return await _analyze_playback_checkup_rows(rows)
