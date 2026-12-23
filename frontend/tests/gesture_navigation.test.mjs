@@ -81,7 +81,7 @@ test("Layout swipes between the tab roots in tab-bar order and lets the pill fol
 test("swiping right on the chat pulls History out as a left drawer that swipes away", () => {
   const chat = readSrc("pages/Chat.tsx");
   assert.match(chat, /useTabSwipeLeading\(active \? historySwipe : null\)/);
-  assert.match(chat, /import type \{ DrawerHandle \} from "\.\.\/components\/Drawer";/);
+  assert.match(chat, /import \{ Drawer, type DrawerHandle \} from "\.\.\/components\/Drawer";/);
   assert.match(chat, /peeking=\{historyPeeking\}/);
 
   const sheet = readSrc("components/ChatHistorySheet.tsx");
@@ -95,7 +95,7 @@ test("swiping right on the chat pulls History out as a left drawer that swipes a
   assert.match(drawer, /createPortal\(/);
 });
 
-test("Chat pre-warms ChatHistorySheet on idle, replays pending drags on ref attach, and supports peeking in fallback", () => {
+test("Chat pre-warms ChatHistorySheet on idle and replays pending drags on Drawer ref attach", () => {
   const chat = readSrc("pages/Chat.tsx");
 
   // 1. Idle chunk warmer for ChatHistorySheet on mobile when Chat is active
@@ -110,7 +110,7 @@ test("Chat pre-warms ChatHistorySheet on idle, replays pending drags on ref atta
     "Chat.tsx must schedule warmChatHistorySheet on idle when active and !isDesktop with setTimeout fallback and cleanup",
   );
 
-  // 2. Pending drag offset tracking and replay on ref attachment
+  // 2. Pending drag offset tracking and replay on Drawer ref attachment
   assert.match(
     chat,
     /const pendingHistoryDragRef = useRef<number \| null>\(null\);/,
@@ -127,49 +127,33 @@ test("Chat pre-warms ChatHistorySheet on idle, replays pending drags on ref atta
     "historySwipe must initialize, update, and clear pendingHistoryDragRef across start/move/end",
   );
 
-  // 3. Fallback receives ref and peeking, and ChatHistorySheet uses attachHistoryDrawer
+  // 3. Eager Drawer attaches its ref via attachHistoryDrawer
   assert.match(
     chat,
-    /<ChatHistorySheetFallback\s+ref=\{attachHistoryDrawer\}\s+open=\{showHistory\}\s+peeking=\{historyPeeking\}\s+onClose=\{closeHistory\}\s*\/>/,
-    "Suspense fallback must pass ref={attachHistoryDrawer} and peeking={historyPeeking} to ChatHistorySheetFallback",
-  );
-  assert.match(
-    chat,
-    /<ChatHistorySheet\s+ref=\{attachHistoryDrawer\}\s+open=\{showHistory\}\s+peeking=\{historyPeeking\}/,
-    "ChatHistorySheet must attach its ref via attachHistoryDrawer",
-  );
-
-  // 4. ChatHistorySheetFallback is forwardRef, peekable, and drives transform/scrim without importing Drawer/useModalDialog
-  assert.match(
-    chat,
-    /const ChatHistorySheetFallback = forwardRef<\s*DrawerHandle,[\s\S]*?function ChatHistorySheetFallback\(\{ open, peeking = false, onClose \}, ref\)/,
-    "ChatHistorySheetFallback must use forwardRef<DrawerHandle, ...> and accept peeking",
-  );
-  assert.match(
-    chat,
-    /function ChatHistorySheetFallback[\s\S]*?const present = open \|\| peeking;[\s\S]*?useImperativeHandle\([\s\S]*?dragTo:[\s\S]*?translate3d\([\s\S]*?scrim\.style\.opacity/,
-    "ChatHistorySheetFallback must render when open || peeking and drive panel translate3d and scrim opacity via dragTo",
-  );
-  assert.doesNotMatch(
-    chat,
-    /^\s*import\s+(?!type\b)[^;]*from\s+["']\.\.\/components\/Drawer["']/m,
-    "Chat.tsx must not statically import Drawer runtime",
-  );
-  assert.doesNotMatch(
-    chat,
-    /^\s*import\s+(?!type\b)[^;]*from\s+["']\.\.\/hooks\/useModalDialog["']/m,
-    "Chat.tsx must not statically import useModalDialog runtime",
+    /<Drawer\s+ref=\{attachHistoryDrawer\}\s+open=\{showHistory\}\s+peeking=\{historyPeeking\}/,
+    "Eager Drawer must attach its ref via attachHistoryDrawer",
   );
 });
 
-test("History and New chat sit beside the composer instead of in the header", () => {
+test("History and New chat sit in the mobile NavBar so the composer keeps full width", () => {
   const chat = readSrc("pages/Chat.tsx");
-  assert.match(chat, /<NavBar title=\{t\("chat\.title"\)\} scrolled=\{!atTop\} \/>/);
-  const sideButtons = chat.match(/<ComposerSideButton label=\{t\("chat\.history"\)\} onClick=\{openHistory\}>/g) ?? [];
-  assert.equal(sideButtons.length, 2, "History beside both the landing and the thread composer");
-  const newChat = chat.match(/<ComposerSideButton label=\{t\("chat\.newChat"\)\} onClick=\{startNewChat\}>/g) ?? [];
-  assert.equal(newChat.length, 2, "New chat beside both composers once there is a chat to leave");
-  assert.match(chat, /function ComposerSideButton[\s\S]*h-12 w-12[\s\S]*lg:hidden/);
+  assert.match(chat, /import \{ BarButton, NavBar \} from "\.\.\/components\/NavBar";/);
+  assert.match(
+    chat,
+    /<NavBar[\s\S]*?title=\{t\("chat\.title"\)\}[\s\S]*?scrolled=\{!atTop\}[\s\S]*?leading=\{[\s\S]*?<BarButton[\s\S]*?label=\{t\("chat\.history"\)\}[\s\S]*?onClick=\{openHistory\}[\s\S]*?className="lg:hidden"[\s\S]*?<HistoryIcon/,
+    "History BarButton must render in NavBar leading slot and hide at lg+",
+  );
+  assert.match(
+    chat,
+    /trailing=\{[\s\S]*?canStartNewChat \? \([\s\S]*?<BarButton[\s\S]*?label=\{t\("chat\.newChat"\)\}[\s\S]*?onClick=\{startNewChat\}[\s\S]*?className="lg:hidden"[\s\S]*?<ComposeIcon/,
+    "New chat BarButton must render in NavBar trailing slot when canStartNewChat is true and hide at lg+",
+  );
+  assert.doesNotMatch(chat, /ComposerSideButton/, "ComposerSideButton should be removed from Chat.tsx");
+  assert.match(
+    chat,
+    /px-4 pt-2 transition-colors duration-\[1600ms\] sm:px-6 lg:px-8/,
+    "Active thread composer wrapper must align mobile horizontal padding to px-4 sm:px-6 lg:px-8",
+  );
 });
 
 test("touch screens pull to refresh instead of reaching for a corner button", () => {
@@ -188,5 +172,484 @@ test("new gesture strings exist in English and Greek", () => {
   for (const key of ["chipMessageOwner:", "messageOwnerPrompt:", "historySwipeClose:", "historyDeleteHint:"]) {
     const matches = i18n.match(new RegExp(key, "g")) ?? [];
     assert.equal(matches.length, 2, `Expected one EN and one EL entry for ${key}`);
+  }
+});
+
+function createGestureTestEnv({ selection = null, reducedMotion = false } = {}) {
+  class FakeEventTarget {
+    constructor() {
+      this._listeners = new Map();
+      this.listenerOptions = [];
+    }
+    addEventListener(type, fn, options) {
+      if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+      this._listeners.get(type).add(fn);
+      this.listenerOptions.push({ type, options });
+    }
+    removeEventListener(type, fn) {
+      this._listeners.get(type)?.delete(fn);
+    }
+    dispatch(event) {
+      const fns = [...(this._listeners.get(event.type) ?? [])];
+      for (const fn of fns) fn(event);
+    }
+  }
+
+  class FakeElement extends FakeEventTarget {
+    constructor(parent = null) {
+      super();
+      this.parentElement = parent;
+      this.style = { transform: "", transition: "", opacity: "0" };
+      this.clientWidth = 400;
+      this.offsetWidth = 400;
+      this.scrollWidth = 400;
+      this.scrollTop = 0;
+      this._children = new Set();
+      if (parent) parent._children.add(this);
+    }
+    contains(el) {
+      let cur = el;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    }
+    closest() {
+      return null;
+    }
+  }
+
+  const fakeDoc = new FakeEventTarget();
+  fakeDoc.querySelector = () => null;
+
+  let nextTimerId = 1;
+  const activeTimers = new Map();
+  const clearedTimerIds = [];
+  let nextRafId = 1;
+  const activeRafs = new Map();
+
+  let currentSelection = selection;
+  const fakeWindow = {
+    innerWidth: 400,
+    matchMedia: (query) => ({
+      matches: query.includes("max-width: 1023px")
+        ? true
+        : query.includes("prefers-reduced-motion: reduce")
+          ? reducedMotion
+          : false,
+    }),
+    getSelection: () => currentSelection,
+    setTimeout: (fn, ms) => {
+      const id = nextTimerId++;
+      activeTimers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout: (id) => {
+      if (activeTimers.has(id)) {
+        activeTimers.delete(id);
+        clearedTimerIds.push(id);
+      }
+    },
+    requestAnimationFrame: (fn) => {
+      const id = nextRafId++;
+      activeRafs.set(id, fn);
+      return id;
+    },
+    cancelAnimationFrame: (id) => {
+      activeRafs.delete(id);
+    },
+    getComputedStyle: () => ({ overflowX: "visible" }),
+  };
+
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    Element: globalThis.Element,
+    HTMLElement: globalThis.HTMLElement,
+  };
+  globalThis.window = fakeWindow;
+  globalThis.document = fakeDoc;
+  globalThis.Element = FakeElement;
+  globalThis.HTMLElement = FakeElement;
+
+  const main = new FakeElement();
+  const content = new FakeElement(main);
+  const pill = new FakeElement();
+  pill.style.transform = "translate3d(100%, 0, 0)";
+  const indicator = new FakeElement();
+  const arrow = new FakeElement();
+
+  const makeTouchEvent = (type, touches, { target = content, defaultPrevented = false } = {}) => {
+    const ev = {
+      type,
+      target,
+      touches,
+      defaultPrevented,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+    };
+    return ev;
+  };
+
+  // Dispatch in realistic DOM bubbling order: scroller (main) -> document.
+  const dispatchTouch = (type, touches, opts) => {
+    const ev = makeTouchEvent(type, touches, opts);
+    main.dispatch(ev);
+    fakeDoc.dispatch(ev);
+    return ev;
+  };
+
+  const flushRafs = () => {
+    const entries = [...activeRafs.entries()];
+    activeRafs.clear();
+    for (const [, fn] of entries) fn();
+  };
+
+  const restore = () => {
+    globalThis.window = prev.window;
+    globalThis.document = prev.document;
+    globalThis.Element = prev.Element;
+    globalThis.HTMLElement = prev.HTMLElement;
+  };
+
+  return {
+    FakeElement,
+    fakeDoc,
+    fakeWindow,
+    main,
+    content,
+    pill,
+    indicator,
+    arrow,
+    activeTimers,
+    clearedTimerIds,
+    setSelection: (next) => {
+      currentSelection = next;
+    },
+    dispatchTouch,
+    flushRafs,
+    restore,
+  };
+}
+
+test("shared gesture lock coordinates exclusive horizontal and vertical ownership", async () => {
+  const {
+    claimGestureLock,
+    getGestureLock,
+    releaseGestureLock,
+    resetGestureLock,
+  } = await server.ssrLoadModule("./src/utils/gestureLock.ts");
+
+  resetGestureLock();
+  assert.equal(getGestureLock(), null);
+  assert.equal(claimGestureLock("horizontal"), true);
+  assert.equal(getGestureLock(), "horizontal");
+  assert.equal(claimGestureLock("vertical"), false, "vertical must yield while horizontal owns the lock");
+  assert.equal(claimGestureLock("horizontal"), true, "re-claiming same axis succeeds");
+
+  releaseGestureLock("vertical");
+  assert.equal(getGestureLock(), "horizontal", "releasing a non-owning axis must not clear the lock");
+
+  releaseGestureLock("horizontal");
+  assert.equal(getGestureLock(), null);
+
+  assert.equal(claimGestureLock("vertical"), true);
+  resetGestureLock();
+  assert.equal(getGestureLock(), null);
+});
+
+test("horizontal diagonal swipe claims horizontal lock and suppresses PullToRefresh, while vertical pull locks PullToRefresh and suppresses useTabSwipe", async () => {
+  const { attachTabSwipe } = await server.ssrLoadModule("./src/hooks/useTabSwipe.ts");
+  const { attachPullToRefresh } = await server.ssrLoadModule("./src/components/PullToRefresh.tsx");
+  const { getGestureLock, resetGestureLock } = await server.ssrLoadModule("./src/utils/gestureLock.ts");
+
+  const env = createGestureTestEnv();
+  resetGestureLock();
+  const phases = [];
+  let refreshed = 0;
+  let navigated = null;
+
+  const detachPull = attachPullToRefresh({
+    scroller: env.main,
+    getIndicator: () => env.indicator,
+    getArrow: () => env.arrow,
+    onRefresh: async () => {
+      refreshed += 1;
+    },
+    setPhase: (p) => phases.push(p),
+  });
+  const detachSwipe = attachTabSwipe({
+    main: env.main,
+    getPill: () => env.pill,
+    getState: () => ({
+      routes: ["/", "/requests", "/subtitles"],
+      index: 1,
+      navigate: (to) => {
+        navigated = to;
+      },
+    }),
+    leading: { current: null },
+  });
+
+  try {
+    // Verify PullToRefresh keeps all touch listeners passive.
+    for (const entry of env.main.listenerOptions) {
+      assert.equal(entry.options?.passive, true, `PullToRefresh ${entry.type} listener must remain passive`);
+    }
+
+    // 1. Diagonal horizontal swipe at scrollTop === 0: dx = -30, dy = 12, then drifts down dx = -50, dy = 80
+    env.dispatchTouch("touchstart", [{ clientX: 200, clientY: 100 }]);
+    const move1 = env.dispatchTouch("touchmove", [{ clientX: 170, clientY: 112 }]);
+    assert.equal(getGestureLock(), "horizontal");
+    assert.equal(move1.defaultPrevented, true);
+    assert.equal(env.main.style.transform, "translate3d(-30px, 0, 0)");
+
+    env.dispatchTouch("touchmove", [{ clientX: 150, clientY: 180 }]);
+    env.flushRafs();
+    assert.equal(getGestureLock(), "horizontal");
+    assert.equal(env.indicator.style.opacity, "0", "PullToRefresh indicator must remain hidden during diagonal tab swipe");
+
+    env.dispatchTouch("touchend", []);
+    assert.equal(getGestureLock(), null, "touchend must release the gesture lock");
+    assert.equal(refreshed, 0);
+    assert.equal(navigated, "/subtitles", "diagonal horizontal flick should commit tab navigation");
+
+    // 2. Vertical pull at scrollTop === 0: dx = 4, dy = 24, then drifts horizontally dx = 40, dy = 140
+    env.main.style.transform = "";
+    env.pill.style.transform = "translate3d(100%, 0, 0)";
+    env.dispatchTouch("touchstart", [{ clientX: 200, clientY: 100 }]);
+    const vMove1 = env.dispatchTouch("touchmove", [{ clientX: 204, clientY: 124 }]);
+    env.flushRafs();
+    assert.equal(getGestureLock(), "vertical");
+    assert.equal(vMove1.defaultPrevented, false);
+    assert.notEqual(env.indicator.style.opacity, "0", "PullToRefresh indicator must appear on vertical pull");
+    assert.equal(env.main.style.transform, "", "useTabSwipe must not translate <main> while vertical owns the lock");
+
+    env.dispatchTouch("touchmove", [{ clientX: 240, clientY: 240 }]);
+    env.flushRafs();
+    assert.equal(getGestureLock(), "vertical");
+    assert.equal(env.main.style.transform, "", "useTabSwipe stays yielded even if finger drifts sideways");
+    assert.equal(phases.at(-1), "armed");
+
+    // Multi-touch start resets the shared lock and pull state
+    env.dispatchTouch("touchstart", [
+      { clientX: 240, clientY: 240 },
+      { clientX: 280, clientY: 240 },
+    ]);
+    assert.equal(getGestureLock(), null, "multi-touch start must reset the gesture lock");
+    assert.equal(env.indicator.style.opacity, "0");
+
+    // 3. PullToRefresh yields immediately if event.defaultPrevented is already true
+    env.dispatchTouch("touchstart", [{ clientX: 200, clientY: 100 }]);
+    env.dispatchTouch("touchmove", [{ clientX: 200, clientY: 160 }], { defaultPrevented: true });
+    env.flushRafs();
+    assert.equal(getGestureLock(), null);
+    assert.equal(env.indicator.style.opacity, "0");
+  } finally {
+    detachSwipe();
+    detachPull();
+    env.restore();
+    resetGestureLock();
+  }
+});
+
+test("touchcancel snaps useTabSwipe and leading drawer back without committing, and resets PullToRefresh without refreshing", async () => {
+  const { attachTabSwipe } = await server.ssrLoadModule("./src/hooks/useTabSwipe.ts");
+  const { attachPullToRefresh } = await server.ssrLoadModule("./src/components/PullToRefresh.tsx");
+  const { getGestureLock, resetGestureLock } = await server.ssrLoadModule("./src/utils/gestureLock.ts");
+
+  const env = createGestureTestEnv();
+  resetGestureLock();
+  const navigated = [];
+  const leadingEvents = [];
+  let refreshed = 0;
+  const phases = [];
+  let routeIndex = 1;
+
+  const detachPull = attachPullToRefresh({
+    scroller: env.main,
+    getIndicator: () => env.indicator,
+    getArrow: () => env.arrow,
+    onRefresh: async () => {
+      refreshed += 1;
+    },
+    setPhase: (p) => phases.push(p),
+  });
+  const detachSwipe = attachTabSwipe({
+    main: env.main,
+    getPill: () => env.pill,
+    getState: () => ({
+      routes: ["/", "/requests", "/subtitles"],
+      index: routeIndex,
+      navigate: (to) => navigated.push(to),
+    }),
+    leading: {
+      current: {
+        start: () => leadingEvents.push("start"),
+        move: (dx) => leadingEvents.push(`move:${dx}`),
+        end: (commit) => leadingEvents.push(`end:${commit}`),
+      },
+    },
+  });
+
+  try {
+    // Pager drag well past TAB_SWIPE_COMMIT_FRACTION (0.25 * 400 = 100px) -> touchcancel must snap back
+    env.pill.style.transform = "translate3d(100%, 0, 0)";
+    env.dispatchTouch("touchstart", [{ clientX: 300, clientY: 120 }]);
+    env.dispatchTouch("touchmove", [{ clientX: 120, clientY: 122 }]);
+    assert.equal(getGestureLock(), "horizontal");
+    assert.equal(env.main.style.transform, "translate3d(-180px, 0, 0)");
+
+    env.dispatchTouch("touchcancel", []);
+    assert.equal(getGestureLock(), null);
+    assert.equal(navigated.length, 0, "touchcancel must never call navigate");
+    assert.equal(env.pill.style.transform, "translate3d(100%, 0, 0)", "tab pill must snap back on touchcancel");
+    assert.equal(env.main.style.transform, "", "<main> must settle back to 0 on touchcancel");
+
+    // Leading History drawer drag past commit threshold -> touchcancel must call end(false)
+    routeIndex = 0;
+    env.dispatchTouch("touchstart", [{ clientX: 60, clientY: 120 }]);
+    env.dispatchTouch("touchmove", [{ clientX: 240, clientY: 122 }]);
+    assert.equal(getGestureLock(), "horizontal");
+    env.dispatchTouch("touchcancel", []);
+    assert.equal(getGestureLock(), null);
+    assert.deepEqual(leadingEvents, ["start", "move:180", "end:false"]);
+
+    // PullToRefresh armed -> touchcancel must reset without calling onRefresh
+    env.dispatchTouch("touchstart", [{ clientX: 200, clientY: 100 }]);
+    env.dispatchTouch("touchmove", [{ clientX: 200, clientY: 260 }]);
+    env.flushRafs();
+    assert.equal(phases.at(-1), "armed");
+    assert.equal(getGestureLock(), "vertical");
+
+    env.dispatchTouch("touchcancel", []);
+    assert.equal(getGestureLock(), null);
+    assert.equal(refreshed, 0, "touchcancel must never trigger onRefresh");
+    assert.equal(phases.at(-1), "idle");
+    assert.equal(env.indicator.style.opacity, "0");
+  } finally {
+    detachSwipe();
+    detachPull();
+    env.restore();
+    resetGestureLock();
+  }
+});
+
+test("useTabSwipe bypasses horizontal drags when window.getSelection() has a non-collapsed range", async () => {
+  const { attachTabSwipe, hasActiveTextSelection } = await server.ssrLoadModule("./src/hooks/useTabSwipe.ts");
+  const { getGestureLock, resetGestureLock } = await server.ssrLoadModule("./src/utils/gestureLock.ts");
+
+  const env = createGestureTestEnv({
+    selection: { isCollapsed: false, rangeCount: 1, toString: () => "selected text" },
+  });
+  resetGestureLock();
+  const detachSwipe = attachTabSwipe({
+    main: env.main,
+    getPill: () => env.pill,
+    getState: () => ({
+      routes: ["/", "/requests", "/subtitles"],
+      index: 1,
+      navigate: () => {
+        throw new Error("should not navigate during active text selection");
+      },
+    }),
+    leading: { current: null },
+  });
+
+  try {
+    assert.equal(hasActiveTextSelection(), true);
+
+    // 1. Selection active on touchstart
+    env.dispatchTouch("touchstart", [{ clientX: 250, clientY: 150 }]);
+    const move1 = env.dispatchTouch("touchmove", [{ clientX: 120, clientY: 152 }]);
+    assert.equal(move1.defaultPrevented, false, "must not call preventDefault() when text is selected at start");
+    assert.equal(getGestureLock(), null);
+    assert.equal(env.main.style.transform, "");
+
+    // 2. Selection becomes non-collapsed after touchstart, before horizontal lock in onMove
+    env.setSelection({ isCollapsed: true, rangeCount: 0, toString: () => "" });
+    assert.equal(hasActiveTextSelection(), false);
+    env.dispatchTouch("touchstart", [{ clientX: 250, clientY: 150 }]);
+    env.setSelection({ isCollapsed: false, rangeCount: 1, toString: () => "dragged selection" });
+    const move2 = env.dispatchTouch("touchmove", [{ clientX: 120, clientY: 152 }]);
+    assert.equal(move2.defaultPrevented, false, "must not call preventDefault() when selection becomes active before lock");
+    assert.equal(getGestureLock(), null);
+    assert.equal(env.main.style.transform, "");
+  } finally {
+    detachSwipe();
+    env.restore();
+    resetGestureLock();
+  }
+});
+
+test("settleMain ignores bubbling child and non-transform transitionend events and cancels pending fallback timers", async () => {
+  const { attachTabSwipe } = await server.ssrLoadModule("./src/hooks/useTabSwipe.ts");
+  const { resetGestureLock } = await server.ssrLoadModule("./src/utils/gestureLock.ts");
+
+  const env = createGestureTestEnv({ reducedMotion: false });
+  resetGestureLock();
+  const detachSwipe = attachTabSwipe({
+    main: env.main,
+    getPill: () => env.pill,
+    getState: () => ({
+      routes: ["/", "/requests", "/subtitles"],
+      index: 1,
+      navigate: () => {},
+    }),
+    leading: { current: null },
+  });
+
+  try {
+    // Drag short of commit threshold and release -> triggers settleMain
+    env.dispatchTouch("touchstart", [{ clientX: 200, clientY: 120 }]);
+    env.dispatchTouch("touchmove", [{ clientX: 170, clientY: 122 }]);
+    env.dispatchTouch("touchend", []);
+
+    assert.match(env.main.style.transition, /^transform 380ms /, "settleMain must set 380ms transform transition");
+    assert.equal(env.activeTimers.size, 1, "settleMain must register one fallback timeout");
+    const [firstTimerId] = [...env.activeTimers.keys()];
+
+    // Child bubbling transitionend for transform -> must be ignored
+    env.main.dispatch({ type: "transitionend", target: env.content, propertyName: "transform" });
+    assert.match(env.main.style.transition, /^transform 380ms /, "child transitionend must not clear main.style.transition");
+    assert.equal(env.activeTimers.size, 1);
+
+    // Main transitionend for non-transform property -> must be ignored
+    env.main.dispatch({ type: "transitionend", target: env.main, propertyName: "opacity" });
+    assert.match(env.main.style.transition, /^transform 380ms /, "non-transform transitionend must not clear main.style.transition");
+    assert.equal(env.activeTimers.size, 1);
+
+    // Main transitionend for transform -> clears transition and cancels fallback timer
+    env.main.dispatch({ type: "transitionend", target: env.main, propertyName: "transform" });
+    assert.equal(env.main.style.transition, "");
+    assert.equal(env.activeTimers.size, 0);
+    assert.ok(env.clearedTimerIds.includes(firstTimerId));
+
+    // Start another settle, then start a new swipe -> must cancel previous fallback timeout
+    env.dispatchTouch("touchstart", [{ clientX: 200, clientY: 120 }]);
+    env.dispatchTouch("touchmove", [{ clientX: 160, clientY: 122 }]);
+    env.dispatchTouch("touchend", []);
+    assert.equal(env.activeTimers.size, 1);
+    const [secondTimerId] = [...env.activeTimers.keys()];
+
+    env.dispatchTouch("touchstart", [{ clientX: 200, clientY: 120 }]);
+    assert.equal(env.activeTimers.size, 0, "starting a new swipe must cancel the previous fallback timeout");
+    assert.ok(env.clearedTimerIds.includes(secondTimerId));
+
+    // Start one more settle, then unmount/cleanup -> must cancel pending fallback timeout
+    env.dispatchTouch("touchmove", [{ clientX: 160, clientY: 122 }]);
+    env.dispatchTouch("touchend", []);
+    assert.equal(env.activeTimers.size, 1);
+    const [thirdTimerId] = [...env.activeTimers.keys()];
+
+    detachSwipe();
+    assert.equal(env.activeTimers.size, 0, "effect cleanup must cancel any pending settle timeout");
+    assert.ok(env.clearedTimerIds.includes(thirdTimerId));
+  } finally {
+    detachSwipe();
+    env.restore();
+    resetGestureLock();
   }
 });

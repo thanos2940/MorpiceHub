@@ -13,7 +13,6 @@ import type {
   QuotaWarning,
   RemoveWatchlistConfirmation,
   RescueLeavingSoonConfirmation,
-  StuckReason,
   SubtitleConfirmation,
   TimingConfirmation,
 } from "../api";
@@ -37,7 +36,7 @@ import {
 import { formatDaysLeft } from "../utils/statusMappers";
 import { NotifyPrompt } from "./Notifications";
 import { FadeImage } from "./Skeleton";
-import { useStuckCopy } from "./StuckNotice";
+import { isKnownStuckReason, useStuckCopy } from "./StuckNotice";
 
 export interface Confirmation {
   token: string;
@@ -540,6 +539,12 @@ export function ConfirmationCard({
           : t("chat.confirm.adminBlocklistAction", {
               defaultValue: "Blocklist current release and search for a new one",
             });
+    const rawReason = typeof rem.reason === "string" ? rem.reason.trim() : "";
+    const reasonText = rawReason
+      ? isKnownStuckReason(rawReason)
+        ? stuckCopy(rawReason).title
+        : rawReason
+      : null;
     return (
       <ActionCard
         tile="tile-amber"
@@ -556,7 +561,7 @@ export function ConfirmationCard({
                 : rem.media_type
                   ? t("chat.widgets.movie")
                   : null,
-              rem.reason ? stuckCopy(rem.reason as StuckReason).title : null,
+              reasonText,
             ]
               .filter(Boolean)
               .join(" · ")}

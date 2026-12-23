@@ -11,6 +11,7 @@ Covers bilingual (EN/EL) degradation paths across:
 from __future__ import annotations
 
 from dataclasses import replace
+import logging
 
 import pytest
 from sqlmodel import Session, select
@@ -30,7 +31,11 @@ from app.agent.handlers import (
 from app.config import settings
 from app.guides import get_guide
 from app.integrations.arr import radarr, sonarr
-from app.integrations.base import IntegrationError, ServiceMaintenanceError
+from app.integrations.base import (
+    CircuitBreakerOpenError,
+    IntegrationError,
+    ServiceMaintenanceError,
+)
 from app.integrations.discord import discord
 from app.integrations.omnisub import omnisub
 from app.integrations.plex import plex
@@ -973,6 +978,84 @@ async def test_execute_contact_owner_discord_and_admin_push_resilience(
     saved = db.exec(select(Escalation)).all()
     assert len(saved) == 1
     assert saved[0].summary == "Playback buffering on 4K stream"
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        ServiceMaintenanceError("discord"),
+        CircuitBreakerOpenError("discord", retry_after=30),
+    ],
+)
+async def test_execute_contact_owner_transient_discord_errors_log_debug_not_error(
+    db: Session,
+    monkeypatch,
+    caplog: pytest.LogCaptureFixture,
+    exc: Exception,
+):
+    ctx = _make_ctx(db, locale="en")
+    monkeypatch.setattr(discord, "webhook_url", "https://discord.com/api/webhooks/test")
+
+    async def _send_transient(**kwargs):
+        raise exc
+
+    async def _noop_push(**kwargs):
+        return 0
+
+    monkeypatch.setattr(discord, "send_escalation", _send_transient)
+    monkeypatch.setattr(push, "notify_admins", _noop_push)
+
+    with caplog.at_level(logging.DEBUG, logger="app.agent.handlers"):
+        res = await execute_contact_owner(
+            ctx,
+            {"summary": "Stream stalled during maintenance", "severity": "warn"},
+        )
+
+    assert res["ok"] is True
+    assert "Your report has been saved" in res["message"]
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any(r.levelno == logging.DEBUG for r in caplog.records)
+
+    saved = db.exec(select(Escalation)).all()
+    assert len(saved) == 1
+    assert saved[0].summary == "Stream stalled during maintenance"
+
+
+async def test_execute_contact_owner_non_transient_discord_error_logs_sanitized_error(
+    db: Session,
+    monkeypatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    ctx = _make_ctx(db, locale="en")
+    monkeypatch.setattr(discord, "webhook_url", "https://discord.com/api/webhooks/test")
+
+    async def _send_error(**kwargs):
+        raise IntegrationError(
+            "discord",
+            "HTTP 500 from https://discord.com/api/webhooks/999?token=topsecret_token",
+            status_code=500,
+        )
+
+    async def _noop_push(**kwargs):
+        return 0
+
+    monkeypatch.setattr(discord, "send_escalation", _send_error)
+    monkeypatch.setattr(push, "notify_admins", _noop_push)
+
+    with caplog.at_level(logging.DEBUG, logger="app.agent.handlers"):
+        res = await execute_contact_owner(
+            ctx,
+            {"summary": "Discord webhook returned 500", "severity": "problem"},
+        )
+
+    assert res["ok"] is True
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert "topsecret_token" not in errors[0].message
+
+    saved = db.exec(select(Escalation)).all()
+    assert len(saved) == 1
+    assert saved[0].summary == "Discord webhook returned 500"
 
 
 @pytest.mark.parametrize(

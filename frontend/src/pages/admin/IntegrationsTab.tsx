@@ -1,4 +1,4 @@
-import { useState, type Dispatch, type SetStateAction } from "react";
+import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
 
 import { api, type IntegrationDiagnostic } from "../../api";
@@ -41,16 +41,24 @@ export default function IntegrationsTab({
   const [togglingMaintenance, setTogglingMaintenance] = useState<string | null>(null);
   const [resettingBreaker, setResettingBreaker] = useState<string | null>(null);
   const [forceRefreshingIntegrations, setForceRefreshingIntegrations] = useState(false);
+  const actionSeqRef = useRef(0);
+  const [countdownTick, setCountdownTick] = useState(0);
+  const breakerSyncRef = useRef<
+    Record<string, { baseSeconds: number; checkedAt: string | null | undefined; baseTick: number }>
+  >({});
 
   const handleForceRefreshIntegrations = async () => {
     if (forceRefreshingIntegrations) return;
+    const refreshSeq = ++actionSeqRef.current;
     setForceRefreshingIntegrations(true);
     try {
       const fresh = await api.integrations(true);
+      if (refreshSeq !== actionSeqRef.current) return;
       onSetIntegrations(fresh);
       onMarkLoaded();
       onReloadOverview(true);
     } catch (err) {
+      if (refreshSeq !== actionSeqRef.current) return;
       const resolved = resolveAdminError(err, t, t("admin.loadError"));
       onToast({
         id: `int-refresh-err-${Date.now()}`,
@@ -65,7 +73,8 @@ export default function IntegrationsTab({
   };
 
   const handleTestIntegration = async (service: string) => {
-    if (testingService) return;
+    if (testingService || forceRefreshingIntegrations) return;
+    actionSeqRef.current += 1;
     setTestingService(service);
     try {
       const res = await api.testIntegration(service);
@@ -80,6 +89,7 @@ export default function IntegrationsTab({
         checked_at: res.checked_at,
         circuit_breaker: res.circuit_breaker,
       };
+      actionSeqRef.current += 1;
       onSetIntegrations((prev) => ({ ...prev, [service]: updated }));
       const label = formatIntegrationName(service);
       if (res.reachable) {
@@ -118,10 +128,12 @@ export default function IntegrationsTab({
   };
 
   const handleToggleMaintenance = async (service: string, next: boolean) => {
-    if (togglingMaintenance) return;
+    if (togglingMaintenance || forceRefreshingIntegrations) return;
+    actionSeqRef.current += 1;
     setTogglingMaintenance(service);
     try {
       const res = await api.setIntegrationMaintenance(service, next);
+      actionSeqRef.current += 1;
       onSetIntegrations((prev) => ({ ...prev, [service]: res.status }));
       const label = formatIntegrationName(service);
       onToast({
@@ -149,10 +161,12 @@ export default function IntegrationsTab({
   };
 
   const handleResetBreaker = async (service: string) => {
-    if (resettingBreaker) return;
+    if (resettingBreaker || forceRefreshingIntegrations) return;
+    actionSeqRef.current += 1;
     setResettingBreaker(service);
     try {
       const res = await api.resetIntegrationBreaker(service);
+      actionSeqRef.current += 1;
       onSetIntegrations((prev) => ({ ...prev, [service]: res.status }));
       const label = formatIntegrationName(service);
       if (res.status.reachable) {
@@ -196,6 +210,47 @@ export default function IntegrationsTab({
   };
 
   const entries = Object.entries(integrations);
+  const activeOpenBreakers = new Set<string>();
+  const remainingRetrySecondsByService: Record<string, number> = {};
+  let hasActiveBreakerCountdown = false;
+
+  for (const [name, state] of entries) {
+    const breaker = state.circuit_breaker;
+    if (state.configured && breaker && breaker.state === "open" && breaker.retry_after_seconds > 0) {
+      activeOpenBreakers.add(name);
+      const prev = breakerSyncRef.current[name];
+      if (
+        !prev ||
+        prev.baseSeconds !== breaker.retry_after_seconds ||
+        prev.checkedAt !== state.checked_at
+      ) {
+        breakerSyncRef.current[name] = {
+          baseSeconds: breaker.retry_after_seconds,
+          checkedAt: state.checked_at,
+          baseTick: countdownTick,
+        };
+      }
+      const synced = breakerSyncRef.current[name];
+      const remaining = Math.max(0, synced.baseSeconds - (countdownTick - synced.baseTick));
+      remainingRetrySecondsByService[name] = remaining;
+      if (remaining > 0) {
+        hasActiveBreakerCountdown = true;
+      }
+    }
+  }
+  for (const key of Object.keys(breakerSyncRef.current)) {
+    if (!activeOpenBreakers.has(key)) {
+      delete breakerSyncRef.current[key];
+    }
+  }
+
+  useEffect(() => {
+    if (!hasActiveBreakerCountdown) return;
+    const timer = globalThis.setInterval(() => {
+      setCountdownTick((tick) => tick + 1);
+    }, 1_000);
+    return () => globalThis.clearInterval(timer);
+  }, [hasActiveBreakerCountdown]);
   const configuredEntries = entries.filter(([, s]) => s.configured);
   const pausedCount = configuredEntries.filter(([, s]) => Boolean(s.maintenance)).length;
   const activeConfiguredCount = configuredEntries.length - pausedCount;
@@ -241,6 +296,8 @@ export default function IntegrationsTab({
           const inMaintenance = state.configured && Boolean(state.maintenance);
           const breaker = state.circuit_breaker;
           const breakerTripped = Boolean(breaker && breaker.state !== "closed");
+          const remainingRetrySeconds =
+            remainingRetrySecondsByService[name] ?? breaker?.retry_after_seconds ?? 0;
           const isTesting = testingService === name;
           const isToggling = togglingMaintenance === name;
           const isResetting = resettingBreaker === name;
@@ -319,11 +376,11 @@ export default function IntegrationsTab({
                             failures: breaker.failures,
                             threshold: breaker.threshold,
                           })
-                        : breaker.retry_after_seconds > 0
+                        : remainingRetrySeconds > 0
                           ? t("admin.integrationDiag.breakerOpenRetry", {
                               failures: breaker.failures,
                               threshold: breaker.threshold,
-                              seconds: breaker.retry_after_seconds,
+                              seconds: remainingRetrySeconds,
                             })
                           : t("admin.integrationDiag.breakerOpen", {
                               failures: breaker.failures,
@@ -366,7 +423,12 @@ export default function IntegrationsTab({
                       {breakerTripped && (
                         <button
                           type="button"
-                          disabled={isResetting || isTesting || isToggling}
+                          disabled={
+                            forceRefreshingIntegrations ||
+                            isResetting ||
+                            isTesting ||
+                            isToggling
+                          }
                           onClick={() => void handleResetBreaker(name)}
                           className="btn btn-sm btn-tinted inline-flex items-center gap-1.5"
                         >
@@ -386,6 +448,7 @@ export default function IntegrationsTab({
                       <button
                         type="button"
                         disabled={
+                          forceRefreshingIntegrations ||
                           inMaintenance ||
                           isTesting ||
                           isToggling ||
@@ -412,7 +475,12 @@ export default function IntegrationsTab({
                         </span>
                         <Switch
                           checked={inMaintenance}
-                          disabled={isToggling || isTesting || isResetting}
+                          disabled={
+                            forceRefreshingIntegrations ||
+                            isToggling ||
+                            isTesting ||
+                            isResetting
+                          }
                           onChange={(next) => void handleToggleMaintenance(name, next)}
                           label={`${t("admin.integrationDiag.maintenance")} — ${displayName}`}
                         />

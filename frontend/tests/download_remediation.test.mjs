@@ -243,8 +243,8 @@ describe("downloadRemediation pure helpers", () => {
     assert.equal(helpers.canResumeDownload({ hash: "", state: "paused", stuck: true }), false);
   });
 
-  it("builds the exact 7-field DownloadRemediatePayload", () => {
-    const item = makeDownload();
+  it("builds the exact 8-field DownloadRemediatePayload including queue_ids", () => {
+    const item = makeDownload({ queue_ids: [77, 78, 79] });
     const payload = helpers.buildDownloadRemediatePayload(item, "blocklist_and_research");
     assert.deepEqual(Object.keys(payload).sort(), [
       "action",
@@ -252,12 +252,14 @@ describe("downloadRemediation pure helpers", () => {
       "item_id",
       "media_type",
       "queue_id",
+      "queue_ids",
       "title",
       "torrent_hash",
     ]);
     assert.deepEqual(payload, {
       action: "blocklist_and_research",
       queue_id: 77,
+      queue_ids: [77, 78, 79],
       item_id: 12,
       episode_ids: [101, 102],
       torrent_hash: "abc123",
@@ -268,6 +270,7 @@ describe("downloadRemediation pure helpers", () => {
     const minimal = makeDownload({
       hash: "",
       queue_id: undefined,
+      queue_ids: undefined,
       item_id: undefined,
       episode_ids: undefined,
       media_type: undefined,
@@ -275,6 +278,7 @@ describe("downloadRemediation pure helpers", () => {
     assert.deepEqual(helpers.buildDownloadRemediatePayload(minimal, "resume_torrent"), {
       action: "resume_torrent",
       queue_id: null,
+      queue_ids: null,
       item_id: null,
       episode_ids: null,
       torrent_hash: null,
@@ -290,8 +294,12 @@ describe("downloadRemediation pure helpers", () => {
 });
 
 describe("useDownloadRemediation hook", () => {
-  it("tracks per-item busy state, sends 7-field payload, shows success toast, and refreshes", async () => {
-    const itemA = makeDownload({ hash: "hash-a", clean_title: "Dune: Part Two (2024)" });
+  it("tracks per-item busy state, sends 8-field payload with queue_ids, shows success toast, and refreshes", async () => {
+    const itemA = makeDownload({
+      hash: "hash-a",
+      clean_title: "Dune: Part Two (2024)",
+      queue_ids: [77, 78],
+    });
     const itemB = makeDownload({ hash: "hash-b", clean_title: "Severance - S02E01" });
 
     const deferred = createDeferred();
@@ -324,7 +332,7 @@ describe("useDownloadRemediation hook", () => {
       assert.equal(hook.current.isItemBusy(itemB), false);
       assert.equal(toasts[0], null);
 
-      deferred.resolve({ ok: true, action: "blocklist_and_research" });
+      deferred.resolve({ ok: true, action: "blocklist_and_research", searched: true });
       await pending;
       await flushMicrotasks();
 
@@ -332,6 +340,7 @@ describe("useDownloadRemediation hook", () => {
       assert.deepEqual(sentPayloads[0], {
         action: "blocklist_and_research",
         queue_id: 77,
+        queue_ids: [77, 78],
         item_id: 12,
         episode_ids: [101, 102],
         torrent_hash: "hash-a",
@@ -350,6 +359,81 @@ describe("useDownloadRemediation hook", () => {
     } finally {
       api.remediateDownload = originalRemediate;
       hook.unmount();
+    }
+  });
+
+  it("emits localized warning toast in EN and EL when blocklist_and_research returns searched: false", async () => {
+    const item = makeDownload({
+      hash: "hash-pack",
+      media_type: "show",
+      clean_title: "Severance - Season 2",
+      queue_id: 501,
+      queue_ids: [501, 502, 503],
+      item_id: 88,
+      episode_ids: [901, 902, 903],
+    });
+    const originalRemediate = api.remediateDownload;
+    api.remediateDownload = async () => ({
+      ok: true,
+      action: "blocklist_and_research",
+      deleted: true,
+      searched: false,
+      queue_id: 501,
+      queue_ids: [501, 502, 503],
+    });
+
+    const toasts = [];
+    let refreshCount = 0;
+    const hook = renderHook(() =>
+      useDownloadRemediation({
+        onToast: (toast) => toasts.push(toast),
+        onRefresh: async () => {
+          refreshCount += 1;
+        },
+      }),
+    );
+
+    try {
+      await i18n.changeLanguage("en");
+      hook.rerender();
+      const okEn = await hook.current.remediate(item, "blocklist_and_research");
+      await flushMicrotasks();
+
+      assert.equal(okEn, true);
+      assert.equal(refreshCount, 1);
+      const enToast = toasts.at(-1);
+      assert.equal(enToast.type, "warning");
+      assert.equal(enToast.title, i18n.t("admin.ops.blocklistPartialTitle"));
+      assert.notEqual(enToast.title, i18n.t("admin.ops.blocklistSuccessTitle"));
+      assert.equal(
+        enToast.message,
+        i18n.t("admin.ops.blocklistPartialMessage", { title: "Severance - Season 2" }),
+      );
+      assert.match(enToast.message, /Severance - Season 2/);
+      assert.match(enToast.message, /did not start/i);
+
+      await i18n.changeLanguage("el");
+      hook.rerender();
+      const okEl = await hook.current.remediate(item, "blocklist_and_research");
+      await flushMicrotasks();
+
+      assert.equal(okEl, true);
+      assert.equal(refreshCount, 2);
+      const elToast = toasts.at(-1);
+      assert.equal(elToast.type, "warning");
+      assert.equal(elToast.title, i18n.t("admin.ops.blocklistPartialTitle"));
+      assert.notEqual(elToast.title, i18n.t("admin.ops.blocklistSuccessTitle"));
+      assert.match(elToast.title, /[\u0370-\u03FF]/);
+      assert.equal(
+        elToast.message,
+        i18n.t("admin.ops.blocklistPartialMessage", { title: "Severance - Season 2" }),
+      );
+      assert.match(elToast.message, /Severance - Season 2/);
+      assert.match(elToast.message, /[\u0370-\u03FF]/);
+    } finally {
+      api.remediateDownload = originalRemediate;
+      hook.unmount();
+      await i18n.changeLanguage("en");
     }
   });
 

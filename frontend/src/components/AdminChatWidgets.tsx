@@ -14,6 +14,7 @@ import {
 import {
   filterDegradedForMaintenance,
   formatDegradedSourceName,
+  formatIntegrationName,
 } from "../utils/statusMappers";
 import {
   BellIcon,
@@ -113,7 +114,7 @@ export function AdminSessionsWidget({
             <TvIcon className="h-[18px] w-[18px]" />
           </span>
           <h2 className="text-body font-semibold text-label">
-            {widget.title || t("chat.widgets.adminSessionsTitle", { defaultValue: "Live server streams" })}
+            {t("chat.widgets.adminSessionsTitle", { defaultValue: "Live server streams" })}
           </h2>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -293,7 +294,7 @@ export function AdminHealthWidget({ widget }: { widget: AdminHealthData }) {
             <ServerIcon className="h-[18px] w-[18px]" />
           </span>
           <h2 className="text-body font-semibold text-label">
-            {widget.title || t("chat.widgets.adminHealthTitle", { defaultValue: "Server health" })}
+            {t("chat.widgets.adminHealthTitle", { defaultValue: "Server health" })}
           </h2>
         </div>
         {counts && (
@@ -350,7 +351,7 @@ export function AdminHealthWidget({ widget }: { widget: AdminHealthData }) {
               return (
                 <li key={name}>
                   <span className={`tag ${tone}`}>
-                    <span className="capitalize">{name}</span>
+                    <span>{formatIntegrationName(name)}</span>
                     <span className="font-normal">· {label}</span>
                   </span>
                 </li>
@@ -512,8 +513,7 @@ export function AdminApprovalsWidget({
             <ShieldIcon className="h-[18px] w-[18px]" />
           </span>
           <h2 className="text-body font-semibold text-label">
-            {widget.title ||
-              t("chat.widgets.adminApprovalsTitle", { defaultValue: "Pending approvals" })}
+            {t("chat.widgets.adminApprovalsTitle", { defaultValue: "Pending approvals" })}
           </h2>
         </div>
         <span className="tag tag-amber tabular-nums">{items.length}</span>
@@ -527,7 +527,13 @@ export function AdminApprovalsWidget({
         {announcement}
       </p>
 
-      {items.length === 0 ? (
+      {widget.configured === false ? (
+        <p className="mt-3 text-footnote text-label-3">
+          {t("chat.widgets.approvalsNotConfigured", {
+            defaultValue: "Pulsarr is not configured on this server.",
+          })}
+        </p>
+      ) : items.length === 0 ? (
         <p className="mt-3 text-footnote text-label-3">
           {t("chat.widgets.noPendingApprovals", {
             defaultValue: "No pending approvals right now.",
@@ -641,8 +647,7 @@ export function AdminEscalationsWidget({
             <BellIcon className="h-[18px] w-[18px]" />
           </span>
           <h2 className="text-body font-semibold text-label">
-            {widget.title ||
-              t("chat.widgets.adminEscalationsTitle", { defaultValue: "User escalations" })}
+            {t("chat.widgets.adminEscalationsTitle", { defaultValue: "User escalations" })}
           </h2>
         </div>
         <span className="tag bg-violet/[0.16] text-violet tabular-nums">{items.length}</span>
@@ -745,8 +750,7 @@ export function AdminQuotasWidget({ widget }: { widget: AdminQuotasData }) {
             <UserIcon className="h-[18px] w-[18px]" />
           </span>
           <h2 className="text-body font-semibold text-label">
-            {widget.title ||
-              t("chat.widgets.adminQuotasTitle", { defaultValue: "User request quotas" })}
+            {t("chat.widgets.adminQuotasTitle", { defaultValue: "User request quotas" })}
           </h2>
         </div>
         <span className="tag tag-blue tabular-nums">{users.length}</span>

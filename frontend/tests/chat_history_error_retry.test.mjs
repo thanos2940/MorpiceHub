@@ -80,8 +80,8 @@ test("Chat.tsx retries failed history loads in openHistory and historySwipe, and
 
   assert.match(
     chat,
-    /<ChatHistorySheet[\s\S]*?history=\{history\}[\s\S]*?loading=\{historyLoading\}[\s\S]*?error=\{historyError\}[\s\S]*?onRetry=\{retryHistory\}/,
-    "Chat.tsx must pass loading, error, and onRetry to ChatHistorySheet",
+    /<ChatHistoryContent[\s\S]*?history=\{history\}[\s\S]*?loading=\{historyLoading\}[\s\S]*?error=\{historyError\}[\s\S]*?onRetry=\{retryHistory\}/,
+    "Chat.tsx must pass loading, error, and onRetry to ChatHistoryContent",
   );
 });
 

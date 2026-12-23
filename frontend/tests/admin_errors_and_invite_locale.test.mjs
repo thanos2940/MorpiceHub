@@ -30,43 +30,46 @@ const server = await createServer({
 });
 const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
 const apiMod = await server.ssrLoadModule("./src/api.ts");
-const adminMod = await server.ssrLoadModule("./src/pages/Admin.tsx");
+const adminLocalizationMod = await server.ssrLoadModule("./src/utils/adminLocalization.ts");
 const streamsTabMod = await server.ssrLoadModule("./src/pages/admin/StreamsTab.tsx");
 const chatMod = await server.ssrLoadModule("./src/pages/Chat.tsx");
 const i18n = i18nMod.default;
 const { ApiError, NetworkError } = apiMod;
-const { resolveAdminErrorMessage } = adminMod;
+const { resolveAdminError } = adminLocalizationMod;
 const StreamsTab = streamsTabMod.default;
 const { resolveConfirmationErrorText } = chatMod;
 
 test.after(() => server.close());
 
-test("resolveAdminErrorMessage translates ApiError.errorCode in Greek and English and never returns raw err.detail", async () => {
+test("resolveAdminError translates ApiError.errorCode in Greek and English and never returns raw err.detail", async () => {
   await i18n.changeLanguage("el");
   const tEl = i18n.t.bind(i18n);
 
   const knownErr = new ApiError(404, "Escalation not found", "escalation_not_found");
-  const elKnown = resolveAdminErrorMessage(knownErr, tEl, tEl("admin.loadError"));
+  const elKnown = resolveAdminError(knownErr, tEl, tEl("admin.loadError")).message;
   assert.match(elKnown, /[\u0370-\u03FF]/, "Expected Greek translation for known errorCode");
   assert.notEqual(elKnown, "Escalation not found");
 
   const unknownCodeErr = new ApiError(500, "Raw English server failure", "nonexistent_code_xyz");
-  const elUnknown = resolveAdminErrorMessage(unknownCodeErr, tEl, tEl("admin.loadError"));
+  const elUnknown = resolveAdminError(unknownCodeErr, tEl, tEl("admin.loadError")).message;
   assert.equal(elUnknown, tEl("admin.loadError"));
   assert.notEqual(elUnknown, "Raw English server failure");
 
   const noCodeErr = new ApiError(502, "Raw English upstream failure");
-  assert.equal(resolveAdminErrorMessage(noCodeErr, tEl, tEl("admin.invite.errorGeneric")), tEl("admin.invite.errorGeneric"));
+  assert.equal(
+    resolveAdminError(noCodeErr, tEl, tEl("admin.invite.errorGeneric")).message,
+    tEl("admin.invite.errorGeneric"),
+  );
 
   const plainErr = new Error("Raw English error message");
-  assert.equal(resolveAdminErrorMessage(plainErr, tEl, tEl("admin.loadError")), tEl("admin.loadError"));
+  assert.equal(resolveAdminError(plainErr, tEl, tEl("admin.loadError")).message, tEl("admin.loadError"));
 
   const netErr = new NetworkError();
-  assert.equal(resolveAdminErrorMessage(netErr, tEl, tEl("admin.loadError")), tEl("common.offline"));
+  assert.equal(resolveAdminError(netErr, tEl, tEl("admin.loadError")).message, tEl("common.offline"));
 
   await i18n.changeLanguage("en");
   const tEn = i18n.t.bind(i18n);
-  const enKnown = resolveAdminErrorMessage(knownErr, tEn, tEn("admin.loadError"));
+  const enKnown = resolveAdminError(knownErr, tEn, tEn("admin.loadError")).message;
   assert.equal(enKnown, "That escalation report could not be found.");
 });
 
@@ -163,11 +166,6 @@ test("handleResetBreaker routes probe failures through resolveProbeError and err
     body,
     /message:\s*resolved\.message,\s*diagnostic:\s*resolved\.diagnostic/,
     "handleResetBreaker catch toast must include resolved diagnostic metadata",
-  );
-  assert.doesNotMatch(
-    body,
-    /resolveAdminErrorMessage\(/,
-    "handleResetBreaker must not call resolveAdminErrorMessage",
   );
 });
 
