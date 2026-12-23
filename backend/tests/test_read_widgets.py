@@ -620,3 +620,55 @@ async def test_get_my_playback_history_preserves_error_isolation(db, viewer, mon
     assert status_router._compute_playback_checkup.cache_has("1001") is False
 
 
+@pytest.mark.asyncio
+async def test_get_my_playback_history_stream_data_errors_do_not_poison_checkup_cache(
+    db, viewer, monkeypatch
+):
+    from app.integrations.base import IntegrationError, ServiceMaintenanceError
+    from app.routers import status as status_router
+
+    monkeypatch.setattr(type(handlers.tautulli), "configured", property(lambda self: True))
+
+    async def ok_history(tautulli_user_id, length=10, *, grouping=None):
+        return [
+            {
+                "row_id": 401,
+                "title": "Dune",
+                "media_type": "movie",
+                "player": "Samsung TV",
+                "platform": "Tizen",
+                "transcode_decision": "transcode",
+            },
+            {
+                "row_id": 402,
+                "title": "Arrival",
+                "media_type": "movie",
+                "player": "Samsung TV",
+                "platform": "Tizen",
+                "transcode_decision": "transcode",
+            },
+        ]
+
+    async def fail_stream_integration(row_id):
+        raise IntegrationError("tautulli", "HTTP 503: down", status_code=503)
+
+    monkeypatch.setattr(handlers.tautulli, "get_user_history", ok_history)
+    monkeypatch.setattr(handlers.tautulli, "get_stream_data", fail_stream_integration)
+
+    ctx = ToolContext(user=viewer, session=db)
+    res_err = await handlers.get_my_playback_history(ctx, limit=5)
+    assert res_err["count"] == 2
+    assert res_err["checkup"] is None
+    assert status_router._compute_playback_checkup.cache_has("1001") is False
+
+    async def fail_stream_maint(row_id):
+        raise ServiceMaintenanceError("tautulli")
+
+    monkeypatch.setattr(handlers.tautulli, "get_stream_data", fail_stream_maint)
+    res_maint = await handlers.get_my_playback_history(ctx, limit=5)
+    assert res_maint["count"] == 2
+    assert res_maint["checkup"] is None
+    assert status_router._compute_playback_checkup.cache_has("1001") is False
+
+
+
