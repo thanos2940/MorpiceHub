@@ -4345,3 +4345,92 @@ def test_cancel_synthetic_multi_record_reports_partial_failure_or_maintenance(
     assert bool(warnings) is expect_warning_log
 
 
+def test_cancel_request_qbittorrent_teardown_protects_opposite_media_type(
+    client: TestClient, linked_viewer: User, db: Session, monkeypatch
+):
+    """Cancelling a movie request must never delete a same-title TV show torrent in
+    qBittorrent (and vice versa), while still deleting matching-type and untyped torrents.
+    """
+    movie_audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Fargo",
+        external_id="rk-fargo-movie",
+        backend="pulsarr",
+        result="submitted",
+        detail=json.dumps({"year": 1996}),
+    )
+    show_audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="show",
+        title="Fargo",
+        external_id="rk-fargo-show",
+        backend="pulsarr",
+        result="submitted",
+        detail=json.dumps({"year": 2014}),
+    )
+    db.add(movie_audit)
+    db.add(show_audit)
+    db.commit()
+    db.refresh(movie_audit)
+    db.refresh(show_audit)
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(plex), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(qbittorrent), "configured", property(lambda self: True))
+
+    active_downloads = [
+        {
+            "hash": "hash-fargo-movie",
+            "title": "Fargo (1996)",
+            "clean_title": "Fargo (1996)",
+            "base_title": "Fargo",
+            "media_type": "movie",
+        },
+        {
+            "hash": "hash-fargo-show",
+            "title": "Fargo - S01E01",
+            "clean_title": "Fargo - S01E01",
+            "base_title": "Fargo",
+            "media_type": "show",
+        },
+        {
+            "hash": "hash-fargo-untyped",
+            "title": "Fargo 1080p WEB-DL",
+            "clean_title": "Fargo",
+            "media_type": None,
+        },
+    ]
+
+    async def fake_telemetry(_user):
+        return {"available": True, "downloads": list(active_downloads)}
+
+    deleted_calls: list[tuple[list[str], bool]] = []
+
+    async def fake_delete_torrents(hashes: list[str], *, delete_files: bool = False):
+        deleted_calls.append((list(hashes), delete_files))
+        return True
+
+    async def fake_remove_wl(_token, _rk):
+        return True
+
+    monkeypatch.setattr("app.routers.requests.get_filtered_download_telemetry", fake_telemetry)
+    monkeypatch.setattr(qbittorrent, "delete_torrents", fake_delete_torrents)
+    monkeypatch.setattr(plex_discover, "remove_from_watchlist", fake_remove_wl)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+
+    # 1. Cancel the movie request -> deletes movie + untyped torrents, spares show torrent
+    resp_movie = client.post(f"/api/requests/{movie_audit.id}/cancel")
+    assert resp_movie.status_code == 200
+    assert deleted_calls == [(["hash-fargo-movie", "hash-fargo-untyped"], True)]
+
+    # 2. Cancel the show request -> deletes show + untyped torrents, spares movie torrent
+    deleted_calls.clear()
+    resp_show = client.post(f"/api/requests/{show_audit.id}/cancel")
+    assert resp_show.status_code == 200
+    assert deleted_calls == [(["hash-fargo-show", "hash-fargo-untyped"], True)]
+
+
+

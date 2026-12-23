@@ -275,12 +275,57 @@ def _extract_timestamp(item: dict | None, *keys: str) -> str | None:
     return None
 
 
+def _normalize_media_type(media_type: str | None) -> str | None:
+    """Normalize media type strings to 'movie', 'show', or None."""
+    norm = (media_type or "").strip().lower()
+    if not norm:
+        return None
+    if norm == "movie":
+        return "movie"
+    if norm in {"show", "series", "tv"}:
+        return "show"
+    return norm
+
+
+def _media_types_compatible(a: str | None, b: str | None) -> bool:
+    """Return True unless both media types are explicit and conflict."""
+    norm_a = _normalize_media_type(a)
+    norm_b = _normalize_media_type(b)
+    return not (norm_a and norm_b and norm_a != norm_b)
+
+
+def _has_scoped_title(
+    title_keys: set[tuple[str | None, str]],
+    media_type: str | None,
+    norm_title: str,
+) -> bool:
+    """Check whether ``(media_type, norm_title)`` is present with untyped fallback."""
+    if not norm_title:
+        return False
+    norm_mt = _normalize_media_type(media_type)
+    if (norm_mt, norm_title) in title_keys:
+        return True
+    if norm_mt is None:
+        return any(t == norm_title for _, t in title_keys)
+    return (None, norm_title) in title_keys
+
+
+def _download_match_priority(idx: int, dl: dict[str, Any]) -> tuple[int, int, int]:
+    """Rank candidate downloads so stuck/highest-severity items win, then active, then input order."""
+    if dl.get("stuck") or dl.get("stuck_reason"):
+        return (0, reason_severity(dl.get("stuck_reason")), idx)
+    state = str(dl.get("state") or "").strip().lower()
+    if state in {"downloading", "importing"}:
+        return (1, 0, idx)
+    return (2, 0, idx)
+
+
 class _WatchlistIndex:
     """Index Plex Watchlist items by rating_key, normalized title, and title tokens."""
 
     def __init__(self, watchlist_items: list[dict[str, Any]]) -> None:
         self._by_rating_key: dict[str, dict[str, Any]] = {}
-        self._by_norm_title: dict[str, dict[str, Any]] = {}
+        self._by_norm_title: dict[str, list[dict[str, Any]]] = {}
         self._by_token: dict[str, list[tuple[int, dict[str, Any]]]] = {}
         for idx, wl in enumerate(watchlist_items):
             rk = wl.get("rating_key")
@@ -290,8 +335,8 @@ class _WatchlistIndex:
                     self._by_rating_key[rk_str] = wl
             wl_title = wl.get("title") or ""
             norm = _normalize_title(wl_title)
-            if norm and norm not in self._by_norm_title:
-                self._by_norm_title[norm] = wl
+            if norm:
+                self._by_norm_title.setdefault(norm, []).append(wl)
             seen_tokens: set[str] = set()
             for tok in _title_tokens(wl_title):
                 if tok in seen_tokens:
@@ -299,33 +344,43 @@ class _WatchlistIndex:
                 seen_tokens.add(tok)
                 self._by_token.setdefault(tok, []).append((idx, wl))
 
-    def find(self, external_id: Any, title: str) -> dict[str, Any] | None:
+    def find(
+        self,
+        external_id: Any,
+        title: str,
+        *,
+        media_type: str | None = None,
+    ) -> dict[str, Any] | None:
         if external_id:
             rk_match = self._by_rating_key.get(str(external_id))
-            if rk_match is not None:
+            if rk_match is not None and _media_types_compatible(
+                media_type, rk_match.get("media_type")
+            ):
                 return rk_match
         norm = _normalize_title(title)
         if not norm:
             return None
-        exact = self._by_norm_title.get(norm)
-        if exact is not None:
-            return exact
+        for wl in self._by_norm_title.get(norm, ()):
+            if _media_types_compatible(media_type, wl.get("media_type")):
+                return wl
         candidates: dict[int, dict[str, Any]] = {}
         for tok in _title_tokens(title):
             for idx, wl in self._by_token.get(tok, ()):
                 candidates.setdefault(idx, wl)
         for idx in sorted(candidates):
             wl = candidates[idx]
-            if _matches_title(title, wl.get("title") or ""):
+            if _media_types_compatible(media_type, wl.get("media_type")) and _matches_title(
+                title, wl.get("title") or ""
+            ):
                 return wl
         return None
 
 
 class _DownloadIndex:
-    """Index active downloads by normalized match title and title tokens."""
+    """Index active downloads by normalized match title, title tokens, and media type."""
 
     def __init__(self, active_downloads: list[dict[str, Any]] | None) -> None:
-        self._entries: list[tuple[dict[str, Any], str, str]] = []
+        self._entries: list[tuple[dict[str, Any], str, str, str | None]] = []
         self._consumed: set[int] = set()
         self._by_norm_title: dict[str, list[int]] = {}
         self._by_token: dict[str, list[int]] = {}
@@ -335,7 +390,8 @@ class _DownloadIndex:
                 dl.get("base_title") or _strip_episode_suffix(dl_raw_name) or dl_raw_name
             )
             norm = _normalize_title(dl_match_name)
-            self._entries.append((dl, dl_match_name, norm))
+            dl_media_type = _normalize_media_type(dl.get("media_type"))
+            self._entries.append((dl, dl_match_name, norm, dl_media_type))
             if norm:
                 self._by_norm_title.setdefault(norm, []).append(idx)
             seen_tokens: set[str] = set()
@@ -345,10 +401,11 @@ class _DownloadIndex:
                 seen_tokens.add(tok)
                 self._by_token.setdefault(tok, []).append(idx)
 
-    def has_match(self, title: str) -> bool:
+    def _matching_indices(self, title: str, media_type: str | None = None) -> list[int]:
         norm = _normalize_title(title)
         if not norm:
-            return False
+            return []
+        req_mt = _normalize_media_type(media_type)
         cand_indices: set[int] = set()
         for idx in self._by_norm_title.get(norm, ()):
             if idx not in self._consumed:
@@ -357,35 +414,33 @@ class _DownloadIndex:
             for idx in self._by_token.get(tok, ()):
                 if idx not in self._consumed:
                     cand_indices.add(idx)
+        matches: list[int] = []
         for idx in sorted(cand_indices):
-            _, match_name, dl_norm = self._entries[idx]
+            _, match_name, dl_norm, dl_mt = self._entries[idx]
+            if req_mt and dl_mt and req_mt != dl_mt:
+                continue
             if dl_norm == norm or _matches_title(title, match_name):
-                return True
-        return False
+                matches.append(idx)
+        return matches
 
-    def pop_match(self, title: str) -> dict[str, Any] | None:
-        norm = _normalize_title(title)
-        if not norm:
+    def has_match(self, title: str, *, media_type: str | None = None) -> bool:
+        return bool(self._matching_indices(title, media_type))
+
+    def pop_match(self, title: str, *, media_type: str | None = None) -> dict[str, Any] | None:
+        matches = self._matching_indices(title, media_type)
+        if not matches:
             return None
-        cand_indices: set[int] = set()
-        for idx in self._by_norm_title.get(norm, ()):
-            if idx not in self._consumed:
-                cand_indices.add(idx)
-        for tok in _title_tokens(title):
-            for idx in self._by_token.get(tok, ()):
-                if idx not in self._consumed:
-                    cand_indices.add(idx)
-        for idx in sorted(cand_indices):
-            dl, match_name, dl_norm = self._entries[idx]
-            if dl_norm == norm or _matches_title(title, match_name):
-                self._consumed.add(idx)
-                return dl
-        return None
+        best_idx = min(
+            matches,
+            key=lambda idx: _download_match_priority(idx, self._entries[idx][0]),
+        )
+        self._consumed.add(best_idx)
+        return self._entries[best_idx][0]
 
     def remaining(self) -> list[dict[str, Any]]:
         return [
             dl
-            for idx, (dl, _, _) in enumerate(self._entries)
+            for idx, (dl, _, _, _) in enumerate(self._entries)
             if idx not in self._consumed
         ]
 
@@ -774,40 +829,42 @@ def _deduplicate_audit_rows(
     *,
     max_unique: int | None = None,
     collect_all_keys: bool = False,
-) -> tuple[list[RequestAudit], set[str], set[str]]:
-    """Deduplicate RequestAudit rows by external_id or normalized title.
+) -> tuple[list[RequestAudit], set[tuple[str | None, str]], set[str]]:
+    """Deduplicate RequestAudit rows by media-scoped external_id or normalized title.
 
     Expects ``rows`` ordered newest-first (``created_at DESC, id DESC``) and keeps
     the newest row per key. When ``collect_all_keys`` is True, scans all rows to
-    return the complete sets of normalized titles and external IDs across the
-    user's history so page-1 synthetic items do not duplicate older audit rows.
+    return the complete sets of ``(media_type, norm_title)`` pairs and external IDs
+    across the user's history so page-1 synthetic items do not duplicate older audit rows.
     """
     deduped: list[RequestAudit] = []
-    seen_audit_keys: set[str] = set()
-    seen_norm_titles: set[str] = set()
-    all_audit_titles: set[str] = set()
+    seen_audit_keys: set[tuple[str | None, str]] = set()
+    seen_norm_titles: set[tuple[str | None, str]] = set()
+    all_audit_titles: set[tuple[str | None, str]] = set()
     all_audit_external_ids: set[str] = set()
 
     for audit in rows:
         norm_title = _normalize_title(audit.title)
+        norm_mt = _normalize_media_type(audit.media_type)
+        title_key = (norm_mt, norm_title) if norm_title else None
         ext_id = str(audit.external_id).strip() if audit.external_id else ""
-        dedup_key = ext_id or norm_title
+        dedup_key = (norm_mt, f"ext:{ext_id}") if ext_id else title_key
 
         if (dedup_key and dedup_key in seen_audit_keys) or (
-            norm_title and norm_title in seen_norm_titles
+            title_key and title_key in seen_norm_titles
         ):
             continue
 
         if dedup_key:
             seen_audit_keys.add(dedup_key)
-        if norm_title:
-            seen_norm_titles.add(norm_title)
+        if title_key:
+            seen_norm_titles.add(title_key)
 
         if collect_all_keys:
             result = (audit.result or "").strip().lower()
             if result not in {"cancelled", "rejected", "completed"}:
-                if norm_title:
-                    all_audit_titles.add(norm_title)
+                if title_key:
+                    all_audit_titles.add(title_key)
                 if ext_id:
                     all_audit_external_ids.add(ext_id)
 
@@ -826,7 +883,7 @@ def _fetch_paginated_audit_records(
     effective_limit: int,
     effective_offset: int,
     older_non_terminal: list[_AuditProjection] | None = None,
-) -> tuple[list[RequestAudit], bool, set[str], set[str]]:
+) -> tuple[list[RequestAudit], bool, set[tuple[str | None, str]], set[str]]:
     """Paginate lightweight RequestAudit projections and hydrate only the final page.
 
     Queries only ``(id, title, external_id, result, created_at)`` in bounded
@@ -854,9 +911,9 @@ def _fetch_paginated_audit_records(
     collect_all_keys = effective_offset == 0
 
     deduped_ids: list[int] = []
-    seen_audit_keys: set[str] = set()
-    seen_norm_titles: set[str] = set()
-    all_audit_titles: set[str] = set()
+    seen_audit_keys: set[tuple[str | None, str]] = set()
+    seen_norm_titles: set[tuple[str | None, str]] = set()
+    all_audit_titles: set[tuple[str | None, str]] = set()
     all_audit_external_ids: set[str] = set()
 
     unique_seen = 0
@@ -907,24 +964,26 @@ def _fetch_paginated_audit_records(
             if audit_id is None:
                 continue
             norm_title = _normalize_title(title)
+            norm_mt = _normalize_media_type(media_type)
+            title_key = (norm_mt, norm_title) if norm_title else None
             ext_id = str(external_id).strip() if external_id else ""
-            dedup_key = ext_id or norm_title
+            dedup_key = (norm_mt, f"ext:{ext_id}") if ext_id else title_key
 
             if (dedup_key and dedup_key in seen_audit_keys) or (
-                norm_title and norm_title in seen_norm_titles
+                title_key and title_key in seen_norm_titles
             ):
                 continue
 
             if dedup_key:
                 seen_audit_keys.add(dedup_key)
-            if norm_title:
-                seen_norm_titles.add(norm_title)
+            if title_key:
+                seen_norm_titles.add(title_key)
 
             if collect_all_keys:
                 norm_result = (result or "").strip().lower()
                 if norm_result not in {"cancelled", "rejected", "completed"}:
-                    if norm_title:
-                        all_audit_titles.add(norm_title)
+                    if title_key:
+                        all_audit_titles.add(title_key)
                     if ext_id:
                         all_audit_external_ids.add(ext_id)
 
@@ -1361,18 +1420,20 @@ async def get_my_requests(
     pinned_older_ids: list[int] = []
     if effective_offset == 0:
         for dl in active_downloads:
-            dl_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or ""
+            dl_name, dl_media_type, _ = _download_card_identity(dl)
             dl_lookup_title = dl.get("base_title") or _strip_episode_suffix(dl_name) or dl_name
             norm_dl = _normalize_title(dl_name)
             norm_lookup = _normalize_title(dl_lookup_title)
-            if (norm_dl and norm_dl in all_audit_titles) or (
-                norm_lookup and norm_lookup in all_audit_titles
+            if _has_scoped_title(all_audit_titles, dl_media_type, norm_dl) or _has_scoped_title(
+                all_audit_titles, dl_media_type, norm_lookup
             ):
                 continue
             if dl_lookup_title:
                 dl_lookup_titles.append(dl_lookup_title)
         for older_audit in older_non_terminal_audits:
-            if download_index.has_match(older_audit.title) or _is_active_queue_record(
+            if download_index.has_match(
+                older_audit.title, media_type=older_audit.media_type
+            ) or _is_active_queue_record(
                 _match_queue_record(
                     older_audit.title,
                     older_audit.media_type,
@@ -1390,7 +1451,11 @@ async def get_my_requests(
         wl_warm_titles = [
             w.get("title") or ""
             for w in watchlist_items
-            if _normalize_title(w.get("title") or "") not in all_audit_titles
+            if not _has_scoped_title(
+                all_audit_titles,
+                w.get("media_type") or "movie",
+                _normalize_title(w.get("title") or ""),
+            )
             and str(w.get("rating_key") or "").strip() not in all_audit_external_ids
         ]
         warm_candidates += dl_lookup_titles + pinned_older_warm_titles + wl_warm_titles
@@ -1404,10 +1469,12 @@ async def get_my_requests(
     )
 
     items: list[dict[str, Any]] = []
-    processed_titles: set[str] = set()
-    processed_audit_titles: set[str] = set()
+    processed_titles: set[tuple[str | None, str]] = set()
+    processed_audit_titles: set[tuple[str | None, str]] = set()
     processed_external_ids: set[str] = set()
-    seen_audit_keys: set[str] = set()
+    seen_audit_keys: set[tuple[str | None, str]] = set()
+    seen_dl_hashes: set[str] = set()
+    matched_dl_names: set[tuple[str | None, str]] = set()
 
     # Process RequestAudit records first
     completed_audit_ids: list[int] = []
@@ -1420,9 +1487,13 @@ async def get_my_requests(
         require_active_status: bool = False,
     ) -> None:
         norm_title = _normalize_title(audit.title)
+        norm_mt = _normalize_media_type(audit.media_type)
+        title_key = (norm_mt, norm_title) if norm_title else None
         ext_id = str(audit.external_id).strip() if audit.external_id else ""
-        dedup_key = ext_id or norm_title
-        if dedup_key in seen_audit_keys or norm_title in processed_titles:
+        dedup_key = (norm_mt, f"ext:{ext_id}") if ext_id else title_key
+        if (dedup_key and dedup_key in seen_audit_keys) or (
+            title_key and title_key in processed_titles
+        ):
             return
 
         parsed_year: int | None = None
@@ -1449,7 +1520,9 @@ async def get_my_requests(
                         pass
 
         # Check indexed watchlist for matching item to grab poster/details
-        wl_match = watchlist_index.find(audit.external_id, audit.title)
+        wl_match = watchlist_index.find(
+            audit.external_id, audit.title, media_type=audit.media_type
+        )
 
         if wl_match:
             parsed_thumb = parsed_thumb or wl_match.get("thumb")
@@ -1474,7 +1547,9 @@ async def get_my_requests(
             if wl_match:
                 has_live_signal = True
             else:
-                prematched_dl = download_index.pop_match(audit.title)
+                prematched_dl = download_index.pop_match(
+                    audit.title, media_type=audit.media_type
+                )
                 if prematched_dl:
                     has_live_signal = True
                 else:
@@ -1524,7 +1599,9 @@ async def get_my_requests(
             else:
                 # Check active downloads first (especially for partial TV shows
                 # or re-requested completed titles)
-                matched_dl = prematched_dl or download_index.pop_match(audit.title)
+                matched_dl = prematched_dl or download_index.pop_match(
+                    audit.title, media_type=audit.media_type
+                )
 
                 if matched_dl:
                     if matched_dl.get("stuck"):
@@ -1588,10 +1665,19 @@ async def get_my_requests(
         if require_active_status and status_val not in {"downloading", "importing", "stuck"}:
             return
 
-        seen_audit_keys.add(dedup_key)
-        if norm_title:
-            processed_titles.add(norm_title)
-            processed_audit_titles.add(norm_title)
+        if dedup_key:
+            seen_audit_keys.add(dedup_key)
+        if title_key:
+            processed_titles.add(title_key)
+            processed_audit_titles.add(title_key)
+        if matched_dl:
+            matched_hash = str(matched_dl.get("hash") or "").strip().lower()
+            if matched_hash:
+                seen_dl_hashes.add(matched_hash)
+            matched_dl_name, matched_dl_mt, _ = _download_card_identity(matched_dl)
+            matched_dl_norm = _normalize_title(matched_dl_name)
+            if matched_dl_norm:
+                matched_dl_names.add((_normalize_media_type(matched_dl_mt), matched_dl_norm))
         if ext_id:
             processed_external_ids.add(ext_id)
         if wl_match:
@@ -1688,11 +1774,17 @@ async def get_my_requests(
             if older_audit is None:
                 continue
             older_norm = _normalize_title(older_audit.title)
+            older_mt = _normalize_media_type(older_audit.media_type)
+            older_title_key = (older_mt, older_norm) if older_norm else None
             older_ext = str(older_audit.external_id).strip() if older_audit.external_id else ""
-            older_key = older_ext or older_norm
-            if older_key in seen_audit_keys or older_norm in processed_titles:
+            older_key = (older_mt, f"ext:{older_ext}") if older_ext else older_title_key
+            if (older_key and older_key in seen_audit_keys) or (
+                older_title_key and older_title_key in processed_titles
+            ):
                 continue
-            older_dl = download_index.pop_match(older_audit.title)
+            older_dl = download_index.pop_match(
+                older_audit.title, media_type=older_audit.media_type
+            )
             older_queue: dict[str, Any] | None = None
             if not older_dl:
                 candidate_queue = _match_queue_record(
@@ -1745,21 +1837,44 @@ async def get_my_requests(
         # duplicate titles that live on older pages.
         processed_titles.update(all_audit_titles)
 
-        # Add active downloads that weren't in audit records
+        # Add active downloads that weren't in audit records (and extra active TV
+        # episode downloads for shows whose audit card already consumed one download)
         for dl in download_index.remaining():
             dl_name, dl_media_type, dl_season = _download_card_identity(dl)
             dl_lookup_title = dl.get("base_title") or _strip_episode_suffix(dl_name) or dl_name
             norm = _normalize_title(dl_name)
             norm_lookup = _normalize_title(dl_lookup_title)
-            if (norm and norm in processed_titles) or (
-                norm_lookup
-                and (norm_lookup in all_audit_titles or norm_lookup in processed_audit_titles)
-            ):
+            norm_dl_mt = _normalize_media_type(dl_media_type)
+            dl_hash = str(dl.get("hash") or "").strip().lower()
+            if dl_hash and dl_hash in seen_dl_hashes:
                 continue
+
+            title_already_processed = _has_scoped_title(processed_titles, norm_dl_mt, norm)
+            lookup_in_audits = _has_scoped_title(
+                all_audit_titles, norm_dl_mt, norm_lookup
+            ) or _has_scoped_title(processed_audit_titles, norm_dl_mt, norm_lookup)
+
+            is_extra_show_download = False
+            if norm_dl_mt == "show" and (title_already_processed or lookup_in_audits):
+                has_distinct_episode_title = (
+                    bool(norm)
+                    and norm != norm_lookup
+                    and not title_already_processed
+                    and not _has_scoped_title(matched_dl_names, norm_dl_mt, norm)
+                )
+                has_distinct_hash = bool(dl_hash)
+                if has_distinct_episode_title or has_distinct_hash:
+                    is_extra_show_download = True
+
+            if (title_already_processed or lookup_in_audits) and not is_extra_show_download:
+                continue
+
+            if dl_hash:
+                seen_dl_hashes.add(dl_hash)
             if norm:
-                processed_titles.add(norm)
+                processed_titles.add((norm_dl_mt, norm))
             if norm_lookup:
-                processed_titles.add(norm_lookup)
+                processed_titles.add((norm_dl_mt, norm_lookup))
             dl_year = dl.get("year")
             dl_tmdb_id = dl.get("tmdb_id")
             dl_tvdb_id = dl.get("tvdb_id")
@@ -1839,16 +1954,16 @@ async def get_my_requests(
         for wl in watchlist_items:
             wl_title = wl.get("title") or ""
             wl_rk = str(wl.get("rating_key") or "").strip()
+            wl_type = wl.get("media_type") or "movie"
             norm = _normalize_title(wl_title)
-            if (norm and norm in processed_titles) or (
+            if _has_scoped_title(processed_titles, wl_type, norm) or (
                 wl_rk and (wl_rk in all_audit_external_ids or wl_rk in processed_external_ids)
             ):
                 continue
             if norm:
-                processed_titles.add(norm)
+                processed_titles.add((_normalize_media_type(wl_type), norm))
 
             wl_year = wl.get("year")
-            wl_type = wl.get("media_type") or "movie"
             is_wl_available = await is_media_available_on_server(
                 title=wl_title,
                 year=wl_year,
@@ -2650,7 +2765,9 @@ async def cancel_request(
             try:
                 wl_items = await plex_discover.get_watchlist(plex_token)
                 watchlist_checked = True
-                wl_match = _WatchlistIndex(wl_items).find(audit_external_id, audit_title)
+                wl_match = _WatchlistIndex(wl_items).find(
+                    audit_external_id, audit_title, media_type=audit_media_type
+                )
             except (ServiceMaintenanceError, CircuitBreakerOpenError) as exc:
                 raise map_integration_error(
                     exc,
@@ -3505,7 +3622,10 @@ async def _teardown_user_downloads(
                     dl_hash = str(dl.get("hash") or "").strip().lower()
                     if not dl_hash or dl_hash in removed_arr_hashes or dl_hash in seen_hashes:
                         continue
+                    if not _media_types_compatible(media_type, dl.get("media_type")):
+                        continue
                     candidates = (
+                        dl.get("base_title") or "",
                         dl.get("clean_title") or "",
                         dl.get("title") or "",
                         dl.get("name") or "",
