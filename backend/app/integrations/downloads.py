@@ -22,6 +22,7 @@ from typing import Any
 from app.async_utils import empty_dict, empty_list
 from app.integrations.arr import queue_status, radarr, sonarr
 from app.integrations.base import (
+    CircuitBreakerOpenError,
     IntegrationError,
     ServiceMaintenanceError,
     format_service_unavailable_reason,
@@ -601,6 +602,7 @@ async def get_filtered_download_telemetry(
     degraded_reasons: list[str] = []
     maintenance_reasons: list[str] = []
     degraded: dict[str, str] = {}
+    circuit_breakers: dict[str, int] = {}
     integration_errors: list[IntegrationError] = []
     configured_services = 0
     failed_services = 0
@@ -654,6 +656,8 @@ async def get_filtered_download_telemetry(
             )
             degraded_reasons.append(format_service_unavailable_reason("qBittorrent", transfer_res))
             degraded["qbittorrent"] = sanitized
+            if isinstance(transfer_res, CircuitBreakerOpenError):
+                circuit_breakers["qbittorrent"] = max(0, int(transfer_res.retry_after))
             integration_errors.append(transfer_res)
             failed_services += 1
         elif isinstance(transfer_res, Exception):
@@ -679,6 +683,8 @@ async def get_filtered_download_telemetry(
         )
         degraded_reasons.append(format_service_unavailable_reason("Radarr", radarr_res))
         degraded["radarr"] = sanitized
+        if isinstance(radarr_res, CircuitBreakerOpenError):
+            circuit_breakers["radarr"] = max(0, int(radarr_res.retry_after))
         integration_errors.append(radarr_res)
         failed_services += 1
     elif isinstance(radarr_res, Exception):
@@ -704,6 +710,8 @@ async def get_filtered_download_telemetry(
         )
         degraded_reasons.append(format_service_unavailable_reason("Sonarr", sonarr_res))
         degraded["sonarr"] = sanitized
+        if isinstance(sonarr_res, CircuitBreakerOpenError):
+            circuit_breakers["sonarr"] = max(0, int(sonarr_res.retry_after))
         integration_errors.append(sonarr_res)
         failed_services += 1
     elif isinstance(sonarr_res, Exception):
@@ -733,6 +741,8 @@ async def get_filtered_download_telemetry(
             reason=combined_reason,
         )
         result["degraded"] = degraded
+        if circuit_breakers:
+            result["circuit_breakers"] = circuit_breakers
         if include_queue_records and integration_errors:
             result["_integration_errors"] = integration_errors
         return result
@@ -754,6 +764,8 @@ async def get_filtered_download_telemetry(
         result = _telemetry([], connection_status=connection_status, reason=combined_reason)
         if degraded:
             result["degraded"] = degraded
+        if circuit_breakers:
+            result["circuit_breakers"] = circuit_breakers
         if include_queue_records and integration_errors:
             result["_integration_errors"] = integration_errors
         return result
@@ -801,6 +813,8 @@ async def get_filtered_download_telemetry(
             )
             degraded_reasons.append(format_service_unavailable_reason("qBittorrent", exc))
             degraded["qbittorrent"] = sanitized
+            if isinstance(exc, CircuitBreakerOpenError):
+                circuit_breakers["qbittorrent"] = max(0, int(exc.retry_after))
             integration_errors.append(exc)
             failed_services += 1
             all_reasons = [*degraded_reasons, *maintenance_reasons]
@@ -813,6 +827,8 @@ async def get_filtered_download_telemetry(
                     reason=combined_reason,
                 )
                 result["degraded"] = degraded
+                if circuit_breakers:
+                    result["circuit_breakers"] = circuit_breakers
                 if include_queue_records and integration_errors:
                     result["_integration_errors"] = integration_errors
                 return result
@@ -911,6 +927,8 @@ async def get_filtered_download_telemetry(
     result = _telemetry(visible, connection_status=connection_status, reason=combined_reason)
     if degraded:
         result["degraded"] = degraded
+    if circuit_breakers:
+        result["circuit_breakers"] = circuit_breakers
     if include_queue_records and integration_errors:
         result["_integration_errors"] = integration_errors
     return result

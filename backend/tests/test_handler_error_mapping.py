@@ -1785,3 +1785,368 @@ async def test_prepare_admin_fix_stuck_download_reports_deferred_backends_instea
         assert "31" in qbit_res["error"]
     assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+async def test_get_download_status_real_telemetry_full_and_single_breaker(
+    owner: User,
+    db,
+    monkeypatch,
+    caplog,
+    locale: str,
+):
+    ctx = _real_ctx(owner, db, locale=locale)
+    _configure_client(monkeypatch, radarr, "http://radarr.test")
+    _configure_client(monkeypatch, sonarr, "http://sonarr.test")
+    _configure_client(monkeypatch, qbittorrent, "http://qbit.test")
+
+    monkeypatch.setattr(
+        radarr, "get_queue", AsyncMock(side_effect=CircuitBreakerOpenError("radarr", retry_after=27))
+    )
+    monkeypatch.setattr(radarr, "get_user_tag_ids", AsyncMock(return_value=set()))
+    monkeypatch.setattr(
+        sonarr, "get_queue", AsyncMock(side_effect=CircuitBreakerOpenError("sonarr", retry_after=19))
+    )
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", AsyncMock(return_value=set()))
+    monkeypatch.setattr(
+        qbittorrent,
+        "get_transfer_info",
+        AsyncMock(side_effect=CircuitBreakerOpenError("qbittorrent", retry_after=12)),
+    )
+
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        res = await _dispatch(ctx, "get_download_status", {})
+
+    assert res["available"] is False
+    _assert_cooldown_tool_payload(res, 27, locale)
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+    # Single configured *arr service with open breaker uses its specific label.
+    caplog.clear()
+    monkeypatch.setattr(sonarr, "base_url", "")
+    monkeypatch.setattr(qbittorrent, "base_url", "")
+    monkeypatch.setattr(
+        radarr, "get_queue", AsyncMock(side_effect=CircuitBreakerOpenError("radarr", retry_after=14))
+    )
+
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        single_res = await _dispatch(ctx, "get_download_status", {})
+
+    assert single_res["available"] is False
+    _assert_cooldown_tool_payload(single_res, 14, locale)
+    expected_label = "διαχείριση ταινιών" if locale == "el" else "movie manager"
+    assert expected_label in single_res["error"].lower()
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+async def test_get_download_status_real_telemetry_mixed_maintenance_and_breaker(
+    owner: User,
+    db,
+    monkeypatch,
+    caplog,
+    locale: str,
+):
+    ctx = _real_ctx(owner, db, locale=locale)
+    _configure_client(monkeypatch, radarr, "http://radarr.test")
+    _configure_client(monkeypatch, sonarr, "http://sonarr.test")
+    monkeypatch.setattr(qbittorrent, "base_url", "")
+
+    monkeypatch.setattr(radarr, "get_queue", AsyncMock(side_effect=ServiceMaintenanceError("radarr")))
+    monkeypatch.setattr(radarr, "get_user_tag_ids", AsyncMock(return_value=set()))
+    monkeypatch.setattr(
+        sonarr, "get_queue", AsyncMock(side_effect=CircuitBreakerOpenError("sonarr", retry_after=22))
+    )
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", AsyncMock(return_value=set()))
+
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        res = await _dispatch(ctx, "get_download_status", {})
+
+    assert res["available"] is False
+    _assert_cooldown_tool_payload(res, 22, locale)
+    expected_label = "διαχείριση σειρών" if locale == "el" else "series manager"
+    assert expected_label in res["error"].lower()
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+async def test_get_download_status_real_telemetry_partial_breaker_attaches_cooldown_note(
+    owner: User,
+    db,
+    monkeypatch,
+    caplog,
+    locale: str,
+):
+    ctx = _real_ctx(owner, db, locale=locale)
+    _configure_client(monkeypatch, radarr, "http://radarr.test")
+    _configure_client(monkeypatch, sonarr, "http://sonarr.test")
+    _configure_client(monkeypatch, qbittorrent, "http://qbit.test")
+
+    monkeypatch.setattr(
+        radarr,
+        "get_queue",
+        AsyncMock(
+            return_value=[
+                {
+                    "id": 1,
+                    "title": "Dune.Part.Two.2024.1080p",
+                    "downloadId": "hash-dune",
+                    "status": "downloading",
+                    "size": 1000,
+                    "sizeleft": 500,
+                    "movie": {"title": "Dune: Part Two", "year": 2024},
+                }
+            ]
+        ),
+    )
+    monkeypatch.setattr(radarr, "get_user_tag_ids", AsyncMock(return_value=set()))
+    monkeypatch.setattr(
+        sonarr, "get_queue", AsyncMock(side_effect=CircuitBreakerOpenError("sonarr", retry_after=18))
+    )
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", AsyncMock(return_value=set()))
+    monkeypatch.setattr(
+        qbittorrent, "get_transfer_info", AsyncMock(return_value={"connection_status": "connected"})
+    )
+    monkeypatch.setattr(
+        qbittorrent,
+        "get_torrents_summary",
+        AsyncMock(
+            return_value=[
+                {
+                    "hash": "hash-dune",
+                    "name": "Dune.Part.Two.2024.1080p",
+                    "state": "downloading",
+                    "progress": 50.0,
+                    "dlspeed": 1024 * 1024,
+                    "download_speed_human": "1.0 MB/s",
+                    "eta": 60,
+                    "eta_human": "1m",
+                }
+            ]
+        ),
+    )
+
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        res = await _dispatch(ctx, "get_download_status", {})
+
+    assert res["count"] == 1
+    assert res["circuit_breaker_open"] is True
+    assert res["retry_after"] == 18
+    assert "18" in res["circuit_breaker_note"]
+    assert ("διαχείριση σειρών" if locale == "el" else "series manager") in res["circuit_breaker_note"]
+    assert "_options" not in res
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+    # Partial breaker with empty active downloads also attaches cooldown note without escalation.
+    caplog.clear()
+    monkeypatch.setattr(radarr, "get_queue", AsyncMock(return_value=[]))
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        empty_res = await _dispatch(ctx, "get_download_status", {})
+
+    assert empty_res["count"] == 0
+    assert empty_res["circuit_breaker_open"] is True
+    assert empty_res["retry_after"] == 18
+    assert "18" in empty_res["circuit_breaker_note"]
+    assert "_options" not in empty_res
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+async def test_get_download_status_real_telemetry_non_breaker_outage_preserves_escalate_option(
+    owner: User,
+    db,
+    monkeypatch,
+    locale: str,
+):
+    ctx = _real_ctx(owner, db, locale=locale)
+    _configure_client(monkeypatch, radarr, "http://radarr.test")
+    _configure_client(monkeypatch, sonarr, "http://sonarr.test")
+    monkeypatch.setattr(qbittorrent, "base_url", "")
+
+    # Mixed open breaker + non-breaker IntegrationError must keep _escalate_option.
+    monkeypatch.setattr(
+        radarr, "get_queue", AsyncMock(side_effect=CircuitBreakerOpenError("radarr", retry_after=25))
+    )
+    monkeypatch.setattr(radarr, "get_user_tag_ids", AsyncMock(return_value=set()))
+    monkeypatch.setattr(
+        sonarr, "get_queue", AsyncMock(side_effect=IntegrationError("sonarr", "HTTP 502"))
+    )
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", AsyncMock(return_value=set()))
+
+    mixed_res = await _dispatch(ctx, "get_download_status", {})
+    assert mixed_res["available"] is False
+    assert "circuit_breaker_open" not in mixed_res
+    assert mixed_res.get("_options")
+
+    # Pure non-breaker outage also preserves _escalate_option.
+    monkeypatch.setattr(
+        radarr, "get_queue", AsyncMock(side_effect=IntegrationError("radarr", "HTTP 503"))
+    )
+    outage_res = await _dispatch(ctx, "get_download_status", {})
+    assert outage_res["available"] is False
+    assert "circuit_breaker_open" not in outage_res
+    assert outage_res.get("_options")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+async def test_get_whats_new_and_upcoming_real_helper_full_and_single_breaker(
+    viewer: User,
+    db,
+    monkeypatch,
+    caplog,
+    locale: str,
+):
+    ctx = _real_ctx(viewer, db, locale=locale)
+    _configure_client(monkeypatch, plex, "http://plex.test")
+    _configure_client(monkeypatch, radarr, "http://radarr.test")
+    _configure_client(monkeypatch, sonarr, "http://sonarr.test")
+
+    monkeypatch.setattr(
+        plex, "get_recently_added", AsyncMock(side_effect=CircuitBreakerOpenError("plex", retry_after=11))
+    )
+    monkeypatch.setattr(
+        radarr, "get_calendar", AsyncMock(side_effect=CircuitBreakerOpenError("radarr", retry_after=29))
+    )
+    monkeypatch.setattr(
+        sonarr, "get_calendar", AsyncMock(side_effect=CircuitBreakerOpenError("sonarr", retry_after=16))
+    )
+
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        res = await _dispatch(ctx, "get_whats_new_and_upcoming", {"kind": "both"})
+
+    _assert_cooldown_tool_payload(res, 29, locale)
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+    # Single requested source propagates CircuitBreakerOpenError to _dispatch.
+    caplog.clear()
+    monkeypatch.setattr(
+        plex, "get_recently_added", AsyncMock(side_effect=CircuitBreakerOpenError("plex", retry_after=13))
+    )
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        single_res = await _dispatch(ctx, "get_whats_new_and_upcoming", {"kind": "recent"})
+
+    _assert_cooldown_tool_payload(single_res, 13, locale)
+    assert "plex" in single_res["error"].lower()
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+async def test_get_whats_new_and_upcoming_real_helper_partial_and_mixed_maintenance_breaker(
+    viewer: User,
+    db,
+    monkeypatch,
+    caplog,
+    locale: str,
+):
+    ctx = _real_ctx(viewer, db, locale=locale)
+    _configure_client(monkeypatch, plex, "http://plex.test")
+    _configure_client(monkeypatch, radarr, "http://radarr.test")
+    _configure_client(monkeypatch, sonarr, "http://sonarr.test")
+
+    # Partial open breaker: Plex and Sonarr succeed, Radarr is cooling down.
+    monkeypatch.setattr(
+        plex,
+        "get_recently_added",
+        AsyncMock(return_value=[{"title": "Dune: Part Two", "media_type": "movie", "year": 2024}]),
+    )
+    monkeypatch.setattr(
+        radarr, "get_calendar", AsyncMock(side_effect=CircuitBreakerOpenError("radarr", retry_after=23))
+    )
+    monkeypatch.setattr(
+        sonarr,
+        "get_calendar",
+        AsyncMock(
+            return_value=[
+                {
+                    "title": "Episode 1",
+                    "seasonNumber": 2,
+                    "episodeNumber": 1,
+                    "airDateUtc": "2026-12-25T00:00:00Z",
+                    "series": {"title": "Severance", "year": 2022},
+                }
+            ]
+        ),
+    )
+
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        partial_res = await _dispatch(ctx, "get_whats_new_and_upcoming", {"kind": "both"})
+
+    assert partial_res["recently_added_count"] == 1
+    assert partial_res["upcoming_count"] == 1
+    assert partial_res["circuit_breaker_open"] is True
+    assert partial_res["retry_after"] == 23
+    assert "23" in partial_res["circuit_breaker_note"]
+    assert (
+        "ημερολόγιο ταινιών" if locale == "el" else "movies calendar"
+    ) in partial_res["circuit_breaker_note"]
+    assert "partial" not in partial_res
+    assert "_options" not in partial_res
+    assert partial_res["_widgets"][0]["partial_sources"] == []
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+    # Mixed maintenance + open breaker across all requested sources returns media cooldown.
+    caplog.clear()
+    monkeypatch.setattr(
+        plex, "get_recently_added", AsyncMock(side_effect=ServiceMaintenanceError("plex"))
+    )
+    monkeypatch.setattr(
+        radarr, "get_calendar", AsyncMock(side_effect=CircuitBreakerOpenError("radarr", retry_after=19))
+    )
+    monkeypatch.setattr(
+        sonarr, "get_calendar", AsyncMock(side_effect=ServiceMaintenanceError("sonarr"))
+    )
+
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        mixed_res = await _dispatch(ctx, "get_whats_new_and_upcoming", {"kind": "both"})
+
+    _assert_cooldown_tool_payload(mixed_res, 19, locale)
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+async def test_get_whats_new_and_upcoming_real_helper_non_breaker_outage_preserves_escalate_option(
+    viewer: User,
+    db,
+    monkeypatch,
+    locale: str,
+):
+    ctx = _real_ctx(viewer, db, locale=locale)
+    _configure_client(monkeypatch, plex, "http://plex.test")
+    _configure_client(monkeypatch, radarr, "http://radarr.test")
+    _configure_client(monkeypatch, sonarr, "http://sonarr.test")
+
+    # Mixed open breaker + non-breaker IntegrationError keeps _escalate_option and partial_sources.
+    monkeypatch.setattr(
+        plex, "get_recently_added", AsyncMock(side_effect=CircuitBreakerOpenError("plex", retry_after=15))
+    )
+    monkeypatch.setattr(
+        radarr, "get_calendar", AsyncMock(side_effect=IntegrationError("radarr", "HTTP 500"))
+    )
+    monkeypatch.setattr(sonarr, "get_calendar", AsyncMock(return_value=[]))
+
+    mixed_res = await _dispatch(ctx, "get_whats_new_and_upcoming", {"kind": "both"})
+    assert "partial" in mixed_res
+    assert mixed_res.get("_options")
+    assert mixed_res["_widgets"][0]["partial_sources"] == ["radarr_calendar"]
+    assert mixed_res["circuit_breaker_open"] is True
+    assert mixed_res["retry_after"] == 15
+    assert "15" in mixed_res["circuit_breaker_note"]
+
+    # Pure non-breaker outage preserves _escalate_option without circuit_breaker_open.
+    monkeypatch.setattr(
+        plex, "get_recently_added", AsyncMock(side_effect=IntegrationError("plex", "timeout"))
+    )
+    monkeypatch.setattr(
+        sonarr, "get_calendar", AsyncMock(side_effect=IntegrationError("sonarr", "timeout"))
+    )
+    outage_res = await _dispatch(ctx, "get_whats_new_and_upcoming", {"kind": "both"})
+    assert "partial" in outage_res
+    assert outage_res.get("_options")
+    assert "circuit_breaker_open" not in outage_res
+
