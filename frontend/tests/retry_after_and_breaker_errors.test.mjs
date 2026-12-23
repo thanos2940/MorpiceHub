@@ -179,6 +179,7 @@ let resolveRequestMutationError;
 let resolveSubtitleError;
 let resolveConfirmationErrorText;
 let resolveConfirmationCatchError;
+let usePlexSignIn;
 
 const originalFetch = globalThis.fetch;
 
@@ -195,6 +196,7 @@ before(async () => {
   const requestsMod = await server.ssrLoadModule("./src/pages/Requests.tsx");
   const subtitlesMod = await server.ssrLoadModule("./src/pages/Subtitles.tsx");
   const chatMod = await server.ssrLoadModule("./src/pages/Chat.tsx");
+  const plexSignInMod = await server.ssrLoadModule("./src/hooks/usePlexSignIn.ts");
 
   i18n = i18nMod.default;
   api = apiMod.api;
@@ -209,6 +211,7 @@ before(async () => {
   resolveSubtitleError = subtitlesMod.resolveSubtitleError;
   resolveConfirmationErrorText = chatMod.resolveConfirmationErrorText;
   resolveConfirmationCatchError = chatMod.resolveConfirmationCatchError;
+  usePlexSignIn = plexSignInMod.usePlexSignIn;
 });
 
 afterEach(() => {
@@ -554,6 +557,213 @@ describe("localized circuit breaker and upstream error resolution in EN and EL",
         subFallback,
       );
       assert.equal(subMissing.message, t("subtitles.errors.service_temporarily_unavailable"));
+    }
+  });
+
+  it("localizes login.maintenance and login.serverUnavailableRetry in EN and EL", async () => {
+    for (const lng of ["en", "el"]) {
+      await i18n.changeLanguage(lng);
+      const t = i18n.t.bind(i18n);
+
+      const maintenanceCopy = t("login.maintenance");
+      const retryCopy = t("login.serverUnavailableRetry", { seconds: 32 });
+
+      assert.ok(maintenanceCopy.length > 0);
+      assert.notEqual(maintenanceCopy, t("login.serverUnavailable"));
+      assert.ok(retryCopy.includes("32"));
+      assert.ok(!retryCopy.includes("{{seconds}}"));
+      assert.ok(!retryCopy.includes("NaN"));
+      if (lng === "el") {
+        assert.match(maintenanceCopy, /[\u0370-\u03FF]/);
+        assert.match(retryCopy, /[\u0370-\u03FF]/);
+      }
+    }
+  });
+});
+
+describe("usePlexSignIn maintenance and Retry-After handling", () => {
+  function stubWindowForSignIn() {
+    const origSetTimeout = window.setTimeout;
+    const origClearTimeout = window.clearTimeout;
+    const origOpen = window.open;
+    const origMatchMedia = window.matchMedia;
+    const origStartLogin = api.startLogin;
+    const origClaimLogin = api.claimLogin;
+
+    const scheduledTimers = [];
+    let nextTimerId = 1;
+
+    window.setTimeout = (fn, ms) => {
+      const id = nextTimerId++;
+      scheduledTimers.push({ id, fn, ms, cleared: false });
+      return id;
+    };
+    window.clearTimeout = (id) => {
+      const entry = scheduledTimers.find((t) => t.id === id);
+      if (entry) entry.cleared = true;
+    };
+    window.open = () => ({ opener: window });
+    window.matchMedia = () => ({ matches: false });
+
+    return {
+      scheduledTimers,
+      restore() {
+        window.setTimeout = origSetTimeout;
+        window.clearTimeout = origClearTimeout;
+        window.open = origOpen;
+        window.matchMedia = origMatchMedia;
+        api.startLogin = origStartLogin;
+        api.claimLogin = origClaimLogin;
+      },
+    };
+  }
+
+  it("stops /api/auth/claim polling immediately on 503 service_in_maintenance without retrying", async () => {
+    const env = stubWindowForSignIn();
+    let claimCalls = 0;
+    api.startLogin = async () => ({ auth_url: "https://app.plex.tv/auth#pin" });
+    api.claimLogin = async () => {
+      claimCalls += 1;
+      throw new ApiError(503, "Plex in maintenance", "service_in_maintenance");
+    };
+
+    const hook = renderHook(() => usePlexSignIn({ refresh: async () => {} }));
+    try {
+      await hook.current.signIn();
+      await flushMicrotasks();
+
+      assert.equal(claimCalls, 1, "must stop after the first maintenance 503");
+      assert.equal(env.scheduledTimers.length, 0, "must not schedule another claim poll");
+      assert.equal(hook.current.phase, "maintenance");
+      assert.equal(hook.current.retryAfterSeconds, null);
+    } finally {
+      hook.unmount();
+      env.restore();
+    }
+  });
+
+  it("stops /api/auth/claim polling immediately on 503 service_temporarily_unavailable and preserves positive Retry-After", async () => {
+    const env = stubWindowForSignIn();
+    let claimCalls = 0;
+    api.startLogin = async () => ({ auth_url: "https://app.plex.tv/auth#pin" });
+    api.claimLogin = async () => {
+      claimCalls += 1;
+      throw new ApiError(503, "Plex breaker open", "service_temporarily_unavailable", 45);
+    };
+
+    const hook = renderHook(() => usePlexSignIn({ refresh: async () => {} }));
+    try {
+      await hook.current.signIn();
+      await flushMicrotasks();
+
+      assert.equal(claimCalls, 1, "must stop after the first open-breaker 503");
+      assert.equal(env.scheduledTimers.length, 0, "must not schedule another claim poll");
+      assert.equal(hook.current.phase, "unavailable");
+      assert.equal(hook.current.retryAfterSeconds, 45);
+
+      // Missing or zero Retry-After still stops immediately with retryAfterSeconds === null.
+      claimCalls = 0;
+      api.claimLogin = async () => {
+        claimCalls += 1;
+        throw new ApiError(503, "Plex breaker open", "service_temporarily_unavailable", 0);
+      };
+      await hook.current.signIn();
+      await flushMicrotasks();
+
+      assert.equal(claimCalls, 1);
+      assert.equal(env.scheduledTimers.length, 0);
+      assert.equal(hook.current.phase, "unavailable");
+      assert.equal(hook.current.retryAfterSeconds, null);
+    } finally {
+      hook.unmount();
+      env.restore();
+    }
+  });
+
+  it("keeps 3-attempt tolerance on generic 500 claim errors", async () => {
+    const env = stubWindowForSignIn();
+    let claimCalls = 0;
+    api.startLogin = async () => ({ auth_url: "https://app.plex.tv/auth#pin" });
+    api.claimLogin = async () => {
+      claimCalls += 1;
+      throw new ApiError(500, "Internal Server Error");
+    };
+
+    const hook = renderHook(() => usePlexSignIn({ refresh: async () => {} }));
+    try {
+      await hook.current.signIn();
+      await flushMicrotasks();
+
+      assert.equal(claimCalls, 1);
+      assert.equal(hook.current.phase, "waiting");
+      assert.equal(env.scheduledTimers.length, 1);
+
+      // Attempt 2
+      env.scheduledTimers[0].fn();
+      await flushMicrotasks();
+      assert.equal(claimCalls, 2);
+      assert.equal(hook.current.phase, "waiting");
+      assert.equal(env.scheduledTimers.length, 2);
+
+      // Attempt 3 -> stops and transitions to unavailable with null retryAfterSeconds
+      env.scheduledTimers[1].fn();
+      await flushMicrotasks();
+      assert.equal(claimCalls, 3);
+      assert.equal(hook.current.phase, "unavailable");
+      assert.equal(hook.current.retryAfterSeconds, null);
+      assert.equal(env.scheduledTimers.length, 2);
+    } finally {
+      hook.unmount();
+      env.restore();
+    }
+  });
+
+  it("classifies /api/auth/pin 503 maintenance and Retry-After and resets cooldown on reset() or retry", async () => {
+    const env = stubWindowForSignIn();
+    const hook = renderHook(() => usePlexSignIn({ refresh: async () => {} }));
+    try {
+      // 1. Maintenance on /api/auth/pin
+      api.startLogin = async () => {
+        throw new ApiError(503, "Plex in maintenance", "service_in_maintenance");
+      };
+      await hook.current.signIn();
+      await flushMicrotasks();
+      assert.equal(hook.current.phase, "maintenance");
+      assert.equal(hook.current.retryAfterSeconds, null);
+
+      // 2. Open breaker with Retry-After on /api/auth/pin
+      api.startLogin = async () => {
+        throw new ApiError(503, "Plex breaker open", "service_temporarily_unavailable", 25);
+      };
+      await hook.current.signIn();
+      await flushMicrotasks();
+      assert.equal(hook.current.phase, "unavailable");
+      assert.equal(hook.current.retryAfterSeconds, 25);
+
+      // 3. reset() clears phase and retryAfterSeconds
+      hook.current.reset();
+      await flushMicrotasks();
+      assert.equal(hook.current.phase, "idle");
+      assert.equal(hook.current.retryAfterSeconds, null);
+
+      // 4. Subsequent signIn() clears previous retryAfterSeconds before awaiting startLogin
+      api.startLogin = async () => {
+        throw new ApiError(503, "Plex breaker open", "service_temporarily_unavailable", 19);
+      };
+      await hook.current.signIn();
+      await flushMicrotasks();
+      assert.equal(hook.current.retryAfterSeconds, 19);
+
+      api.startLogin = async () => {
+        throw new ApiError(500, "Generic failure");
+      };
+      await hook.current.signIn();
+      await flushMicrotasks();
+      assert.equal(hook.current.phase, "unavailable");
+      assert.equal(hook.current.retryAfterSeconds, null);
+    } finally {
+      hook.unmount();
+      env.restore();
     }
   });
 });

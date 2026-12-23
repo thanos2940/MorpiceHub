@@ -270,6 +270,45 @@ def test_admin_routes_return_503_retry_after_on_breaker_and_preserve_502_fallbac
     assert r_libs_502.json()["libraries_error"]["error_code"] == "plex_libraries_failed"
 
 
+def test_admin_plex_libraries_maps_non_json_200_to_libraries_error(
+    as_owner: TestClient, monkeypatch
+):
+    import httpx
+
+    from app.config import settings
+    from app.integrations import base as base_module
+
+    monkeypatch.setattr(onboarding, "is_service_in_maintenance", lambda _name: False)
+    monkeypatch.setattr(settings, "plex_token", "test-plex-tok")
+    monkeypatch.setattr(settings, "plex_machine_id", "machine-123")
+    plex_tv.breaker.reset()
+
+    class _HtmlHttpClient:
+        async def request(self, method: str, url: str, **_kwargs) -> httpx.Response:
+            return httpx.Response(
+                200,
+                text="<html><body>Plex Maintenance Page</body></html>",
+                headers={"Content-Type": "text/html"},
+                request=httpx.Request(method, url),
+            )
+
+    async def fake_get_client():
+        return _HtmlHttpClient()
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    try:
+        resp = as_owner.get("/api/admin/plex/libraries")
+    finally:
+        plex_tv.breaker.reset()
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["libraries"] == []
+    assert body["libraries_error"]["error_code"] == "plex_libraries_failed"
+    assert "detail" in body["libraries_error"] and body["libraries_error"]["detail"]
+
+
 # ---------------------------------------------------------------------------
 # 4. auth.py (/pin and /claim)
 # ---------------------------------------------------------------------------

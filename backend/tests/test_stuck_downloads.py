@@ -760,7 +760,7 @@ def test_restart_safe_grace_anchoring_uses_upstream_timestamps():
     assert meta_verdict["reason"] == health.NO_METADATA
     assert meta_verdict["stuck_for_seconds"] >= health.GRACE_SECONDS[health.NO_METADATA]
 
-    # 4. IMPORT_STUCK anchors to completion_on, or falls back to Arr added.
+    # 4. IMPORT_STUCK anchors only to torrent completion_on, never Arr added (grab time).
     health._tracker.reset()
     import_rec = {
         "status": "completed",
@@ -792,9 +792,11 @@ def test_restart_safe_grace_anchoring_uses_upstream_timestamps():
         torrent=None,
         arr_record={**import_rec, "added": added_iso},
     )
-    assert imp_arr_verdict is not None
-    assert imp_arr_verdict["reason"] == health.IMPORT_STUCK
-    assert imp_arr_verdict["stuck_for_seconds"] >= health.GRACE_SECONDS[health.IMPORT_STUCK]
+    assert imp_arr_verdict is None
+    assert "anchor-imp-arr" in health._tracker._seen
+    reason, first_seen, last_seen = health._tracker._seen["anchor-imp-arr"]
+    assert reason == health.IMPORT_STUCK
+    assert last_seen - first_seen < 5.0
 
     # 5. Future / skewed timestamps clamp initial elapsed to 0.0 (staying in grace).
     health._tracker.reset()
@@ -1642,5 +1644,222 @@ async def test_sonarr_describe_prioritizes_stuck_episodes_before_ten_item_cap(mo
     assert downloads[0]["status"] == "stalled"
     assert downloads[1]["stuck_reason"] == health.IMPORT_FAILED
     assert all(d["stuck"] is False for d in downloads[2:])
+
+
+# ---------------------------------------------------------------------------
+# Scope-aware tracker and completion-only import anchoring regressions
+# ---------------------------------------------------------------------------
+
+
+def test_import_stuck_arr_only_does_not_backdate_and_upgrades_on_completion_on():
+    """Arr-only importPending ignores old grab time; a later combined poll upgrades from completion_on."""
+    import time
+    from datetime import UTC, datetime, timedelta
+
+    now = int(time.time())
+    old_added_iso = (
+        datetime.now(UTC)
+        - timedelta(seconds=health.GRACE_SECONDS[health.IMPORT_STUCK] + 900)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    import_rec = {
+        "status": "completed",
+        "trackedDownloadStatus": "ok",
+        "trackedDownloadState": "importPending",
+        "added": old_added_iso,
+    }
+
+    # 1. Arr-only check on a download grabbed 45 min ago stays in grace (no backdating).
+    assert health.diagnose(identity="imp-upgrade-grace", arr_record=import_rec) is None
+    reason, first_seen, last_seen = health._tracker._seen["imp-upgrade-grace"]
+    assert reason == health.IMPORT_STUCK
+    assert last_seen - first_seen < 5.0
+    assert health._tracker._anchored["imp-upgrade-grace"] is False
+
+    # 2. Combined poll with completion_on 5 minutes ago upgrades the anchor and stays in grace.
+    recent_done = qbittorrent._parse_torrent(
+        {**TORRENT_DUNE_SEEDING, "completion_on": now - 300}
+    )
+    assert (
+        health.diagnose(
+            identity="imp-upgrade-grace",
+            torrent=recent_done,
+            arr_record=import_rec,
+        )
+        is None
+    )
+    _, upgraded_first, upgraded_last = health._tracker._seen["imp-upgrade-grace"]
+    assert 290.0 <= (upgraded_last - upgraded_first) <= 310.0
+    assert health._tracker._anchored["imp-upgrade-grace"] is True
+
+    # 3. Observation-started IMPORT_STUCK upgrades immediately to stuck when completion_on > 1800s.
+    assert health.diagnose(identity="imp-upgrade-stuck", arr_record=import_rec) is None
+    stale_done = qbittorrent._parse_torrent(
+        {
+            **TORRENT_DUNE_SEEDING,
+            "completion_on": now - (health.GRACE_SECONDS[health.IMPORT_STUCK] + 120),
+        }
+    )
+    verdict = health.diagnose(
+        identity="imp-upgrade-stuck",
+        torrent=stale_done,
+        arr_record=import_rec,
+    )
+    assert verdict is not None
+    assert verdict["reason"] == health.IMPORT_STUCK
+    assert verdict["stuck_for_seconds"] >= health.GRACE_SECONDS[health.IMPORT_STUCK] + 100
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_torrent_only_enrichment_does_not_clear_active_import_stuck_timer():
+    """fetch_targeted_download_enrichment on a 100% torrent leaves Arr IMPORT_STUCK timers intact."""
+    from app.integrations.downloads import fetch_targeted_download_enrichment
+
+    import_rec = radarr_record(
+        download_id="HASH-DUNE-2",
+        messages=[],
+        tracked_state="importPending",
+        status="completed",
+    )
+    import_rec["trackedDownloadStatus"] = "ok"
+    import_rec["statusMessages"] = []
+
+    # Arr-only check arms IMPORT_STUCK and we advance it to 25 minutes elapsed (still in grace).
+    assert health.diagnose(identity="hash-dune-2", arr_record=import_rec) is None
+    reason, first_seen, last_seen = health._tracker._seen["hash-dune-2"]
+    rewound_first = first_seen - 1500
+    health._tracker._seen["hash-dune-2"] = (reason, rewound_first, last_seen)
+
+    # Chat check_media runs targeted torrent-only enrichment on the 100% completed torrent.
+    respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").respond(
+        200, json=[TORRENT_DUNE_SEEDING]
+    )
+    enriched = await fetch_targeted_download_enrichment(
+        [{"_download_id": "HASH-DUNE-2", "title": "Dune: Part Two"}],
+        title="Dune: Part Two",
+        is_admin=False,
+    )
+    assert 0 in enriched
+    assert enriched[0]["stuck"] is False
+
+    # The active IMPORT_STUCK timer must still be present and untouched.
+    assert "hash-dune-2" in health._tracker._seen
+    after_reason, after_first, _ = health._tracker._seen["hash-dune-2"]
+    assert after_reason == health.IMPORT_STUCK
+    assert after_first == rewound_first
+
+    # Advancing the remaining 6 minutes triggers IMPORT_STUCK on schedule.
+    health._tracker._seen["hash-dune-2"] = (
+        after_reason,
+        after_first - 360,
+        last_seen,
+    )
+    verdict = health.diagnose(identity="hash-dune-2", arr_record=import_rec)
+    assert verdict is not None
+    assert verdict["reason"] == health.IMPORT_STUCK
+    assert verdict["stuck_for_seconds"] >= health.GRACE_SECONDS[health.IMPORT_STUCK]
+
+
+@pytest.mark.parametrize(
+    ("torrent_overrides", "expected_reason"),
+    [
+        ({"state": "stalledDL", "num_seeds": 0, "num_leechs": 0}, health.NO_SEEDS),
+        ({"state": "stalledDL", "num_seeds": 0, "num_leechs": 4}, health.STALLED),
+        ({"state": "metaDL", "num_seeds": 0, "num_leechs": 0}, health.NO_METADATA),
+        ({"state": "pausedDL", "dlspeed": 0}, health.PAUSED),
+    ],
+)
+def test_arr_only_healthy_poll_does_not_clear_torrent_soft_failure_timers(
+    torrent_overrides: dict, expected_reason: str
+):
+    """Healthy Arr-only diagnose calls must not clear active torrent-originated timers."""
+    ident = f"split-{expected_reason}"
+    stalled_torrent = qbittorrent._parse_torrent({**TORRENT_NO_SEEDS, **torrent_overrides})
+    healthy_arr = sonarr_record(download_id=ident.upper())
+
+    # 1. Torrent-only poll arms the soft failure timer.
+    assert health.diagnose(identity=ident, torrent=stalled_torrent) is None
+    assert ident in health._tracker._seen
+    reason, first_seen, last_seen = health._tracker._seen[ident]
+    assert reason == expected_reason
+
+    # 2. Arr-only poll sees a healthy downloading queue record -> must NOT clear torrent timer.
+    assert health.diagnose(identity=ident, arr_record=healthy_arr) is None
+    assert ident in health._tracker._seen
+    assert health._tracker._seen[ident][0] == expected_reason
+    assert health._tracker._seen[ident][1] == first_seen
+
+    # 3. Rewind past grace and verify the torrent diagnosis fires as expected.
+    health._tracker._seen[ident] = (
+        reason,
+        first_seen - health.GRACE_SECONDS[expected_reason] - 5,
+        last_seen,
+    )
+    verdict = health.diagnose(identity=ident, torrent=stalled_torrent)
+    assert verdict is not None
+    assert verdict["reason"] == expected_reason
+
+
+def test_combined_healthy_poll_clears_both_arr_and_torrent_tracker_entries():
+    """A combined diagnose call with both arr_record and torrent healthy clears all tracker state."""
+    healthy_arr = sonarr_record(download_id="HASH-CLEAR-BOTH")
+    healthy_torrent = qbittorrent._parse_torrent(TORRENT_HEALTHY)
+
+    # Clear Arr-originated entry via combined healthy poll.
+    import_rec = radarr_record(
+        download_id="HASH-CLEAR-ARR",
+        messages=[],
+        tracked_state="importPending",
+        status="completed",
+    )
+    import_rec["trackedDownloadStatus"] = "ok"
+    import_rec["statusMessages"] = []
+    assert health.diagnose(identity="hash-clear-arr", arr_record=import_rec) is None
+    assert "hash-clear-arr" in health._tracker._seen
+
+    assert (
+        health.diagnose(
+            identity="hash-clear-arr",
+            arr_record=healthy_arr,
+            torrent=healthy_torrent,
+        )
+        is None
+    )
+    assert "hash-clear-arr" not in health._tracker._seen
+    assert "hash-clear-arr" not in health._tracker._sources
+    assert "hash-clear-arr" not in health._tracker._anchored
+
+    # Clear torrent-originated entry via combined healthy poll.
+    stalled_torrent = qbittorrent._parse_torrent(TORRENT_NO_SEEDS)
+    assert health.diagnose(identity="hash-clear-torrent", torrent=stalled_torrent) is None
+    assert "hash-clear-torrent" in health._tracker._seen
+
+    assert (
+        health.diagnose(
+            identity="hash-clear-torrent",
+            arr_record=healthy_arr,
+            torrent=healthy_torrent,
+        )
+        is None
+    )
+    assert "hash-clear-torrent" not in health._tracker._seen
+    assert "hash-clear-torrent" not in health._tracker._sources
+    assert "hash-clear-torrent" not in health._tracker._anchored
+
+
+def test_stuck_tracker_prune_clears_source_and_anchor_metadata():
+    """TTL pruning removes stale entries from _seen, _sources, and _anchored."""
+    tracker = health._StuckTracker()
+    tracker.observe("stale-id", health.IMPORT_STUCK, now=100.0, source="arr", anchored=True)
+    tracker.observe("fresh-id", health.STALLED, now=100.0 + tracker._TTL, source="torrent")
+
+    tracker.prune(now=100.0 + tracker._TTL + 1.0)
+
+    assert "stale-id" not in tracker._seen
+    assert "stale-id" not in tracker._sources
+    assert "stale-id" not in tracker._anchored
+    assert "fresh-id" in tracker._seen
+    assert tracker._sources["fresh-id"] == "torrent"
+
 
 

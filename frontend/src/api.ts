@@ -1,6 +1,18 @@
 /** Typed client for the hub API. */
 import type { TFunction } from "i18next";
 
+import {
+  clearOfflineStore,
+  isOfflineEligiblePath,
+  readOfflineApiResponse,
+  readOfflineConversation,
+  readOfflineConversations,
+  removeOfflineConversation,
+  saveOfflineApiResponse,
+  saveOfflineConversation,
+  saveOfflineConversations,
+} from "./utils/offlineStore";
+
 export interface User {
   id: number;
   username: string;
@@ -790,7 +802,7 @@ const EXACT_CACHE_POLICIES: Record<string, CachePolicy> = {
   "/status": LIVE,
   "/status/me": LIVE,
   "/status/downloads": LIVE,
-  "/status/integrations": SLOW,
+  "/status/integrations": LIVE,
   "/status/escalations/mine": SLOW,
   "/status/playback-checkup": { ttlMs: 60_000, staleMs: 300_000 },
   "/admin/sessions": LIVE,
@@ -946,6 +958,24 @@ function isDegradedErrorPayload(path: string, data: unknown): boolean {
   if (pathname === "/admin/plex/libraries" && Boolean(record.libraries_error)) {
     return true;
   }
+  if (pathname === "/status/integrations") {
+    for (const value of Object.values(record)) {
+      if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+      const entry = value as Record<string, unknown>;
+      if (entry.configured !== true || entry.maintenance === true) continue;
+      if (entry.reachable === false) return true;
+      const breaker = entry.circuit_breaker;
+      if (
+        breaker &&
+        typeof breaker === "object" &&
+        !Array.isArray(breaker) &&
+        typeof (breaker as Record<string, unknown>).state === "string" &&
+        (breaker as Record<string, unknown>).state !== "closed"
+      ) {
+        return true;
+      }
+    }
+  }
   if (hasNonEmptyRecord(record.degraded)) {
     return true;
   }
@@ -1069,6 +1099,7 @@ export function clearApiCache(): void {
   const previouslyCached = Array.from(responseCache.keys());
   responseCache.clear();
   inFlight.clear();
+  clearOfflineStore();
   for (const key of previouslyCached) {
     notifyCacheListeners(key, undefined);
   }
@@ -1196,7 +1227,7 @@ function invalidationTargetsForMutation(path: string, method: string): string[] 
   if (path === "/chat/confirm/cancel") {
     return ["/chat/conversations", "/chat/conversations/"];
   }
-  if (path === "/chat/prepare-escalation" || path === "/chat/escalate") {
+  if (path === "/chat/escalate") {
     return [
       "/status/escalations/mine",
       "/admin/escalations",
@@ -1456,12 +1487,19 @@ function fetchAndCacheGet<T>(
 
   entry.promise = rawRequest<T>(path, fetchInit, timeoutMs)
     .then((data) => {
-      if (policy && startedEpoch === cacheEpoch && inFlight.get(path) === entry) {
-        if (isDegradedErrorPayload(path, data)) {
-          responseCache.delete(path);
-        } else {
-          return writeCacheEntry(path, data, policy);
+      if (startedEpoch === cacheEpoch && inFlight.get(path) === entry) {
+        let result = data;
+        if (policy) {
+          if (isDegradedErrorPayload(path, data)) {
+            responseCache.delete(path);
+          } else {
+            result = writeCacheEntry(path, data, policy);
+          }
         }
+        if (isOfflineEligiblePath(path) && !isDegradedErrorPayload(path, data)) {
+          saveOfflineApiResponse(path, result);
+        }
+        return result;
       }
       return data;
     })
@@ -1523,11 +1561,24 @@ async function request<T>(
     }
 
     const existing = inFlight.get(path);
-    if (existing && (!force || (existing.forced && existing.epoch === cacheEpoch))) {
-      return attachCallerToInFlight(path, existing as InFlightEntry<T>, callerSignal);
+    const pending =
+      existing && (!force || (existing.forced && existing.epoch === cacheEpoch))
+        ? attachCallerToInFlight(path, existing as InFlightEntry<T>, callerSignal)
+        : fetchAndCacheGet<T>(path, init, timeoutMs, policy, callerSignal, force);
+
+    if (isOfflineEligiblePath(path)) {
+      return pending.catch((error: unknown) => {
+        if (error instanceof NetworkError) {
+          const fallback = readOfflineApiResponse<T>(path);
+          if (fallback !== null) {
+            return fallback;
+          }
+        }
+        throw error;
+      });
     }
 
-    return fetchAndCacheGet<T>(path, init, timeoutMs, policy, callerSignal, force);
+    return pending;
   }
 
   const effectiveInit = callerSignal ? { ...init, signal: callerSignal } : init;
@@ -1618,8 +1669,6 @@ export const api = {
   logout: () => request<{ status: string }>("/auth/logout", { method: "POST" }),
 
   // --- status -------------------------------------------------------------
-  serverStatus: (options?: GetRequestOptions) =>
-    request<ServerLoad>("/status", undefined, DEFAULT_TIMEOUT_MS, options),
   myStatus: (options?: GetRequestOptions) =>
     request<{ available: boolean; sessions: PlaybackSession[]; maintenance?: boolean }>(
       "/status/me",
@@ -1668,13 +1717,33 @@ export const api = {
   },
 
   // --- chat ---------------------------------------------------------------
-  conversations: (options?: GetRequestOptions) =>
-    request<{ conversations: { id: number; title: string; updated_at: string }[] }>(
+  conversations: (options?: GetRequestOptions) => {
+    const startedEpoch = cacheEpoch;
+    return request<{ conversations: { id: number; title: string; updated_at: string }[] }>(
       "/chat/conversations",
       undefined,
       DEFAULT_TIMEOUT_MS,
       options,
-    ),
+    ).then(
+      (data) => {
+        if (startedEpoch === cacheEpoch) {
+          saveOfflineConversations(data);
+        }
+        return data;
+      },
+      (error: unknown) => {
+        if (error instanceof NetworkError) {
+          const cached = readOfflineConversations<{
+            conversations: { id: number; title: string; updated_at: string }[];
+          }>();
+          if (cached !== null) {
+            return cached;
+          }
+        }
+        throw error;
+      },
+    );
+  },
   conversation: (id: number, options?: ConversationDetailOptions) => {
     const params = new URLSearchParams();
     if (options?.limit != null) params.set("limit", String(options.limit));
@@ -1687,17 +1756,38 @@ export const api = {
         options.revalidate !== undefined)
         ? { force: options.force, signal: options.signal, revalidate: options.revalidate }
         : undefined;
+    const isLatestPage = options?.beforeId == null;
+    const startedEpoch = cacheEpoch;
     return request<ConversationDetailResponse>(
       qs ? `/chat/conversations/${id}?${qs}` : `/chat/conversations/${id}`,
       undefined,
       DEFAULT_TIMEOUT_MS,
       requestOptions,
+    ).then(
+      (data) => {
+        if (isLatestPage && startedEpoch === cacheEpoch) {
+          saveOfflineConversation(id, data);
+        }
+        return data;
+      },
+      (error: unknown) => {
+        if (isLatestPage && error instanceof NetworkError) {
+          const cached = readOfflineConversation<ConversationDetailResponse>(id);
+          if (cached !== null) {
+            return cached;
+          }
+        }
+        throw error;
+      },
     );
   },
   deleteConversation: (id: number, options?: { keepalive?: boolean }) =>
     request<{ status: string }>(`/chat/conversations/${id}`, {
       method: "DELETE",
       ...(options?.keepalive ? { keepalive: true } : {}),
+    }).then((res) => {
+      removeOfflineConversation(id);
+      return res;
     }),
   confirm: (token: string, ratingKey?: string, kind?: ConfirmationKind) =>
     // offer_push: a subtitle request went through and this account has no device
@@ -1725,30 +1815,6 @@ export const api = {
     request<{ ok: boolean; cancelled?: boolean; message: string }>("/chat/confirm/cancel", {
       method: "POST",
       body: JSON.stringify({ token }),
-    }),
-  prepareEscalation: (
-    summary?: string,
-    conversationId?: number | null,
-    signal?: AbortSignal,
-  ) =>
-    request<{
-      token: string;
-      kind: "contact_owner";
-      payload: {
-        summary?: string;
-        severity?: string;
-        session_count?: number;
-        active_stream?: {
-          title?: string;
-          player?: string;
-          is_transcoding?: boolean;
-        };
-      };
-      conversation_id: number;
-    }>("/chat/prepare-escalation", {
-      method: "POST",
-      body: JSON.stringify({ summary: summary ?? null, conversation_id: conversationId ?? null }),
-      signal,
     }),
   escalationPreview: (signal?: AbortSignal) =>
     request<{
@@ -2153,6 +2219,7 @@ export interface AdminQuotasResponse {
 export interface DownloadRemediatePayload {
   action: "blocklist_and_research" | "resume_torrent" | "reannounce_torrent";
   queue_id?: number | null;
+  queue_ids?: number[] | null;
   item_id?: number | null;
   episode_ids?: number[] | null;
   torrent_hash?: string | null;
@@ -2577,6 +2644,7 @@ export type ChatWidget =
   | {
       kind: "admin_approvals";
       title?: string;
+      configured?: boolean;
       items: AdminApprovalItem[];
     }
   | {

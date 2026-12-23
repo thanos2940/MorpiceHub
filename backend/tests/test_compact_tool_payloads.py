@@ -464,8 +464,9 @@ async def test_playback_and_admin_live_sessions_compact_llm_and_preserve_widgets
     admin_ctx = ToolContext(user=owner, session=db)
     live = await handlers.admin_get_live_sessions(admin_ctx)
 
-    # Widget retains full normalise_session() dict.
+    # Widget retains full normalise_session() dict and omits static title.
     assert live["_widgets"][0]["kind"] == "admin_sessions"
+    assert "title" not in live["_widgets"][0]
     assert live["_widgets"][0]["sessions"][0] == normalised
 
     # LLM session is compact but keeps technical fields for admin.

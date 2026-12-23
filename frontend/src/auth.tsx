@@ -21,6 +21,7 @@ import {
   subscribeApiTransport,
   type User,
 } from "./api";
+import { clearOfflineStore, readOfflineUser, saveOfflineUser } from "./utils/offlineStore";
 import { clearPushSyncFingerprint } from "./utils/push";
 import { clearReturnPath, saveReturnPath } from "./utils/returnPath";
 
@@ -63,11 +64,32 @@ interface AuthState {
 const AuthContext = createContext<AuthState | null>(null);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [user, setUser] = useState<User | null>(null);
-  const [loading, setLoading] = useState(true);
   const [offline, setOffline] = useState(
     () => typeof navigator !== "undefined" && navigator.onLine === false,
   );
+  const [user, setUser] = useState<User | null>(() => {
+    if (
+      typeof navigator !== "undefined" &&
+      navigator.onLine === false &&
+      hasSignedInHint()
+    ) {
+      return readOfflineUser();
+    }
+    return null;
+  });
+  const [loading, setLoading] = useState(() => {
+    // When cold-booting offline with a cached user snapshot, mount the shell
+    // immediately instead of blocking on the boot screen while refresh() runs.
+    if (
+      typeof navigator !== "undefined" &&
+      navigator.onLine === false &&
+      hasSignedInHint() &&
+      readOfflineUser() !== null
+    ) {
+      return false;
+    }
+    return true;
+  });
   const [sessionExpired, setSessionExpired] = useState(false);
   const { i18n } = useTranslation();
   const location = useLocation();
@@ -86,6 +108,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setUser(me);
       setSignedInHint(true);
       sessionExpiredRef.current = false;
+      saveOfflineUser(me);
       setSessionExpired(false);
       offlineRef.current = false;
       setOffline(false);
@@ -105,13 +128,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         offlineRef.current = true;
         setOffline(true);
         if (!userRef.current && hasSignedInHint()) {
-          saveReturnPath(activeRouteRef.current);
+          const cachedUser = readOfflineUser();
+          if (cachedUser) {
+            userRef.current = cachedUser;
+            setUser(cachedUser);
+            if (cachedUser.locale && cachedUser.locale !== i18n.language) {
+              void i18n.changeLanguage(cachedUser.locale);
+            }
+          } else {
+            saveReturnPath(activeRouteRef.current);
+          }
         }
       } else if (error instanceof RequestTimeoutError) {
         // A timed-out /auth/me check does not mean the session expired or the
         // whole hub is offline. Keep the active session intact without forcing
         // sign-out or setting global offline to true.
       } else if (error instanceof ApiError && error.status === 401) {
+        clearOfflineStore();
         setSignedInHint(false);
         offlineRef.current = false;
         setOffline(false);
@@ -226,6 +259,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     },
     [i18n, user],
   );
+
+  // Persist server-updated user snapshots (e.g. after setLocale) while online.
+  useEffect(() => {
+    if (user && !offlineRef.current) {
+      saveOfflineUser(user);
+    }
+  }, [user]);
 
   const value = useMemo(
     () => ({ user, loading, offline, sessionExpired, refresh, signOut, requireSignIn, setLocale }),

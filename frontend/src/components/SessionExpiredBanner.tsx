@@ -42,7 +42,7 @@ export function SessionExpiredBanner() {
     saveReturnPath(`${location.pathname}${location.search}`);
   }, [location.pathname, location.search]);
 
-  const { phase, authUrl, signIn, reset } = usePlexSignIn({
+  const { phase, authUrl, retryAfterSeconds, signIn, reset } = usePlexSignIn({
     refresh,
     onBeforeRedirect,
   });
@@ -90,9 +90,13 @@ export function SessionExpiredBanner() {
         ? t("login.denied")
         : phase === "failed"
           ? t("login.failed")
-          : phase === "unavailable"
-            ? t("login.serverUnavailable")
-            : t("common.sessionExpiredBanner");
+          : phase === "maintenance"
+            ? t("login.maintenance")
+            : phase === "unavailable"
+              ? retryAfterSeconds !== null && retryAfterSeconds > 0
+                ? t("login.serverUnavailableRetry", { seconds: retryAfterSeconds })
+                : t("login.serverUnavailable")
+              : t("common.sessionExpiredBanner");
 
   // Announced through the persistent root live regions so the message is
   // spoken even though this card mounts and unmounts with the session state.
