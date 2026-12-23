@@ -456,7 +456,7 @@ test("Requests separates search maintenance notice and cancel maintenance info t
   assert.match(requestsSrc, /searchMaintenance=\{searchMaintenance\}/);
   assert.match(
     discoverSrc,
-    /searchMaintenance && !searchError \? \([\s\S]*?role="status"[\s\S]*?requests\.searchMaintenanceTitle[\s\S]*?requests\.searchMaintenanceBlurb[\s\S]*?\) : searchError \? \(/,
+    /searchMaintenance \? \([\s\S]*?<ServiceStatusNotice[\s\S]*?kind="maintenance"[\s\S]*?variant="empty"[\s\S]*?framed[\s\S]*?requests\.searchMaintenanceTitle[\s\S]*?requests\.searchMaintenanceBlurb[\s\S]*?onRetry=\{onRetrySearch\}[\s\S]*?onClearSearch[\s\S]*?requests\.clearSearch/,
   );
   assert.match(
     requestsSrc,

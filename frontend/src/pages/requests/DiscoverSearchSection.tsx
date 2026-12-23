@@ -11,6 +11,7 @@ import {
 } from "../../components/Icons";
 import { EmptyState } from "../../components/EmptyState";
 import { Poster } from "../../components/Poster";
+import { ServiceStatusNotice } from "../../components/ServiceStatusNotice";
 import { SearchRowsSkeleton } from "../../components/Skeleton";
 import {
   DISCOVER_STATUS_BADGE,
@@ -160,7 +161,7 @@ export default function DiscoverSearchSection({
   return (
     /* Search results replace the list while a query is typed, as in any
        iOS search: two stacked lists competed for the same attention. */
-    <section className="animate-fade-in">
+    <section className="animate-fade-in" aria-busy={searching}>
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap gap-2" role="group" aria-label={t("requests.typeFilterAria")}>
           {(
@@ -182,50 +183,90 @@ export default function DiscoverSearchSection({
           ))}
         </div>
         <h2 className="group-header pb-0">
-          {searching && candidates.length === 0
+          {searching
             ? t("requests.searching")
             : t("requests.resultsCount", { count: candidates.length })}
         </h2>
       </div>
 
       {candidates.length > 0 ? (
-        <ul className="group-list">
-          {candidates.map((c, idx) => (
-            <DiscoverCandidateRow
-              key={c.rating_key}
-              candidate={c}
-              existingStatus={candidateStatuses[idx] ?? null}
-              isRequesting={Boolean(requestingKeys[c.rating_key])}
-              isSessionRequested={
-                Boolean(requestedKeys[c.rating_key]) && !hiddenWatchlistKeys.has(c.rating_key)
-              }
-              onRequest={onRequest}
+        <div className="space-y-3">
+          {searchMaintenance && (
+            <ServiceStatusNotice
+              kind="maintenance"
+              variant="banner"
+              message={t("requests.searchMaintenanceBlurb")}
+              onRetry={onRetrySearch}
+              retrying={searching}
             />
-          ))}
-        </ul>
+          )}
+          {searchError && (
+            <ServiceStatusNotice
+              kind="degraded"
+              variant="banner"
+              message={t("requests.searchFailed")}
+              onRetry={onRetrySearch}
+              retrying={searching}
+            />
+          )}
+          <ul
+            className={
+              searching ? "group-list opacity-50 pointer-events-none" : "group-list"
+            }
+          >
+            {candidates.map((c, idx) => (
+              <DiscoverCandidateRow
+                key={c.rating_key}
+                candidate={c}
+                existingStatus={candidateStatuses[idx] ?? null}
+                isRequesting={Boolean(requestingKeys[c.rating_key])}
+                isSessionRequested={
+                  Boolean(requestedKeys[c.rating_key]) && !hiddenWatchlistKeys.has(c.rating_key)
+                }
+                onRequest={onRequest}
+              />
+            ))}
+          </ul>
+        </div>
       ) : hasSearched && !searching ? (
-        searchMaintenance && !searchError ? (
-          <div role="status" className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
-            <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
-              <ClockIcon className="h-6 w-6" />
-            </span>
-            <p className="mt-3 text-body font-semibold text-label">{t("requests.searchMaintenanceTitle")}</p>
-            <p className="mt-1.5 max-w-sm text-subhead text-label-2">{t("requests.searchMaintenanceBlurb")}</p>
-          </div>
-        ) : searchError ? (
+        searchError ? (
           <div role="alert" className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
             <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
               <AlertIcon className="h-6 w-6" />
             </span>
             <p className="mt-3 text-body font-semibold text-label">{t("requests.searchFailed")}</p>
-            <button
-              type="button"
-              onClick={onRetrySearch}
-              className="btn btn-sm btn-gray mt-4"
-            >
-              {t("common.retry")}
-            </button>
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={onRetrySearch}
+                className="btn btn-sm btn-gray"
+              >
+                {t("common.retry")}
+              </button>
+              <button
+                type="button"
+                onClick={onClearSearch}
+                className="btn btn-sm btn-plain"
+              >
+                {t("requests.clearSearch")}
+              </button>
+            </div>
           </div>
+        ) : searchMaintenance ? (
+          <ServiceStatusNotice
+            kind="maintenance"
+            variant="empty"
+            framed
+            title={t("requests.searchMaintenanceTitle")}
+            message={t("requests.searchMaintenanceBlurb")}
+            onRetry={onRetrySearch}
+            retrying={searching}
+            secondaryAction={
+              <button type="button" onClick={onClearSearch} className="btn btn-plain">
+                {t("requests.clearSearch")}
+              </button>
+            }
+          />
         ) : (
           <EmptyState
             framed

@@ -1482,6 +1482,7 @@ export default function RequestsPage() {
     setCandidates([]);
     setHasSearched(false);
     setSearchError(false);
+    setSearchMaintenance(false);
     setSearching(false);
   }, []);
 
@@ -1500,6 +1501,7 @@ export default function RequestsPage() {
 
     const controller = new AbortController();
     const seq = ++searchSeqRef.current;
+    setCandidates([]);
     setSearching(true);
     setSearchError(false);
     setSearchMaintenance(false);
