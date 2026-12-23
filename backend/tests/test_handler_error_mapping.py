@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from sqlmodel import select
@@ -615,6 +616,80 @@ async def test_execute_download_media_maps_breaker_and_sanitizes_errors(
     assert res_raw["error"] == "[radarr] request failed"
     assert "10.9.8.7" not in res_raw["error_diagnosis"]
     assert "xyz" not in res_raw["message"]
+    if locale == "el":
+        assert "Δεν μπόρεσα να ξεκινήσω αναζήτηση" in res_int["message"]
+        assert "HTTP 503" not in res_int["message"]
+        assert "[radarr]" not in res_int["message"]
+        assert "Δεν μπόρεσα να ξεκινήσω αναζήτηση" in res_raw["message"]
+        assert "request failed" not in res_raw["message"]
+        assert "[radarr]" not in res_raw["message"]
+    else:
+        assert "[radarr]" not in res_int["message"]
+        assert "[radarr]" not in res_raw["message"]
+
+    # TimeoutException & TransportError -> localized user message while keeping raw error/diagnosis
+    monkeypatch.setattr(
+        radarr,
+        "add_or_search_movie",
+        AsyncMock(side_effect=httpx.ReadTimeout("timed out")),
+    )
+    res_timeout = await execute_download_media(
+        _ctx(owner, db, locale=locale),
+        {"title": "Arrival", "media_type": "movie", "tmdb_id": 329865},
+    )
+    assert res_timeout["ok"] is False
+    assert res_timeout["error"] == "[radarr] timed out"
+    assert res_timeout["error_diagnosis"] == "Service error (Radarr): [radarr] timed out"
+    if locale == "el":
+        assert "δεν απάντησε εγκαίρως" in res_timeout["message"]
+        assert "timed out" not in res_timeout["message"]
+        assert "[radarr]" not in res_timeout["message"]
+    else:
+        assert "timed out" in res_timeout["message"]
+        assert "[radarr]" not in res_timeout["message"]
+
+    monkeypatch.setattr(
+        radarr,
+        "add_or_search_movie",
+        AsyncMock(side_effect=httpx.ConnectError("connection refused")),
+    )
+    res_transport = await execute_download_media(
+        _ctx(owner, db, locale=locale),
+        {"title": "Arrival", "media_type": "movie", "tmdb_id": 329865},
+    )
+    assert res_transport["ok"] is False
+    assert res_transport["error"] == "[radarr] unreachable"
+    assert res_transport["error_diagnosis"] == "Service error (Radarr): [radarr] unreachable"
+    if locale == "el":
+        assert "δεν είναι προσβάσιμο" in res_transport["message"]
+        assert "unreachable" not in res_transport["message"]
+        assert "[radarr]" not in res_transport["message"]
+    else:
+        assert "unreachable" in res_transport["message"]
+        assert "[radarr]" not in res_transport["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+async def test_execute_download_media_not_configured_returns_localized_message(
+    owner: User,
+    db,
+    monkeypatch,
+    locale: str,
+):
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: False))
+    res = await execute_download_media(
+        _ctx(owner, db, locale=locale),
+        {"title": "Arrival", "media_type": "movie", "tmdb_id": 329865},
+    )
+    assert res["ok"] is False
+    assert res["error"] == "Radarr is not configured on this server."
+    assert res["error_diagnosis"] == "Radarr is not configured on this server."
+    assert res["message"]
+    if locale == "el":
+        assert res["message"] == "Το Radarr δεν έχει ρυθμιστεί σε αυτόν τον διακομιστή."
+    else:
+        assert res["message"] == "Radarr is not configured on this server."
 
 
 # ---------------------------------------------------------------------------
