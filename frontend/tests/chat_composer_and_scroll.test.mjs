@@ -68,3 +68,34 @@ test("ChatComposer placeholder wraps inside a single-cell grid instead of clippi
   assert.match(textareaMatch[1], /\bcol-start-1\b/);
   assert.match(textareaMatch[1], /\brow-start-1\b/);
 });
+
+test("ChatComposer uses a two-row mobile card collapsing to single-row at lg+ with clean focus order", () => {
+  const composerStart = chatSrc.indexOf("export const ChatComposer = memo(");
+  const composerEnd = chatSrc.indexOf("export const ChatHistorySidebar = memo(");
+  assert.ok(composerStart !== -1 && composerEnd > composerStart, "ChatComposer block must exist");
+  const composerSrc = chatSrc.slice(composerStart, composerEnd);
+
+  // Two-row mobile flex-col that collapses to single-row lg:flex-row on desktop
+  assert.match(composerSrc, /flex w-full flex-col gap-1\.5 rounded-\[28px\][\s\S]*?lg:flex-row lg:items-end/);
+  assert.match(composerSrc, /flex items-center justify-between gap-2 lg:contents/);
+
+  // Keyboard focus order: textarea -> History -> Attach -> Stream toggle -> New chat -> Send/Stop
+  const textareaIdx = composerSrc.indexOf("<textarea");
+  const historyIdx = composerSrc.indexOf('aria-label={t("chat.history")}');
+  const attachIdx = composerSrc.indexOf("aria-label={attachLabel}");
+  const streamIdx = composerSrc.indexOf("aria-pressed={Boolean(attachedStream)}");
+  const newChatIdx = composerSrc.indexOf('aria-label={t("chat.newChat")}');
+  const sendIdx = composerSrc.indexOf('aria-label={t("chat.send")}');
+
+  assert.ok(textareaIdx > 0, "Expected textarea in ChatComposer");
+  assert.ok(textareaIdx < historyIdx, "Textarea should precede History in DOM focus order");
+  assert.ok(historyIdx < attachIdx, "History should precede Attach in DOM focus order");
+  assert.ok(attachIdx < streamIdx, "Attach should precede Plex stream toggle in DOM focus order");
+  assert.ok(streamIdx < newChatIdx, "Plex stream toggle should precede New chat in DOM focus order");
+  assert.ok(newChatIdx < sendIdx, "New chat should precede Send in DOM focus order");
+
+  // All 5 mobile controls keep 44x44px (h-11 w-11) tap targets
+  const h11w11Matches = composerSrc.match(/\bh-11 w-11\b/g) ?? [];
+  assert.ok(h11w11Matches.length >= 6, "All composer buttons (History, Attach, Film, New chat, Stop, Send) must be h-11 w-11");
+});
+

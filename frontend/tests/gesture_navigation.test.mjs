@@ -95,14 +95,19 @@ test("swiping right on the chat pulls History out as a left drawer that swipes a
   assert.match(drawer, /createPortal\(/);
 });
 
-test("History and New chat sit beside the composer instead of in the header", () => {
+test("History and New chat sit inside the composer bottom utility row instead of in the header", () => {
   const chat = readSrc("pages/Chat.tsx");
   assert.match(chat, /<NavBar title=\{t\("chat\.title"\)\} scrolled=\{!atTop\} \/>/);
-  const sideButtons = chat.match(/<ComposerSideButton label=\{t\("chat\.history"\)\} onClick=\{openHistory\}>/g) ?? [];
-  assert.equal(sideButtons.length, 2, "History beside both the landing and the thread composer");
-  const newChat = chat.match(/<ComposerSideButton label=\{t\("chat\.newChat"\)\} onClick=\{startNewChat\}>/g) ?? [];
-  assert.equal(newChat.length, 2, "New chat beside both composers once there is a chat to leave");
-  assert.match(chat, /function ComposerSideButton[\s\S]*h-12 w-12[\s\S]*lg:hidden/);
+  assert.doesNotMatch(chat, /ComposerSideButton/, "Flanking ComposerSideButton elements should be removed");
+  const historyProps = chat.match(/onOpenHistory=\{openHistory\}/g) ?? [];
+  assert.equal(historyProps.length, 2, "History wired into both the landing and the thread composer");
+  const newChatProps = chat.match(/canStartNewChat=\{canStartNewChat\}\s+onNewChat=\{startNewChat\}/g) ?? [];
+  assert.equal(newChatProps.length, 2, "New chat wired into both composers");
+  const composerStart = chat.indexOf("export const ChatComposer = memo(");
+  const composerEnd = chat.indexOf("export const ChatHistorySidebar = memo(");
+  const composerSrc = chat.slice(composerStart, composerEnd);
+  assert.match(composerSrc, /aria-label=\{t\("chat\.history"\)\}[\s\S]*?h-11 w-11[\s\S]*?lg:hidden/);
+  assert.match(composerSrc, /aria-label=\{t\("chat\.newChat"\)\}[\s\S]*?h-11 w-11[\s\S]*?lg:hidden/);
 });
 
 test("touch screens pull to refresh instead of reaching for a corner button", () => {
