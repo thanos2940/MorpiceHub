@@ -62,8 +62,6 @@ test("i18n.ts provides EN and EL strings without Discord promises for neutral es
     "openAdminSettings:",
     "askAssistant:",
     "messageOwner:",
-    "reportTitle:",
-    "reportSend:",
   ]) {
     const matches = i18nTs.match(new RegExp(key, "g")) ?? [];
     assert.ok(matches.length >= 2 && matches.length % 2 === 0, `Expected paired EN and EL entries for ${key}`);

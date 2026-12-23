@@ -14,6 +14,8 @@ export {
   MAX_CONSECUTIVE_SERVER_ERRORS,
   isServerErrorStatus,
   isUnavailableLoginError,
+  isImmediateStopLoginError,
+  getLoginRetryAfterSeconds,
   classifyLoginError,
   classifyBadRequestPhase,
 } from "../hooks/usePlexSignIn";
@@ -38,7 +40,7 @@ export default function LoginPage() {
   const [onCallback, setOnCallback] = useState(() =>
     isAuthCallbackPath(location.pathname),
   );
-  const { phase, authUrl, signIn: startSignIn, reset } = usePlexSignIn({
+  const { phase, authUrl, retryAfterSeconds, signIn: startSignIn, reset } = usePlexSignIn({
     refresh,
     onCallback,
   });
@@ -88,6 +90,11 @@ export default function LoginPage() {
     });
   }, [phase, scheduleFocus]);
 
+  const unavailableMessage =
+    retryAfterSeconds !== null && retryAfterSeconds > 0
+      ? t("login.serverUnavailableRetry", { seconds: retryAfterSeconds })
+      : t("login.serverUnavailable");
+
   useEffect(() => {
     if (phase === "waiting") {
       announce(t("login.connecting"), "polite");
@@ -101,8 +108,12 @@ export default function LoginPage() {
       announce(t("login.failed"), "assertive");
       return;
     }
+    if (phase === "maintenance") {
+      announce(t("login.maintenance"), "assertive");
+      return;
+    }
     if (phase === "unavailable") {
-      announce(t("login.serverUnavailable"), "assertive");
+      announce(unavailableMessage, "assertive");
       return;
     }
     if (phase === "handoff") {
@@ -112,7 +123,7 @@ export default function LoginPage() {
     if (sessionExpired && phase === "idle") {
       announce(t("login.sessionExpired"), "assertive");
     }
-  }, [phase, sessionExpired, t, announce]);
+  }, [phase, sessionExpired, unavailableMessage, t, announce]);
 
   return (
     <div className="mx-auto flex min-h-full w-full max-w-md flex-col px-6 pb-[calc(var(--safe-bottom)+24px)] pt-[calc(var(--nav-safe-top,var(--safe-top))+40px)] sm:justify-center sm:py-12">
@@ -149,10 +160,17 @@ export default function LoginPage() {
           </div>
         )}
 
+        {phase === "maintenance" && (
+          <div className="mb-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4 text-left animate-fade-down">
+            <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+            <p className="text-subhead text-label">{t("login.maintenance")}</p>
+          </div>
+        )}
+
         {phase === "unavailable" && (
           <div className="mb-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4 text-left animate-fade-down">
             <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
-            <p className="text-subhead text-label">{t("login.serverUnavailable")}</p>
+            <p className="text-subhead text-label">{unavailableMessage}</p>
           </div>
         )}
 

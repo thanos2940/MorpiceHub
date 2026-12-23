@@ -51,7 +51,7 @@ from app.integrations.base import (
     is_service_in_maintenance,
 )
 from app.models import PushSubscription, ReadyWatch, RequestAudit, Role, User, ensure_utc, utcnow
-from app.resilience import AdaptiveBackoff, OutageTracker
+from app.resilience import OutageTracker, run_adaptive_poll_loop
 
 log = logging.getLogger(__name__)
 
@@ -1182,34 +1182,15 @@ async def check_ready_once() -> int:
 
 async def ready_poll_loop() -> None:
     """Background watcher. Idle (one query per interval) until someone subscribes."""
-    backoff = AdaptiveBackoff(
-        base_seconds=max(60, settings.push_ready_poll_interval),
-        max_seconds=READY_POLL_MAX_BACKOFF_SECONDS,
+    await run_adaptive_poll_loop(
+        tick=lambda: check_ready_once(),
+        get_base_interval=lambda: max(60, settings.push_ready_poll_interval),
+        max_backoff_seconds=READY_POLL_MAX_BACKOFF_SECONDS,
+        outages=_ready_outages,
+        outage_key=_READY_LOOP_OUTAGE_KEY,
+        logger=log,
+        is_degraded=lambda: _last_ready_check_degraded,
+        failure_message="Ready-notification poll failed: %s",
+        repeat_failure_message="Ready-notification poll still failing: %s",
+        recovery_message="Ready-notification poll recovered",
     )
-    while True:
-        base_interval = max(60, settings.push_ready_poll_interval)
-        await asyncio.sleep(backoff.current_delay(base_seconds=base_interval))
-        try:
-            await check_ready_once()
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # a bad round must not end the loop
-            _ready_outages.record_failure(
-                _READY_LOOP_OUTAGE_KEY,
-                log,
-                "Ready-notification poll failed: %s",
-                exc,
-                repeat_message="Ready-notification poll still failing: %s",
-            )
-            backoff.record_failure(base_seconds=base_interval)
-            continue
-
-        _ready_outages.record_recovery(
-            _READY_LOOP_OUTAGE_KEY,
-            log,
-            "Ready-notification poll recovered",
-        )
-        if _last_ready_check_degraded:
-            backoff.record_failure(base_seconds=base_interval)
-        else:
-            backoff.reset()

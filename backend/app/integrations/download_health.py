@@ -319,19 +319,34 @@ def _parse_timestamp(value: Any) -> float | None:
 def _anchor_timestamp(
     reason: str,
     torrent: dict | None,
-    arr_record: dict | None,
+    arr_record: dict | None = None,
 ) -> float | None:
     """Pick the upstream wall-clock timestamp marking when `reason` began."""
+    del arr_record  # Arr `added` is grab time, never a valid import-start anchor.
     if reason in {STALLED, NO_SEEDS, PAUSED}:
         return _parse_timestamp((torrent or {}).get("last_activity"))
     if reason == NO_METADATA:
         return _parse_timestamp((torrent or {}).get("added_on"))
     if reason == IMPORT_STUCK:
-        return (
-            _parse_timestamp((torrent or {}).get("completion_on"))
-            or _parse_timestamp((arr_record or {}).get("added"))
-        )
+        return _parse_timestamp((torrent or {}).get("completion_on"))
     return None
+
+
+def _initial_elapsed_and_anchored(
+    reason: str,
+    torrent: dict | None,
+    arr_record: dict | None,
+    *,
+    wall_now: float | None = None,
+) -> tuple[float, bool]:
+    """Return `(initial_elapsed_seconds, has_valid_anchor)` from upstream timestamps."""
+    anchor = _anchor_timestamp(reason, torrent, arr_record)
+    if anchor is None:
+        return 0.0, False
+    now_wall = time.time() if wall_now is None else wall_now
+    if anchor > now_wall:
+        return 0.0, False
+    return max(0.0, now_wall - anchor), True
 
 
 def _initial_elapsed_seconds(
@@ -342,13 +357,14 @@ def _initial_elapsed_seconds(
     wall_now: float | None = None,
 ) -> float:
     """Derive initial elapsed seconds from upstream timestamps, clamping skew to 0."""
-    anchor = _anchor_timestamp(reason, torrent, arr_record)
-    if anchor is None:
-        return 0.0
-    now_wall = time.time() if wall_now is None else wall_now
-    if anchor > now_wall:
-        return 0.0
-    return max(0.0, now_wall - anchor)
+    elapsed, _ = _initial_elapsed_and_anchored(
+        reason, torrent, arr_record, wall_now=wall_now
+    )
+    return elapsed
+
+
+_SOURCE_ARR = "arr"
+_SOURCE_TORRENT = "torrent"
 
 
 class _StuckTracker:
@@ -373,6 +389,10 @@ class _StuckTracker:
     def __init__(self) -> None:
         # identity -> (reason, first_seen, last_seen)
         self._seen: dict[str, tuple[str, float, float]] = {}
+        # identity -> diagnostic source ("arr" | "torrent")
+        self._sources: dict[str, str] = {}
+        # identity -> True when first_seen was seeded from an upstream anchor timestamp
+        self._anchored: dict[str, bool] = {}
         self._last_prune = time.monotonic()
 
     def observe(
@@ -382,6 +402,8 @@ class _StuckTracker:
         *,
         now: float | None = None,
         initial_elapsed: float = 0.0,
+        source: str | None = None,
+        anchored: bool = False,
     ) -> float:
         """Record this identity as failing for `reason`; return seconds elapsed."""
         moment = time.monotonic() if now is None else now
@@ -391,30 +413,51 @@ class _StuckTracker:
         if moment - self._last_prune > self._PRUNE_EVERY:
             self._last_prune = moment
             self.prune(now=moment)
+        seed = (
+            max(0.0, float(initial_elapsed))
+            if initial_elapsed and math.isfinite(float(initial_elapsed))
+            else 0.0
+        )
         previous = self._seen.get(identity)
         if previous is None or previous[0] != reason:
-            seed = (
-                max(0.0, float(initial_elapsed))
-                if initial_elapsed and math.isfinite(float(initial_elapsed))
-                else 0.0
-            )
             first_seen = moment - seed
             self._seen[identity] = (reason, first_seen, moment)
+            if source is not None:
+                self._sources[identity] = source
+            else:
+                self._sources.pop(identity, None)
+            self._anchored[identity] = bool(anchored)
             return seed
-        self._seen[identity] = (previous[0], previous[1], moment)
-        return max(0.0, moment - previous[1])
+        first_seen = previous[1]
+        if anchored and not self._anchored.get(identity, False):
+            # Upgrade an observation-started timer when a later poll supplies
+            # a valid upstream anchor timestamp (e.g. torrent completion_on).
+            first_seen = min(first_seen, moment - seed)
+            self._anchored[identity] = True
+        self._seen[identity] = (previous[0], first_seen, moment)
+        if source is not None:
+            self._sources[identity] = source
+        return max(0.0, moment - first_seen)
 
-    def clear(self, identity: str) -> None:
+    def clear(self, identity: str, *, source: str | None = None) -> None:
+        if source is not None and self._sources.get(identity) != source:
+            return
         self._seen.pop(identity, None)
+        self._sources.pop(identity, None)
+        self._anchored.pop(identity, None)
 
     def prune(self, *, now: float | None = None) -> None:
         moment = time.monotonic() if now is None else now
         stale = [k for k, (_, _, last) in self._seen.items() if moment - last > self._TTL]
         for key in stale:
             self._seen.pop(key, None)
+            self._sources.pop(key, None)
+            self._anchored.pop(key, None)
 
     def reset(self) -> None:
         self._seen.clear()
+        self._sources.clear()
+        self._anchored.clear()
 
 
 _tracker = _StuckTracker()
@@ -471,15 +514,35 @@ def diagnose(
     The *arr record wins when both have something to say: "not enough space" is
     a more useful answer than "the torrent is seeding".
     """
-    verdict = diagnose_arr_record(arr_record) or diagnose_torrent(torrent)
+    arr_verdict = diagnose_arr_record(arr_record)
+    torrent_verdict = diagnose_torrent(torrent)
 
-    if verdict is None:
-        _tracker.clear(identity)
+    if arr_verdict is not None:
+        verdict = arr_verdict
+        source = _SOURCE_ARR
+    elif torrent_verdict is not None:
+        verdict = torrent_verdict
+        source = _SOURCE_TORRENT
+    else:
+        has_arr = bool(arr_record)
+        has_torrent = bool(torrent)
+        if has_arr and has_torrent:
+            _tracker.clear(identity)
+        elif has_arr:
+            _tracker.clear(identity, source=_SOURCE_ARR)
+        elif has_torrent:
+            _tracker.clear(identity, source=_SOURCE_TORRENT)
         return None
 
     reason, detail = verdict
-    initial_elapsed = _initial_elapsed_seconds(reason, torrent, arr_record)
-    elapsed = _tracker.observe(identity, reason, initial_elapsed=initial_elapsed)
+    initial_elapsed, anchored = _initial_elapsed_and_anchored(reason, torrent, arr_record)
+    elapsed = _tracker.observe(
+        identity,
+        reason,
+        initial_elapsed=initial_elapsed,
+        source=source,
+        anchored=anchored,
+    )
 
     grace = GRACE_SECONDS.get(reason, 0)
     if elapsed < grace:

@@ -820,8 +820,11 @@ async def test_live_sessions_returns_maintenance_state_for_paused_tautulli(
     assert res == expected
     assert resp.status_code == 200
     assert resp.json() == expected
-    assert agent_res == expected
-    assert "error" not in agent_res
+    assert agent_res["maintenance"] is True
+    assert agent_res["retryable"] is True
+    assert agent_res["note"] == handlers.MAINTENANCE_MODEL_NOTE
+    assert "maintenance" in agent_res["error"].lower() or "συντήρηση" in agent_res["error"].lower()
+    assert "_widgets" not in agent_res
     assert _warnings_only(caplog.records) == []
 
     # Race condition: Tautulli enters maintenance mid-flight and raises ServiceMaintenanceError.
@@ -887,13 +890,10 @@ async def test_pulsarr_approvals_returns_maintenance_state_for_paused_pulsarr(
     assert res == expected
     assert resp.status_code == 200
     assert resp.json() == expected
-    assert agent_res == {
-        "configured": True,
-        "maintenance": True,
-        "count": 0,
-        "items": [],
-    }
-    assert "error" not in agent_res
+    assert agent_res["maintenance"] is True
+    assert agent_res["retryable"] is True
+    assert agent_res["note"] == handlers.MAINTENANCE_MODEL_NOTE
+    assert "maintenance" in agent_res["error"].lower() or "συντήρηση" in agent_res["error"].lower()
     assert "_widgets" not in agent_res
     assert _warnings_only(caplog.records) == []
 
@@ -1141,4 +1141,187 @@ async def test_inflight_cached_client_method_does_not_repopulate_after_maintenan
     assert radarr.get_queue.cache_has(radarr) is False
     assert await radarr.get_queue() == [{"id": 2}]
     assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_service_tagged_module_cache_respects_maintenance_and_blocks_repopulation():
+    from app.integrations.base import async_ttl_cache
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    @async_ttl_cache(ttl=60, service="tautulli")
+    async def _sample_cached_helper(key: str) -> str:
+        nonlocal calls
+        calls += 1
+        call_num = calls
+        if call_num == 2:
+            started.set()
+            await release.wait()
+        return f"{key}:{call_num}"
+
+    assert await _sample_cached_helper("u1") == "u1:1"
+    assert _sample_cached_helper.cache_has("u1") is True
+    assert _sample_cached_helper.cache_get("u1") == "u1:1"
+
+    # Maintenance immediately gates warm module-level cache reads without cache_clear().
+    set_service_maintenance("tautulli", True)
+    with pytest.raises(ServiceMaintenanceError) as exc_info:
+        await _sample_cached_helper("u1")
+    assert exc_info.value.service == "tautulli"
+    assert _sample_cached_helper.cache_has("u1") is False
+    assert _sample_cached_helper.cache_get("u1") is None
+    assert calls == 1
+
+    # In-flight call must not repopulate cache if maintenance is toggled mid-flight.
+    set_service_maintenance("tautulli", False)
+    _sample_cached_helper.cache_clear()
+    inflight = asyncio.create_task(_sample_cached_helper("u2"))
+    await started.wait()
+
+    set_service_maintenance("tautulli", True)
+    release.set()
+    assert await inflight == "u2:2"
+
+    set_service_maintenance("tautulli", False)
+    assert _sample_cached_helper.cache_has("u2") is False
+    assert await _sample_cached_helper("u2") == "u2:3"
+    assert calls == 3
+
+
+@pytest.mark.asyncio
+async def test_admin_maintenance_and_reset_breaker_clear_tautulli_client_and_module_caches(
+    as_owner: TestClient,
+    monkeypatch,
+):
+    from app.routers import status as status_router
+
+    monkeypatch.setattr(tautulli, "base_url", "http://tautulli.test:8181")
+    monkeypatch.setattr(tautulli, "api_key", "tautulli-key")
+
+    async def fake_probe():
+        return {"configured": True, "reachable": True, "maintenance": False}
+
+    async def fake_call(cmd: str, **params):
+        if cmd == "get_history":
+            return {
+                "data": [
+                    {
+                        "row_id": 901,
+                        "title": "Dune",
+                        "player": "Samsung TV",
+                        "platform": "Tizen",
+                        "transcode_decision": "transcode",
+                    },
+                    {
+                        "row_id": 902,
+                        "title": "Arrival",
+                        "player": "Samsung TV",
+                        "platform": "Tizen",
+                        "transcode_decision": "transcode",
+                    },
+                ]
+            }
+        if cmd == "get_stream_data":
+            return {
+                "video_full_resolution": "1080p",
+                "stream_video_full_resolution": "720p",
+                "stream_subtitle_decision": "copy",
+            }
+        return {}
+
+    monkeypatch.setattr(tautulli, "probe", fake_probe)
+    monkeypatch.setattr(tautulli, "command", fake_call)
+
+    # Populate both tautulli.get_stream_data (client cache) and _compute_playback_checkup (module cache).
+    issue = await status_router._compute_playback_checkup("1001")
+    assert issue is not None and issue["kind"] == "quality_downscale"
+    assert status_router._compute_playback_checkup.cache_has("1001") is True
+    assert tautulli.get_stream_data.cache_has(tautulli, 901) is True
+
+    # PATCH /api/admin/integrations/tautulli clears both client and module caches.
+    r_on = as_owner.patch("/api/admin/integrations/tautulli", json={"maintenance": True})
+    assert r_on.status_code == 200
+    r_off = as_owner.patch("/api/admin/integrations/tautulli", json={"maintenance": False})
+    assert r_off.status_code == 200
+    assert status_router._compute_playback_checkup.cache_has("1001") is False
+    assert tautulli.get_stream_data.cache_has(tautulli, 901) is False
+
+    # Repopulate both caches, then call POST /api/admin/integrations/tautulli/reset-breaker.
+    issue2 = await status_router._compute_playback_checkup("1001")
+    assert issue2 is not None and issue2["kind"] == "quality_downscale"
+    assert status_router._compute_playback_checkup.cache_has("1001") is True
+    assert tautulli.get_stream_data.cache_has(tautulli, 901) is True
+
+    r_reset = as_owner.post("/api/admin/integrations/tautulli/reset-breaker")
+    assert r_reset.status_code == 200
+    assert status_router._compute_playback_checkup.cache_has("1001") is False
+    assert tautulli.get_stream_data.cache_has(tautulli, 901) is False
+
+
+@pytest.mark.asyncio
+async def test_admin_maintenance_and_reset_breaker_clear_plex_caches_and_skip_none_miss(
+    as_owner: TestClient,
+    monkeypatch,
+):
+    from app import media_requests
+    from app.config import settings
+
+    monkeypatch.setattr(plex, "base_url", "http://plex.test:32400")
+    monkeypatch.setattr(plex, "token", "plex-token")
+    monkeypatch.setattr(settings, "plex_machine_id", "machine-123")
+
+    async def fake_probe():
+        return {"configured": True, "reachable": True, "maintenance": False}
+
+    search_payload: list[dict] = []
+    get_calls = 0
+
+    async def fake_get(path: str, **kwargs):
+        nonlocal get_calls
+        get_calls += 1
+        return {
+            "MediaContainer": {
+                "Metadata": list(search_payload),
+            }
+        }
+
+    monkeypatch.setattr(plex, "probe", fake_probe)
+    monkeypatch.setattr(plex, "get", fake_get)
+
+    # 1. None miss from _resolve_plex_url is not cached for 300 seconds.
+    miss_url = await media_requests._resolve_plex_url("Dune", 2021, "movie")
+    assert miss_url is None
+    assert media_requests._resolve_plex_url.cache_has("Dune", 2021, "movie") is False
+
+    # Clear plex.search cache so the next lookup hits Plex with a match and caches the URL.
+    plex.search.cache_clear()
+    search_payload.append(
+        {"title": "Dune", "type": "movie", "year": 2021, "ratingKey": "4242"}
+    )
+    hit_url = await media_requests._resolve_plex_url("Dune", 2021, "movie")
+    assert hit_url is not None and "4242" in hit_url
+    assert media_requests._resolve_plex_url.cache_has("Dune", 2021, "movie") is True
+    assert plex.search.cache_has(plex, "Dune", limit=5) is True
+
+    # 2. PATCH /api/admin/integrations/plex clears both plex client caches and _resolve_plex_url.
+    r_on = as_owner.patch("/api/admin/integrations/plex", json={"maintenance": True})
+    assert r_on.status_code == 200
+    r_off = as_owner.patch("/api/admin/integrations/plex", json={"maintenance": False})
+    assert r_off.status_code == 200
+    assert media_requests._resolve_plex_url.cache_has("Dune", 2021, "movie") is False
+    assert plex.search.cache_has(plex, "Dune", limit=5) is False
+
+    # 3. POST /api/admin/integrations/plex/reset-breaker clears both plex client caches and _resolve_plex_url.
+    hit_url2 = await media_requests._resolve_plex_url("Dune", 2021, "movie")
+    assert hit_url2 is not None and "4242" in hit_url2
+    assert media_requests._resolve_plex_url.cache_has("Dune", 2021, "movie") is True
+    assert plex.search.cache_has(plex, "Dune", limit=5) is True
+
+    r_reset = as_owner.post("/api/admin/integrations/plex/reset-breaker")
+    assert r_reset.status_code == 200
+    assert media_requests._resolve_plex_url.cache_has("Dune", 2021, "movie") is False
+    assert plex.search.cache_has(plex, "Dune", limit=5) is False
+
 

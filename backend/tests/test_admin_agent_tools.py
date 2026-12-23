@@ -95,11 +95,11 @@ async def test_admin_get_server_health_happy_path_and_locale(owner, viewer, db, 
     }
     assert res_en["disks"] == [{"label": "Media"}]
     assert res_en["_widgets"][0]["kind"] == "admin_health"
-    assert res_en["_widgets"][0]["title"] == "Server health"
+    assert "title" not in res_en["_widgets"][0]
 
     owner.locale = "el"
     res_el = await admin_get_server_health(ToolContext(user=owner, session=db))
-    assert res_el["_widgets"][0]["title"] == "Υγεία διακομιστή"
+    assert "title" not in res_el["_widgets"][0]
 
 
 @pytest.mark.asyncio
@@ -254,7 +254,9 @@ async def test_admin_get_pulsarr_approvals_non_admin_and_unconfigured(
     res = await admin_get_pulsarr_approvals(ToolContext(user=owner, session=db))
     assert res["configured"] is False
     assert res["count"] == 0
-    assert res["_widgets"][0]["title"] == "Αιτήματα έγκρισης"
+    assert res["_widgets"][0]["kind"] == "admin_approvals"
+    assert res["_widgets"][0]["configured"] is False
+    assert "title" not in res["_widgets"][0]
 
 
 @pytest.mark.asyncio
@@ -297,6 +299,8 @@ async def test_admin_get_pulsarr_approvals_pending_filtered_and_error(
     assert res_pending["count"] == 1
     assert res_pending["items"][0]["id"] == "req-1"
     assert res_pending["_widgets"][0]["kind"] == "admin_approvals"
+    assert res_pending["_widgets"][0]["configured"] is True
+    assert "title" not in res_pending["_widgets"][0]
 
     res_approved = await admin_get_pulsarr_approvals(
         ToolContext(user=owner, session=db), status="approved"
@@ -706,12 +710,45 @@ async def test_execute_admin_fix_stuck_download_torrent_and_arr_paths(
         return True
 
     monkeypatch.setattr(handlers.qbittorrent, "resume_torrent", ok_qbit)
+    monkeypatch.setattr(handlers.qbittorrent, "reannounce_torrent", ok_qbit)
+
+    owner.locale = "en"
+    en_resume = await execute_admin_fix_stuck_download(
+        ctx, {"action": "resume_torrent", "torrent_hash": "abc", "title": "Dune"}
+    )
+    assert en_resume["ok"] is True
+    assert en_resume["action"] == "resume_torrent"
+    assert "qBittorrent" in en_resume["message"]
+    assert "Resumed" in en_resume["message"]
+    assert "resume_torrent" not in en_resume["message"]
+
+    en_reannounce = await execute_admin_fix_stuck_download(
+        ctx, {"action": "reannounce_torrent", "torrent_hash": "abc", "title": "Dune"}
+    )
+    assert en_reannounce["ok"] is True
+    assert en_reannounce["action"] == "reannounce_torrent"
+    assert "qBittorrent" in en_reannounce["message"]
+    assert "Reannounced" in en_reannounce["message"]
+    assert "reannounce_torrent" not in en_reannounce["message"]
+
     owner.locale = "el"
     ok_res = await execute_admin_fix_stuck_download(
         ctx, {"action": "resume_torrent", "torrent_hash": "abc", "title": "Dune"}
     )
     assert ok_res["ok"] is True
+    assert ok_res["action"] == "resume_torrent"
     assert "qBittorrent" in ok_res["message"]
+    assert "συνέχισης" in ok_res["message"]
+    assert "resume_torrent" not in ok_res["message"]
+
+    el_reannounce = await execute_admin_fix_stuck_download(
+        ctx, {"action": "reannounce_torrent", "torrent_hash": "abc", "title": "Dune"}
+    )
+    assert el_reannounce["ok"] is True
+    assert el_reannounce["action"] == "reannounce_torrent"
+    assert "qBittorrent" in el_reannounce["message"]
+    assert "επανασύνδεσης tracker" in el_reannounce["message"]
+    assert "reannounce_torrent" not in el_reannounce["message"]
 
     # blocklist_and_research paths
     assert (
@@ -761,6 +798,54 @@ async def test_execute_admin_fix_stuck_download_torrent_and_arr_paths(
     assert res_bl["ok"] is True
     assert deleted_extras == [(502, True, True)]
     assert "Blocklisted" in res_bl["message"]
+
+    # Partial outcome: blocklist succeeded, but replacement search did not start (EN & EL).
+    async def fake_blocklist_not_searched(qid, *, item_id=None, episode_ids=None):
+        return {
+            "ok": True,
+            "deleted": True,
+            "searched": False,
+            "queue_id": qid,
+            "item_id": item_id,
+        }
+
+    monkeypatch.setattr(handlers.sonarr, "blocklist_and_research", fake_blocklist_not_searched)
+
+    owner.locale = "en"
+    res_partial_en = await execute_admin_fix_stuck_download(
+        ctx,
+        {
+            "action": "blocklist_and_research",
+            "title": "Severance",
+            "media_type": "show",
+            "queue_id": 501,
+            "queue_ids": [501, 502],
+        },
+    )
+    assert res_partial_en["ok"] is True
+    assert res_partial_en["result"]["searched"] is False
+    assert "could not start" in res_partial_en["message"]
+    assert "triggered a fresh search" not in res_partial_en["message"]
+    assert "manual search" in res_partial_en["message"].lower()
+
+    owner.locale = "el"
+    res_partial_el = await execute_admin_fix_stuck_download(
+        ctx,
+        {
+            "action": "blocklist_and_research",
+            "title": "Severance",
+            "media_type": "show",
+            "queue_id": 501,
+            "queue_ids": [501, 502],
+        },
+    )
+    assert res_partial_el["ok"] is True
+    assert res_partial_el["result"]["searched"] is False
+    assert "δεν ξεκίνησε νέα αναζήτηση" in res_partial_el["message"]
+    assert "και ξεκίνησε νέα αναζήτηση" not in res_partial_el["message"]
+    assert "χειροκίνητη αναζήτηση" in res_partial_el["message"]
+
+    owner.locale = "en"
 
     async def fake_blocklist_false(*_args, **_kwargs):
         return {"ok": False}
@@ -869,8 +954,12 @@ async def test_prepare_and_execute_admin_reply_escalation(
 
     monkeypatch.setattr(push, "notify_escalation", fake_notify)
 
+    owner.locale = "en"
     res1 = await execute_admin_reply_escalation(ctx, prep["confirmation"])
     assert res1["ok"] is True
+    assert res1["status"] == "acknowledged"
+    assert "(Acknowledged)" in res1["message"]
+    assert "(acknowledged)" not in res1["message"]
     assert notified == [(viewer.id, "acknowledged", esc.id, "Looking into it")]
 
     # Status-only transition (same reply) notifies without reply kwarg
@@ -884,8 +973,35 @@ async def test_prepare_and_execute_admin_reply_escalation(
         },
     )
     assert res2["ok"] is True
-    assert "ενημερώθηκε" in res2["message"]
+    assert res2["status"] == "resolved"
+    assert "ενημερώθηκε (Επιλύθηκε)" in res2["message"]
+    assert "resolved" not in res2["message"]
     assert notified[-1] == (viewer.id, "resolved", esc.id, None)
+
+    res3 = await execute_admin_reply_escalation(
+        ctx,
+        {
+            "escalation_id": esc.id,
+            "status": "open",
+            "reply": "Looking into it",
+        },
+    )
+    assert res3["ok"] is True
+    assert res3["status"] == "open"
+    assert "ενημερώθηκε (Ανοιχτή)" in res3["message"]
+    assert "open" not in res3["message"]
+
+    res4 = await execute_admin_reply_escalation(
+        ctx,
+        {
+            "escalation_id": esc.id,
+            "status": "resolved",
+            "reply": "Looking into it",
+        },
+    )
+    assert res4["ok"] is True
+    assert res4["status"] == "resolved"
+    assert "ενημερώθηκε (Επιλύθηκε)" in res4["message"]
 
     db.refresh(esc)
     assert esc.status == EscalationStatus.RESOLVED
