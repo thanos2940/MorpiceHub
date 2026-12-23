@@ -12,6 +12,7 @@ one user's request can land on another's list.
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -32,6 +33,9 @@ from app.integrations.plex import PLEX_DISCOVER, plex_client_headers
 log = logging.getLogger(__name__)
 
 _SEARCH_TYPES = {"movie": "movies", "show": "tv"}
+# Keep watchlist mutations (up to 3 connect attempts + 10s read) strictly under
+# the frontend's 15s DEFAULT_TIMEOUT_MS window.
+WATCHLIST_MUTATION_DEADLINE_SECONDS = 12.0
 
 
 def _rating_key_from_guid(guid: str | None) -> str | None:
@@ -177,6 +181,7 @@ class PlexDiscoverClient(ServiceClient):
         idempotent_log_message: str,
     ) -> bool:
         base = self._require()
+        deadline = time.monotonic() + WATCHLIST_MUTATION_DEADLINE_SECONDS
         try:
             response = await self._send(
                 "PUT",
@@ -185,6 +190,7 @@ class PlexDiscoverClient(ServiceClient):
                 headers=plex_client_headers(user_token),
                 timeout=build_timeout(10.0),
                 connect_only_retries=True,
+                deadline=deadline,
             )
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             raise IntegrationError(self.name, format_transport_error(exc)) from exc

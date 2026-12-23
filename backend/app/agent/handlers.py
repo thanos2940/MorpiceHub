@@ -36,6 +36,7 @@ from app.integrations.base import (
     CircuitBreakerOpenError,
     IntegrationError,
     ServiceMaintenanceError,
+    log_integration_failure,
     sanitize_error_message,
 )
 from app.integrations.maintainerr import maintainerr
@@ -2099,10 +2100,22 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
     el = ctx.locale == "el"
     degraded = calendar["degraded"]
     maintenance_services = set(calendar.get("maintenance") or ())
+    raw_breakers = calendar.get("circuit_breakers")
+    circuit_breakers: dict[str, int] = (
+        {
+            str(src).strip().lower(): max(0, int(retry_after))
+            for src, retry_after in raw_breakers.items()
+            if str(src).strip()
+        }
+        if isinstance(raw_breakers, dict)
+        else {}
+    )
     errors: list[str] = []
     partial_sources: list[str] = []
     maintenance_labels: list[str] = []
     maintenance_errors: list[ServiceMaintenanceError] = []
+    breaker_labels: list[str] = []
+    breaker_errors: list[CircuitBreakerOpenError] = []
     requested_configured_count = (
         (1 if (want_recent and plex.configured) else 0)
         + (1 if (want_upcoming and radarr.configured) else 0)
@@ -2116,6 +2129,11 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
         if svc_key in maintenance_services:
             maintenance_errors.append(ServiceMaintenanceError(svc_key))
             maintenance_labels.append(el_label if el else label)
+        elif svc_key in circuit_breakers:
+            breaker_errors.append(
+                CircuitBreakerOpenError(svc_key, retry_after=circuit_breakers[svc_key])
+            )
+            breaker_labels.append(el_label if el else label)
         elif svc_key in degraded:
             errors.append(label)
             partial_sources.append(source_code)
@@ -2187,10 +2205,14 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
         ]
         if len(upcoming) > _max_whats_new_llm:
             out["upcoming_truncated"] = True
-    if requested_configured_count > 0 and len(maintenance_errors) == requested_configured_count and not errors:
-        if len(maintenance_errors) == 1:
-            raise maintenance_errors[0]
-        return build_maintenance_tool_result("media", ctx.locale)
+    deferred_errors: list[IntegrationError] = [*maintenance_errors, *breaker_errors]
+    if requested_configured_count > 0 and len(deferred_errors) == requested_configured_count and not errors:
+        if len(deferred_errors) == 1:
+            raise deferred_errors[0]
+        if maintenance_errors and not breaker_errors:
+            return build_maintenance_tool_result("media", ctx.locale)
+        max_retry = max(e.retry_after for e in breaker_errors)
+        return build_circuit_breaker_tool_result("media", max_retry, ctx.locale)
 
     if errors:
         out["partial"] = f"Could not load {', '.join(errors)}."
@@ -2198,6 +2220,13 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
     if maintenance_labels:
         out["maintenance"] = True
         out["maintenance_note"] = _partial_maintenance_note(maintenance_labels, ctx.locale)
+    if breaker_labels:
+        max_retry = max(e.retry_after for e in breaker_errors)
+        out["circuit_breaker_open"] = True
+        out["retry_after"] = max_retry
+        out["circuit_breaker_note"] = _partial_circuit_breaker_note(
+            breaker_labels, max_retry, ctx.locale
+        )
     out["_widgets"] = [
         {
             "kind": "whats_new",
@@ -2387,6 +2416,19 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         if isinstance(raw_degraded, dict)
         else {}
     )
+    raw_breakers = telemetry.get("circuit_breakers")
+    circuit_breakers: dict[str, int] = (
+        {
+            str(src).strip().lower(): max(0, int(retry_after))
+            for src, retry_after in raw_breakers.items()
+            if str(src).strip()
+        }
+        if isinstance(raw_breakers, dict)
+        else {}
+    )
+    non_breaker_degraded = [
+        src for src in (k.strip().lower() for k in degraded) if src not in circuit_breakers
+    ]
 
     if telemetry.get("available") is False:
         if telemetry.get("maintenance"):
@@ -2394,6 +2436,22 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
             return {
                 "available": False,
                 **build_maintenance_tool_result("downloads", ctx.locale),
+            }
+        if circuit_breakers and not non_breaker_degraded:
+            service_name = (
+                next(iter(circuit_breakers))
+                if len(circuit_breakers) == 1
+                else "downloads"
+            )
+            max_retry = max(circuit_breakers.values())
+            log.info(
+                "get_download_status skipped: %s circuit breaker open (retry in %ds)",
+                service_name,
+                max_retry,
+            )
+            return {
+                "available": False,
+                **build_circuit_breaker_tool_result(service_name, max_retry, ctx.locale),
             }
         reason = telemetry.get("reason")
         sanitized_reason = sanitize_error_message(reason) if reason else ""
@@ -2410,6 +2468,26 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         if degraded:
             out_unavail["degraded"] = degraded
         return out_unavail
+
+    _download_breaker_labels: dict[str, tuple[str, str]] = {
+        "radarr": ("the movie manager", "η διαχείριση ταινιών"),
+        "sonarr": ("the series manager", "η διαχείριση σειρών"),
+        "qbittorrent": ("the download service", "η υπηρεσία λήψεων"),
+    }
+
+    def _attach_partial_breakers(target_payload: dict[str, Any]) -> None:
+        if not circuit_breakers:
+            return
+        labels = [
+            _download_breaker_labels.get(svc, (svc, svc))[1 if el else 0]
+            for svc in sorted(circuit_breakers)
+        ]
+        max_retry = max(circuit_breakers.values())
+        target_payload["circuit_breaker_open"] = True
+        target_payload["retry_after"] = max_retry
+        target_payload["circuit_breaker_note"] = _partial_circuit_breaker_note(
+            labels, max_retry, ctx.locale
+        )
 
     has_live_speed = qbittorrent.configured
     downloads = telemetry.get("downloads", [])
@@ -2451,6 +2529,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
             }
             if degraded:
                 out["degraded"] = degraded
+            _attach_partial_breakers(out)
             if stuck_info.get("stuck"):
                 out["note"] = _stuck_note([match])
                 stuck_options = _stuck_download_options(ctx.locale, [match], ctx.user)
@@ -2493,6 +2572,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         }
         if degraded:
             out_missing["degraded"] = degraded
+        _attach_partial_breakers(out_missing)
         if downloads:
             out_missing["_widgets"] = [
                 {
@@ -2523,6 +2603,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         }
         if degraded:
             out_empty["degraded"] = degraded
+        _attach_partial_breakers(out_empty)
         return out_empty
 
     stuck = [d for d in downloads if d.get("stuck")]
@@ -2566,6 +2647,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
     }
     if degraded:
         payload["degraded"] = degraded
+    _attach_partial_breakers(payload)
     if len(downloads) > len(llm_downloads):
         payload["omitted_active_count"] = len(downloads) - len(llm_downloads)
     if stuck:
@@ -2878,18 +2960,27 @@ async def get_my_requests(ctx: ToolContext) -> dict:
         }
 
     req_res, limit_res = await asyncio.gather(
-        pulsarr.get_user_requests(pid),
+        pulsarr.get_user_requests_with_status(pid),
         pulsarr.get_user_limit_summary(pid),
         return_exceptions=True,
     )
     if isinstance(req_res, TRANSIENT_SERVICE_ERRORS):
         raise req_res
     if isinstance(req_res, IntegrationError):
-        log.warning("Pulsarr requests failed: %s", req_res)
+        log.warning("Pulsarr requests failed: %s", sanitize_error_message(req_res))
         return {"error": "The request system is not responding right now."}
     if isinstance(req_res, Exception):
-        log.warning("Pulsarr requests failed unexpectedly: %s", req_res)
+        log.warning("Pulsarr requests failed unexpectedly: %s", sanitize_error_message(req_res))
         return {"error": "The request system is not responding right now."}
+
+    if isinstance(req_res, dict):
+        req_items = req_res.get("items") if isinstance(req_res.get("items"), list) else []
+        req_degraded = bool(req_res.get("degraded"))
+        req_degraded_reason = req_res.get("degraded_reason")
+    else:
+        req_items = req_res if isinstance(req_res, list) else []
+        req_degraded = False
+        req_degraded_reason = None
 
     limit_summary: dict[str, Any] | None = (
         limit_res if isinstance(limit_res, dict) else None
@@ -2897,13 +2988,18 @@ async def get_my_requests(ctx: ToolContext) -> dict:
     degraded: dict[str, str] = {}
     limit_maintenance = False
     limit_breaker: CircuitBreakerOpenError | None = None
+    if req_degraded:
+        sanitized_req_err = sanitize_error_message(
+            req_degraded_reason or "Pulsarr request data is partially unavailable"
+        )
+        degraded["pulsarr"] = sanitized_req_err
     if isinstance(limit_res, ServiceMaintenanceError):
         limit_maintenance = True
-        degraded["pulsarr"] = sanitize_error_message(limit_res)
+        degraded.setdefault("pulsarr", sanitize_error_message(limit_res))
         log.info("Pulsarr limit summary skipped for %s: service in maintenance mode", pid)
     elif isinstance(limit_res, CircuitBreakerOpenError):
         limit_breaker = limit_res
-        degraded["pulsarr"] = sanitize_error_message(limit_res)
+        degraded.setdefault("pulsarr", sanitize_error_message(limit_res))
         log.info(
             "Pulsarr limit summary skipped for %s: circuit breaker open (retry in %ds)",
             pid,
@@ -2911,13 +3007,13 @@ async def get_my_requests(ctx: ToolContext) -> dict:
         )
     elif isinstance(limit_res, Exception):
         sanitized_limit_err = sanitize_error_message(limit_res)
-        degraded["pulsarr"] = sanitized_limit_err
+        degraded.setdefault("pulsarr", sanitized_limit_err)
         log.warning("Pulsarr limit summary failed for %s: %s", pid, sanitized_limit_err)
     elif isinstance(limit_summary, dict) and limit_summary.get("degraded"):
         sanitized_partial_err = sanitize_error_message(
             limit_summary.get("degraded_reason") or "Pulsarr quota data is partially unavailable"
         )
-        degraded["pulsarr"] = sanitized_partial_err
+        degraded.setdefault("pulsarr", sanitized_partial_err)
         log.warning("Partial Pulsarr limit summary failure for %s: %s", pid, sanitized_partial_err)
 
     raw_watchlist = list((limit_summary or {}).get("watchlist_items") or [])
@@ -2971,6 +3067,16 @@ async def get_my_requests(ctx: ToolContext) -> dict:
                     "degraded. Summarize their requests and watchlist concisely and let them "
                     "know quota details could not be loaded right now."
                 )
+        elif req_degraded and not (isinstance(limit_summary, dict) and limit_summary.get("degraded")):
+            note = (
+                f"{note} Some pending requests or watchlist items may be incomplete because part of "
+                "the request system is currently degraded; warn the user that some items could not be loaded."
+            )
+        elif req_degraded:
+            note = (
+                f"{note} Some requests and quota details may be incomplete because part of the "
+                "request system is currently degraded; warn the user that some items could not be loaded."
+            )
         else:
             note = (
                 f"{note} Quota or held status may be incomplete because part of the request "
@@ -2990,7 +3096,7 @@ async def get_my_requests(ctx: ToolContext) -> dict:
             }.items()
             if v is not None
         }
-        for r in (req_res or [])[:20]
+        for r in req_items[:20]
         if isinstance(r, dict)
     ]
     compact_quota = (
@@ -5066,8 +5172,11 @@ async def execute_contact_owner(ctx: ToolContext, payload: dict) -> dict:
                 transcript=payload.get("transcript"),
             )
             delivered = True
+        except TRANSIENT_SERVICE_ERRORS as exc:
+            log_integration_failure(log, "Discord escalation deferred", exc, service="discord")
+            # Still recorded below, so the report survives in the admin panel.
         except IntegrationError as exc:
-            log.error("Discord escalation failed: %s", exc)
+            log.error("Discord escalation failed: %s", sanitize_error_message(exc))
             # Still recorded below, so the report survives in the admin panel.
 
     escalation = Escalation(
@@ -5313,6 +5422,9 @@ async def admin_get_live_sessions(ctx: ToolContext) -> dict:
     except AdminOpsError as exc:
         return build_integration_tool_error(exc, ctx.locale, prefix="Stream monitoring failed")
 
+    if res.get("maintenance"):
+        return build_maintenance_tool_result("tautulli", ctx.locale)
+
     if not res["available"]:
         return res
 
@@ -5481,12 +5593,7 @@ async def admin_get_pulsarr_approvals(
         }
 
     if res.get("maintenance"):
-        return {
-            "configured": True,
-            "maintenance": True,
-            "count": 0,
-            "items": [],
-        }
+        return build_maintenance_tool_result("pulsarr", ctx.locale)
 
     _max_approvals = 15
     items = [item for item in res["approvals"] if isinstance(item, dict)]
@@ -5687,6 +5794,10 @@ async def admin_get_all_quotas(ctx: ToolContext) -> dict:
         return build_maintenance_tool_result("pulsarr", ctx.locale)
     configured = bool(res.get("configured"))
     raw_users = list(res.get("users") or [])
+    breaker_open = bool(res.get("circuit_breaker_open"))
+    breaker_retry_after = max(0, int(res.get("retry_after") or 0))
+    if breaker_open and not any(isinstance(entry.get("quota"), dict) for entry in raw_users):
+        return build_circuit_breaker_tool_result("pulsarr", breaker_retry_after, ctx.locale)
     degraded = res.get("degraded") or {}
     is_degraded = bool(degraded)
     _max_quota_users = 25
@@ -5729,6 +5840,14 @@ async def admin_get_all_quotas(ctx: ToolContext) -> dict:
         out_quotas["unmetered_users_count"] = unmetered_count
     if degraded:
         out_quotas["degraded"] = dict(degraded)
+    if breaker_open:
+        out_quotas["circuit_breaker_open"] = True
+        out_quotas["retryable"] = True
+        out_quotas["retry_after"] = breaker_retry_after
+        out_quotas["circuit_breaker_note"] = format_circuit_breaker_message(
+            "pulsarr", breaker_retry_after, ctx.locale
+        )
+        out_quotas["note"] = CIRCUIT_BREAKER_MODEL_NOTE
     # The card gets full rows: `_widgets` is popped before the model sees the
     # result, so it does not cost context the way `users` above would.
     widget_keys = ("user_id", "username", "role", "pulsarr_user_id", "can_request", "pending_held", "quota")
