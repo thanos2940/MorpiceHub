@@ -542,7 +542,7 @@ async def test_onboarding_uses_shared_client_maintenance_and_breaker(monkeypatch
         assert plex_oauth_module.plex_tv.breaker.snapshot()["failures"] == 1
         assert plex_module.plex.breaker.snapshot()["failures"] == 0
 
-        # 6. _lookup_shared_user routes through plex_tv._send() (retries safe GET) and redacts secrets in debug logs.
+        # 6. _lookup_shared_user routes through plex_tv._send() with max_attempts=1 and redacts secrets in debug logs.
         stub.calls.clear()
         plex_oauth_module.plex_tv.breaker.reset()
         stub.handler = lambda req, _n: (_ for _ in ()).throw(
@@ -551,7 +551,7 @@ async def test_onboarding_uses_shared_client_maintenance_and_breaker(monkeypatch
         with caplog.at_level(logging.DEBUG, logger=onboarding_module.__name__):
             looked_up = await onboarding_module._lookup_shared_user("alice")
         assert looked_up == {"username": None, "email": None}
-        assert len(stub.calls) == SAFE_RETRY_ATTEMPTS
+        assert len(stub.calls) == 1
         assert plex_oauth_module.plex_tv.breaker.snapshot()["failures"] == 1
         assert plex_module.plex.breaker.snapshot()["failures"] == 0
         assert any("Shared server user lookup skipped" in r.getMessage() for r in caplog.records)
@@ -911,3 +911,228 @@ async def test_tautulli_root_discovery_negative_caching(monkeypatch):
         await client.command("get_activity")
     discovery_calls = [c for c in stub.calls if c["url"] == "http://tautulli.local:8181"]
     assert len(discovery_calls) == 2
+
+
+async def test_get_plex_libraries_enforces_20s_deadline_and_accepts_caller_deadline(monkeypatch):
+    clock = [10_000.0]
+    monkeypatch.setattr(base_module.time, "monotonic", lambda: clock[0])
+
+    async def fake_sleep(delay: float) -> None:
+        clock[0] += delay
+
+    monkeypatch.setattr(base_module.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(onboarding_module, "is_service_in_maintenance", lambda _name: False)
+    monkeypatch.setattr(settings, "plex_token", "test-plex-tok")
+    monkeypatch.setattr(settings, "plex_machine_id", "machine-123")
+    plex_oauth_module.plex_tv.breaker.reset()
+
+    attempt = [0]
+
+    def handler(req: httpx.Request, _call_num: int) -> httpx.Response:
+        attempt[0] += 1
+        if attempt[0] == 1:
+            clock[0] += 15.0
+            raise httpx.ReadTimeout("first attempt slow", request=req)
+        return httpx.Response(
+            200,
+            json={"librarySections": [{"id": 10, "key": 2, "title": "Movies", "type": "movie"}]},
+        )
+
+    stub = _RecordingClient(handler)
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    try:
+        # 1. Default 20.0s deadline caps retry attempt timeout to remaining 4.7s (20 - 15 - 0.3).
+        libs = await onboarding_module.get_plex_libraries()
+        assert len(libs) == 1
+        assert len(stub.calls) == 2
+        assert stub.calls[0]["timeout"].read == pytest.approx(15.0)
+        assert stub.calls[1]["timeout"].read == pytest.approx(4.7)
+
+        # 2. Caller-supplied deadline is honored directly.
+        stub.calls.clear()
+        attempt[0] = 1  # succeed immediately
+        libs_custom = await onboarding_module.get_plex_libraries(deadline=clock[0] + 6.5)
+        assert len(libs_custom) == 1
+        assert stub.calls[0]["timeout"].read == pytest.approx(6.5)
+        assert stub.calls[0]["timeout"].connect == pytest.approx(DEFAULT_CONNECT_TIMEOUT)
+    finally:
+        plex_oauth_module.plex_tv.breaker.reset()
+
+
+@pytest.mark.parametrize(
+    "response_kwargs",
+    [
+        pytest.param({"text": "<html><body>Bad Gateway</body></html>"}, id="html-200"),
+        pytest.param({"text": "not-json"}, id="plain-text-200"),
+        pytest.param({"json": ["unexpected", "list"]}, id="json-list"),
+        pytest.param({"json": "just-a-string"}, id="json-string"),
+        pytest.param({"text": "null", "headers": {"Content-Type": "application/json"}}, id="json-null"),
+        pytest.param({"json": {"librarySections": "not-a-list"}}, id="malformed-sections"),
+    ],
+)
+async def test_get_plex_libraries_converts_non_json_or_non_dict_200_to_integration_error(
+    monkeypatch, response_kwargs
+):
+    monkeypatch.setattr(onboarding_module, "is_service_in_maintenance", lambda _name: False)
+    monkeypatch.setattr(settings, "plex_token", "test-plex-tok")
+    monkeypatch.setattr(settings, "plex_machine_id", "machine-123")
+    plex_oauth_module.plex_tv.breaker.reset()
+
+    stub = _RecordingClient(lambda _req, _n: httpx.Response(200, **response_kwargs))
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    try:
+        with pytest.raises(IntegrationError) as exc_info:
+            await onboarding_module.get_plex_libraries()
+        assert exc_info.value.service == "plex"
+    finally:
+        plex_oauth_module.plex_tv.breaker.reset()
+
+
+async def test_lookup_shared_user_skips_when_deadline_budget_is_exhausted_or_low(monkeypatch):
+    clock = [20_000.0]
+    monkeypatch.setattr(base_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(settings, "plex_token", "test-plex-tok")
+    monkeypatch.setattr(settings, "plex_machine_id", "machine-123")
+    plex_oauth_module.plex_tv.breaker.reset()
+
+    stub = _RecordingClient(
+        lambda _req, _n: httpx.Response(
+            200,
+            text='<MediaContainer><SharedServer username="alice" email="alice@example.com" /></MediaContainer>',
+        )
+    )
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    try:
+        # Expired or sub-1s remaining budget returns empty fields immediately with zero HTTP traffic.
+        assert await onboarding_module._lookup_shared_user("alice", deadline=clock[0]) == {
+            "username": None,
+            "email": None,
+        }
+        assert await onboarding_module._lookup_shared_user("alice", deadline=clock[0] + 0.5) == {
+            "username": None,
+            "email": None,
+        }
+        assert stub.calls == []
+
+        # Sufficient remaining budget runs once with timeout capped to remaining budget.
+        result = await onboarding_module._lookup_shared_user("alice", deadline=clock[0] + 4.0)
+        assert result == {"username": "alice", "email": "alice@example.com"}
+        assert len(stub.calls) == 1
+        assert stub.calls[0]["timeout"].read == pytest.approx(4.0)
+        assert stub.calls[0]["timeout"].connect == pytest.approx(DEFAULT_CONNECT_TIMEOUT)
+    finally:
+        plex_oauth_module.plex_tv.breaker.reset()
+
+
+async def test_invite_plex_user_propagates_shared_55s_deadline_across_all_steps(monkeypatch):
+    clock = [30_000.0]
+    monkeypatch.setattr(base_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(onboarding_module, "is_service_in_maintenance", lambda _name: False)
+    monkeypatch.setattr(settings, "plex_token", "test-plex-tok")
+    monkeypatch.setattr(settings, "plex_machine_id", "machine-123")
+    plex_oauth_module.plex_tv.breaker.reset()
+
+    seen_calls: list[dict] = []
+    real_send = plex_oauth_module.plex_tv._send
+
+    async def spy_send(method: str, url: str, **kwargs):
+        seen_calls.append(
+            {
+                "method": method,
+                "url": url,
+                "deadline": kwargs.get("deadline"),
+                "max_attempts": kwargs.get("max_attempts"),
+            }
+        )
+        return await real_send(method, url, **kwargs)
+
+    monkeypatch.setattr(plex_oauth_module.plex_tv, "_send", spy_send)
+
+    def handler(req: httpx.Request, _n: int) -> httpx.Response:
+        if "/api/v2/servers/" in str(req.url):
+            clock[0] += 10.0
+            return httpx.Response(
+                200,
+                json={"librarySections": [{"id": 10, "key": 2, "title": "Movies", "type": "movie"}]},
+            )
+        if req.method == "POST":
+            clock[0] += 15.0
+            return httpx.Response(200, json={"username": "alice"})
+        clock[0] += 2.0
+        return httpx.Response(
+            200,
+            text='<MediaContainer><SharedServer username="alice" email="alice@example.com" /></MediaContainer>',
+        )
+
+    stub = _RecordingClient(handler)
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    try:
+        # 1. Full 3-step chain (libraries -> invite POST -> _lookup_shared_user) shares one 55.0s deadline.
+        res = await onboarding_module.invite_plex_user("alice")
+        assert res == {
+            "status": "invited",
+            "already_shared": False,
+            "username": "alice",
+            "email": "alice@example.com",
+            "library_section_ids": [10],
+        }
+        assert len(seen_calls) == 3
+        expected_deadline = 30_000.0 + onboarding_module.PLEX_INVITE_DEADLINE_SECONDS
+        assert [c["deadline"] for c in seen_calls] == [
+            pytest.approx(expected_deadline),
+            pytest.approx(expected_deadline),
+            pytest.approx(expected_deadline),
+        ]
+        assert seen_calls[2]["max_attempts"] == 1
+
+        # 2. 422 already_shared path also propagates the shared deadline and skips lookup if budget is exhausted.
+        seen_calls.clear()
+        stub.calls.clear()
+        start_422 = clock[0]
+
+        def slow_422_handler(req: httpx.Request, _n: int) -> httpx.Response:
+            if req.method == "POST":
+                # Leave only 0.4s remaining in the 55.0s invite budget.
+                clock[0] += 54.6
+                return httpx.Response(
+                    422,
+                    json={"errors": [{"message": "User is already sharing this server"}]},
+                )
+            raise AssertionError("_lookup_shared_user should be skipped when remaining budget < 1s")
+
+        stub.handler = slow_422_handler
+        res_422 = await onboarding_module.invite_plex_user("alice", library_section_ids=[10])
+        assert res_422 == {
+            "status": "already_shared",
+            "already_shared": True,
+            "username": "alice",
+            "email": None,
+            "library_section_ids": [10],
+        }
+        assert len(seen_calls) == 1
+        assert seen_calls[0]["deadline"] == pytest.approx(
+            start_422 + onboarding_module.PLEX_INVITE_DEADLINE_SECONDS
+        )
+    finally:
+        plex_oauth_module.plex_tv.breaker.reset()
+

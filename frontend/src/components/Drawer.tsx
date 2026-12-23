@@ -1,5 +1,6 @@
 import {
   forwardRef,
+  useEffect,
   useId,
   useImperativeHandle,
   useLayoutEffect,
@@ -59,6 +60,9 @@ export const Drawer = forwardRef<
   const { mounted, leaving } = usePresence(present, DRAWER_EXIT_MS);
   const panelRef = useRef<HTMLDivElement>(null);
   const scrimRef = useRef<HTMLDivElement>(null);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const openClearCleanupRef = useRef<(() => void) | null>(null);
   // Where a finger last put the panel, in px from fully closed. While set,
   // the next settle starts from there rather than from the closed edge.
   const draggedRef = useRef<number | null>(null);
@@ -75,7 +79,44 @@ export const Drawer = forwardRef<
 
   const width = () => panelRef.current?.offsetWidth || FALLBACK_WIDTH;
 
+  const cancelOpenTransformClear = () => {
+    openClearCleanupRef.current?.();
+    openClearCleanupRef.current = null;
+  };
+
+  const scheduleOpenTransformClear = () => {
+    cancelOpenTransformClear();
+    const panel = panelRef.current;
+    if (!panel) return;
+    const applySettled = () => {
+      cancelOpenTransformClear();
+      const currentPanel = panelRef.current;
+      if (!currentPanel || !openRef.current || drag.current) return;
+      currentPanel.style.transition = "";
+      currentPanel.style.transform = "none";
+    };
+    if (prefersReducedMotion()) {
+      applySettled();
+      return;
+    }
+    const onEnd = (event: Event) => {
+      const te = event as TransitionEvent;
+      if (te.target !== panel) return;
+      if (te.propertyName && te.propertyName !== "transform") return;
+      applySettled();
+    };
+    panel.addEventListener("transitionend", onEnd);
+    const timer = window.setTimeout(applySettled, DRAWER_EXIT_MS + 80);
+    openClearCleanupRef.current = () => {
+      panel.removeEventListener("transitionend", onEnd);
+      window.clearTimeout(timer);
+    };
+  };
+
+  useEffect(() => () => cancelOpenTransformClear(), []);
+
   const place = (openPx: number, animate: boolean) => {
+    cancelOpenTransformClear();
     const panel = panelRef.current;
     const scrim = scrimRef.current;
     const w = width();
@@ -107,6 +148,7 @@ export const Drawer = forwardRef<
         void panelRef.current?.offsetWidth;
       }
       place(width(), true);
+      scheduleOpenTransformClear();
     } else if (peeking && present) {
       place(draggedRef.current ?? 0, false);
       return;
@@ -116,6 +158,7 @@ export const Drawer = forwardRef<
       place(0, true);
     }
     draggedRef.current = null;
+    return () => cancelOpenTransformClear();
   }, [open, peeking, present, mounted]);
 
   const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
@@ -147,6 +190,8 @@ export const Drawer = forwardRef<
       } catch {
         // The pointer may already be gone; the drag still works without it.
       }
+      // Re-anchor from settled `transform: none` before applying live drag offset.
+      place(width(), false);
     }
     d.dx = Math.min(0, dx);
     draggedRef.current = width() + d.dx;
@@ -164,6 +209,7 @@ export const Drawer = forwardRef<
     }
     place(width(), true);
     draggedRef.current = null;
+    scheduleOpenTransformClear();
   };
 
   if (!mounted || typeof document === "undefined") return null;

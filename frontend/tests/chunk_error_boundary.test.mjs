@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import React, { Suspense, act, forwardRef, useImperativeHandle } from "react";
+import React, { Suspense, act, forwardRef, useImperativeHandle, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { createServer } from "vite";
 
@@ -640,11 +640,11 @@ test("main.tsx, Layout.tsx, ChatWidgets.tsx, Chat.tsx, PWAInstallPrompt.tsx, Adm
     "ChatWidgets.tsx must wrap AdminChatWidget in compact ChunkErrorBoundary",
   );
 
-  // Chat.tsx wraps ChatHistorySheet, PWAInstallBanner, and LazyToast
+  // Chat.tsx wraps ChatHistoryContent (inside eager Drawer), PWAInstallBanner, and LazyToast
   assert.match(
     chatSrc,
-    /<ChunkErrorBoundary[\s\S]*?variant="overlay"[\s\S]*?onRetry=\{ChatHistorySheet\.reset\}[\s\S]*?onDismiss=\{closeHistory\}[\s\S]*?<Suspense\s+fallback=\{<ChatHistorySheetFallback open=\{showHistory\} onClose=\{closeHistory\} \/>\}\s*>[\s\S]*?<ChatHistorySheet/,
-    "Chat.tsx must wrap ChatHistorySheet in overlay ChunkErrorBoundary with a drawer-shaped loading state",
+    /<Drawer[\s\S]*?<ChunkErrorBoundary[\s\S]*?onRetry=\{ChatHistoryContent\.reset\}[\s\S]*?onDismiss=\{closeHistory\}[\s\S]*?<Suspense fallback=\{<ChatHistoryBodySkeleton \/>\}>[\s\S]*?<ChatHistoryContent/,
+    "Chat.tsx must wrap lazy ChatHistoryContent in ChunkErrorBoundary with a skeleton inside eager Drawer",
   );
   assert.match(
     chatSrc,
@@ -657,11 +657,11 @@ test("main.tsx, Layout.tsx, ChatWidgets.tsx, Chat.tsx, PWAInstallPrompt.tsx, Adm
     "Chat.tsx must wrap LazyToast in silent ChunkErrorBoundary with SilentToastAnnouncer",
   );
 
-  // PWAInstallPrompt.tsx wraps PWAInstallModal
+  // PWAInstallPrompt.tsx wraps PWAInstallModal with active={showModal}
   assert.match(
     pwaPromptSrc,
-    /<ChunkErrorBoundary[\s\S]*?variant="silent"[\s\S]*?onRetry=\{PWAInstallModal\.reset\}[\s\S]*?<PWAInstallModal/,
-    "PWAInstallPrompt.tsx must wrap PWAInstallModal in ChunkErrorBoundary",
+    /<ChunkErrorBoundary[\s\S]*?variant="silent"[\s\S]*?active=\{showModal\}[\s\S]*?onRetry=\{PWAInstallModal\.reset\}[\s\S]*?<PWAInstallModal/,
+    "PWAInstallPrompt.tsx must wrap PWAInstallModal in ChunkErrorBoundary with active={showModal}",
   );
 
   // Admin.tsx and InteractiveGuideViewer.tsx reuse ChunkErrorBoundary
@@ -739,4 +739,271 @@ test("page-level lazy sheets, toasts and prompts are isolated so a failed chunk 
       `${page}: the lazy notification prompt needs a silent boundary`,
     );
   }
+});
+
+test("dismissing a failed sticky-mounted LazySheetSlot does not refetch until reopened", async () => {
+  const { LazySheetSlot, retryableLazy, emitConnectivityRecovery, i18n } = await getModules();
+  await i18n.changeLanguage("en");
+
+  let loaderCalls = 0;
+  let dismissCalls = 0;
+  const FlakySheet = retryableLazy(() => {
+    loaderCalls += 1;
+    if (loaderCalls === 1) {
+      return Promise.reject(new Error("Offline chunk load"));
+    }
+    return Promise.resolve({
+      default: ({ open }) =>
+        open ? React.createElement("div", { "data-sheet-open": "true" }, "Loaded Sheet") : null,
+    });
+  });
+
+  function StickySheetHost({ open, onClose }) {
+    return React.createElement(
+      LazySheetSlot,
+      { chunk: FlakySheet, open, onClose },
+      React.createElement(FlakySheet, { open }),
+    );
+  }
+
+  await withDom(async ({ dom, container, root }) => {
+    let isOpen = true;
+    const renderHost = () => {
+      root.render(
+        React.createElement(StickySheetHost, {
+          open: isOpen,
+          onClose: () => {
+            dismissCalls += 1;
+            isOpen = false;
+            renderHost();
+          },
+        }),
+      );
+    };
+
+    await act(async () => {
+      renderHost();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    assert.equal(loaderCalls, 1, "initial open should invoke loader once");
+    assert.equal(
+      dom.findAll(container, (el) => el.getAttribute("role") === "alert").length,
+      1,
+      "overlay error fallback should appear while open",
+    );
+
+    const closeBtn = dom.findAll(
+      container,
+      (el) => el.tagName === "BUTTON" && el.textContent === "Close",
+    )[0];
+    assert.ok(closeBtn, "Close button should be rendered");
+
+    // Click Close -> hides fallback without triggering a background chunk fetch.
+    await act(async () => {
+      closeBtn.click();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    assert.equal(dismissCalls, 1, "onDismiss must be invoked");
+    assert.equal(
+      dom.findAll(container, (el) => el.getAttribute("role") === "alert").length,
+      0,
+      "error fallback must hide when sheet is dismissed",
+    );
+    assert.equal(
+      loaderCalls,
+      1,
+      "dismissing a failed sticky-mounted sheet must not trigger a background refetch",
+    );
+
+    // Transport reconnect while closed must also not trigger a background refetch.
+    await act(async () => {
+      emitConnectivityRecovery();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    assert.equal(
+      loaderCalls,
+      1,
+      "transport reconnect while inactive must not trigger a background refetch",
+    );
+
+    // Reopening transitions active from false -> true, clears error, and fetches once.
+    await act(async () => {
+      isOpen = true;
+      renderHost();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    assert.equal(loaderCalls, 2, "reopening dismissed sheet must trigger exactly one fresh load");
+    const sheetEl = dom.findAll(container, (el) => el.getAttribute("data-sheet-open") === "true");
+    assert.equal(sheetEl.length, 1, "reopened sheet should render cleanly after recovery");
+    assert.equal(sheetEl[0].textContent, "Loaded Sheet");
+  });
+});
+
+test("retrying one failed sibling boundary preserves DOM node and local useState of already-loaded sibling", async () => {
+  const { ChunkErrorBoundary, retryableLazy, i18n } = await getModules();
+  await i18n.changeLanguage("en");
+
+  let loaderCalls = 0;
+  let shouldThrowForB = true;
+
+  function StatefulCard({ id }) {
+    if (id === "B" && shouldThrowForB) {
+      throw new Error("Transient render error in sibling B");
+    }
+    const [selected, setSelected] = useState("initial");
+    return React.createElement(
+      "div",
+      { "data-card": id },
+      React.createElement("span", { "data-state": id }, selected),
+      React.createElement(
+        "button",
+        {
+          type: "button",
+          "data-toggle": id,
+          onClick: () => setSelected("candidate-2"),
+        },
+        `Select ${id}`,
+      ),
+    );
+  }
+
+  const SharedCard = retryableLazy(() => {
+    loaderCalls += 1;
+    return Promise.resolve({ default: StatefulCard });
+  });
+
+  await withDom(async ({ dom, container, root }) => {
+    const renderSiblings = (tick) =>
+      React.createElement(
+        "div",
+        { "data-tick": String(tick) },
+        React.createElement(
+          ChunkErrorBoundary,
+          { variant: "compact", onRetry: SharedCard.reset },
+          React.createElement(
+            Suspense,
+            { fallback: null },
+            React.createElement(SharedCard, { id: "A" }),
+          ),
+        ),
+        React.createElement(
+          ChunkErrorBoundary,
+          { variant: "compact", onRetry: SharedCard.reset },
+          React.createElement(
+            Suspense,
+            { fallback: null },
+            React.createElement(SharedCard, { id: "B" }),
+          ),
+        ),
+      );
+
+    await act(async () => {
+      root.render(renderSiblings(0));
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    assert.equal(loaderCalls, 1, "shared lazy loader should be invoked once");
+
+    // Sibling A is mounted; Sibling B is in error state.
+    const cardABefore = dom.findAll(container, (el) => el.getAttribute("data-card") === "A")[0];
+    assert.ok(cardABefore, "sibling A should be mounted");
+    assert.equal(
+      dom.findAll(container, (el) => el.getAttribute("role") === "alert").length,
+      1,
+      "sibling B should show error fallback",
+    );
+
+    // Mutate local useState in sibling A.
+    const toggleA = dom.findAll(container, (el) => el.getAttribute("data-toggle") === "A")[0];
+    await act(async () => {
+      toggleA.click();
+    });
+    assert.equal(
+      dom.findAll(container, (el) => el.getAttribute("data-state") === "A")[0].textContent,
+      "candidate-2",
+      "sibling A local state should update",
+    );
+
+    // Retry sibling B and also re-render parent to ensure sibling A keeps its identity.
+    shouldThrowForB = false;
+    const retryBtnB = dom.findAll(
+      container,
+      (el) => el.tagName === "BUTTON" && el.textContent.includes("Try again"),
+    )[0];
+    assert.ok(retryBtnB, "sibling B should render a Try again button");
+
+    await act(async () => {
+      retryBtnB.click();
+      root.render(renderSiblings(1));
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    assert.equal(loaderCalls, 1, "reset() on an already-resolved lazy component must be a no-op");
+    const cardAAfter = dom.findAll(container, (el) => el.getAttribute("data-card") === "A")[0];
+    assert.strictEqual(
+      cardAAfter,
+      cardABefore,
+      "sibling A DOM node must stay mounted without unmounting",
+    );
+    assert.equal(
+      dom.findAll(container, (el) => el.getAttribute("data-state") === "A")[0].textContent,
+      "candidate-2",
+      "sibling A local useState must be preserved across sibling B retry",
+    );
+    assert.equal(
+      dom.findAll(container, (el) => el.getAttribute("data-card") === "B").length,
+      1,
+      "sibling B should recover and render",
+    );
+  });
+});
+
+test("retryableLazy.reset() is a no-op while a chunk load is in flight", async () => {
+  const { retryableLazy } = await getModules();
+
+  let loaderCalls = 0;
+  let resolveLoader;
+  const DeferredLazy = retryableLazy(() => {
+    loaderCalls += 1;
+    return new Promise((resolve) => {
+      resolveLoader = resolve;
+    });
+  });
+
+  await withDom(async ({ dom, container, root }) => {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          Suspense,
+          { fallback: React.createElement("div", { "data-pending": "true" }, "Loading") },
+          React.createElement(DeferredLazy),
+        ),
+      );
+    });
+
+    assert.equal(loaderCalls, 1);
+    assert.equal(
+      dom.findAll(container, (el) => el.getAttribute("data-pending") === "true").length,
+      1,
+    );
+
+    // Calling reset() while pending must not discard the in-flight load.
+    DeferredLazy.reset();
+
+    await act(async () => {
+      resolveLoader({
+        default: () => React.createElement("div", { "data-done": "true" }, "Done"),
+      });
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    assert.equal(loaderCalls, 1, "in-flight reset() must not trigger a duplicate loader call");
+    assert.equal(
+      dom.findAll(container, (el) => el.getAttribute("data-done") === "true").length,
+      1,
+    );
+  });
 });

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 from app.config import settings
@@ -28,6 +29,7 @@ from app.integrations.base import (
     ServiceClient,
     ServiceMaintenanceError,
     async_ttl_cache,
+    log_integration_failure,
     sanitize_error_message,
 )
 from app.resilience import run_bounded_batch
@@ -264,7 +266,12 @@ class PulsarrClient(ServiceClient):
 
         users_raw = [] if isinstance(users_res, Exception) else (users_res or [])
         if isinstance(users_res, Exception):
-            log.warning("Pulsarr list_users failed while resolving approvals: %s", users_res)
+            log_integration_failure(
+                log,
+                "Pulsarr list_users failed while resolving approvals",
+                users_res,
+                service=self.name,
+            )
 
         user_map = {
             str(u.get("id")): (u.get("name") or u.get("username") or str(u.get("id")))
@@ -398,13 +405,21 @@ class PulsarrClient(ServiceClient):
             if entry.ok and isinstance(entry.value, dict):
                 out[entry.item] = entry.value
             elif not entry.skipped:
-                if isinstance(entry.error, Exception) and first_error is None:
-                    first_error = entry.error
-                log.warning(
-                    "Pulsarr quota fallback failed for user %s: %s",
-                    entry.item,
-                    entry.error if entry.error is not None else entry.value,
-                )
+                if isinstance(entry.error, Exception):
+                    if first_error is None:
+                        first_error = entry.error
+                    log_integration_failure(
+                        log,
+                        f"Pulsarr quota fallback failed for user {entry.item}",
+                        entry.error,
+                        service=self.name,
+                    )
+                else:
+                    log.warning(
+                        "Pulsarr quota fallback failed for user %s: %s",
+                        entry.item,
+                        sanitize_error_message(entry.value),
+                    )
         if outcome.aborted:
             log.debug(
                 "Pulsarr quota fallback aborted after %d/%d user(s): %s",
@@ -461,8 +476,19 @@ class PulsarrClient(ServiceClient):
                         out[uid] = entry
         return out
 
-    async def get_user_requests(self, pulsarr_user_id: str) -> list[dict]:
-        """This user's pending approvals and held watchlist items, normalised for the agent."""
+    async def get_user_requests_with_status(self, pulsarr_user_id: str) -> dict[str, Any]:
+        """Return user's pending approvals and held watchlist items with partial-failure metadata."""
+        if "get_user_requests" in getattr(self, "__dict__", {}):
+            items = await self.get_user_requests(pulsarr_user_id)
+            if isinstance(items, dict) and "items" in items:
+                return items
+            return {
+                "items": items if isinstance(items, list) else [],
+                "degraded": False,
+                "degraded_reason": None,
+                "failed_subcalls": [],
+            }
+
         approval_res, watchlist_res = await asyncio.gather(
             self.get_approval_requests(),
             self.get_user_watchlist(pulsarr_user_id),
@@ -471,14 +497,31 @@ class PulsarrClient(ServiceClient):
         if isinstance(approval_res, Exception) and isinstance(watchlist_res, Exception):
             raise approval_res
 
+        failed_subcalls: list[str] = []
+        failure_reasons: list[str] = []
+
         if isinstance(approval_res, Exception):
-            log.warning("Pulsarr approval requests fetch failed for %s: %s", pulsarr_user_id, approval_res)
+            sanitized = log_integration_failure(
+                log,
+                f"Pulsarr approval requests fetch failed for {pulsarr_user_id}",
+                approval_res,
+                service=self.name,
+            )
+            failed_subcalls.append("approval_requests")
+            failure_reasons.append(sanitized)
             requests_raw: list[dict] = []
         else:
             requests_raw = approval_res or []
 
         if isinstance(watchlist_res, Exception):
-            log.warning("Pulsarr watchlist fetch failed for %s: %s", pulsarr_user_id, watchlist_res)
+            sanitized = log_integration_failure(
+                log,
+                f"Pulsarr watchlist fetch failed for {pulsarr_user_id}",
+                watchlist_res,
+                service=self.name,
+            )
+            failed_subcalls.append("watchlist")
+            failure_reasons.append(sanitized)
             watchlist_raw: list[dict] = []
         else:
             watchlist_raw = watchlist_res or []
@@ -540,7 +583,24 @@ class PulsarrClient(ServiceClient):
                 }
             )
 
-        return combined
+        degraded = bool(failed_subcalls)
+        degraded_reason: str | None = None
+        if failed_subcalls:
+            unique_reasons = list(dict.fromkeys(r for r in failure_reasons if r))
+            degraded_reason = sanitize_error_message(
+                "; ".join(unique_reasons) if unique_reasons else "Partial Pulsarr requests failure"
+            )
+        return {
+            "items": combined,
+            "degraded": degraded,
+            "degraded_reason": degraded_reason,
+            "failed_subcalls": failed_subcalls,
+        }
+
+    async def get_user_requests(self, pulsarr_user_id: str) -> list[dict]:
+        """This user's pending approvals and held watchlist items, normalised for the agent."""
+        result = await self.get_user_requests_with_status(pulsarr_user_id)
+        return result["items"]
 
     async def get_user_limit_summary(
         self,
@@ -574,33 +634,53 @@ class PulsarrClient(ServiceClient):
         failure_reasons: list[str] = []
 
         if isinstance(movie_q_res, Exception):
-            log.warning("Pulsarr movie quota fetch failed for %s: %s", pulsarr_user_id, movie_q_res)
+            sanitized = log_integration_failure(
+                log,
+                f"Pulsarr movie quota fetch failed for {pulsarr_user_id}",
+                movie_q_res,
+                service=self.name,
+            )
             failed_subcalls.append("movie_quota")
-            failure_reasons.append(sanitize_error_message(movie_q_res))
+            failure_reasons.append(sanitized)
             movie_q: dict[str, Any] | None = None
         else:
             movie_q = movie_q_res if isinstance(movie_q_res, dict) else None
 
         if isinstance(show_q_res, Exception):
-            log.warning("Pulsarr show quota fetch failed for %s: %s", pulsarr_user_id, show_q_res)
+            sanitized = log_integration_failure(
+                log,
+                f"Pulsarr show quota fetch failed for {pulsarr_user_id}",
+                show_q_res,
+                service=self.name,
+            )
             failed_subcalls.append("show_quota")
-            failure_reasons.append(sanitize_error_message(show_q_res))
+            failure_reasons.append(sanitized)
             show_q: dict[str, Any] | None = None
         else:
             show_q = show_q_res if isinstance(show_q_res, dict) else None
 
         if isinstance(held_res, Exception):
-            log.warning("Pulsarr held count fetch failed for %s: %s", pulsarr_user_id, held_res)
+            sanitized = log_integration_failure(
+                log,
+                f"Pulsarr held count fetch failed for {pulsarr_user_id}",
+                held_res,
+                service=self.name,
+            )
             failed_subcalls.append("pending_held_count")
-            failure_reasons.append(sanitize_error_message(held_res))
+            failure_reasons.append(sanitized)
             held_counts = {"movie": 0, "show": 0}
         else:
             held_counts = held_res if isinstance(held_res, dict) else {"movie": 0, "show": 0}
 
         if isinstance(watchlist_res, Exception):
-            log.warning("Pulsarr watchlist fetch failed for %s: %s", pulsarr_user_id, watchlist_res)
+            sanitized = log_integration_failure(
+                log,
+                f"Pulsarr watchlist fetch failed for {pulsarr_user_id}",
+                watchlist_res,
+                service=self.name,
+            )
             failed_subcalls.append("watchlist")
-            failure_reasons.append(sanitize_error_message(watchlist_res))
+            failure_reasons.append(sanitized)
             watchlist_raw: list[dict] = []
         else:
             watchlist_raw = watchlist_res if isinstance(watchlist_res, list) else []
@@ -681,7 +761,12 @@ async def resolve_pulsarr_user_id(
     except Exception as exc:  # noqa: BLE001 - best-effort user resolution
         if raise_on_error:
             raise
-        log.warning("Could not resolve Pulsarr user id for %s: %s", getattr(user, "username", "?"), exc)
+        log_integration_failure(
+            log,
+            f"Could not resolve Pulsarr user id for {getattr(user, 'username', '?')}",
+            exc,
+            service=pulsarr.name,
+        )
         return None
     if rec and rec.get("id") is not None:
         return str(rec["id"])
@@ -704,19 +789,28 @@ async def ensure_pulsarr_user_id(
     from app.models import User as UserModel
 
     if session is not None:
+        cm = nullcontext(session)
+    elif session_factory is not None:
+        cm = session_factory()
+    else:
+        from app.db import open_session
+
+        cm = open_session()
+
+    with cm as db_session:
         try:
             user.pulsarr_user_id = pid
             db_user = (
-                session.get(UserModel, user.id)
+                db_session.get(UserModel, user.id)
                 if getattr(user, "id", None) is not None
                 else None
             )
             if db_user is not None:
                 db_user.pulsarr_user_id = pid
-                session.add(db_user)
+                db_session.add(db_user)
             else:
-                session.add(user)
-            session.commit()
+                db_session.add(user)
+            db_session.commit()
             return user.pulsarr_user_id
         except Exception as exc:  # noqa: BLE001 - best-effort user resolution
             log.warning(
@@ -725,37 +819,7 @@ async def ensure_pulsarr_user_id(
                 exc,
             )
             try:
-                session.rollback()
-            except Exception:  # noqa: BLE001
-                pass
-        return None
-
-    from app.db import open_session
-
-    cm = session_factory() if session_factory is not None else open_session()
-    with cm as own_session:
-        try:
-            user.pulsarr_user_id = pid
-            db_user = (
-                own_session.get(UserModel, user.id)
-                if getattr(user, "id", None) is not None
-                else None
-            )
-            if db_user is not None:
-                db_user.pulsarr_user_id = pid
-                own_session.add(db_user)
-            else:
-                own_session.add(user)
-            own_session.commit()
-            return user.pulsarr_user_id
-        except Exception as exc:  # noqa: BLE001 - best-effort user resolution
-            log.warning(
-                "Could not persist Pulsarr user id for %s: %s",
-                getattr(user, "username", "?"),
-                exc,
-            )
-            try:
-                own_session.rollback()
+                db_session.rollback()
             except Exception:  # noqa: BLE001
                 pass
     return None
