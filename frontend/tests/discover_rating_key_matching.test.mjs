@@ -329,7 +329,10 @@ test("Requests.tsx clears requestedKeys on cancel and watchlist removal and rend
     discoverSrc.includes("matchDiscoverCandidateStatus(c, discoverStatusIndex)"),
     "Discover rows must match via matchDiscoverCandidateStatus",
   );
-  // Distinct year and media type badges
-  assert.match(discoverSrc, /\{(?:c|candidate)\.year != null && \(\s*<span[^>]*>\s*\{(?:c|candidate)\.year\}/);
-  assert.match(discoverSrc, /<span[^>]*>\s*\{mediaTypeLabel\}/);
+  // Dedicated dot-separated year and media type metadata line
+  assert.match(
+    discoverSrc,
+    /\[(?:c|candidate)\.year,\s*mediaTypeLabel\]\.filter\(Boolean\)\.join\(" · "\)/,
+  );
+  assert.match(discoverSrc, /<p[^>]*>\s*\{metadataLine\}\s*<\/p>/);
 });
