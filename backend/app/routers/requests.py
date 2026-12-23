@@ -34,6 +34,7 @@ from app.integrations.base import (
     call_integration,
     ensure_maintenance_state_loaded,
     is_service_in_maintenance,
+    log_integration_failure,
     record_maintenance,
     sanitize_error_message,
 )
@@ -1259,24 +1260,38 @@ async def get_my_requests(
             record_maintenance(maintenance, source)
             continue
         if isinstance(res, Exception):
-            sanitized = sanitize_error_message(res)
             if key == "downloads":
-                log.warning("Download telemetry unavailable for %s: %s", user.username, sanitized)
                 source = (
                     res.service
                     if isinstance(res, IntegrationError) and res.service
                     else "downloads"
                 )
+                sanitized = log_integration_failure(
+                    log,
+                    f"Download telemetry unavailable for {user.username}",
+                    res,
+                    service=source,
+                )
             elif key == "availability":
-                log.warning("Failed to fetch availability for %s: %s", user.username, sanitized)
                 source = (
                     res.service
                     if isinstance(res, IntegrationError) and res.service
                     else "availability"
                 )
+                sanitized = log_integration_failure(
+                    log,
+                    f"Failed to fetch availability for {user.username}",
+                    res,
+                    service=source,
+                )
             else:
-                log.warning("Failed to fetch %s for %s: %s", key, user.username, sanitized)
                 source = _task_source_map.get(key, key)
+                sanitized = log_integration_failure(
+                    log,
+                    f"Failed to fetch {key} for {user.username}",
+                    res,
+                    service=source,
+                )
             degraded.setdefault(source, sanitized)
             continue
         if isinstance(res, IntegrationCallResult):
