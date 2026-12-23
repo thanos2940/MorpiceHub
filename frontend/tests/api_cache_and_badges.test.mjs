@@ -619,7 +619,7 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
       if (url.endsWith("/auth/logout")) {
         return jsonResponse({ status: "ok" });
       }
-      if (url.endsWith("/status")) {
+      if (url.endsWith("/status/me")) {
         return jsonResponse({ detail: "Unauthorized" }, 401);
       }
       return jsonResponse({ ok: true });
@@ -638,7 +638,7 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     // Repopulate then trigger 401
     await apiMod.api.myRequests();
     assert.ok(apiMod.peekApiCache("/requests/me"));
-    await assert.rejects(() => apiMod.api.serverStatus(), apiMod.ApiError);
+    await assert.rejects(() => apiMod.api.myStatus(), apiMod.ApiError);
     assert.equal(apiMod.peekApiCache("/requests/me"), undefined);
   });
 
@@ -1502,25 +1502,11 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     assert.equal(apiMod.peekApiCache("/requests/upcoming"), undefined);
   });
 
-  it("does not cache responses with non-empty arr_health.degraded on /status and /admin/overview", async () => {
-    let statusArrRecovered = false;
+  it("does not cache responses with non-empty arr_health.degraded on /admin/overview", async () => {
     let overviewArrRecovered = false;
 
     globalThis.fetch = async (url, init) => {
       fetchCalls.push({ url, method: init?.method ?? "GET" });
-      if (url.endsWith("/status")) {
-        return jsonResponse({
-          available: true,
-          is_online: true,
-          telemetry_state: "online",
-          arr_health: {
-            radarr: [],
-            sonarr: [],
-            degraded: statusArrRecovered ? {} : { radarr: "connection timed out" },
-            status: { radarr: statusArrRecovered ? "healthy" : "error", sonarr: "healthy" },
-          },
-        });
-      }
       if (url.endsWith("/admin/overview")) {
         return jsonResponse({
           open_escalations: 0,
@@ -1542,23 +1528,6 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
       return jsonResponse({ ok: true });
     };
 
-    // /status with arr_health.degraded populated bypasses cache
-    const degradedStatus = await apiMod.api.serverStatus();
-    assert.equal(degradedStatus.available, true);
-    assert.equal(degradedStatus.arr_health?.degraded?.radarr, "connection timed out");
-    assert.equal(apiMod.peekApiCache("/status"), undefined);
-
-    // After recovery, /status caches normally
-    statusArrRecovered = true;
-    await apiMod.api.serverStatus();
-    assert.equal(fetchCalls.length, 2);
-    assert.ok(apiMod.peekApiCache("/status"));
-
-    // Forced fetch with arr_health.degraded evicts /status cache entry
-    statusArrRecovered = false;
-    await apiMod.api.serverStatus({ force: true });
-    assert.equal(apiMod.peekApiCache("/status"), undefined);
-
     // /admin/overview with arr_health.degraded populated bypasses cache
     const degradedOverview = await apiMod.api.adminOverview();
     assert.equal(degradedOverview.arr_health.degraded.sonarr, "upstream 500");
@@ -1567,54 +1536,39 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     // After recovery, /admin/overview caches normally
     overviewArrRecovered = true;
     await apiMod.api.adminOverview();
+    assert.equal(fetchCalls.length, 2);
     assert.ok(apiMod.peekApiCache("/admin/overview"));
+
+    // Forced fetch with arr_health.degraded evicts /admin/overview cache entry
+    overviewArrRecovered = false;
+    await apiMod.api.adminOverview({ force: true });
+    assert.equal(apiMod.peekApiCache("/admin/overview"), undefined);
   });
 
   it("bypasses cache for transient available: false but retains cache for maintenance: true and telemetry_state: unconfigured", async () => {
-    let statusMode = "error";
     let myStatusMode = "error";
     let downloadsMode = "error";
 
     globalThis.fetch = async (url, init) => {
       fetchCalls.push({ url, method: init?.method ?? "GET" });
-      if (url.endsWith("/status")) {
-        if (statusMode === "error") {
-          return jsonResponse({
-            available: false,
-            is_online: false,
-            telemetry_state: "error",
-            reason: "Tautulli unreachable",
-          });
-        }
-        if (statusMode === "maintenance") {
-          return jsonResponse({
-            available: false,
-            is_online: false,
-            telemetry_state: "maintenance",
-            maintenance: true,
-            reason: "Tautulli is in maintenance mode",
-          });
-        }
-        if (statusMode === "unconfigured") {
-          return jsonResponse({
-            available: false,
-            is_online: false,
-            telemetry_state: "unconfigured",
-            reason: "Tautulli is not configured",
-          });
-        }
-        return jsonResponse({
-          available: true,
-          is_online: true,
-          telemetry_state: "online",
-        });
-      }
       if (url.endsWith("/status/me")) {
         if (myStatusMode === "error") {
-          return jsonResponse({ available: false, sessions: [] });
+          return jsonResponse({ available: false, telemetry_state: "error", sessions: [] });
         }
         if (myStatusMode === "maintenance") {
-          return jsonResponse({ available: false, maintenance: true, sessions: [] });
+          return jsonResponse({
+            available: false,
+            telemetry_state: "maintenance",
+            maintenance: true,
+            sessions: [],
+          });
+        }
+        if (myStatusMode === "unconfigured") {
+          return jsonResponse({
+            available: false,
+            telemetry_state: "unconfigured",
+            sessions: [],
+          });
         }
         return jsonResponse({ available: true, sessions: [{ session_id: "s1" }] });
       }
@@ -1639,47 +1593,7 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
       return jsonResponse({ ok: true });
     };
 
-    // 1. Transient /status error (available: false, telemetry_state: "error") bypasses cache
-    const statusErr = await apiMod.api.serverStatus();
-    assert.equal(statusErr.available, false);
-    assert.equal(apiMod.peekApiCache("/status"), undefined);
-
-    // 2. Planned maintenance on /status (maintenance: true) caches normally within LIVE TTL
-    statusMode = "maintenance";
-    const statusMaint = await apiMod.api.serverStatus();
-    assert.equal(statusMaint.available, false);
-    assert.equal(statusMaint.maintenance, true);
-    assert.equal(apiMod.peekApiCache("/status")?.maintenance, true);
-    const callsBeforeMaintHit = fetchCalls.length;
-    now += 1_000;
-    await apiMod.api.serverStatus();
-    assert.equal(
-      fetchCalls.length,
-      callsBeforeMaintHit,
-      "maintenance /status response must be served from cache within LIVE TTL",
-    );
-
-    // 3. Unconfigured /status (telemetry_state: "unconfigured") caches normally within LIVE TTL
-    apiMod.clearApiCache();
-    statusMode = "unconfigured";
-    const statusUnconf = await apiMod.api.serverStatus();
-    assert.equal(statusUnconf.telemetry_state, "unconfigured");
-    assert.equal(apiMod.peekApiCache("/status")?.telemetry_state, "unconfigured");
-    const callsBeforeUnconfHit = fetchCalls.length;
-    now += 1_000;
-    await apiMod.api.serverStatus();
-    assert.equal(
-      fetchCalls.length,
-      callsBeforeUnconfHit,
-      "unconfigured /status response must be served from cache within LIVE TTL",
-    );
-
-    // 4. Forced transient error evicts prior cached /status entry
-    statusMode = "error";
-    await apiMod.api.serverStatus({ force: true });
-    assert.equal(apiMod.peekApiCache("/status"), undefined);
-
-    // 5. /status/me: transient available: false bypasses cache; maintenance: true caches
+    // 1. /status/me: transient available: false bypasses cache; maintenance: true caches
     const myStatusErr = await apiMod.api.myStatus();
     assert.equal(myStatusErr.available, false);
     assert.equal(apiMod.peekApiCache("/status/me"), undefined);
@@ -1687,12 +1601,37 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     myStatusMode = "maintenance";
     await apiMod.api.myStatus();
     assert.equal(apiMod.peekApiCache("/status/me")?.available, false);
+    assert.equal(apiMod.peekApiCache("/status/me")?.maintenance, true);
     const callsBeforeMyMaintHit = fetchCalls.length;
     now += 1_000;
     await apiMod.api.myStatus();
-    assert.equal(fetchCalls.length, callsBeforeMyMaintHit);
+    assert.equal(
+      fetchCalls.length,
+      callsBeforeMyMaintHit,
+      "maintenance /status/me response must be served from cache within LIVE TTL",
+    );
 
-    // 6. /status/downloads: transient available: false bypasses cache; maintenance: true caches
+    // 2. Unconfigured /status/me (telemetry_state: "unconfigured") caches normally within LIVE TTL
+    apiMod.clearApiCache();
+    myStatusMode = "unconfigured";
+    const myStatusUnconf = await apiMod.api.myStatus();
+    assert.equal(myStatusUnconf.telemetry_state, "unconfigured");
+    assert.equal(apiMod.peekApiCache("/status/me")?.telemetry_state, "unconfigured");
+    const callsBeforeUnconfHit = fetchCalls.length;
+    now += 1_000;
+    await apiMod.api.myStatus();
+    assert.equal(
+      fetchCalls.length,
+      callsBeforeUnconfHit,
+      "unconfigured /status/me response must be served from cache within LIVE TTL",
+    );
+
+    // 3. Forced transient error evicts prior cached /status/me entry
+    myStatusMode = "error";
+    await apiMod.api.myStatus({ force: true });
+    assert.equal(apiMod.peekApiCache("/status/me"), undefined);
+
+    // 4. /status/downloads: transient available: false bypasses cache; maintenance: true caches
     const dlErr = await apiMod.api.downloads();
     assert.equal(dlErr.available, false);
     assert.equal(apiMod.peekApiCache("/status/downloads"), undefined);

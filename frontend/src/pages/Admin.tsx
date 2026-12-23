@@ -13,7 +13,6 @@ import {
   type MutableRefObject,
   type ReactNode,
 } from "react";
-import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
@@ -271,15 +270,6 @@ function AdminPanelContainer({
       {children}
     </section>
   );
-}
-
-/** Localized primary message only (see resolveAdminError for the diagnostic split). */
-export function resolveAdminErrorMessage(
-  err: unknown,
-  t: TFunction,
-  fallback: string,
-): string {
-  return resolveAdminError(err, t, fallback).message;
 }
 
 export function shouldAutoRouteToApprovals(
