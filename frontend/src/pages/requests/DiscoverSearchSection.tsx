@@ -68,63 +68,65 @@ const DiscoverCandidateRow = memo(function DiscoverCandidateRow({
       ? "bg-positive/[0.14] text-positive"
       : "btn-tinted";
 
+  const metadataLine = [candidate.year, mediaTypeLabel].filter(Boolean).join(" · ");
+
   return (
-    <li className="row gap-3.5 py-3">
-      <Poster src={candidate.thumb} alt={candidate.title} className="h-[72px] w-12 rounded-lg" />
-      <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-center gap-1.5">
+    <li className="row items-start gap-3.5 py-3 sm:items-center">
+      <Poster
+        src={candidate.thumb}
+        alt={candidate.title}
+        className="h-[72px] w-12 shrink-0 rounded-lg"
+      />
+      <div className="flex min-w-0 flex-1 flex-col gap-2.5 sm:flex-row sm:items-center sm:gap-3.5">
+        <div className="min-w-0 flex-1">
           <p
-            className="min-w-0 truncate text-body font-semibold text-label"
+            className="line-clamp-2 text-body font-semibold text-label"
             title={candidate.title}
           >
             {candidate.title}
           </p>
-          {candidate.year != null && (
-            <span className="inline-flex shrink-0 items-center rounded-md bg-fill-2 px-2 py-0.5 text-caption font-medium tabular-nums text-label-2">
-              {candidate.year}
-            </span>
-          )}
-          <span className="inline-flex shrink-0 items-center rounded-md bg-fill-2 px-2 py-0.5 text-caption font-medium text-label-2">
-            {mediaTypeLabel}
-          </span>
-        </div>
-        {candidate.summary && (
-          <p className="mt-1 line-clamp-1 text-footnote text-label-3">
-            {candidate.summary}
+          <p className="mt-0.5 text-subhead tabular-nums text-label-2">
+            {metadataLine}
           </p>
-        )}
-      </div>
-      <button
-        type="button"
-        disabled={isRequesting || isRequested}
-        onClick={() => void onRequest(candidate)}
-        className={[
-          "btn btn-sm shrink-0 disabled:opacity-100",
-          statusToneClass,
-        ].join(" ")}
-      >
-        {isRequesting ? (
-          <Spinner className="h-4 w-4" />
-        ) : badgeConfig ? (
-          <>
-            {badgeConfig.icon === "check" ? (
+          {candidate.summary && (
+            <p className="mt-1 line-clamp-2 text-footnote text-label-3 sm:line-clamp-1">
+              {candidate.summary}
+            </p>
+          )}
+        </div>
+        <button
+          type="button"
+          disabled={isRequesting || isRequested}
+          onClick={() => void onRequest(candidate)}
+          className={[
+            "btn btn-sm shrink-0 disabled:opacity-100",
+            "self-start whitespace-nowrap sm:self-center",
+            statusToneClass,
+          ].join(" ")}
+        >
+          {isRequesting ? (
+            <Spinner className="h-4 w-4" />
+          ) : badgeConfig ? (
+            <>
+              {badgeConfig.icon === "check" ? (
+                <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
+              ) : badgeConfig.icon === "alert" ? (
+                <AlertIcon className="h-4 w-4 [stroke-width:2.2]" />
+              ) : (
+                <ClockIcon className="h-4 w-4 [stroke-width:2.2]" />
+              )}
+              <span>{t(badgeConfig.labelKey)}</span>
+            </>
+          ) : isSessionRequested ? (
+            <>
               <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
-            ) : badgeConfig.icon === "alert" ? (
-              <AlertIcon className="h-4 w-4 [stroke-width:2.2]" />
-            ) : (
-              <ClockIcon className="h-4 w-4 [stroke-width:2.2]" />
-            )}
-            <span>{t(badgeConfig.labelKey)}</span>
-          </>
-        ) : isSessionRequested ? (
-          <>
-            <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
-            <span>{t("requests.requested")}</span>
-          </>
-        ) : (
-          <span>{t("requests.request")}</span>
-        )}
-      </button>
+              <span>{t("requests.requested")}</span>
+            </>
+          ) : (
+            <span>{t("requests.request")}</span>
+          )}
+        </button>
+      </div>
     </li>
   );
 });
