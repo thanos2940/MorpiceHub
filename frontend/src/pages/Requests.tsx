@@ -2083,6 +2083,7 @@ export default function RequestsPage() {
 
   const hasRequestsDegraded = Object.keys(requestsDegraded).length > 0;
   const hasRequestsMaintenance = requestsMaintenance.length > 0;
+  const hasRenderedItems = requests.length > 0 || filteredRequests.length > 0;
   const hasLeavingDegraded = Object.keys(leavingDegraded).length > 0;
   const hasLeavingMaintenance = leavingMaintenance.length > 0;
   const requestsDegradedServices = useMemo(
@@ -2405,14 +2406,14 @@ export default function RequestsPage() {
                 <RequestCardSkeleton variant="compact" />
               ) : (
                 <>
-                  {loadFailed && requests.length > 0 && (
+                  {loadFailed && hasRenderedItems && (
                     <InlineErrorBanner
                       message={t("requests.loadFailed")}
                       onRetry={() => void fetchMyRequests(true)}
                       className="mb-4"
                     />
                   )}
-                  {!loadFailed && hasRequestsMaintenance && requests.length > 0 && (
+                  {!loadFailed && hasRequestsMaintenance && hasRenderedItems && (
                     <ServiceStatusNotice
                       kind="maintenance"
                       variant="banner"
@@ -2423,7 +2424,7 @@ export default function RequestsPage() {
                       className="mb-4"
                     />
                   )}
-                  {!loadFailed && hasRequestsDegraded && (
+                  {!loadFailed && hasRequestsDegraded && hasRenderedItems && (
                     <InlineErrorBanner
                       message={t("requests.degradedWarning", {
                         services: requestsDegradedServices,
@@ -2526,6 +2527,17 @@ export default function RequestsPage() {
                       title={t("requests.maintenanceTitle")}
                       message={t("requests.maintenanceWarning", {
                         services: requestsMaintenanceServices,
+                      })}
+                      onRetry={() => void fetchMyRequests(true)}
+                    />
+                  ) : hasRequestsDegraded && requests.length === 0 ? (
+                    <ServiceStatusNotice
+                      kind="degraded"
+                      variant="empty"
+                      framed={false}
+                      title={t("requests.degradedTitle")}
+                      message={t("requests.degradedWarning", {
+                        services: requestsDegradedServices,
                       })}
                       onRetry={() => void fetchMyRequests(true)}
                     />

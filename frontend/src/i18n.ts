@@ -1050,6 +1050,7 @@ export const en = {
     failedToCancel: "Could not cancel request. Please try again.",
     loadFailed: "Couldn't load your requests",
     loadFailedBlurb: "The hub couldn't be reached, so this list may be out of date. Nothing you requested has been lost.",
+    degradedTitle: "Request sources temporarily unavailable",
     degradedWarning: "Some sources are temporarily unavailable ({{services}}). Showing available data — results may be incomplete.",
     degradedServices: {
       downloads: "download queue",
@@ -2422,6 +2423,7 @@ export const el: typeof en = {
     failedToCancel: "Αποτυχία ακύρωσης αιτήματος. Δοκίμασε ξανά.",
     loadFailed: "Δεν φόρτωσαν τα αιτήματά σου",
     loadFailedBlurb: "Δεν μπόρεσα να επικοινωνήσω με τον server, οπότε η λίστα μπορεί να μην είναι ενημερωμένη. Δεν χάθηκε τίποτα από όσα ζήτησες.",
+    degradedTitle: "Οι πηγές αιτημάτων δεν είναι διαθέσιμες προσωρινά",
     degradedWarning: "Ορισμένες υπηρεσίες δεν είναι διαθέσιμες προσωρινά ({{services}}). Εμφανίζονται τα διαθέσιμα δεδομένα — η λίστα μπορεί να είναι ελλιπής.",
     degradedServices: {
       downloads: "ουρά λήψεων",

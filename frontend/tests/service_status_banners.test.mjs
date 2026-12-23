@@ -230,6 +230,24 @@ test("ServiceStatusNotice renders distinct maintenance and degraded banners and 
     assert.match(degradedEmpty, /role="alert"/);
     assert.match(degradedEmpty, /bg-warning\/\[0\.12\] text-warning/);
     assert.match(degradedEmpty, new RegExp(tFixed("subtitles.searchDegradedTitle")));
+
+    // Degraded unframed empty state for Requests uses role="alert", localized title/warning, and Retry
+    const requestsDegradedEmpty = await renderInLang(
+      lang,
+      React.createElement(ServiceStatusNotice, {
+        kind: "degraded",
+        variant: "empty",
+        framed: false,
+        title: tFixed("requests.degradedTitle"),
+        message: tFixed("requests.degradedWarning", { services: "Radarr" }),
+        onRetry: () => {},
+      }),
+    );
+    assert.match(requestsDegradedEmpty, /role="alert"/);
+    assert.doesNotMatch(requestsDegradedEmpty, /card px-6 py-10/);
+    assert.match(requestsDegradedEmpty, /bg-warning\/\[0\.12\] text-warning/);
+    assert.match(requestsDegradedEmpty, new RegExp(tFixed("requests.degradedTitle")));
+    assert.match(requestsDegradedEmpty, new RegExp(tFixed("common.retry")));
   }
 });
 
