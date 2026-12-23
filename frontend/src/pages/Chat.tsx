@@ -10,7 +10,6 @@ import {
   useRef,
   useState,
   type ClipboardEvent,
-  type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
@@ -137,7 +136,7 @@ import {
   ThinkingPill,
   type ChatComposerState,
 } from "../components/ChatEffects";
-import { NavBar } from "../components/NavBar";
+import { BarButton, NavBar } from "../components/NavBar";
 import { useReportIssue } from "../components/Layout";
 import { SidebarSlot } from "../components/SidebarSlot";
 import { useChatRequestLifecycle } from "../hooks/useChatRequestLifecycle";
@@ -3011,10 +3010,34 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   return (
     <div className="relative isolate flex h-full min-h-0 flex-1 flex-col overflow-hidden">
       <ChatStage phase={stagePhase} invokeKey={stageInvokeKey} active={active} />
-      {/* Only the title up here: History and New chat sit beside the
-          composer, where a thumb reaches them, and the owner is one message
-          to the Assistant away rather than a button in the corner. */}
-      <NavBar title={t("chat.title")} scrolled={!atTop} />
+      {/* On phones and tablets, History and New chat live in the NavBar so the
+          composer gets the full horizontal width (especially while a Plex stream
+          is attached or the soft keyboard is open). On desktop (`lg`+), the
+          sidebar hosts both actions and these BarButtons stay hidden. */}
+      <NavBar
+        title={t("chat.title")}
+        scrolled={!atTop}
+        leading={
+          <BarButton
+            label={t("chat.history")}
+            onClick={openHistory}
+            className="lg:hidden"
+          >
+            <HistoryIcon className="h-[22px] w-[22px]" />
+          </BarButton>
+        }
+        trailing={
+          canStartNewChat ? (
+            <BarButton
+              label={t("chat.newChat")}
+              onClick={startNewChat}
+              className="lg:hidden"
+            >
+              <ComposeIcon className="h-[21px] w-[21px]" />
+            </BarButton>
+          ) : undefined
+        }
+      />
 
       {/* Conversation history lives in the desktop sidebar rather than behind
           a button — on a wide screen there is room for it to simply be there. */}
@@ -3302,30 +3325,20 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                         className="px-2"
                       />
                     )}
-                    <div className="flex items-end gap-2">
-                      <ComposerSideButton label={t("chat.history")} onClick={openHistory}>
-                        <HistoryIcon className="h-[22px] w-[22px]" />
-                      </ComposerSideButton>
-                      <div className="min-w-0 flex-1">
-                        <ChatComposer
-                          ref={landingComposerRef}
-                          variant="landing"
-                          hasPendingImage={Boolean(pendingImage)}
-                          attachedStream={attachedStream}
-                          activeSession={activeSession}
-                          onToggleStream={handleToggleStream}
-                          onAttachImageClick={handleAttachImageClick}
-                          onPaste={handlePaste}
-                          onSubmit={handleComposerSubmit}
-                          onBlur={handleLandingBlur}
-                          lang={lang}
-                        />
-                      </div>
-                      {canStartNewChat && (
-                        <ComposerSideButton label={t("chat.newChat")} onClick={startNewChat}>
-                          <ComposeIcon className="h-[21px] w-[21px]" />
-                        </ComposerSideButton>
-                      )}
+                    <div className="min-w-0">
+                      <ChatComposer
+                        ref={landingComposerRef}
+                        variant="landing"
+                        hasPendingImage={Boolean(pendingImage)}
+                        attachedStream={attachedStream}
+                        activeSession={activeSession}
+                        onToggleStream={handleToggleStream}
+                        onAttachImageClick={handleAttachImageClick}
+                        onPaste={handlePaste}
+                        onSubmit={handleComposerSubmit}
+                        onBlur={handleLandingBlur}
+                        lang={lang}
+                      />
                     </div>
                   </div>
 
@@ -3449,7 +3462,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           home screen the question field above takes its place. `touch-none`
           stops drags on the bar from chaining into viewport or shell scroll. */}
       <div
-        className={`relative z-10 shrink-0 touch-none select-none overscroll-none px-5 pt-2 transition-colors duration-[1600ms] sm:px-6 lg:px-8 ${
+        className={`relative z-10 shrink-0 touch-none select-none overscroll-none px-4 pt-2 transition-colors duration-[1600ms] sm:px-6 lg:px-8 ${
           stageActive ? "bg-transparent" : "bg-canvas/95"
         } ${(!loadingConversation && messages.length === 0) || threadLoadError !== null ? "hidden" : ""}`}
         style={{ paddingBottom: "max(var(--tabbar-space), 16px)" }}
@@ -3495,31 +3508,21 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
             className="mx-auto mb-2 w-full max-w-3xl px-2"
           />
         )}
-        <div className="mx-auto flex w-full max-w-3xl items-end gap-2">
-          <ComposerSideButton label={t("chat.history")} onClick={openHistory}>
-            <HistoryIcon className="h-[22px] w-[22px]" />
-          </ComposerSideButton>
-          <div className="min-w-0 flex-1">
-            <ChatComposer
-              ref={threadComposerRef}
-              variant="thread"
-              busy={busy}
-              hasPendingImage={Boolean(pendingImage)}
-              attachedStream={attachedStream}
-              activeSession={activeSession}
-              onToggleStream={handleToggleStream}
-              onAttachImageClick={handleAttachImageClick}
-              onPaste={handlePaste}
-              onSubmit={handleComposerSubmit}
-              onStop={stopGenerating}
-              lang={lang}
-            />
-          </div>
-          {canStartNewChat && (
-            <ComposerSideButton label={t("chat.newChat")} onClick={startNewChat}>
-              <ComposeIcon className="h-[21px] w-[21px]" />
-            </ComposerSideButton>
-          )}
+        <div className="mx-auto w-full max-w-3xl">
+          <ChatComposer
+            ref={threadComposerRef}
+            variant="thread"
+            busy={busy}
+            hasPendingImage={Boolean(pendingImage)}
+            attachedStream={attachedStream}
+            activeSession={activeSession}
+            onToggleStream={handleToggleStream}
+            onAttachImageClick={handleAttachImageClick}
+            onPaste={handlePaste}
+            onSubmit={handleComposerSubmit}
+            onStop={stopGenerating}
+            lang={lang}
+          />
         </div>
       </div>
       {hasShownToast && (
@@ -3543,32 +3546,6 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 });
 
 export default ChatPage;
-
-/**
- * A round button beside the composer, in the thumb's reach. Phones and
- * tablets only: on a desktop the sidebar holds History and New chat.
- */
-function ComposerSideButton({
-  label,
-  onClick,
-  children,
-}: {
-  label: string;
-  onClick: () => void;
-  children: ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      aria-label={label}
-      title={label}
-      onClick={onClick}
-      className="glass mb-1 flex h-12 w-12 shrink-0 items-center justify-center rounded-full text-label transition-transform duration-200 ease-spring animate-scale-in active:scale-90 lg:hidden"
-    >
-      {children}
-    </button>
-  );
-}
 
 interface AttachedStreamBarProps {
   attachedStream: PlaybackSession;
