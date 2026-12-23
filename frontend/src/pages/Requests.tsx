@@ -1014,7 +1014,9 @@ export function resolveMobileAlertSkeletonVariant(
 
 export default function RequestsPage() {
   const { t, i18n } = useTranslation();
-  const { user, sessionExpired } = useAuth();
+  const { user, offline, sessionExpired } = useAuth();
+  const offlineRef = useRef(offline);
+  offlineRef.current = offline;
   const isAdmin = user?.role === "admin";
   const navigate = useNavigate();
   const { openReportIssue } = useReportIssue();
@@ -1488,7 +1490,7 @@ export default function RequestsPage() {
   // Discover search (debounced 350 ms in RequestsSearchInput).
   useEffect(() => {
     const trimmed = committedQuery.trim();
-    if (!trimmed) {
+    if (!trimmed || offline) {
       searchSeqRef.current++;
       setCandidates([]);
       setHasSearched(false);
@@ -1533,7 +1535,7 @@ export default function RequestsPage() {
     return () => {
       controller.abort();
     };
-  }, [committedQuery, searchType, searchNonce]);
+  }, [committedQuery, searchType, searchNonce, offline]);
 
   const resolveApiMessage = useCallback(
     (
@@ -2290,6 +2292,7 @@ export default function RequestsPage() {
         <RequestsSearchInput
           ref={searchInputRef}
           searching={searching}
+          offline={offline}
           onHasQueryChange={handleHasQueryChange}
           onCommitQuery={handleCommitQuery}
           onClear={handleClearSearch}
@@ -2299,6 +2302,25 @@ export default function RequestsPage() {
 
       <div className="mx-auto w-full max-w-3xl px-5 sm:px-6 lg:px-8">
         {searchActive && (
+          offline ? (
+            <section className="animate-fade-in">
+              <EmptyState
+                framed
+                icon={<SearchIcon className="h-7 w-7" />}
+                title={t("requests.offlineSearchTitle")}
+                blurb={t("requests.offlineSearchBlurb")}
+                action={
+                  <button
+                    type="button"
+                    onClick={handleClearSearch}
+                    className="btn btn-gray"
+                  >
+                    {t("requests.clearSearch")}
+                  </button>
+                }
+              />
+            </section>
+          ) : (
           <ChunkErrorBoundary
             resetKey="discover"
             title={t("requests.searchFailed")}
@@ -2324,6 +2346,7 @@ export default function RequestsPage() {
               />
             </Suspense>
           </ChunkErrorBoundary>
+          )
         )}
         <div hidden={searchActive}>
             {/* Filters */}
@@ -2406,14 +2429,14 @@ export default function RequestsPage() {
                 <RequestCardSkeleton variant="compact" />
               ) : (
                 <>
-                  {loadFailed && hasRenderedItems && (
+                  {!offline && loadFailed && hasRenderedItems && (
                     <InlineErrorBanner
                       message={t("requests.loadFailed")}
                       onRetry={() => void fetchMyRequests(true)}
                       className="mb-4"
                     />
                   )}
-                  {!loadFailed && hasRequestsMaintenance && hasRenderedItems && (
+                  {!offline && !loadFailed && hasRequestsMaintenance && hasRenderedItems && (
                     <ServiceStatusNotice
                       kind="maintenance"
                       variant="banner"
@@ -2424,7 +2447,7 @@ export default function RequestsPage() {
                       className="mb-4"
                     />
                   )}
-                  {!loadFailed && hasRequestsDegraded && hasRenderedItems && (
+                  {!offline && !loadFailed && hasRequestsDegraded && hasRenderedItems && (
                     <InlineErrorBanner
                       message={t("requests.degradedWarning", {
                         services: requestsDegradedServices,
@@ -2462,6 +2485,7 @@ export default function RequestsPage() {
                               item={item}
                               ratingKey={rk}
                               lang={lang}
+                              offline={offline}
                               searchingNow={Boolean(autoSearchingKeys[item.id])}
                               kickstartCooldown={Boolean(kickstartCooldownKeys[item.id])}
                               removingWatchlist={Boolean(rk && inFlightWatchlistKeys.has(rk))}
@@ -2502,7 +2526,7 @@ export default function RequestsPage() {
                         </div>
                       )}
                     </>
-                  ) : loadFailed && requests.length === 0 ? (
+                  ) : !offline && loadFailed && requests.length === 0 ? (
                     /* A failed load is not an empty list — say which one it is. */
                     <EmptyState
                       tone="amber"
@@ -2558,10 +2582,12 @@ export default function RequestsPage() {
                                   : t("requests.emptyCompleted")
                       }
                       blurb={
-                        canLoadOlderInTab && activeTab !== "all"
-                          ? t("requests.emptyFilteredHasMoreBlurb")
-                          : activeTab === "all"
-                            ? t("requests.emptyAllBlurb")
+                        offline && requests.length === 0
+                          ? t("requests.offlineEmptyBlurb")
+                          : canLoadOlderInTab && activeTab !== "all"
+                            ? t("requests.emptyFilteredHasMoreBlurb")
+                            : activeTab === "all"
+                              ? t("requests.emptyAllBlurb")
                             : activeTab === "downloading"
                               ? t("requests.emptyDownloadingBlurb")
                               : activeTab === "queued"
@@ -2779,13 +2805,14 @@ const RequestsSearchInput = memo(
     RequestsSearchInputHandle,
     {
       searching: boolean;
+      offline?: boolean;
       onHasQueryChange: (hasQuery: boolean) => void;
       onCommitQuery: (query: string) => void;
       onClear: () => void;
       onPrefetch?: () => void;
     }
   >(function RequestsSearchInput(
-    { searching, onHasQueryChange, onCommitQuery, onClear, onPrefetch },
+    { searching, offline = false, onHasQueryChange, onCommitQuery, onClear, onPrefetch },
     ref,
   ) {
     const { t } = useTranslation();
@@ -2865,8 +2892,8 @@ const RequestsSearchInput = memo(
           value={value}
           onFocus={onPrefetch}
           onChange={(e) => handleChange(e.target.value)}
-          placeholder={t("requests.searchPlaceholder")}
-          aria-label={t("requests.searchPlaceholder")}
+          placeholder={offline ? t("requests.offlinePlaceholder") : t("requests.searchPlaceholder")}
+          aria-label={offline ? t("requests.offlinePlaceholder") : t("requests.searchPlaceholder")}
           className="search-field"
         />
         {searching ? (
@@ -2901,6 +2928,7 @@ export const RequestCard = memo(function RequestCard({
   item,
   ratingKey,
   lang,
+  offline = false,
   searchingNow,
   kickstartCooldown,
   removingWatchlist,
@@ -2916,6 +2944,7 @@ export const RequestCard = memo(function RequestCard({
   item: RequestItemWithKey;
   ratingKey: string | null;
   lang: "el" | "en";
+  offline?: boolean;
   searchingNow: boolean;
   kickstartCooldown: boolean;
   removingWatchlist: boolean;
@@ -3164,7 +3193,7 @@ export const RequestCard = memo(function RequestCard({
               {!needsOwner && canSearchNow && (
                 <button
                   type="button"
-                  disabled={searchingNow || kickstartCooldown}
+                  disabled={searchingNow || kickstartCooldown || offline}
                   onClick={() => onSearchNow(item, ratingKey)}
                   aria-label={`${t("requests.searchNow")} — ${item.title}`}
                   className="btn btn-filled btn-wrap min-w-[180px] flex-1 px-4"
@@ -3218,7 +3247,7 @@ export const RequestCard = memo(function RequestCard({
             {canSearchNow && (
               <button
                 type="button"
-                disabled={searchingNow || kickstartCooldown}
+                disabled={searchingNow || kickstartCooldown || offline}
                 onClick={() => onSearchNow(item, ratingKey)}
                 aria-label={`${t("requests.searchNow")} — ${item.title}`}
                 className="btn btn-sm btn-gray btn-wrap"
@@ -3271,7 +3300,7 @@ export const RequestCard = memo(function RequestCard({
           {showRemoveWatchlist ? (
             <button
               type="button"
-              disabled={removingWatchlist}
+              disabled={removingWatchlist || offline}
               onClick={() => {
                 if (ratingKey) onRemoveWatchlist(item, ratingKey);
               }}

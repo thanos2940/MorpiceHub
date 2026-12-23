@@ -8,6 +8,7 @@ import inspect
 import json
 import textwrap
 import time
+from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
 
@@ -529,6 +530,216 @@ async def test_ensure_pulsarr_user_id_short_lived_session_closes_immediately(
         refreshed = s.get(User, viewer_id)
         assert refreshed is not None
         assert refreshed.pulsarr_user_id == "p-777"
+
+
+@pytest.mark.asyncio
+async def test_ensure_pulsarr_user_id_uses_session_factory(
+    viewer, db, monkeypatch
+):
+    """ensure_pulsarr_user_id uses session_factory when session is None and closes it."""
+    viewer_id = viewer.id
+    viewer.pulsarr_user_id = None
+    db.add(viewer)
+    db.commit()
+    db.close()
+    assert app_engine.pool.checkedout() == 0
+
+    with Session(app_engine, expire_on_commit=False) as s:
+        detached_user = s.get(User, viewer_id)
+    assert detached_user is not None
+    assert app_engine.pool.checkedout() == 0
+
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.local")
+    monkeypatch.setattr(pulsarr, "api_key", "secret")
+
+    async def fake_find_user(username: str, plex_uuid: str | None = None):
+        return {"id": "p-factory-1"}
+
+    monkeypatch.setattr(pulsarr, "find_user", fake_find_user)
+
+    events: list[str] = []
+
+    @contextmanager
+    def custom_session_factory():
+        events.append("enter")
+        try:
+            with open_session() as s:
+                yield s
+        finally:
+            events.append("exit")
+
+    pid = await ensure_pulsarr_user_id(
+        detached_user,
+        None,
+        session_factory=custom_session_factory,
+    )
+    assert pid == "p-factory-1"
+    assert detached_user.pulsarr_user_id == "p-factory-1"
+    assert events == ["enter", "exit"]
+    assert app_engine.pool.checkedout() == 0
+
+    with Session(app_engine, expire_on_commit=False) as s:
+        refreshed = s.get(User, viewer_id)
+        assert refreshed is not None
+        assert refreshed.pulsarr_user_id == "p-factory-1"
+
+
+@pytest.mark.asyncio
+async def test_ensure_pulsarr_user_id_prefers_session_over_session_factory(
+    viewer, db, monkeypatch
+):
+    """Caller-owned session takes precedence over session_factory and stays open."""
+    viewer_id = viewer.id
+    viewer.pulsarr_user_id = None
+    db.add(viewer)
+    db.commit()
+    db.close()
+    assert app_engine.pool.checkedout() == 0
+
+    with Session(app_engine, expire_on_commit=False) as s:
+        detached_user = s.get(User, viewer_id)
+    assert detached_user is not None
+
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.local")
+    monkeypatch.setattr(pulsarr, "api_key", "secret")
+
+    async def fake_find_user(username: str, plex_uuid: str | None = None):
+        return {"id": "p-caller-1"}
+
+    monkeypatch.setattr(pulsarr, "find_user", fake_find_user)
+
+    factory_called = False
+
+    def unexpected_factory():
+        nonlocal factory_called
+        factory_called = True
+        raise AssertionError("session_factory should not be called when session is provided")
+
+    with open_session() as caller_session:
+        closed = False
+        orig_close = caller_session.close
+
+        def spy_close():
+            nonlocal closed
+            closed = True
+            return orig_close()
+
+        monkeypatch.setattr(caller_session, "close", spy_close)
+
+        pid = await ensure_pulsarr_user_id(
+            detached_user,
+            caller_session,
+            session_factory=unexpected_factory,
+        )
+        assert pid == "p-caller-1"
+        assert detached_user.pulsarr_user_id == "p-caller-1"
+        assert factory_called is False
+        assert closed is False
+        # Caller-owned session remains usable after ensure_pulsarr_user_id returns
+        reloaded = caller_session.get(User, viewer_id)
+        assert reloaded is not None
+        assert reloaded.pulsarr_user_id == "p-caller-1"
+
+    assert app_engine.pool.checkedout() == 0
+
+
+@pytest.mark.asyncio
+async def test_ensure_pulsarr_user_id_rollback_on_commit_failure(
+    viewer, db, monkeypatch, caplog
+):
+    """Commit failures log a warning, roll back cleanly, and return None without raising."""
+    viewer_id = viewer.id
+    viewer.pulsarr_user_id = None
+    db.add(viewer)
+    db.commit()
+    db.close()
+
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.local")
+    monkeypatch.setattr(pulsarr, "api_key", "secret")
+
+    async def fake_find_user(username: str, plex_uuid: str | None = None):
+        return {"id": "p-fail-1"}
+
+    monkeypatch.setattr(pulsarr, "find_user", fake_find_user)
+
+    # 1. Caller-owned session: rollback called, warning logged, returns None, stays open.
+    with Session(app_engine, expire_on_commit=False) as s:
+        detached_user = s.get(User, viewer_id)
+    assert detached_user is not None
+
+    with open_session() as caller_session:
+        rollback_calls = 0
+        closed = False
+        orig_rollback = caller_session.rollback
+        orig_close = caller_session.close
+
+        def failing_commit():
+            raise RuntimeError("boom commit")
+
+        def spy_rollback():
+            nonlocal rollback_calls
+            rollback_calls += 1
+            return orig_rollback()
+
+        def spy_close():
+            nonlocal closed
+            closed = True
+            return orig_close()
+
+        monkeypatch.setattr(caller_session, "commit", failing_commit)
+        monkeypatch.setattr(caller_session, "rollback", spy_rollback)
+        monkeypatch.setattr(caller_session, "close", spy_close)
+
+        with caplog.at_level("WARNING", logger="app.integrations.pulsarr"):
+            pid = await ensure_pulsarr_user_id(detached_user, caller_session)
+
+        assert pid is None
+        assert rollback_calls == 1
+        assert closed is False
+        assert "Could not persist Pulsarr user id" in caplog.text
+
+    assert app_engine.pool.checkedout() == 0
+
+    # 2. session_factory session where both commit() and rollback() raise:
+    # context manager still exits and None is returned without raising.
+    with Session(app_engine, expire_on_commit=False) as s:
+        detached_user_2 = s.get(User, viewer_id)
+    assert detached_user_2 is not None
+    assert detached_user_2.pulsarr_user_id is None
+
+    factory_events: list[str] = []
+
+    @contextmanager
+    def failing_factory():
+        factory_events.append("enter")
+        try:
+            with open_session() as s:
+                def failing_commit():
+                    raise RuntimeError("boom factory commit")
+
+                def failing_rollback():
+                    factory_events.append("rollback")
+                    raise RuntimeError("boom factory rollback")
+
+                monkeypatch.setattr(s, "commit", failing_commit)
+                monkeypatch.setattr(s, "rollback", failing_rollback)
+                yield s
+        finally:
+            factory_events.append("exit")
+
+    pid2 = await ensure_pulsarr_user_id(
+        detached_user_2,
+        None,
+        session_factory=failing_factory,
+    )
+    assert pid2 is None
+    assert factory_events == ["enter", "rollback", "exit"]
+    assert app_engine.pool.checkedout() == 0
+
+    with Session(app_engine, expire_on_commit=False) as s:
+        persisted = s.get(User, viewer_id)
+        assert persisted is not None
+        assert persisted.pulsarr_user_id is None
 
 
 @pytest.mark.asyncio

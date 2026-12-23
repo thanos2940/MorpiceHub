@@ -127,15 +127,15 @@ test("Requests gates top banners on rendered items and renders degraded ServiceS
   // Gates loadFailed, maintenance, and degraded top banners on hasRenderedItems so watchlist items show banners and empty states do not duplicate them
   assert.match(
     requestsSrc,
-    /\{loadFailed && hasRenderedItems && \(\s*<InlineErrorBanner[\s\S]*?requests\.loadFailed[\s\S]*?\/>/,
+    /\{!offline && loadFailed && hasRenderedItems && \(\s*<InlineErrorBanner[\s\S]*?requests\.loadFailed[\s\S]*?\/>/,
   );
   assert.match(
     requestsSrc,
-    /\{!loadFailed && hasRequestsMaintenance && hasRenderedItems && \(\s*<ServiceStatusNotice[\s\S]*?kind="maintenance"[\s\S]*?variant="banner"[\s\S]*?requests\.maintenanceWarning[\s\S]*?\/>/,
+    /\{!offline && !loadFailed && hasRequestsMaintenance && hasRenderedItems && \(\s*<ServiceStatusNotice[\s\S]*?kind="maintenance"[\s\S]*?variant="banner"[\s\S]*?requests\.maintenanceWarning[\s\S]*?\/>/,
   );
   assert.match(
     requestsSrc,
-    /\{!loadFailed && hasRequestsDegraded && hasRenderedItems && \(\s*<InlineErrorBanner[\s\S]*?requests\.degradedWarning[\s\S]*?\/>/,
+    /\{!offline && !loadFailed && hasRequestsDegraded && hasRenderedItems && \(\s*<InlineErrorBanner[\s\S]*?requests\.degradedWarning[\s\S]*?\/>/,
   );
 
   // Empty-state cascade preserves error > maintenance > degraded > empty precedence
