@@ -119,6 +119,8 @@ const warmAdminChatWidgets = () =>
   void import("../components/AdminChatWidgets").catch(() => undefined);
 const warmConfirmationCards = () =>
   void import("../components/ChatConfirmationCards").catch(() => undefined);
+const warmChatHistorySheet = () =>
+  void import("../components/ChatHistorySheet").catch(() => undefined);
 import {
   ChunkErrorBoundary,
   SilentToastAnnouncer,
@@ -889,7 +891,14 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   shouldLoadHistoryRef.current = shouldLoadHistory;
   // Mounted closed while a swipe right on the chat decides whether to open it.
   const [historyPeeking, setHistoryPeeking] = useState(false);
-  const historyDrawerRef = useRef<DrawerHandle>(null);
+  const historyDrawerRef = useRef<DrawerHandle | null>(null);
+  const pendingHistoryDragRef = useRef<number | null>(null);
+  const attachHistoryDrawer = useCallback((handle: DrawerHandle | null) => {
+    historyDrawerRef.current = handle;
+    if (handle && pendingHistoryDragRef.current !== null) {
+      handle.dragTo(pendingHistoryDragRef.current);
+    }
+  }, []);
   const { openReportIssue } = useReportIssue();
   const [showPWABanner, setShowPWABanner] = useState(false);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
@@ -908,6 +917,36 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   useEffect(() => {
     if (toast) setHasShownToast(true);
   }, [toast]);
+
+  const hasWarmedHistorySheetRef = useRef(false);
+  useEffect(() => {
+    if (!active || isDesktop || hasWarmedHistorySheetRef.current) return;
+    let cancelled = false;
+    let idleId: number | undefined;
+    let timerId: number | undefined;
+
+    const triggerWarm = () => {
+      if (cancelled || hasWarmedHistorySheetRef.current) return;
+      hasWarmedHistorySheetRef.current = true;
+      warmChatHistorySheet();
+    };
+
+    if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+      idleId = window.requestIdleCallback(triggerWarm, { timeout: 2000 });
+    } else {
+      timerId = window.setTimeout(triggerWarm, 1200);
+    }
+
+    return () => {
+      cancelled = true;
+      if (idleId !== undefined && typeof window.cancelIdleCallback === "function") {
+        window.cancelIdleCallback(idleId);
+      }
+      if (timerId !== undefined) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [active, isDesktop]);
 
   // Live Stream Telemetry & Active Downloads State
   const [checkup, setCheckup] = useState<PlaybackCheckupIssue | null>(null);
@@ -2897,12 +2936,17 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const historySwipe = useMemo<TabSwipeLeadingHandler>(
     () => ({
       start: () => {
+        pendingHistoryDragRef.current = 0;
         setHasOpenedHistory(true);
         setHistoryPeeking(true);
         refreshHistory();
       },
-      move: (dx) => historyDrawerRef.current?.dragTo(dx),
+      move: (dx) => {
+        pendingHistoryDragRef.current = dx;
+        historyDrawerRef.current?.dragTo(dx);
+      },
       end: (commit) => {
+        pendingHistoryDragRef.current = null;
         if (commit) {
           setShowHistory(true);
           if (!historyLoadedOkRef.current) refreshHistory();
@@ -3043,10 +3087,17 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           onDismiss={closeHistory}
         >
           <Suspense
-            fallback={<ChatHistorySheetFallback open={showHistory} onClose={closeHistory} />}
+            fallback={
+              <ChatHistorySheetFallback
+                ref={attachHistoryDrawer}
+                open={showHistory}
+                peeking={historyPeeking}
+                onClose={closeHistory}
+              />
+            }
           >
             <ChatHistorySheet
-              ref={historyDrawerRef}
+              ref={attachHistoryDrawer}
               open={showHistory}
               peeking={historyPeeking}
               onClose={closeHistory}
@@ -3878,29 +3929,83 @@ export const ChatComposer = memo(
 
 const NOOP_RETRY = () => {};
 
-function ChatHistorySheetFallback({
-  open,
-  onClose,
-}: {
-  open: boolean;
-  onClose: () => void;
-}) {
+const FALLBACK_DRAWER_WIDTH = 320;
+const FALLBACK_DRAWER_SCRIM_OPACITY = 0.55;
+
+const ChatHistorySheetFallback = forwardRef<
+  DrawerHandle,
+  {
+    open: boolean;
+    peeking?: boolean;
+    onClose: () => void;
+  }
+>(function ChatHistorySheetFallback({ open, peeking = false, onClose }, ref) {
   const { t } = useTranslation();
-  if (!open || typeof document === "undefined") return null;
+  const panelRef = useRef<HTMLDivElement>(null);
+  const scrimRef = useRef<HTMLDivElement>(null);
+  const draggedRef = useRef<number | null>(null);
+  const present = open || peeking;
+
+  const place = useCallback((openPx: number) => {
+    const panel = panelRef.current;
+    const scrim = scrimRef.current;
+    const w = panel?.offsetWidth || FALLBACK_DRAWER_WIDTH;
+    const px = Math.max(0, Math.min(w, openPx));
+    if (panel) {
+      panel.style.transform = `translate3d(${px - w}px, 0, 0)`;
+    }
+    if (scrim) {
+      scrim.style.opacity = String((px / w) * FALLBACK_DRAWER_SCRIM_OPACITY);
+    }
+  }, []);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      dragTo: (dx: number) => {
+        draggedRef.current = Math.max(0, dx);
+        place(draggedRef.current);
+      },
+    }),
+    [place],
+  );
+
+  useLayoutEffect(() => {
+    if (!present) {
+      draggedRef.current = null;
+      return;
+    }
+    if (open) {
+      draggedRef.current = null;
+      const panel = panelRef.current;
+      const scrim = scrimRef.current;
+      if (panel) panel.style.transform = "translate3d(0px, 0, 0)";
+      if (scrim) scrim.style.opacity = String(FALLBACK_DRAWER_SCRIM_OPACITY);
+    } else if (peeking) {
+      place(draggedRef.current ?? 0);
+    }
+  }, [open, peeking, present, place]);
+
+  if (!present || typeof document === "undefined") return null;
 
   return createPortal(
-    <div className="fixed inset-0 z-[60]">
+    <div className={`fixed inset-0 z-[60] ${open ? "" : "pointer-events-none"}`}>
       <div
+        ref={scrimRef}
         aria-hidden="true"
-        onClick={onClose}
-        className="absolute inset-0 bg-black/55"
+        onClick={open ? onClose : undefined}
+        className="absolute inset-0 bg-black"
+        style={{ opacity: open ? FALLBACK_DRAWER_SCRIM_OPACITY : 0 }}
       />
       <div
+        ref={panelRef}
         role="dialog"
-        aria-modal="true"
+        aria-modal={open ? "true" : undefined}
+        aria-hidden={open ? undefined : "true"}
         aria-label={t("chat.history")}
         className="absolute inset-y-0 left-0 flex w-[min(320px,86vw)] flex-col border-r border-sep bg-surface-solid shadow-[10px_0_40px_rgb(0_0_0/0.45)] outline-none"
         style={{
+          transform: open ? "translate3d(0px, 0, 0)" : "translate3d(-100%, 0, 0)",
           paddingTop: "calc(var(--safe-top) + 12px)",
           paddingBottom: "max(var(--safe-bottom), 16px)",
           paddingLeft: "var(--safe-left)",
@@ -3912,7 +4017,7 @@ function ChatHistorySheetFallback({
           </h2>
           <button
             type="button"
-            onClick={onClose}
+            onClick={open ? onClose : undefined}
             aria-label={t("common.close")}
             className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-fill-2 text-label transition-transform active:scale-90"
           >
@@ -3929,7 +4034,7 @@ function ChatHistorySheetFallback({
     </div>,
     document.body,
   );
-}
+});
 
 export const ChatHistorySidebar = memo(function ChatHistorySidebar({
   history,

@@ -263,7 +263,7 @@ test("Chat.tsx statically imports ChatThreadSkeleton and uses framed Suspense fa
   );
   assert.match(
     chatSrc,
-    /<Suspense[\s\S]*?fallback=\{\s*<ChatHistorySheetFallback open=\{showHistory\} onClose=\{closeHistory\} \/>\s*\}/,
+    /<Suspense[\s\S]*?fallback=\{\s*<ChatHistorySheetFallback[\s\S]*?open=\{showHistory\}[\s\S]*?onClose=\{closeHistory\}[\s\S]*?\/>\s*\}/,
     "ChatHistorySheet Suspense boundary must use framed ChatHistorySheetFallback",
   );
   assert.match(

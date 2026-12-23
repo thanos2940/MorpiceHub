@@ -95,6 +95,73 @@ test("swiping right on the chat pulls History out as a left drawer that swipes a
   assert.match(drawer, /createPortal\(/);
 });
 
+test("Chat pre-warms ChatHistorySheet on idle, replays pending drags on ref attach, and supports peeking in fallback", () => {
+  const chat = readSrc("pages/Chat.tsx");
+
+  // 1. Idle chunk warmer for ChatHistorySheet on mobile when Chat is active
+  assert.match(
+    chat,
+    /const warmChatHistorySheet = \(\) =>\s*void import\("\.\.\/components\/ChatHistorySheet"\)\.catch\(\(\) => undefined\);/,
+    "Chat.tsx must define warmChatHistorySheet using dynamic import",
+  );
+  assert.match(
+    chat,
+    /if \(!active \|\| isDesktop \|\| hasWarmedHistorySheetRef\.current\) return;[\s\S]*?warmChatHistorySheet\(\);[\s\S]*?window\.requestIdleCallback\([\s\S]*?window\.setTimeout\([\s\S]*?window\.cancelIdleCallback\([\s\S]*?window\.clearTimeout\(/,
+    "Chat.tsx must schedule warmChatHistorySheet on idle when active and !isDesktop with setTimeout fallback and cleanup",
+  );
+
+  // 2. Pending drag offset tracking and replay on ref attachment
+  assert.match(
+    chat,
+    /const pendingHistoryDragRef = useRef<number \| null>\(null\);/,
+    "Chat.tsx must track pending horizontal drag distance in pendingHistoryDragRef",
+  );
+  assert.match(
+    chat,
+    /const attachHistoryDrawer = useCallback\(\(handle: DrawerHandle \| null\) => \{\s*historyDrawerRef\.current = handle;\s*if \(handle && pendingHistoryDragRef\.current !== null\) \{\s*handle\.dragTo\(pendingHistoryDragRef\.current\);\s*\}\s*\}, \[\]\);/,
+    "attachHistoryDrawer must save the handle and immediately replay pendingHistoryDragRef.current",
+  );
+  assert.match(
+    chat,
+    /start: \(\) => \{\s*pendingHistoryDragRef\.current = 0;[\s\S]*?move: \(dx\) => \{\s*pendingHistoryDragRef\.current = dx;\s*historyDrawerRef\.current\?\.dragTo\(dx\);\s*\},[\s\S]*?end: \(commit\) => \{\s*pendingHistoryDragRef\.current = null;/,
+    "historySwipe must initialize, update, and clear pendingHistoryDragRef across start/move/end",
+  );
+
+  // 3. Fallback receives ref and peeking, and ChatHistorySheet uses attachHistoryDrawer
+  assert.match(
+    chat,
+    /<ChatHistorySheetFallback\s+ref=\{attachHistoryDrawer\}\s+open=\{showHistory\}\s+peeking=\{historyPeeking\}\s+onClose=\{closeHistory\}\s*\/>/,
+    "Suspense fallback must pass ref={attachHistoryDrawer} and peeking={historyPeeking} to ChatHistorySheetFallback",
+  );
+  assert.match(
+    chat,
+    /<ChatHistorySheet\s+ref=\{attachHistoryDrawer\}\s+open=\{showHistory\}\s+peeking=\{historyPeeking\}/,
+    "ChatHistorySheet must attach its ref via attachHistoryDrawer",
+  );
+
+  // 4. ChatHistorySheetFallback is forwardRef, peekable, and drives transform/scrim without importing Drawer/useModalDialog
+  assert.match(
+    chat,
+    /const ChatHistorySheetFallback = forwardRef<\s*DrawerHandle,[\s\S]*?function ChatHistorySheetFallback\(\{ open, peeking = false, onClose \}, ref\)/,
+    "ChatHistorySheetFallback must use forwardRef<DrawerHandle, ...> and accept peeking",
+  );
+  assert.match(
+    chat,
+    /function ChatHistorySheetFallback[\s\S]*?const present = open \|\| peeking;[\s\S]*?useImperativeHandle\([\s\S]*?dragTo:[\s\S]*?translate3d\([\s\S]*?scrim\.style\.opacity/,
+    "ChatHistorySheetFallback must render when open || peeking and drive panel translate3d and scrim opacity via dragTo",
+  );
+  assert.doesNotMatch(
+    chat,
+    /^\s*import\s+(?!type\b)[^;]*from\s+["']\.\.\/components\/Drawer["']/m,
+    "Chat.tsx must not statically import Drawer runtime",
+  );
+  assert.doesNotMatch(
+    chat,
+    /^\s*import\s+(?!type\b)[^;]*from\s+["']\.\.\/hooks\/useModalDialog["']/m,
+    "Chat.tsx must not statically import useModalDialog runtime",
+  );
+});
+
 test("History and New chat sit beside the composer instead of in the header", () => {
   const chat = readSrc("pages/Chat.tsx");
   assert.match(chat, /<NavBar title=\{t\("chat\.title"\)\} scrolled=\{!atTop\} \/>/);

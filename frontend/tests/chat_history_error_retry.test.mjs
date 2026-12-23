@@ -68,7 +68,7 @@ test("Chat.tsx retries failed history loads in openHistory and historySwipe, and
   );
   assert.match(
     chat,
-    /start: \(\) => \{\s*setHasOpenedHistory\(true\);\s*setHistoryPeeking\(true\);\s*refreshHistory\(\);[\s\S]*?end:\s*\(commit\)\s*=>\s*\{\s*if \(commit\) \{\s*setShowHistory\(true\);\s*if \(!historyLoadedOkRef\.current\) refreshHistory\(\);\s*\}\s*setHistoryPeeking\(false\);\s*\}/,
+    /start: \(\) => \{[\s\S]*?setHasOpenedHistory\(true\);\s*setHistoryPeeking\(true\);\s*refreshHistory\(\);[\s\S]*?end:\s*\(commit\)\s*=>\s*\{[\s\S]*?if \(commit\) \{\s*setShowHistory\(true\);\s*if \(!historyLoadedOkRef\.current\) refreshHistory\(\);\s*\}\s*setHistoryPeeking\(false\);\s*\}/,
     "historySwipe must load on pull and retry a failed load when the swipe commits",
   );
 
