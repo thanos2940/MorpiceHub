@@ -820,8 +820,11 @@ async def test_live_sessions_returns_maintenance_state_for_paused_tautulli(
     assert res == expected
     assert resp.status_code == 200
     assert resp.json() == expected
-    assert agent_res == expected
-    assert "error" not in agent_res
+    assert agent_res["maintenance"] is True
+    assert agent_res["retryable"] is True
+    assert agent_res["note"] == handlers.MAINTENANCE_MODEL_NOTE
+    assert "maintenance" in agent_res["error"].lower() or "συντήρηση" in agent_res["error"].lower()
+    assert "_widgets" not in agent_res
     assert _warnings_only(caplog.records) == []
 
     # Race condition: Tautulli enters maintenance mid-flight and raises ServiceMaintenanceError.
@@ -887,13 +890,10 @@ async def test_pulsarr_approvals_returns_maintenance_state_for_paused_pulsarr(
     assert res == expected
     assert resp.status_code == 200
     assert resp.json() == expected
-    assert agent_res == {
-        "configured": True,
-        "maintenance": True,
-        "count": 0,
-        "items": [],
-    }
-    assert "error" not in agent_res
+    assert agent_res["maintenance"] is True
+    assert agent_res["retryable"] is True
+    assert agent_res["note"] == handlers.MAINTENANCE_MODEL_NOTE
+    assert "maintenance" in agent_res["error"].lower() or "συντήρηση" in agent_res["error"].lower()
     assert "_widgets" not in agent_res
     assert _warnings_only(caplog.records) == []
 
