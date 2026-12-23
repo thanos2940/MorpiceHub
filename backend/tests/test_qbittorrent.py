@@ -26,7 +26,10 @@ from app.integrations.qbittorrent import (
     AUTH_FAILURE_COOLDOWN,
     AUTH_FAILURE_THRESHOLD,
     QB_REQUEST_DEADLINE_SECONDS,
+    QB_TORRENT_HASH_CHUNK_CONCURRENCY,
+    TORRENT_HASH_CHUNK_SIZE,
     QBittorrentClient,
+    _qb_deadline_var,
     format_eta,
     format_size,
     format_speed,
@@ -892,7 +895,7 @@ async def test_concurrent_session_expiry_deduplicates_relogin():
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_concurrent_session_expiry_retries_login_if_first_fails():
+async def test_concurrent_session_expiry_coalesces_failed_relogin_and_recovers_later():
     qbittorrent._sid = "expired-sid"
     expired_seen = 0
     both_expired = asyncio.Event()
@@ -940,9 +943,13 @@ async def test_concurrent_session_expiry_retries_login_if_first_fails():
     )
 
     errors = [r for r in results if isinstance(r, IntegrationError)]
-    successes = [r for r in results if not isinstance(r, Exception)]
-    assert len(errors) == 1
-    assert len(successes) == 1
+    assert len(errors) == 2
+    assert login_route.call_count == 1
+    assert qbittorrent._sid is None
+
+    # A subsequent request after the failed batch recovers cleanly via a fresh login.
+    info = await qbittorrent.get_transfer_info()
+    assert info["connection_status"] == "connected"
     assert login_route.call_count == 2
     assert qbittorrent._sid == "recovered-sid"
 
@@ -2180,6 +2187,346 @@ def test_merge_torrents_by_hash_handles_empty_batches():
 
     assert merge_torrents_by_hash() == []
     assert merge_torrents_by_hash([], (), []) == []
+
+
+# --------------------------------------------------------------------------
+# Re-login coalescing, bounded chunk fan-out, and inherited deadline tests
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_four_concurrent_401_403_coalesce_failed_auth_relogin():
+    """Four concurrent 401/403 responses for the same SID trigger _login() once when auth fails."""
+    client = QBittorrentClient(base_url=MOCK_QB_URL, username="admin", password="wrong-password")
+    client._sid = "expired-telemetry-sid"
+
+    expired_seen = 0
+    all_expired = asyncio.Event()
+
+    async def handle_expired(request: httpx.Request) -> httpx.Response:
+        nonlocal expired_seen
+        assert request.headers.get("cookie") == "SID=expired-telemetry-sid"
+        expired_seen += 1
+        status = 401 if expired_seen % 2 == 1 else 403
+        if expired_seen == 4:
+            all_expired.set()
+        else:
+            await all_expired.wait()
+        return httpx.Response(status_code=status, text="Unauthorized" if status == 401 else "Forbidden")
+
+    login_route = respx.post(f"{MOCK_QB_URL}/api/v2/auth/login").respond(
+        status_code=403,
+        text="Fails.",
+    )
+    respx.get(f"{MOCK_QB_URL}/api/v2/transfer/info").mock(side_effect=handle_expired)
+    respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").mock(side_effect=handle_expired)
+
+    results = await asyncio.gather(
+        client.request_qb("GET", "/api/v2/transfer/info"),
+        client.request_qb("GET", "/api/v2/torrents/info", params={"filter": "downloading"}),
+        client.request_qb("GET", "/api/v2/torrents/info", params={"filter": "paused"}),
+        client.request_qb("GET", "/api/v2/torrents/info", params={"filter": "errored"}),
+        return_exceptions=True,
+    )
+
+    assert len(results) == 4
+    for result in results:
+        assert isinstance(result, IntegrationError)
+        assert result.status_code == 403
+        assert "Authentication failed" in str(result)
+
+    assert login_route.call_count == 1
+    assert client._auth_failures == 1
+    assert client._auth_cooldown_until is None
+    assert client._sid is None
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_four_concurrent_401_403_coalesce_successful_relogin_in_telemetry():
+    """get_download_telemetry (4 concurrent calls) re-authenticates once and reuses the new SID."""
+    client = QBittorrentClient(base_url=MOCK_QB_URL, username="admin", password="adminadmin")
+    client._sid = "expired-telemetry-sid"
+
+    expired_seen = 0
+    all_expired = asyncio.Event()
+
+    async def handle_transfer(request: httpx.Request) -> httpx.Response:
+        nonlocal expired_seen
+        if request.headers.get("cookie") == "SID=expired-telemetry-sid":
+            expired_seen += 1
+            if expired_seen == 4:
+                all_expired.set()
+            else:
+                await all_expired.wait()
+            return httpx.Response(status_code=401, text="Unauthorized")
+        assert request.headers.get("cookie") == "SID=fresh-telemetry-sid"
+        return httpx.Response(status_code=200, json=TRANSFER_DATA)
+
+    async def handle_torrents(request: httpx.Request) -> httpx.Response:
+        nonlocal expired_seen
+        if request.headers.get("cookie") == "SID=expired-telemetry-sid":
+            expired_seen += 1
+            if expired_seen == 4:
+                all_expired.set()
+            else:
+                await all_expired.wait()
+            return httpx.Response(status_code=403, text="Forbidden")
+        assert request.headers.get("cookie") == "SID=fresh-telemetry-sid"
+        flt = request.url.params.get("filter")
+        return httpx.Response(status_code=200, json=[TORRENTS_DATA[0]] if flt == "downloading" else [])
+
+    login_route = respx.post(f"{MOCK_QB_URL}/api/v2/auth/login").respond(
+        status_code=200,
+        text="Ok.",
+        headers={"set-cookie": "SID=fresh-telemetry-sid; HttpOnly; path=/"},
+    )
+    transfer_route = respx.get(f"{MOCK_QB_URL}/api/v2/transfer/info").mock(side_effect=handle_transfer)
+    torrents_route = respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").mock(side_effect=handle_torrents)
+
+    telemetry = await client.get_download_telemetry()
+    assert telemetry["available"] is True
+    assert telemetry["active_count"] == 1
+    assert login_route.call_count == 1
+    assert transfer_route.call_count == 2
+    assert torrents_route.call_count == 6
+    assert client._sid == "fresh-telemetry-sid"
+
+
+@pytest.mark.asyncio
+async def test_get_torrents_hash_chunks_bounded_concurrency(monkeypatch):
+    """_get_torrents_cached bounds hash-chunk fan-out to QB_TORRENT_HASH_CHUNK_CONCURRENCY."""
+    client = QBittorrentClient(base_url=MOCK_QB_URL, username="admin", password="adminadmin")
+    client._sid = "valid-sid"
+
+    in_flight = 0
+    max_in_flight = 0
+    chunk_calls = 0
+
+    async def fake_fetch(filter_status: str | None = None, hashes: tuple[str, ...] | None = None):
+        nonlocal in_flight, max_in_flight, chunk_calls
+        chunk_calls += 1
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.01)
+            return [{"hash": h, "name": f"Torrent.{h}"} for h in (hashes or ())]
+        finally:
+            in_flight -= 1
+
+    monkeypatch.setattr(client, "_fetch_torrents_request", fake_fetch)
+
+    total_chunks = QB_TORRENT_HASH_CHUNK_CONCURRENCY * 3
+    requested = [f"h{i:04d}" for i in range(TORRENT_HASH_CHUNK_SIZE * total_chunks)]
+    result = await client.get_torrents(hashes=requested)
+
+    assert chunk_calls == total_chunks
+    assert 1 < max_in_flight <= QB_TORRENT_HASH_CHUNK_CONCURRENCY
+    assert len(result) == len(requested)
+    assert {t["hash"] for t in result} == set(requested)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outage_exc",
+    [
+        ServiceMaintenanceError("qbittorrent"),
+        CircuitBreakerOpenError("qbittorrent", retry_after=30),
+    ],
+    ids=["maintenance", "circuit_breaker"],
+)
+async def test_get_torrents_hash_chunks_aborts_remaining_on_outage(monkeypatch, outage_exc):
+    """_get_torrents_cached aborts remaining chunks and propagates maintenance/breaker errors."""
+    client = QBittorrentClient(base_url=MOCK_QB_URL, username="admin", password="adminadmin")
+    client._sid = "valid-sid"
+
+    launched = 0
+
+    async def fake_fetch(filter_status: str | None = None, hashes: tuple[str, ...] | None = None):
+        nonlocal launched
+        launched += 1
+        if launched == 1:
+            raise outage_exc
+        await asyncio.sleep(0.01)
+        return [{"hash": h} for h in (hashes or ())]
+
+    monkeypatch.setattr(client, "_fetch_torrents_request", fake_fetch)
+
+    total_chunks = QB_TORRENT_HASH_CHUNK_CONCURRENCY * 4
+    requested = [f"h{i:04d}" for i in range(TORRENT_HASH_CHUNK_SIZE * total_chunks)]
+
+    with pytest.raises(type(outage_exc)) as exc_info:
+        await client.get_torrents(hashes=requested)
+
+    assert exc_info.value is outage_exc
+    assert launched <= QB_TORRENT_HASH_CHUNK_CONCURRENCY
+    assert launched < total_chunks
+
+
+@pytest.mark.asyncio
+async def test_request_qb_inherits_active_deadline_var(monkeypatch):
+    """request_qb reuses an existing _qb_deadline_var instead of allocating a fresh 12s budget."""
+    from app.integrations import base as base_mod
+    from app.integrations import qbittorrent as qb_mod
+
+    now = [1000.0]
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(qb_mod.time, "monotonic", lambda: now[0])
+
+    captured_timeouts: list[httpx.Timeout] = []
+
+    class _StubClient:
+        async def request(self, method: str, url: str, **kwargs) -> httpx.Response:
+            captured_timeouts.append(kwargs["timeout"])
+            return httpx.Response(200, json=TRANSFER_DATA, request=httpx.Request(method, url))
+
+    async def fake_get_client():
+        return _StubClient()
+
+    monkeypatch.setattr(base_mod, "get_http_client", fake_get_client)
+
+    client = QBittorrentClient(base_url=MOCK_QB_URL, username="admin", password="adminadmin")
+    client._sid = "valid-sid"
+
+    token = _qb_deadline_var.set(now[0] + 2.5)
+    try:
+        res = await client.request_qb("GET", "/api/v2/transfer/info")
+    finally:
+        _qb_deadline_var.reset(token)
+
+    assert res["connection_status"] == "connected"
+    assert len(captured_timeouts) == 1
+    assert captured_timeouts[0].read == pytest.approx(2.5)
+    assert captured_timeouts[0].connect == pytest.approx(2.5)
+
+
+@pytest.mark.asyncio
+async def test_resume_torrent_404_fallback_shares_single_deadline(monkeypatch):
+    """resume_torrent scopes one 12s deadline across /resume and its 404 fallback /start."""
+    from app.integrations import base as base_mod
+    from app.integrations import qbittorrent as qb_mod
+
+    now = [2000.0]
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(qb_mod.time, "monotonic", lambda: now[0])
+
+    captured: list[tuple[str, httpx.Timeout]] = []
+
+    class _FallbackClient:
+        async def request(self, method: str, url: str, **kwargs) -> httpx.Response:
+            captured.append((url, kwargs["timeout"]))
+            req = httpx.Request(method, url)
+            if url.endswith("/api/v2/torrents/resume"):
+                now[0] += 9.5
+                return httpx.Response(404, text="Not Found", request=req)
+            now[0] += 1.0
+            return httpx.Response(200, text="", request=req)
+
+    async def fake_get_client():
+        return _FallbackClient()
+
+    monkeypatch.setattr(base_mod, "get_http_client", fake_get_client)
+
+    client = QBittorrentClient(base_url=MOCK_QB_URL, username="admin", password="adminadmin")
+    client._sid = "valid-sid"
+
+    assert await client.resume_torrent("hash-v5") is True
+    assert len(captured) == 2
+    assert captured[0][0].endswith("/api/v2/torrents/resume")
+    assert captured[1][0].endswith("/api/v2/torrents/start")
+    # /start must be capped to the remaining 2.5s of the shared 12.0s deadline.
+    assert captured[1][1].read == pytest.approx(QB_REQUEST_DEADLINE_SECONDS - 9.5)
+    assert captured[1][1].connect == pytest.approx(QB_REQUEST_DEADLINE_SECONDS - 9.5)
+
+    # When /resume exhausts the full 12.0s budget, /start must abort without issuing HTTP traffic.
+    captured.clear()
+    now[0] = 2100.0
+
+    class _ExhaustingClient:
+        async def request(self, method: str, url: str, **kwargs) -> httpx.Response:
+            captured.append((url, kwargs["timeout"]))
+            now[0] += QB_REQUEST_DEADLINE_SECONDS + 0.5
+            return httpx.Response(404, text="Not Found", request=httpx.Request(method, url))
+
+    async def fake_exhausting_client():
+        return _ExhaustingClient()
+
+    monkeypatch.setattr(base_mod, "get_http_client", fake_exhausting_client)
+
+    assert await client.resume_torrent("hash-v5-slow") is False
+    assert len(captured) == 1
+    assert captured[0][0].endswith("/api/v2/torrents/resume")
+
+
+@pytest.mark.asyncio
+async def test_set_speed_limits_mode_404_fallback_shares_single_deadline(monkeypatch):
+    """set_speed_limits_mode scopes one 12s deadline across all 3 404-fallback steps."""
+    from app.integrations import base as base_mod
+    from app.integrations import qbittorrent as qb_mod
+
+    now = [3000.0]
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(qb_mod.time, "monotonic", lambda: now[0])
+
+    captured: list[tuple[str, httpx.Timeout]] = []
+
+    class _ThreeStepClient:
+        async def request(self, method: str, url: str, **kwargs) -> httpx.Response:
+            captured.append((url, kwargs["timeout"]))
+            req = httpx.Request(method, url)
+            if url.endswith("/api/v2/transfer/setSpeedLimitsMode"):
+                now[0] += 5.0
+                return httpx.Response(404, text="Not Found", request=req)
+            if url.endswith("/api/v2/transfer/speedLimitsMode"):
+                now[0] += 5.0
+                return httpx.Response(200, text="0", request=req)
+            now[0] += 1.0
+            return httpx.Response(200, text="", request=req)
+
+    async def fake_get_client():
+        return _ThreeStepClient()
+
+    monkeypatch.setattr(base_mod, "get_http_client", fake_get_client)
+
+    client = QBittorrentClient(base_url=MOCK_QB_URL, username="admin", password="adminadmin")
+    client._sid = "valid-sid"
+
+    assert await client.set_speed_limits_mode(1) is True
+    assert len(captured) == 3
+    assert captured[0][0].endswith("/api/v2/transfer/setSpeedLimitsMode")
+    assert captured[1][0].endswith("/api/v2/transfer/speedLimitsMode")
+    assert captured[2][0].endswith("/api/v2/transfer/toggleSpeedLimitsMode")
+    # Step 3 starts with only 2.0s remaining out of the shared 12.0s deadline.
+    assert captured[2][1].read == pytest.approx(2.0)
+    assert captured[2][1].connect == pytest.approx(2.0)
+    assert now[0] - 3000.0 <= QB_REQUEST_DEADLINE_SECONDS
+
+    # If steps 1 and 2 exhaust the 12.0s budget, step 3 must fail fast without a network call.
+    captured.clear()
+    now[0] = 3100.0
+
+    class _ExhaustingThreeStepClient:
+        async def request(self, method: str, url: str, **kwargs) -> httpx.Response:
+            captured.append((url, kwargs["timeout"]))
+            req = httpx.Request(method, url)
+            if url.endswith("/api/v2/transfer/setSpeedLimitsMode"):
+                now[0] += 6.5
+                return httpx.Response(404, text="Not Found", request=req)
+            if url.endswith("/api/v2/transfer/speedLimitsMode"):
+                now[0] += 6.0
+                return httpx.Response(200, text="0", request=req)
+            raise AssertionError("toggleSpeedLimitsMode should not be called after deadline")
+
+    async def fake_exhausting_client():
+        return _ExhaustingThreeStepClient()
+
+    monkeypatch.setattr(base_mod, "get_http_client", fake_exhausting_client)
+
+    with pytest.raises(IntegrationError) as exc_info:
+        await client.set_speed_limits_mode(1)
+    assert "timed out" in str(exc_info.value).lower()
+    assert len(captured) == 2
 
 
 

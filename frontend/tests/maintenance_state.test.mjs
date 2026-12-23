@@ -61,10 +61,10 @@ test("AdminHealthWidget renders tag-amber maintenance pill in EN and EL while ke
     React.createElement(AdminChatWidget, { widget }),
   );
   assert.match(enHtml, /icon-tile tile-red/);
-  assert.match(enHtml, /tag tag-green"><span class="capitalize">plex<\/span><span class="font-normal">· Online<\/span>/);
-  assert.match(enHtml, /tag tag-amber"><span class="capitalize">radarr<\/span><span class="font-normal">· Maintenance<\/span>/);
-  assert.match(enHtml, /tag tag-red"><span class="capitalize">sonarr<\/span><span class="font-normal">· Unreachable<\/span>/);
-  assert.match(enHtml, /tag tag-gray"><span class="capitalize">omnisub<\/span><span class="font-normal">· Not configured<\/span>/);
+  assert.match(enHtml, /tag tag-green"><span>Plex<\/span><span class="font-normal">· Online<\/span>/);
+  assert.match(enHtml, /tag tag-amber"><span>Radarr<\/span><span class="font-normal">· Maintenance<\/span>/);
+  assert.match(enHtml, /tag tag-red"><span>Sonarr<\/span><span class="font-normal">· Unreachable<\/span>/);
+  assert.match(enHtml, /tag tag-gray"><span>OmniSub<\/span><span class="font-normal">· Not configured<\/span>/);
   assert.match(enHtml, /text-danger">1 configured service is unreachable\.<\/p>/);
   assert.doesNotMatch(enHtml, /All configured services are reachable\./);
 
@@ -73,8 +73,8 @@ test("AdminHealthWidget renders tag-amber maintenance pill in EN and EL while ke
     React.createElement(AdminChatWidget, { widget }),
   );
   assert.match(elHtml, /icon-tile tile-red/);
-  assert.match(elHtml, /tag tag-amber"><span class="capitalize">radarr<\/span><span class="font-normal">· Σε συντήρηση<\/span>/);
-  assert.match(elHtml, /tag tag-red"><span class="capitalize">sonarr<\/span><span class="font-normal">· Μη προσβάσιμη<\/span>/);
+  assert.match(elHtml, /tag tag-amber"><span>Radarr<\/span><span class="font-normal">· Σε συντήρηση<\/span>/);
+  assert.match(elHtml, /tag tag-red"><span>Sonarr<\/span><span class="font-normal">· Μη προσβάσιμη<\/span>/);
   assert.match(elHtml, /text-danger">1 ρυθμισμένη υπηρεσία δεν είναι προσβάσιμη\.<\/p>/);
   assert.doesNotMatch(elHtml, /Όλες οι ρυθμισμένες υπηρεσίες είναι προσβάσιμες\./);
 });

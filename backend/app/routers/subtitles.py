@@ -26,10 +26,12 @@ from app.config import settings
 from app.db import engine, get_session
 from app.errors import retry_after_headers
 from app.integrations.base import (
+    TRANSIENT_SERVICE_ERRORS,
     CircuitBreakerOpenError,
     IntegrationError,
     ServiceMaintenanceError,
     call_integration,
+    log_integration_failure,
     record_maintenance,
     sanitize_error_message,
 )
@@ -241,13 +243,17 @@ async def recent_watched_for_subtitles(
             record_maintenance(maintenance, svc)
             continue
         if isinstance(batch, Exception):
-            sanitized = sanitize_error_message(batch)
             svc = (
                 batch.service.strip().lower()
                 if isinstance(batch, IntegrationError) and batch.service
                 else "library"
             )
-            log.warning("Recent subtitles library lookup failed (%s): %s", svc, sanitized)
+            sanitized = log_integration_failure(
+                log,
+                "Recent subtitles library lookup failed",
+                batch,
+                service=svc,
+            )
             degraded.setdefault(svc, sanitized)
             continue
         for src, err_msg in batch.degraded.items():
@@ -451,8 +457,18 @@ async def escalate_subtitle_request(
                 subtitle_context=subtitle_context,
             )
             delivered = True
+        except TRANSIENT_SERVICE_ERRORS as exc:
+            log_integration_failure(
+                log,
+                "Discord subtitle escalation",
+                exc,
+                service="discord",
+            )
         except IntegrationError as exc:
-            log.error("Discord subtitle escalation failed: %s", exc)
+            log.error(
+                "Discord subtitle escalation failed: %s",
+                sanitize_error_message(exc),
+            )
 
     escalation = Escalation(
         user_id=user.id or 0,

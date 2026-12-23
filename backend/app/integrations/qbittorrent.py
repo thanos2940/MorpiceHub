@@ -13,7 +13,8 @@ import logging
 import math
 import re
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from app.config import settings
@@ -32,6 +33,7 @@ from app.resilience import run_bounded_batch
 log = logging.getLogger(__name__)
 
 QB_TORRENT_DELETE_CONCURRENCY = 5
+QB_TORRENT_HASH_CHUNK_CONCURRENCY = 4
 
 ACTIVE_DOWNLOAD_STATES = {
     "downloading",
@@ -64,6 +66,21 @@ _qb_deadline_var: contextvars.ContextVar[float | None] = contextvars.ContextVar(
 _qb_login_max_attempts_var: contextvars.ContextVar[int | None] = contextvars.ContextVar(
     "_qb_login_max_attempts_var", default=None
 )
+
+
+@contextmanager
+def _scoped_qb_deadline(seconds: float = QB_REQUEST_DEADLINE_SECONDS) -> Iterator[float]:
+    """Scope a shared monotonic deadline in `_qb_deadline_var`, inheriting any outer deadline."""
+    existing = _qb_deadline_var.get()
+    if existing is not None:
+        yield existing
+        return
+    deadline = time.monotonic() + seconds
+    token = _qb_deadline_var.set(deadline)
+    try:
+        yield deadline
+    finally:
+        _qb_deadline_var.reset(token)
 
 
 def _normalize_hashes(hashes: Iterable[str] | None) -> tuple[str, ...] | None:
@@ -289,6 +306,8 @@ class QBittorrentClient(ServiceClient):
         self._auth_lock: asyncio.Lock | None = None
         self._auth_failures: int = 0
         self._auth_cooldown_until: float | None = None
+        self._failed_relogin_sid: str | None = None
+        self._failed_relogin_error: Exception | None = None
         self._auth_credential_fingerprint: str = self._credential_fingerprint()
         self._parsed_torrents_source: list[dict] | None = None
         self._parsed_torrents_cache: list[dict[str, Any]] | None = None
@@ -322,11 +341,15 @@ class QBittorrentClient(ServiceClient):
             self._auth_credential_fingerprint = current
             self._auth_failures = 0
             self._auth_cooldown_until = None
+            self._failed_relogin_sid = None
+            self._failed_relogin_error = None
 
     def reset_auth_backoff(self) -> None:
         """Clear auth-failure cooldown state (used on recovery, reload, or tests)."""
         self._auth_failures = 0
         self._auth_cooldown_until = None
+        self._failed_relogin_sid = None
+        self._failed_relogin_error = None
         self._auth_credential_fingerprint = self._credential_fingerprint()
 
     def _check_auth_cooldown(self) -> None:
@@ -361,6 +384,8 @@ class QBittorrentClient(ServiceClient):
     def _record_auth_success(self) -> None:
         self._auth_failures = 0
         self._auth_cooldown_until = None
+        self._failed_relogin_sid = None
+        self._failed_relogin_error = None
         self._auth_credential_fingerprint = self._credential_fingerprint()
 
     def _auth_headers(self) -> dict[str, str]:
@@ -482,9 +507,7 @@ class QBittorrentClient(ServiceClient):
     ) -> Any:
         """Make an authenticated request to qBittorrent with session cookie and re-login retry."""
         base = self._require()
-        deadline = time.monotonic() + QB_REQUEST_DEADLINE_SECONDS
-        deadline_token = _qb_deadline_var.set(deadline)
-        try:
+        with _scoped_qb_deadline() as deadline:
             logged_in = bool(await self._ensure_auth())
 
             url = f"{base}{path}"
@@ -518,20 +541,34 @@ class QBittorrentClient(ServiceClient):
             ):
                 refreshed = False
                 async with self._get_auth_lock():
-                    if self._sid is None or self._sid == used_sid:
+                    self._sync_auth_credentials()
+                    if self._sid is not None and self._sid != used_sid:
+                        refreshed = True
+                    elif (
+                        used_sid is not None
+                        and self._failed_relogin_sid == used_sid
+                        and self._failed_relogin_error is not None
+                    ):
+                        raise self._failed_relogin_error
+                    elif self._sid is None or self._sid == used_sid:
                         if deadline - time.monotonic() > 0:
                             log.info(
                                 "qBittorrent session expired or unauthorized, re-authenticating..."
                             )
                             self._sid = None
+                            self._failed_relogin_sid = None
+                            self._failed_relogin_error = None
                             attempts_token = _qb_login_max_attempts_var.set(1)
                             try:
                                 await self._login()
+                            except Exception as exc:
+                                if used_sid is not None:
+                                    self._failed_relogin_sid = used_sid
+                                    self._failed_relogin_error = exc
+                                raise
                             finally:
                                 _qb_login_max_attempts_var.reset(attempts_token)
                             refreshed = True
-                    else:
-                        refreshed = True
 
                 if refreshed and deadline - time.monotonic() > 0:
                     headers = self._auth_headers()
@@ -553,8 +590,6 @@ class QBittorrentClient(ServiceClient):
                             self.name,
                             format_transport_error(exc, prefix="retry failed"),
                         ) from exc
-        finally:
-            _qb_deadline_var.reset(deadline_token)
 
         if response.status_code >= 400:
             detail = sanitize_error_message(response.text[:4000])
@@ -619,9 +654,16 @@ class QBittorrentClient(ServiceClient):
             hashes[i : i + TORRENT_HASH_CHUNK_SIZE]
             for i in range(0, len(hashes), TORRENT_HASH_CHUNK_SIZE)
         ]
-        batches = await asyncio.gather(
-            *(self._fetch_torrents_request(filter_status, chunk) for chunk in chunks)
+        outcome = await run_bounded_batch(
+            chunks,
+            lambda chunk: self._fetch_torrents_request(filter_status, chunk),
+            concurrency=QB_TORRENT_HASH_CHUNK_CONCURRENCY,
         )
+        if outcome.aborted and outcome.aborted_by is not None:
+            raise outcome.aborted_by
+        if outcome.has_errors:
+            raise outcome.errors[0].error  # type: ignore[misc]
+        batches = outcome.values
         return merge_torrents_by_hash(*batches)
 
     async def get_torrents(
@@ -944,13 +986,14 @@ class QBittorrentClient(ServiceClient):
             return False
         data = {"hashes": clean_hash}
         try:
-            try:
-                await self.request_qb("POST", "/api/v2/torrents/resume", data=data)
-            except IntegrationError as exc:
-                if exc.status_code == 404:
-                    await self.request_qb("POST", "/api/v2/torrents/start", data=data)
-                else:
-                    raise
+            with _scoped_qb_deadline():
+                try:
+                    await self.request_qb("POST", "/api/v2/torrents/resume", data=data)
+                except IntegrationError as exc:
+                    if exc.status_code == 404:
+                        await self.request_qb("POST", "/api/v2/torrents/start", data=data)
+                    else:
+                        raise
             self._clear_torrent_caches()
             return True
         except (ServiceMaintenanceError, CircuitBreakerOpenError):
@@ -999,16 +1042,17 @@ class QBittorrentClient(ServiceClient):
         if not self.configured:
             return False
         target = 1 if int(mode) else 0
-        try:
-            await self.request_qb("POST", "/api/v2/transfer/setSpeedLimitsMode", data={"mode": target})
-            return True
-        except IntegrationError as exc:
-            if exc.status_code == 404:
-                current = await self.get_speed_limits_mode()
-                if current is not None and current != target:
-                    await self.request_qb("POST", "/api/v2/transfer/toggleSpeedLimitsMode")
+        with _scoped_qb_deadline():
+            try:
+                await self.request_qb("POST", "/api/v2/transfer/setSpeedLimitsMode", data={"mode": target})
                 return True
-            raise
+            except IntegrationError as exc:
+                if exc.status_code == 404:
+                    current = await self.get_speed_limits_mode()
+                    if current is not None and current != target:
+                        await self.request_qb("POST", "/api/v2/transfer/toggleSpeedLimitsMode")
+                    return True
+                raise
 
     async def get_network_interfaces(self) -> list[dict[str, Any]]:
         """Return active network interfaces reported by qBittorrent."""
