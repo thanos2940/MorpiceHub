@@ -76,6 +76,7 @@ export function PWAInstallBanner() {
       {hasOpenedModal && (
         <ChunkErrorBoundary
           variant="silent"
+          active={showModal}
           resetKey={showModal ? "open" : "closed"}
           onRetry={PWAInstallModal.reset}
         >
