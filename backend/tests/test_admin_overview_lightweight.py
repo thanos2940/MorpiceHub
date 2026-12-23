@@ -257,6 +257,8 @@ async def test_lightweight_stuck_counter_hashless_record_falls_back_to_active_ti
     monkeypatch.setattr(sonarr, "base_url", "")
     monkeypatch.setattr(sonarr, "api_key", "")
     monkeypatch.setattr(qbittorrent, "base_url", "http://qb.test:8080")
+    monkeypatch.setattr(qbittorrent, "username", "")
+    monkeypatch.setattr(qbittorrent, "_sid", None)
 
     hashless_record = {
         "id": 11,
@@ -306,6 +308,8 @@ async def test_lightweight_stuck_counter_qbittorrent_only_mode(monkeypatch):
     monkeypatch.setattr(sonarr, "base_url", "")
     monkeypatch.setattr(sonarr, "api_key", "")
     monkeypatch.setattr(qbittorrent, "base_url", "http://qb.test:8080")
+    monkeypatch.setattr(qbittorrent, "username", "")
+    monkeypatch.setattr(qbittorrent, "_sid", None)
 
     request_qb_mock = AsyncMock(
         return_value=[

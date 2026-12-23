@@ -478,8 +478,12 @@ class PulsarrClient(ServiceClient):
 
     async def get_user_requests_with_status(self, pulsarr_user_id: str) -> dict[str, Any]:
         """Return user's pending approvals and held watchlist items with partial-failure metadata."""
-        if "get_user_requests" in getattr(self, "__dict__", {}):
-            items = await self.get_user_requests(pulsarr_user_id)
+        overridden = getattr(self, "__dict__", {}).get("get_user_requests")
+        if (
+            overridden is not None
+            and getattr(overridden, "__func__", overridden) is not PulsarrClient.get_user_requests
+        ):
+            items = await overridden(pulsarr_user_id)
             if isinstance(items, dict) and "items" in items:
                 return items
             return {
