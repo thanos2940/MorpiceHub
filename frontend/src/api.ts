@@ -770,7 +770,7 @@ const EXACT_CACHE_POLICIES: Record<string, CachePolicy> = {
   "/status": LIVE,
   "/status/me": LIVE,
   "/status/downloads": LIVE,
-  "/status/integrations": SLOW,
+  "/status/integrations": LIVE,
   "/status/escalations/mine": SLOW,
   "/status/playback-checkup": { ttlMs: 60_000, staleMs: 300_000 },
   "/admin/sessions": LIVE,
@@ -925,6 +925,24 @@ function isDegradedErrorPayload(path: string, data: unknown): boolean {
   const pathname = queryIndex === -1 ? path : path.slice(0, queryIndex);
   if (pathname === "/admin/plex/libraries" && Boolean(record.libraries_error)) {
     return true;
+  }
+  if (pathname === "/status/integrations") {
+    for (const value of Object.values(record)) {
+      if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+      const entry = value as Record<string, unknown>;
+      if (entry.configured !== true || entry.maintenance === true) continue;
+      if (entry.reachable === false) return true;
+      const breaker = entry.circuit_breaker;
+      if (
+        breaker &&
+        typeof breaker === "object" &&
+        !Array.isArray(breaker) &&
+        typeof (breaker as Record<string, unknown>).state === "string" &&
+        (breaker as Record<string, unknown>).state !== "closed"
+      ) {
+        return true;
+      }
+    }
   }
   if (hasNonEmptyRecord(record.degraded)) {
     return true;

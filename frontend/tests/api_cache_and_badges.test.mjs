@@ -725,14 +725,14 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     assert.equal(fetchCalls.length, 1);
     assert.ok(fetchCalls[0].url.endsWith("/status/integrations"), "must not append ?force=true");
 
-    // Fresh window (t = 10s < 30s SLOW TTL)
-    now += 10_000;
+    // Fresh window (t = 2s < 4s LIVE TTL)
+    now += 2_000;
     const r2 = await apiMod.api.integrations(false, { revalidate: "await" });
     assert.equal(r2.plex.detail, "v1");
     assert.equal(fetchCalls.length, 1);
 
-    // Stale window (t = 45s: > 30s SLOW TTL, < 180s staleMs)
-    now += 35_000;
+    // Stale window (t = 10s: > 4s LIVE TTL, < 120s staleMs)
+    now += 8_000;
     const r3 = await apiMod.api.integrations(false, { revalidate: "await" });
     assert.equal(r3.plex.detail, "v2", "stale integrations poll must return fresh v2 payload");
     assert.equal(fetchCalls.length, 2);
@@ -908,7 +908,7 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
       }
       if (url.includes("/status/integrations")) {
         return jsonResponse({
-          plex: { configured: true, reachable: url.includes("force=true") },
+          plex: { configured: true, reachable: true, detail: url.includes("force=true") ? "forced" : "initial" },
         });
       }
       return jsonResponse({});
@@ -985,7 +985,7 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     };
 
     const seedAllCaches = () => {
-      apiMod.setApiCache("/status/integrations", { plex: { configured: true, reachable: false } });
+      apiMod.setApiCache("/status/integrations", { plex: { configured: true, reachable: true } });
       apiMod.setApiCache("/admin/attention", { open_escalations: 1, pending_approvals: 2 });
       apiMod.setApiCache("/admin/overview", { open_escalations: 0 });
       apiMod.setApiCache("/admin/shared-mutations", { mutations: [{ id: 1 }] });
@@ -1709,6 +1709,108 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     downloadsMode = "error";
     await apiMod.api.downloads({ force: true });
     assert.equal(apiMod.peekApiCache("/status/downloads"), undefined);
+  });
+
+  it("assigns LIVE policy to /status/integrations and bypasses cache for degraded configured non-maintenance entries", async () => {
+    let payload = {
+      plex: {
+        configured: true,
+        reachable: false,
+        maintenance: false,
+        circuit_breaker: { state: "closed", failures: 1, threshold: 3, retry_after_seconds: 0 },
+      },
+    };
+    globalThis.fetch = async (url, init) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      return jsonResponse(payload);
+    };
+
+    // 1. Configured, non-maintenance unreachable service bypasses cache
+    const unreachableRes = await apiMod.api.integrations(false);
+    assert.equal(unreachableRes.plex.reachable, false);
+    assert.equal(
+      apiMod.peekApiCache("/status/integrations"),
+      undefined,
+      "unreachable configured integration must not be cached",
+    );
+
+    // 2. Configured, non-maintenance open or half_open circuit breaker bypasses cache even if reachable flag were true
+    payload = {
+      radarr: {
+        configured: true,
+        reachable: true,
+        maintenance: false,
+        circuit_breaker: { state: "open", failures: 3, threshold: 3, retry_after_seconds: 25 },
+      },
+    };
+    await apiMod.api.integrations(false);
+    assert.equal(
+      apiMod.peekApiCache("/status/integrations"),
+      undefined,
+      "open circuit breaker integration must not be cached",
+    );
+
+    payload = {
+      radarr: {
+        configured: true,
+        reachable: true,
+        maintenance: false,
+        circuit_breaker: { state: "half_open", failures: 3, threshold: 3, retry_after_seconds: 0 },
+      },
+    };
+    await apiMod.api.integrations(false);
+    assert.equal(
+      apiMod.peekApiCache("/status/integrations"),
+      undefined,
+      "half_open circuit breaker integration must not be cached",
+    );
+
+    // 3. Healthy + unconfigured + maintenance entries cache normally under LIVE TTL (4s fresh, 120s stale)
+    payload = {
+      plex: {
+        configured: true,
+        reachable: true,
+        maintenance: false,
+        circuit_breaker: { state: "closed", failures: 0, threshold: 3, retry_after_seconds: 0 },
+      },
+      sonarr: {
+        configured: false,
+        reachable: false,
+      },
+      radarr: {
+        configured: true,
+        reachable: false,
+        maintenance: true,
+        circuit_breaker: { state: "open", failures: 3, threshold: 3, retry_after_seconds: 15 },
+      },
+    };
+    await apiMod.api.integrations(false);
+    assert.ok(apiMod.peekApiCache("/status/integrations"), "healthy/unconfigured/maintenance map must cache");
+    const callsAfterHealthy = fetchCalls.length;
+
+    // Fresh hit within 4s LIVE TTL
+    now += 3_000;
+    await apiMod.api.integrations(false);
+    assert.equal(fetchCalls.length, callsAfterHealthy, "fresh hit within 4s LIVE TTL must not refetch");
+
+    // 4. Stale revalidation returning degraded integration evicts prior cache entry
+    now += 2_000; // total 5s > 4s LIVE TTL
+    payload = {
+      plex: {
+        configured: true,
+        reachable: false,
+        maintenance: false,
+        circuit_breaker: { state: "open", failures: 3, threshold: 3, retry_after_seconds: 30 },
+      },
+    };
+    await apiMod.api.integrations(false);
+    await flushMicrotasks();
+    assert.equal(fetchCalls.length, callsAfterHealthy + 1);
+    assert.equal(
+      apiMod.peekApiCache("/status/integrations"),
+      undefined,
+      "degraded background revalidation must evict stale /status/integrations cache",
+    );
   });
 
   it("Admin.tsx integration action handlers force-reload overview and clear stale pre-recovery tab errors", () => {

@@ -289,6 +289,18 @@ export function shouldAutoRouteToApprovals(
   return (overview.open_escalations ?? 0) === 0 && (overview.pending_approvals ?? 0) > 0;
 }
 
+export function hasUnhealthyIntegration(
+  integrations: Record<string, IntegrationDiagnostic>,
+): boolean {
+  return Object.values(integrations).some(
+    (entry) =>
+      entry.configured &&
+      !entry.maintenance &&
+      (!entry.reachable ||
+        Boolean(entry.circuit_breaker && entry.circuit_breaker.state !== "closed")),
+  );
+}
+
 export default function AdminPage() {
   const { t, i18n } = useTranslation();
   const { sessionExpired } = useAuth();
@@ -498,10 +510,67 @@ export default function AdminPage() {
   );
 
   useEffect(() => {
-    return subscribeApiCache<AdminOverview>("/admin/overview", (ov) => {
-      if (ov) setOverview(ov);
-    });
-  }, []);
+    const markTabRevalidated = (targetTab: Tab) => {
+      setLoadedTabs((prev) => (prev.has(targetTab) ? prev : new Set([...prev, targetTab])));
+      setTabErrors((prev) => {
+        if (!(targetTab in prev)) return prev;
+        const next = { ...prev };
+        delete next[targetTab];
+        return next;
+      });
+    };
+
+    const unsubscribers = [
+      subscribeApiCache<AdminOverview>("/admin/overview", (ov) => {
+        if (ov) setOverview(ov);
+      }),
+      subscribeApiCache<{ escalations: AdminEscalation[] }>("/admin/escalations", (data) => {
+        if (!data) return;
+        setEscalations(data.escalations);
+        markTabRevalidated("escalations");
+      }),
+      subscribeApiCache<AdminApprovalsResponse>("/admin/approvals", (data) => {
+        if (!data) return;
+        setApprovalsConfigured(data.configured);
+        setApprovalsMaintenance(Boolean(data.maintenance));
+        setApprovals(data.approvals ?? []);
+        markTabRevalidated("approvals");
+      }),
+      subscribeApiCache<AdminQuotasResponse>("/admin/quotas", (data) => {
+        if (!data) return;
+        setQuotasConfigured(data.configured);
+        setQuotasMaintenance(Boolean(data.maintenance));
+        setQuotas(data.users ?? []);
+        setQuotasDegraded(data.maintenance ? {} : (data.degraded ?? {}));
+        markTabRevalidated("quotas");
+      }),
+      subscribeApiCache<{ mutations: SharedMutationItem[] }>("/admin/shared-mutations", (data) => {
+        if (!data) return;
+        setMutations(data.mutations ?? []);
+        markTabRevalidated("mutations");
+      }),
+      subscribeApiCache<{ requests: AdminRequest[] }>("/admin/requests", (data) => {
+        if (!data) return;
+        setRequests(data.requests);
+        markTabRevalidated("requests");
+      }),
+      subscribeApiCache<{ users: AdminUser[] }>("/admin/users", (data) => {
+        if (!data) return;
+        setUsers(data.users);
+        markTabRevalidated("users");
+      }),
+      subscribeApiCache<PlexLibrariesResponse>("/admin/plex/libraries", (data) => {
+        if (!data) return;
+        applyLibrariesResponse(data);
+      }),
+    ];
+
+    return () => {
+      for (const unsub of unsubscribers) {
+        unsub();
+      }
+    };
+  }, [applyLibrariesResponse]);
 
   const loadOverview = useCallback(
     async (
@@ -714,11 +783,17 @@ export default function AdminPage() {
     [loadTab],
   );
 
+  const hasActiveIntegrationIssue = useMemo(
+    () => hasUnhealthyIntegration(integrations),
+    [integrations],
+  );
+
   const isLiveActive =
     (tab === "streams" &&
       ((sessionsData?.sessions.length ?? 0) > 0 ||
         (sessionsData?.server_load?.stream_count ?? 0) > 0)) ||
-    (tab === "downloads" && (downloads?.downloads.length ?? 0) > 0);
+    (tab === "downloads" && (downloads?.downloads.length ?? 0) > 0) ||
+    (tab === "integrations" && hasActiveIntegrationIssue);
 
   usePolling(pollLiveTab, {
     activeMs: LIVE_ACTIVE_POLL_MS,
