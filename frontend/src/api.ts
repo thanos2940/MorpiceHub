@@ -2130,6 +2130,7 @@ export interface AdminQuotasResponse {
 export interface DownloadRemediatePayload {
   action: "blocklist_and_research" | "resume_torrent" | "reannounce_torrent";
   queue_id?: number | null;
+  queue_ids?: number[] | null;
   item_id?: number | null;
   episode_ids?: number[] | null;
   torrent_hash?: string | null;

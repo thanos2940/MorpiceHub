@@ -6036,16 +6036,26 @@ async def execute_admin_fix_stuck_download(
     except AdminOpsError as exc:
         return _admin_ops_exec_error(ctx.locale, exc)
 
+    searched = res["result"].get("searched")
+    if searched is False:
+        message = (
+            f"⚠ Μπλοκαρίστηκε η προβληματική λήψη για το «{title}», αλλά δεν ξεκίνησε νέα αναζήτηση. Κάνε χειροκίνητη αναζήτηση αν χρειάζεται."
+            if el
+            else f"⚠ Blocklisted the stuck release for {title}, but a fresh search could not start. Trigger a manual search if needed."
+        )
+    else:
+        message = (
+            f"✓ Μπλοκαρίστηκε η προβληματική λήψη και ξεκίνησε νέα αναζήτηση για το «{title}»."
+            if el
+            else f"✓ Blocklisted the stuck release and triggered a fresh search for {title}."
+        )
+
     return {
         "ok": True,
         "action": "blocklist_and_research",
         "service": res["service"],
         "result": res["result"],
-        "message": (
-            f"✓ Μπλοκαρίστηκε η προβληματική λήψη και ξεκίνησε νέα αναζήτηση για το «{title}»."
-            if el
-            else f"✓ Blocklisted the stuck release and triggered a fresh search for {title}."
-        ),
+        "message": message,
     }
 
 

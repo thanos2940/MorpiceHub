@@ -295,6 +295,173 @@ async def test_remediate_download_blocklist_season_pack_and_empty_episodes_parit
 
 
 @pytest.mark.asyncio
+async def test_remediate_download_fast_path_resolves_sonarr_siblings_by_hash(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: False))
+
+    events: list[tuple[str, Any]] = []
+    queue_calls = 0
+
+    async def fake_get_queue():
+        nonlocal queue_calls
+        queue_calls += 1
+        return [
+            {
+                "id": 102,
+                "downloadId": "PACKHASH",
+                "seriesId": 55,
+                "episodeId": 202,
+            },
+            {
+                "id": 101,
+                "downloadId": "packhash",
+                "seriesId": 55,
+                "episodeId": 201,
+            },
+            {
+                "id": 103,
+                "downloadId": "  PACKHASH  ",
+                "seriesId": 55,
+                "episode": {"id": 203},
+            },
+            {
+                "id": 999,
+                "downloadId": "OTHERHASH",
+                "seriesId": 99,
+                "episodeId": 999,
+            },
+        ]
+
+    async def fake_delete_queue_item(qid: int, *, remove_from_client: bool = True, blocklist: bool = True):
+        events.append(("delete", (qid, remove_from_client, blocklist)))
+
+    async def fake_blocklist_and_research(qid: int, *, item_id=None, episode_ids=None):
+        events.append(("blocklist", (qid, item_id, episode_ids)))
+        return {"ok": True, "deleted": True, "searched": True}
+
+    monkeypatch.setattr(sonarr, "get_queue", fake_get_queue)
+    monkeypatch.setattr(sonarr, "delete_queue_item", fake_delete_queue_item)
+    monkeypatch.setattr(sonarr, "blocklist_and_research", fake_blocklist_and_research)
+
+    # Caller omits queue_ids; primary queue_id stays first, siblings and missing episodes are collected.
+    res = await admin_ops.remediate_download(
+        action="blocklist_and_research",
+        media_type="show",
+        queue_id=101,
+        torrent_hash="PackHash",
+        item_id=55,
+        episode_ids=[201],
+    )
+
+    assert queue_calls == 1
+    assert res["queue_ids"] == [101, 102, 103]
+    assert events == [
+        ("delete", (102, True, True)),
+        ("delete", (103, True, True)),
+        ("blocklist", (101, 55, [201, 202, 203])),
+    ]
+
+    # When caller already provides multiple queue_ids, Sonarr get_queue is NOT called again.
+    events.clear()
+    queue_calls = 0
+    res_multi = await admin_ops.remediate_download(
+        action="blocklist_and_research",
+        media_type="show",
+        queue_id=101,
+        queue_ids=[102, 101, 103, 102],
+        torrent_hash="packhash",
+        item_id=55,
+        episode_ids=[201, 202, 203],
+    )
+    assert queue_calls == 0
+    assert res_multi["queue_ids"] == [101, 102, 103]
+
+    # When allow_queue_lookup=False, Sonarr get_queue is NOT called even if queue_ids is omitted.
+    events.clear()
+    queue_calls = 0
+    res_no_lookup = await admin_ops.remediate_download(
+        action="blocklist_and_research",
+        media_type="show",
+        queue_id=101,
+        torrent_hash="packhash",
+        item_id=55,
+        allow_queue_lookup=False,
+    )
+    assert queue_calls == 0
+    assert res_no_lookup["queue_ids"] == [101]
+    assert events == [("blocklist", (101, 55, None))]
+
+
+@pytest.mark.asyncio
+async def test_remediate_download_fast_path_sibling_lookup_error_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: False))
+
+    events: list[tuple[str, Any]] = []
+
+    async def fail_get_queue():
+        raise IntegrationError("sonarr", "Sonarr timeout", status_code=504)
+
+    async def fake_delete_queue_item(qid: int, *, remove_from_client: bool = True, blocklist: bool = True):
+        events.append(("delete", qid))
+
+    async def fake_blocklist_and_research(qid: int, *, item_id=None, episode_ids=None):
+        events.append(("blocklist", (qid, item_id, episode_ids)))
+        return {"ok": True, "deleted": True, "searched": False}
+
+    monkeypatch.setattr(sonarr, "get_queue", fail_get_queue)
+    monkeypatch.setattr(sonarr, "delete_queue_item", fake_delete_queue_item)
+    monkeypatch.setattr(sonarr, "blocklist_and_research", fake_blocklist_and_research)
+
+    with caplog.at_level("WARNING"):
+        res = await admin_ops.remediate_download(
+            action="blocklist_and_research",
+            media_type="show",
+            queue_id=101,
+            torrent_hash="packhash",
+            item_id=55,
+        )
+
+    assert res["ok"] is True
+    assert res["queue_ids"] == [101]
+    assert res["result"]["searched"] is False
+    assert events == [("blocklist", (101, 55, None))]
+    assert any("sibling lookup" in rec.getMessage().lower() for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_remediate_download_fast_path_movie_skips_queue_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: False))
+
+    async def fail_if_called():
+        raise AssertionError("radarr.get_queue should not be called on fast path")
+
+    async def fake_blocklist_and_research(qid: int, *, item_id=None, episode_ids=None):
+        return {"ok": True, "deleted": True, "searched": True, "queue_id": qid}
+
+    monkeypatch.setattr(radarr, "get_queue", fail_if_called)
+    monkeypatch.setattr(radarr, "blocklist_and_research", fake_blocklist_and_research)
+
+    res = await admin_ops.remediate_download(
+        action="blocklist_and_research",
+        media_type="movie",
+        queue_id=301,
+        torrent_hash="moviehash",
+        item_id=77,
+    )
+    assert res["ok"] is True
+    assert res["queue_ids"] == [301]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["direct", "lookup"])
 @pytest.mark.parametrize("fail_stage", ["delete", "blocklist"])
 async def test_remediate_download_blocklist_integration_error_parity(
