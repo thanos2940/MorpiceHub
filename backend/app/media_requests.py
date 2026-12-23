@@ -872,7 +872,7 @@ async def is_media_complete_on_server(
     return await _plex_has_title(title, year, media_type)
 
 
-@async_ttl_cache(ttl=TTL_METADATA, maxsize=512)
+@async_ttl_cache(ttl=TTL_METADATA, maxsize=512, cache_none=False, service="plex")
 async def _resolve_plex_url(
     title: str,
     year: int | None,

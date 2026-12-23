@@ -19,6 +19,7 @@ from app.integrations.base import (
     CircuitBreakerOpenError,
     IntegrationError,
     ServiceMaintenanceError,
+    clear_service_caches,
     set_service_maintenance,
 )
 from app.integrations.pulsarr import pulsarr
@@ -421,6 +422,7 @@ async def admin_reset_integration_breaker(
     client = INTEGRATION_CLIENTS[key]
     previous = client.breaker.snapshot()
     client.breaker.reset()
+    clear_service_caches(key, client)
 
     if admin.id is not None:
         audit = SharedMutationAudit(
@@ -495,16 +497,10 @@ async def admin_update_integration(
             session.add(audit)
             session.commit()
 
-    # Clear cached client responses where relevant and refresh diagnostic cache.
+    # Clear cached client and service-tagged module responses and refresh diagnostic cache.
     if not payload.maintenance:
         client.breaker.reset()
-    for attr in dir(client):
-        fn = getattr(client, attr, None)
-        if callable(fn) and hasattr(fn, "cache_clear"):
-            try:
-                fn.cache_clear()
-            except Exception:  # noqa: BLE001
-                pass
+    clear_service_caches(key, client)
 
     fresh_status = await probe_single_integration(key)
     return {

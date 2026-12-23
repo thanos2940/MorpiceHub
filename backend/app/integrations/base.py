@@ -677,30 +677,64 @@ async def call_integration(
     return IntegrationCallResult(service=key, value=value, status="ok")
 
 
+_SERVICE_CACHE_REGISTRY: dict[str, list[Callable[[], None]]] = {}
+
+
+def clear_service_caches(
+    service: str,
+    client: ServiceClient | None = None,
+) -> None:
+    """Clear all method caches on ``client`` and registered module-level caches for ``service``."""
+    key = (service or "").strip().lower()
+    if client is not None:
+        for attr in dir(client):
+            fn = getattr(client, attr, None)
+            if callable(fn) and hasattr(fn, "cache_clear"):
+                try:
+                    fn.cache_clear()
+                except Exception:  # noqa: BLE001
+                    pass
+    if key:
+        for cache_clear in list(_SERVICE_CACHE_REGISTRY.get(key, ())):
+            try:
+                cache_clear()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def async_ttl_cache(
     ttl: int,
     maxsize: int = 256,
     *,
     cache_none: bool = True,
+    service: str | None = None,
 ) -> Callable[[Callable[..., Awaitable[T]]], Callable[..., Awaitable[T]]]:
-    """TTL cache for async methods.
+    """TTL cache for async methods and module-level helpers.
 
     Concurrent callers with the same key share a single in-flight request, so a
     burst of identical questions produces one upstream call rather than N.
     Every caller is shielded from sibling cancellations; the shared upstream
     task is only cancelled once all active waiters disconnect.
+
+    When ``service`` is provided, the decorated function registers its
+    ``cache_clear`` callback under that normalized service name (so
+    ``clear_service_caches`` invalidates it alongside client method caches) and
+    respects maintenance checks for that service.
     """
+    normalized_service = (service or "").strip().lower() or None
 
     def decorator(func: Callable[..., Awaitable[T]]) -> Callable[..., Awaitable[T]]:
         entries: dict[str, tuple[float, Any]] = {}
         inflight: dict[str, _InflightEntry] = {}
         generation = 0
 
-        def _service_client_in_maintenance(args: tuple) -> ServiceClient | None:
+        def _paused_service_name(args: tuple) -> str | None:
             if args and isinstance(args[0], ServiceClient):
                 client = args[0]
                 if client.base_url and is_service_in_maintenance(client.name):
-                    return client
+                    return client.name
+            if normalized_service is not None and is_service_in_maintenance(normalized_service):
+                return normalized_service
             return None
 
         def make_key(args: tuple, kwargs: dict) -> str:
@@ -716,9 +750,9 @@ def async_ttl_cache(
 
         @functools.wraps(func)
         async def wrapper(*args, **kwargs) -> T:
-            paused_client = _service_client_in_maintenance(args)
-            if paused_client is not None:
-                raise ServiceMaintenanceError(paused_client.name)
+            paused_service = _paused_service_name(args)
+            if paused_service is not None:
+                raise ServiceMaintenanceError(paused_service)
 
             key = make_key(args, kwargs)
             now = time.monotonic()
@@ -738,7 +772,7 @@ def async_ttl_cache(
                         if (
                             (cache_none or result is not None)
                             and fetch_generation == generation
-                            and _service_client_in_maintenance(args) is None
+                            and _paused_service_name(args) is None
                         ):
                             entries[key] = (time.monotonic(), result)
                             if len(entries) > maxsize:
@@ -774,7 +808,7 @@ def async_ttl_cache(
             inflight.clear()
 
         def cache_get(*args, **kwargs) -> Any:
-            if _service_client_in_maintenance(args) is not None:
+            if _paused_service_name(args) is not None:
                 return None
             key = make_key(args, kwargs)
             hit = entries.get(key)
@@ -783,13 +817,15 @@ def async_ttl_cache(
             return None
 
         def cache_has(*args, **kwargs) -> bool:
-            if _service_client_in_maintenance(args) is not None:
+            if _paused_service_name(args) is not None:
                 return False
             key = make_key(args, kwargs)
             hit = entries.get(key)
             return hit is not None and time.monotonic() - hit[0] < ttl
 
         def cache_set(value: Any, *args, **kwargs) -> None:
+            if _paused_service_name(args) is not None:
+                return
             key = make_key(args, kwargs)
             entries[key] = (time.monotonic(), value)
 
@@ -797,6 +833,8 @@ def async_ttl_cache(
         wrapper.cache_get = cache_get  # type: ignore[attr-defined]
         wrapper.cache_has = cache_has  # type: ignore[attr-defined]
         wrapper.cache_set = cache_set  # type: ignore[attr-defined]
+        if normalized_service is not None:
+            _SERVICE_CACHE_REGISTRY.setdefault(normalized_service, []).append(cache_clear)
         return wrapper
 
     return decorator
