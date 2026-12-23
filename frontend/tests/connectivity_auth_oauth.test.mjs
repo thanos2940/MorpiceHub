@@ -684,5 +684,69 @@ test("Login.tsx separates callback waiting copy, cancel reset, and HTTP 400 retr
     assert.ok(login.cancel.length > 0);
     assert.equal(typeof login.retry, "string");
     assert.ok(login.retry.length > 0);
+    assert.equal(typeof login.maintenance, "string");
+    assert.ok(login.maintenance.length > 0);
+    assert.equal(typeof login.serverUnavailableRetry, "string");
+    assert.ok(login.serverUnavailableRetry.includes("{{seconds}}"));
   }
+});
+
+test("Login.tsx classifies structured 503 maintenance and Retry-After errors and wires maintenance/retry UI copy", async () => {
+  const {
+    classifyLoginError,
+    isImmediateStopLoginError,
+    getLoginRetryAfterSeconds,
+    isUnavailableLoginError,
+  } = loginMod;
+  const { ApiError, NetworkError, RequestTimeoutError } = apiMod;
+
+  const maintenanceErr = new ApiError(503, "Plex in maintenance", "service_in_maintenance");
+  const breakerWithRetry = new ApiError(503, "Plex breaker open", "service_temporarily_unavailable", 35);
+  const breakerZeroRetry = new ApiError(503, "Plex breaker open", "service_temporarily_unavailable", 0);
+  const breakerNoRetry = new ApiError(503, "Plex breaker open", "service_temporarily_unavailable");
+  const generic503 = new ApiError(503, "Service Unavailable");
+  const generic500 = new ApiError(500, "Internal Server Error");
+  const generic502 = new ApiError(502, "Bad Gateway", "upstream_unavailable");
+
+  // classifyLoginError distinguishes planned maintenance from unavailable and failed.
+  assert.equal(classifyLoginError(maintenanceErr), "maintenance");
+  assert.equal(classifyLoginError(breakerWithRetry), "unavailable");
+  assert.equal(classifyLoginError(breakerZeroRetry), "unavailable");
+  assert.equal(classifyLoginError(breakerNoRetry), "unavailable");
+  assert.equal(classifyLoginError(generic503), "unavailable");
+  assert.equal(classifyLoginError(generic500), "unavailable");
+  assert.equal(classifyLoginError(generic502), "unavailable");
+  assert.equal(classifyLoginError(new NetworkError()), "unavailable");
+  assert.equal(classifyLoginError(new RequestTimeoutError()), "unavailable");
+
+  // Only structured 503 maintenance and open-breaker responses trigger immediate stop.
+  assert.equal(isImmediateStopLoginError(maintenanceErr), true);
+  assert.equal(isImmediateStopLoginError(breakerWithRetry), true);
+  assert.equal(isImmediateStopLoginError(breakerZeroRetry), true);
+  assert.equal(isImmediateStopLoginError(breakerNoRetry), true);
+  assert.equal(isImmediateStopLoginError(generic503), false);
+  assert.equal(isImmediateStopLoginError(generic500), false);
+  assert.equal(isImmediateStopLoginError(generic502), false);
+  assert.equal(isImmediateStopLoginError(new NetworkError()), false);
+  assert.equal(isImmediateStopLoginError(new RequestTimeoutError()), false);
+
+  // Generic 5xx still counts as unavailable for 3-attempt polling tolerance.
+  assert.equal(isUnavailableLoginError(generic500), true);
+  assert.equal(isUnavailableLoginError(generic503), true);
+
+  // getLoginRetryAfterSeconds extracts positive cooldown only for service_temporarily_unavailable.
+  assert.equal(getLoginRetryAfterSeconds(breakerWithRetry), 35);
+  assert.equal(getLoginRetryAfterSeconds(breakerZeroRetry), null);
+  assert.equal(getLoginRetryAfterSeconds(breakerNoRetry), null);
+  assert.equal(getLoginRetryAfterSeconds(maintenanceErr), null);
+  assert.equal(getLoginRetryAfterSeconds(generic503), null);
+  assert.equal(getLoginRetryAfterSeconds(new NetworkError()), null);
+
+  // Login.tsx and SessionExpiredBanner.tsx both wire maintenance and retry-after copy.
+  const loginSrc = fs.readFileSync("./src/pages/Login.tsx", "utf-8");
+  const bannerSrc = fs.readFileSync("./src/components/SessionExpiredBanner.tsx", "utf-8");
+  assert.match(loginSrc, /t\("login\.maintenance"\)/);
+  assert.match(loginSrc, /t\("login\.serverUnavailableRetry",\s*\{\s*seconds:\s*retryAfterSeconds\s*\}\)/);
+  assert.match(bannerSrc, /t\("login\.maintenance"\)/);
+  assert.match(bannerSrc, /t\("login\.serverUnavailableRetry",\s*\{\s*seconds:\s*retryAfterSeconds\s*\}\)/);
 });
