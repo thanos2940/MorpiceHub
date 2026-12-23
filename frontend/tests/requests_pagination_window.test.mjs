@@ -40,6 +40,16 @@ try {
     "function",
     "reconcileRetainedOlderRequests must be exported",
   );
+  assert.strictEqual(
+    typeof requestsMod.isDownloadsTelemetryDegraded,
+    "function",
+    "isDownloadsTelemetryDegraded must be exported",
+  );
+  assert.strictEqual(
+    typeof requestsMod.fetchOlderRequestsWindow,
+    "function",
+    "fetchOlderRequestsWindow must be exported",
+  );
 
   // 1. Hardened mergeRequestPages deduplicates by id AND normalized title + media identity
   {
@@ -321,9 +331,34 @@ try {
   }
   console.log("✓ Immediate cancel removal and manual full-window refresh (>200 chunks) verified");
 
-  // 4b. Retained older items reconciliation: post-kickstart live updates, completion
-  //     transitions, stuck departures, and degraded-telemetry guardrail.
+  // 4b. Retained older items reconciliation: post-kickstart live updates, maintenance &
+  //     degraded-telemetry guardrails, non-optimistic departed-item transitions, and
+  //     targeted older-page server refresh helper.
   {
+    // Maintenance mode & degraded telemetry helper checks
+    assert.strictEqual(
+      requestsMod.isDownloadsTelemetryDegraded({}, []),
+      false,
+      "Healthy degraded/maintenance must return false",
+    );
+    assert.strictEqual(
+      requestsMod.isDownloadsTelemetryDegraded({ qbittorrent: "timeout" }, []),
+      true,
+      "Degraded qbittorrent must pause reconciliation",
+    );
+    for (const svc of ["downloads", "qbittorrent", "radarr", "sonarr", " QBitTorrent "]) {
+      assert.strictEqual(
+        requestsMod.isDownloadsTelemetryDegraded({}, [svc]),
+        true,
+        `Maintenance mode on ${svc} must pause reconciliation`,
+      );
+    }
+    assert.strictEqual(
+      requestsMod.isDownloadsTelemetryDegraded({}, ["pulsarr", "plex"]),
+      false,
+      "Maintenance on unrelated services must not pause download reconciliation",
+    );
+
     const olderQueued = {
       id: "55",
       audit_id: 55,
@@ -362,7 +397,8 @@ try {
       stuck_reason: "no_seeds",
       stuck_message: "No seeds",
       stuck_for_seconds: 1800,
-      needs_owner: false,
+      stuck_detail: "0 seeders",
+      needs_owner: true,
     };
     const untouchedCompleted = {
       id: "58",
@@ -409,7 +445,13 @@ try {
       { ...olderStuck },
     ];
 
-    retainedOlder = requestsMod.reconcileRetainedOlderRequests(retainedOlder, page1Active);
+    const activeReconciled = requestsMod.reconcileRetainedOlderRequests(retainedOlder, page1Active);
+    retainedOlder = activeReconciled.items;
+    assert.strictEqual(
+      activeReconciled.hasDepartedMoving,
+      false,
+      "Still-pinned moving items must not report a departure",
+    );
     const mergedActive = requestsMod.mergeRequestPages(page1Active, retainedOlder);
 
     assert.strictEqual(
@@ -427,48 +469,143 @@ try {
     );
     assert.strictEqual(retainedOlder.find((r) => r.id === "56").status, "importing");
 
-    // Step 2: Transient degraded download telemetry must NOT prematurely clear moving older items
-    const page1Degraded = [
+    // Step 2: Transient degraded telemetry OR maintenance mode must NOT clear moving older items
+    const page1Paused = [
       { id: "100", title: "Newest Request", media_type: "movie", status: "completed", progress: 100 },
     ];
     const retainedDuringOutage = requestsMod.reconcileRetainedOlderRequests(
       retainedOlder,
-      page1Degraded,
-      { downloadsDegraded: true },
+      page1Paused,
+      { downloadsDegraded: requestsMod.isDownloadsTelemetryDegraded({ radarr: "503" }, []) },
     );
     assert.strictEqual(
-      retainedDuringOutage,
+      retainedDuringOutage.items,
       retainedOlder,
       "Degraded download telemetry must preserve moving older items rather than falsely transitioning them",
     );
+    assert.strictEqual(
+      retainedDuringOutage.hasDepartedMoving,
+      false,
+      "Degraded download telemetry must not trigger older-page departure refresh",
+    );
 
-    // Step 3: Healthy poll where #55, #56, and #57 leave page 1 (downloads finished / cleared)
+    const retainedDuringMaintenance = requestsMod.reconcileRetainedOlderRequests(
+      retainedOlder,
+      page1Paused,
+      { downloadsDegraded: requestsMod.isDownloadsTelemetryDegraded({}, ["qbittorrent"]) },
+    );
+    assert.strictEqual(
+      retainedDuringMaintenance.items,
+      retainedOlder,
+      "Maintenance mode on qbittorrent/radarr/sonarr must preserve moving older items",
+    );
+    assert.strictEqual(
+      retainedDuringMaintenance.hasDepartedMoving,
+      false,
+      "Maintenance mode must not trigger older-page departure refresh",
+    );
+
+    // Step 3: Healthy poll where #55 (42.5%, has_file: false), #56, and #57 leave page 1
+    //         must NOT synthesize completed/has_file/in_library; instead transition to queued
+    //         and flag hasDepartedMoving so authoritative older pages are refreshed from server.
     const page1Settled = [
       { id: "100", title: "Newest Request", media_type: "movie", status: "completed", progress: 100 },
     ];
-    retainedOlder = requestsMod.reconcileRetainedOlderRequests(retainedOlder, page1Settled);
+    const settledReconciled = requestsMod.reconcileRetainedOlderRequests(
+      retainedOlder,
+      page1Settled,
+    );
+    retainedOlder = settledReconciled.items;
+    assert.strictEqual(
+      settledReconciled.hasDepartedMoving,
+      true,
+      "Healthy poll with vanished moving older items must report hasDepartedMoving: true",
+    );
     const mergedSettled = requestsMod.mergeRequestPages(page1Settled, retainedOlder);
 
-    const finishedMovie = mergedSettled.find((r) => r.id === "55");
-    assert.strictEqual(finishedMovie.status, "completed", "Finished older download must not stay frozen as downloading");
-    assert.strictEqual(finishedMovie.progress, 100);
-    assert.strictEqual(finishedMovie.download_speed, null);
-    assert.strictEqual(finishedMovie.eta, null);
+    const departedMovie = mergedSettled.find((r) => r.id === "55");
+    assert.strictEqual(
+      departedMovie.status,
+      "queued",
+      "Departed 42.5% older download must transition to queued rather than synthesizing completed",
+    );
+    assert.strictEqual(departedMovie.progress, 0);
+    assert.strictEqual(departedMovie.has_file, false, "Must preserve prior has_file: false");
+    assert.strictEqual(departedMovie.in_library, true, "Must preserve prior in_library");
+    assert.strictEqual(departedMovie.download_speed, null);
+    assert.strictEqual(departedMovie.eta, null);
 
-    const finishedShow = mergedSettled.find((r) => r.id === "56");
-    assert.strictEqual(finishedShow.status, "completed", "Finished older importing show must transition to completed");
-    assert.strictEqual(finishedShow.progress, 100);
+    const departedShow = mergedSettled.find((r) => r.id === "56");
+    assert.strictEqual(
+      departedShow.status,
+      "queued",
+      "Departed older importing show must transition to queued until authoritative server refresh",
+    );
+    assert.strictEqual(departedShow.progress, 0);
+    assert.strictEqual(departedShow.has_file, true, "Must preserve prior has_file: true");
+    assert.strictEqual(departedShow.in_library, true);
 
     const clearedStuck = mergedSettled.find((r) => r.id === "57");
     assert.strictEqual(clearedStuck.status, "queued", "Departed stuck older item must leave stuck state");
+    assert.strictEqual(clearedStuck.progress, 0);
+    assert.strictEqual(clearedStuck.has_file, false);
     assert.strictEqual(clearedStuck.stuck_reason, null);
     assert.strictEqual(clearedStuck.stuck_message, null);
+    assert.strictEqual(clearedStuck.stuck_for_seconds, null);
+    assert.strictEqual(clearedStuck.stuck_detail, null);
+    assert.strictEqual(clearedStuck.needs_owner, false);
     assert.strictEqual(clearedStuck.download_speed, null);
 
     const stillSettled = mergedSettled.find((r) => r.id === "58");
     assert.strictEqual(stillSettled, untouchedCompleted, "Unchanged settled older item must remain untouched");
+
+    // Step 4: Subsequent healthy poll after items are already queued must NOT re-trigger departure
+    const nextPoll = requestsMod.reconcileRetainedOlderRequests(retainedOlder, page1Settled);
+    assert.strictEqual(
+      nextPoll.hasDepartedMoving,
+      false,
+      "Already-queued older items must not repeatedly report hasDepartedMoving",
+    );
+    assert.strictEqual(nextPoll.items, retainedOlder);
+
+    // Step 5: fetchOlderRequestsWindow fetches only offsets >= 50 up to loadedLimit (never offset 0)
+    const olderCalls = [];
+    const fakeOlderFetch = async (opts) => {
+      olderCalls.push(opts ?? {});
+      const limit = opts?.limit ?? 50;
+      const offset = opts?.offset ?? 0;
+      const items = Array.from({ length: limit }, (_, idx) => ({
+        id: String(1000 - (offset + idx)),
+        title: `Older ${offset + idx}`,
+        media_type: "movie",
+        status: "completed",
+      }));
+      return {
+        requests: items,
+        quota: null,
+        has_more: offset + limit < 400,
+        degraded: {},
+        maintenance: [],
+      };
+    };
+
+    const noopRes = await requestsMod.fetchOlderRequestsWindow(50, { force: true }, fakeOlderFetch);
+    assert.strictEqual(olderCalls.length, 0, "loadedLimit <= 50 must issue 0 older-page fetches");
+    assert.deepStrictEqual(noopRes.requests, []);
+
+    const multiRes = await requestsMod.fetchOlderRequestsWindow(300, { force: true }, fakeOlderFetch);
+    assert.deepStrictEqual(
+      olderCalls,
+      [
+        { limit: 200, offset: 50, force: true },
+        { limit: 50, offset: 250, force: true },
+      ],
+      "fetchOlderRequestsWindow must fetch only offsets from REQUESTS_PAGE_SIZE up to loadedLimit",
+    );
+    assert.strictEqual(multiRes.requests.length, 250);
+    assert.strictEqual(multiRes.has_more, true);
   }
-  console.log("✓ reconcileRetainedOlderRequests syncs live pinned items and transitions departed moving items cleanly");
+  console.log("✓ reconcileRetainedOlderRequests guards maintenance mode, avoids optimistic completed synthesis, and supports targeted older-page refresh");
 
   // 5. Static wiring checks on Requests.tsx
   const src = fs.readFileSync("./src/pages/Requests.tsx", "utf-8").replace(/\r\n/g, "\n");
@@ -488,8 +625,17 @@ try {
     "Cache subscriber must reconcile retainedOlderRequestsRef against incoming page-1 data",
   );
   assert(
+    subMatch[1].includes("isDownloadsTelemetryDegraded(") && subMatch[1].includes("data.maintenance"),
+    "Cache subscriber must pass data.maintenance to isDownloadsTelemetryDegraded",
+  );
+  assert(
     subMatch[1].includes("mergeRequestPages(data.requests, retainedOlderRequestsRef.current)"),
     "Cache subscriber must merge page-0 cache updates ahead of retained older items when paginated",
+  );
+  assert(
+    subMatch[1].includes("reconciled.hasDepartedMoving") &&
+      subMatch[1].includes("refreshRetainedOlderRef.current("),
+    "Cache subscriber must trigger guarded older-page refresh when a moving older item departs",
   );
 
   // fetchMyRequests must use page-0 limit for non-forced calls and full loadedLimitRef for forced manual refresh
@@ -506,8 +652,21 @@ try {
     "fetchMyRequests must reconcile retainedOlderRequestsRef against incoming page-1 results",
   );
   assert(
+    fetchMyReqMatch[1].includes("isDownloadsTelemetryDegraded(") && fetchMyReqMatch[1].includes("res.maintenance"),
+    "fetchMyRequests must pass res.maintenance to isDownloadsTelemetryDegraded",
+  );
+  assert(
     fetchMyReqMatch[1].includes("mergeRequestPages(res.requests, retainedOlderRequestsRef.current)"),
     "fetchMyRequests must merge page-0 poll results ahead of retained older items",
+  );
+  assert(
+    fetchMyReqMatch[1].includes("reconciled.hasDepartedMoving") &&
+      fetchMyReqMatch[1].includes("refreshRetainedOlderRef.current("),
+    "fetchMyRequests must trigger guarded older-page refresh when a moving older item departs",
+  );
+  assert(
+    src.includes("olderRefreshInFlightRef") && src.includes("fetchOlderRequestsWindow("),
+    "Requests.tsx must guard older-page refreshes with olderRefreshInFlightRef and fetchOlderRequestsWindow",
   );
 
   // handleLoadOlder must fetch only the next offset slice and preserve requestsSeqRef protection
