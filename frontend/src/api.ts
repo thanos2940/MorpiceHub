@@ -2554,6 +2554,7 @@ export type ChatWidget =
   | {
       kind: "admin_approvals";
       title?: string;
+      configured?: boolean;
       items: AdminApprovalItem[];
     }
   | {

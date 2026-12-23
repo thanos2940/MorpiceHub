@@ -5321,7 +5321,6 @@ async def admin_get_live_sessions(ctx: ToolContext) -> dict:
     transcoding_count = sum(
         1 for s in sessions if (s.get("diagnosis") or {}).get("is_transcoding")
     )
-    widget_title = "Ζωντανές προβολές" if ctx.locale == "el" else "Live streams"
     _max_admin_sessions = 20
     ordered_for_llm = sorted(
         sessions,
@@ -5343,7 +5342,6 @@ async def admin_get_live_sessions(ctx: ToolContext) -> dict:
         "_widgets": [
             {
                 "kind": "admin_sessions",
-                "title": widget_title,
                 "sessions": sessions,
                 "server_load": load,
             }
@@ -5432,7 +5430,6 @@ async def admin_get_server_health(ctx: ToolContext) -> dict:
     if isinstance(arr_health.get("status"), dict):
         compact_arr_health["status"] = arr_health["status"]
 
-    widget_title = "Υγεία διακομιστή" if ctx.locale == "el" else "Server health"
     return {
         "services": compact_services,
         "healthy_services_count": healthy_services_count,
@@ -5444,7 +5441,6 @@ async def admin_get_server_health(ctx: ToolContext) -> dict:
         "_widgets": [
             {
                 "kind": "admin_health",
-                "title": widget_title,
                 "services": services,
                 "disks": disks,
                 "arr_health": arr_health,
@@ -5462,7 +5458,6 @@ async def admin_get_pulsarr_approvals(
     """List Pulsarr approval requests (pending by default, or filtered by status)."""
     if ctx.user.role != Role.ADMIN:
         return {"error": "Admin access required."}
-    widget_title = "Αιτήματα έγκρισης" if ctx.locale == "el" else "Pulsarr approvals"
     try:
         res = await admin_ops.get_pulsarr_approvals(status=status, include_stats=False)
     except AdminOpsError as exc:
@@ -5477,7 +5472,7 @@ async def admin_get_pulsarr_approvals(
             "configured": False,
             "count": 0,
             "items": [],
-            "_widgets": [{"kind": "admin_approvals", "title": widget_title, "items": []}],
+            "_widgets": [{"kind": "admin_approvals", "configured": False, "items": []}],
         }
 
     if res.get("maintenance"):
@@ -5514,7 +5509,7 @@ async def admin_get_pulsarr_approvals(
         "_widgets": [
             {
                 "kind": "admin_approvals",
-                "title": widget_title,
+                "configured": True,
                 "items": items,
             }
         ],
@@ -5735,7 +5730,6 @@ async def admin_get_all_quotas(ctx: ToolContext) -> dict:
     out_quotas["_widgets"] = [
         {
             "kind": "admin_quotas",
-            "title": "Όρια αιτημάτων χρηστών" if ctx.locale == "el" else "User request quotas",
             "configured": configured,
             "users": [
                 {k: entry.get(k) for k in widget_keys if k in entry}
@@ -6119,7 +6113,6 @@ async def admin_get_escalations(
         "_widgets": [
             {
                 "kind": "admin_escalations",
-                "title": "Αναφορές χρηστών" if ctx.locale == "el" else "User escalations",
                 "status_filter": status.strip().lower() if status else None,
                 "items": widget_items,
             }
