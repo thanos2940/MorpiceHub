@@ -118,6 +118,62 @@ class AdaptiveBackoff:
         self.consecutive_failures = 0
 
 
+async def run_adaptive_poll_loop(
+    tick: Callable[[], Awaitable[Any]],
+    *,
+    get_base_interval: Callable[[], float],
+    max_backoff_seconds: float,
+    outages: OutageTracker,
+    outage_key: str,
+    logger: logging.Logger,
+    is_degraded: Callable[[], bool],
+    failure_message: str,
+    repeat_failure_message: str,
+    recovery_message: str,
+    backoff_factor: float = 2.0,
+    sleep: Callable[[float], Awaitable[Any]] | None = None,
+) -> None:
+    """Run an adaptive background polling loop with exponential backoff and outage logging.
+
+    Sleeps before each ``tick()`` using ``AdaptiveBackoff`` driven by ``get_base_interval()``
+    (evaluated on every iteration so live settings changes take effect). Propagates
+    ``asyncio.CancelledError`` immediately without recording an outage.
+    """
+    backoff = AdaptiveBackoff(
+        base_seconds=get_base_interval(),
+        max_seconds=max_backoff_seconds,
+        factor=backoff_factor,
+    )
+    while True:
+        base_interval = get_base_interval()
+        sleep_fn = asyncio.sleep if sleep is None else sleep
+        await sleep_fn(backoff.current_delay(base_seconds=base_interval))
+        try:
+            await tick()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            outages.record_failure(
+                outage_key,
+                logger,
+                failure_message,
+                exc,
+                repeat_message=repeat_failure_message,
+            )
+            backoff.record_failure(base_seconds=base_interval)
+            continue
+
+        outages.record_recovery(
+            outage_key,
+            logger,
+            recovery_message,
+        )
+        if is_degraded():
+            backoff.record_failure(base_seconds=base_interval)
+        else:
+            backoff.reset()
+
+
 def _default_abort_exceptions() -> tuple[type[BaseException], ...]:
     """Lazily resolve default abort exceptions to avoid circular imports with integrations.base."""
     from app.integrations.base import CircuitBreakerOpenError, ServiceMaintenanceError
