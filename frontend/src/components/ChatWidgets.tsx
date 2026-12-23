@@ -107,6 +107,7 @@ export const ChatWidgets = memo(function ChatWidgets({
   onEscalate,
   resolvedApprovalIds,
   resolvedEscalations,
+  canRequest = false,
   disabled = false,
 }: {
   widgets?: ChatWidget[];
@@ -114,6 +115,7 @@ export const ChatWidgets = memo(function ChatWidgets({
   onEscalate?: (summary: string) => void;
   resolvedApprovalIds?: ReadonlySet<string>;
   resolvedEscalations?: ReadonlyMap<string, ResolvedEscalationState>;
+  canRequest?: boolean;
   disabled?: boolean;
 }) {
   const { t } = useTranslation();
@@ -131,6 +133,7 @@ export const ChatWidgets = memo(function ChatWidgets({
                 widget={widget}
                 onActionPrompt={onActionPrompt}
                 onEscalate={onEscalate}
+                canRequest={canRequest}
                 disabled={disabled}
               />
             );
@@ -219,11 +222,13 @@ function MediaStatusWidget({
   widget,
   onActionPrompt,
   onEscalate,
+  canRequest = false,
   disabled,
 }: {
   widget: MediaStatusData;
   onActionPrompt?: (prompt: string) => void;
   onEscalate?: (summary: string) => void;
+  canRequest?: boolean;
   disabled: boolean;
 }) {
   const { t, i18n } = useTranslation();
@@ -235,13 +240,13 @@ function MediaStatusWidget({
   const isDownloading = Boolean(dl);
   const canWatch = Boolean(widget.on_server && widget.plex_url);
   const canCheckSubs = Boolean(widget.on_server && onActionPrompt);
-  const canRequest = Boolean(
-    !widget.on_server && !widget.in_library && !widget.held_by_limit && onActionPrompt,
+  const showRequestAction = Boolean(
+    canRequest && !widget.on_server && !widget.in_library && !widget.held_by_limit && onActionPrompt,
   );
   const canSearchAgain = Boolean(
-    widget.in_library && !widget.on_server && !dl && onActionPrompt,
+    canRequest && widget.in_library && !widget.on_server && !dl && onActionPrompt,
   );
-  const hasActions = canWatch || canCheckSubs || canRequest || canSearchAgain;
+  const hasActions = canWatch || canCheckSubs || showRequestAction || canSearchAgain;
 
   const eta = dl?.eta ? humanEtaLabel(dl.eta, lang) : null;
   const dlStateLabel = dl ? localizeDownloadState(dl.status, t) : "";
@@ -420,7 +425,7 @@ function MediaStatusWidget({
               <span>{t("chat.widgets.checkSubtitles")}</span>
             </button>
           )}
-          {canRequest && (
+          {showRequestAction && (
             <button
               type="button"
               disabled={disabled}
@@ -1363,9 +1368,13 @@ function WhatsNewWidget({
                               ? t("chat.widgets.movie")
                               : t("chat.widgets.show")}
                           </span>
-                          {item.has_file && (
+                          {item.has_file ? (
                             <span className="tag tag-green">
                               {t("chat.widgets.releaseReady", { defaultValue: "Ready" })}
+                            </span>
+                          ) : (
+                            <span className="tag tag-blue">
+                              {t("chat.widgets.releaseMonitored", { defaultValue: "Monitored" })}
                             </span>
                           )}
                           {dateText && (
@@ -1373,43 +1382,23 @@ function WhatsNewWidget({
                           )}
                         </div>
                       </div>
-                      {onActionPrompt && (
+                      {item.has_file && onActionPrompt && (
                         <button
                           type="button"
                           disabled={disabled}
                           onClick={() =>
                             onActionPrompt(
-                              item.has_file
-                                ? t("chat.widgets.checkItemPrompt", {
-                                    title,
-                                    defaultValue: `Check status and Greek subtitles for ${title}`,
-                                  })
-                                : t("chat.widgets.requestPrompt", {
-                                    title,
-                                    defaultValue: `Request ${title}`,
-                                  }),
+                              t("chat.widgets.checkItemPrompt", {
+                                title,
+                                defaultValue: `Check status and Greek subtitles for ${title}`,
+                              }),
                             )
                           }
-                          aria-label={`${
-                            item.has_file
-                              ? t("chat.widgets.checkItem", { defaultValue: "Check" })
-                              : t("chat.widgets.requestTitle", { defaultValue: "Request" })
-                          } — ${title}`}
-                          className={`btn min-h-[44px] shrink-0 gap-1.5 px-3 text-footnote ${
-                            item.has_file ? "btn-tinted" : "btn-filled"
-                          }`}
+                          aria-label={`${t("chat.widgets.checkItem", { defaultValue: "Check" })} — ${title}`}
+                          className="btn min-h-[44px] shrink-0 btn-tinted gap-1.5 px-3 text-footnote"
                         >
-                          {item.has_file ? (
-                            <>
-                              <SearchIcon className="h-3.5 w-3.5" />
-                              <span>{t("chat.widgets.checkItem", { defaultValue: "Check" })}</span>
-                            </>
-                          ) : (
-                            <>
-                              <PlusIcon className="h-3.5 w-3.5" />
-                              <span>{t("chat.widgets.requestTitle", { defaultValue: "Request" })}</span>
-                            </>
-                          )}
+                          <SearchIcon className="h-3.5 w-3.5" />
+                          <span>{t("chat.widgets.checkItem", { defaultValue: "Check" })}</span>
                         </button>
                       )}
                     </li>
