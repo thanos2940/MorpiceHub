@@ -63,7 +63,7 @@ import {
 } from "../components/ChunkErrorBoundary";
 import { EmptyState } from "../components/EmptyState";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
-import { ServiceStatusNotice } from "../components/ServiceStatusNotice";
+import { ServiceStatusNotice, resolveEmptyStatePrecedence } from "../components/ServiceStatusNotice";
 import { formatDegradedServices, formatServiceNames } from "../utils/statusMappers";
 import { useReportIssue } from "../components/Layout";
 import { AnimatedProgress } from "../components/Motion";
@@ -74,6 +74,7 @@ import { PullToRefresh } from "../components/PullToRefresh";
 import { isTouchDevice } from "../utils/platform";
 import {
   FilterStripSkeleton,
+  LeavingSoonCardSkeleton,
   MobileAlertStripSkeleton,
   RequestCardSkeleton,
   SearchRowsSkeleton,
@@ -169,11 +170,31 @@ function isMovingRequestStatus(status: UserRequestItem["status"]): boolean {
   return status === "downloading" || status === "importing" || status === "stuck";
 }
 
-function isDownloadsTelemetryDegraded(degraded?: Record<string, string> | null): boolean {
-  if (!degraded) return false;
-  return Boolean(
-    degraded.downloads || degraded.qbittorrent || degraded.radarr || degraded.sonarr,
-  );
+export function isDownloadsTelemetryDegraded(
+  degraded?: Record<string, string> | null,
+  maintenance?: string[] | null,
+): boolean {
+  if (
+    degraded &&
+    (degraded.downloads || degraded.qbittorrent || degraded.radarr || degraded.sonarr)
+  ) {
+    return true;
+  }
+  if (!maintenance || maintenance.length === 0) return false;
+  return maintenance.some((svc) => {
+    const normalized = String(svc).trim().toLowerCase();
+    return (
+      normalized === "downloads" ||
+      normalized === "qbittorrent" ||
+      normalized === "radarr" ||
+      normalized === "sonarr"
+    );
+  });
+}
+
+export interface ReconcileRetainedOlderResult {
+  items: UserRequestItem[];
+  hasDepartedMoving: boolean;
 }
 
 /**
@@ -183,14 +204,19 @@ function isDownloadsTelemetryDegraded(degraded?: Record<string, string> | null):
  *   is updated in place with the latest live telemetry from `firstPage`.
  * - Any older item that was previously moving (`downloading`, `importing`, or
  *   `stuck`) and disappeared from `firstPage` (when download telemetry is not
- *   degraded) is transitioned out of the moving state so it never stays frozen.
+ *   degraded or in maintenance) is transitioned to `queued` with transient
+ *   fields cleared (without fabricating `completed`, `has_file`, or
+ *   `in_library`) and flagged via `hasDepartedMoving` so the caller can fetch
+ *   authoritative server status for loaded older pages.
  */
 export function reconcileRetainedOlderRequests(
   retainedOlder: UserRequestItem[],
   firstPage: UserRequestItem[],
   options?: { downloadsDegraded?: boolean },
-): UserRequestItem[] {
-  if (retainedOlder.length === 0) return retainedOlder;
+): ReconcileRetainedOlderResult {
+  if (retainedOlder.length === 0) {
+    return { items: retainedOlder, hasDepartedMoving: false };
+  }
 
   const firstById = new Map<string, UserRequestItem>();
   const firstByIdentity = new Map<string, UserRequestItem>();
@@ -207,6 +233,7 @@ export function reconcileRetainedOlderRequests(
 
   const downloadsDegraded = Boolean(options?.downloadsDegraded);
   let changed = false;
+  let hasDepartedMoving = false;
 
   const next = retainedOlder.map((older) => {
     let matched = firstById.get(older.id);
@@ -228,17 +255,11 @@ export function reconcileRetainedOlderRequests(
 
     if (!downloadsDegraded && isMovingRequestStatus(older.status)) {
       changed = true;
-      const finishedDownload =
-        older.status === "downloading" ||
-        older.status === "importing" ||
-        Boolean(older.has_file) ||
-        Number(older.progress || 0) >= 100;
+      hasDepartedMoving = true;
       return {
         ...older,
-        status: finishedDownload ? ("completed" as const) : ("queued" as const),
-        progress: finishedDownload ? 100 : 0,
-        has_file: finishedDownload ? true : older.has_file,
-        in_library: finishedDownload ? true : older.in_library,
+        status: "queued" as const,
+        progress: 0,
         download_speed: null,
         eta: null,
         stuck_reason: null,
@@ -252,7 +273,10 @@ export function reconcileRetainedOlderRequests(
     return older;
   });
 
-  return changed ? next : retainedOlder;
+  return {
+    items: changed ? next : retainedOlder,
+    hasDepartedMoving,
+  };
 }
 
 export function mergeRequestPages(
@@ -342,6 +366,97 @@ export async function fetchOlderRequestsPage(
     limit: REQUESTS_PAGE_SIZE,
     offset: Math.max(REQUESTS_PAGE_SIZE, currentOffset),
   });
+}
+
+export async function fetchOlderRequestsWindow(
+  loadedLimit: number,
+  options: { force?: boolean; signal?: AbortSignal } | undefined,
+  fetchPage: (
+    opts?: {
+      force?: boolean;
+      signal?: AbortSignal;
+      limit?: number;
+      offset?: number;
+    },
+  ) => Promise<MyRequestsPageResponse>,
+): Promise<MyRequestsPageResponse> {
+  if (loadedLimit <= REQUESTS_PAGE_SIZE) {
+    return {
+      requests: [],
+      quota: null,
+      has_more: false,
+      degraded: {},
+      maintenance: [],
+    };
+  }
+
+  const force = options?.force === true;
+  const signal = options?.signal;
+  const chunks: Array<{ offset: number; limit: number }> = [];
+  for (
+    let offset = REQUESTS_PAGE_SIZE;
+    offset < loadedLimit;
+    offset += REQUESTS_API_MAX_LIMIT
+  ) {
+    chunks.push({
+      offset,
+      limit: Math.min(REQUESTS_API_MAX_LIMIT, loadedLimit - offset),
+    });
+  }
+
+  let mergedRequests: UserRequestItem[] = [];
+  let degraded: Record<string, string> = {};
+  const maintenanceSet = new Set<string>();
+  let hasMore = false;
+  let stoppedEarly = false;
+
+  for (
+    let batchStart = 0;
+    batchStart < chunks.length && !stoppedEarly;
+    batchStart += REQUESTS_WINDOW_CONCURRENCY
+  ) {
+    if (signal?.aborted) break;
+    const batch = chunks.slice(batchStart, batchStart + REQUESTS_WINDOW_CONCURRENCY);
+    const pages = await Promise.all(
+      batch.map((chunk) =>
+        fetchPage({
+          limit: chunk.limit,
+          offset: chunk.offset,
+          ...(force ? { force: true } : {}),
+          ...(signal ? { signal } : {}),
+        }),
+      ),
+    );
+    if (signal?.aborted) break;
+
+    for (const page of pages) {
+      mergedRequests =
+        mergedRequests.length === 0
+          ? page.requests
+          : mergeRequestPages(mergedRequests, page.requests);
+      if (page.degraded) {
+        degraded = { ...degraded, ...page.degraded };
+      }
+      if (page.maintenance) {
+        for (const svc of page.maintenance) {
+          maintenanceSet.add(svc);
+        }
+      }
+      hasMore = Boolean(page.has_more);
+      if (!hasMore || page.requests.length === 0) {
+        stoppedEarly = true;
+        break;
+      }
+    }
+  }
+
+  return {
+    requests: mergedRequests,
+    quota: null,
+    has_more: hasMore,
+    degraded,
+    maintenance: Array.from(maintenanceSet),
+  };
 }
 
 export async function fetchRequestsWindow(
@@ -511,7 +626,6 @@ export interface DiscoverStatusIndex {
     Array<{ year: number | null; status: DiscoverRequestStatus; ratingKey: string | null }>
   >;
 }
-export type DiscoverRequestIndex = DiscoverStatusIndex;
 export interface RequestedSessionEntry {
   title: string;
   media_type: string;
@@ -610,13 +724,6 @@ export function extractRequestRatingKey(
 function yearsMatchOrNull(a: number | null | undefined, b: number | null | undefined): boolean {
   if (a == null || b == null) return true;
   return Math.abs(a - b) <= 1;
-}
-
-export function buildDiscoverRequestIndex(
-  requests: RequestItemWithKey[],
-  hiddenWatchlistKeys: ReadonlySet<string> = new Set(),
-): DiscoverRequestIndex {
-  return buildDiscoverStatusIndex(requests, hiddenWatchlistKeys);
 }
 
 export type WatchlistKeyIndex = Map<
@@ -1012,6 +1119,17 @@ export function resolveMobileAlertSkeletonVariant(
   return null;
 }
 
+export function resolveQuotaAlertsFallbackVariant(
+  showStuck: boolean,
+  showQuota: boolean,
+  quotaExceeded: boolean,
+): MobileAlertStripSkeletonVariant {
+  if (showStuck) {
+    return showQuota ? "stuck-with-quota" : "stuck";
+  }
+  return showQuota && quotaExceeded ? "quota-exceeded" : "quota";
+}
+
 export default function RequestsPage() {
   const { t, i18n } = useTranslation();
   const { user, offline, sessionExpired } = useAuth();
@@ -1055,6 +1173,8 @@ export default function RequestsPage() {
   const [loadMoreError, setLoadMoreError] = useState(false);
   const loadedLimitRef = useRef<number>(REQUESTS_PAGE_SIZE);
   const retainedOlderRequestsRef = useRef<UserRequestItem[]>([]);
+  const olderRefreshInFlightRef = useRef<boolean>(false);
+  const olderRefreshAbortRef = useRef<AbortController | null>(null);
   const requestsSeqRef = useRef<number>(0);
   const leavingSeqRef = useRef<number>(0);
   const [loading, setLoading] = useState(() => !initialCache.requests);
@@ -1122,6 +1242,8 @@ export default function RequestsPage() {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      olderRefreshAbortRef.current?.abort();
+      olderRefreshAbortRef.current = null;
     };
   }, []);
   const cooldownTimersRef = useRef<Record<string, number>>({});
@@ -1194,6 +1316,57 @@ export default function RequestsPage() {
 
   const lastRequestsPayloadRef = useRef<unknown>(initialCache.requests ?? null);
 
+  const refreshRetainedOlderRequests = useCallback(
+    async (firstPage: UserRequestItem[], baseSeq: number) => {
+      if (olderRefreshInFlightRef.current || loadedLimitRef.current <= REQUESTS_PAGE_SIZE) {
+        return;
+      }
+      olderRefreshInFlightRef.current = true;
+      const targetLimit = loadedLimitRef.current;
+      const controller = new AbortController();
+      olderRefreshAbortRef.current = controller;
+      try {
+        const olderRes = await fetchOlderRequestsWindow(
+          targetLimit,
+          { force: true, signal: controller.signal },
+          (opts) => api.myRequests(opts),
+        );
+        if (
+          controller.signal.aborted ||
+          !mountedRef.current ||
+          baseSeq !== requestsSeqRef.current ||
+          loadedLimitRef.current <= REQUESTS_PAGE_SIZE
+        ) {
+          return;
+        }
+        retainedOlderRequestsRef.current = olderRes.requests;
+        setRequests(mergeRequestPages(firstPage, retainedOlderRequestsRef.current));
+        setHasMore(Boolean(olderRes.has_more));
+        if (olderRes.degraded && Object.keys(olderRes.degraded).length > 0) {
+          setRequestsDegraded((prev) => ({ ...prev, ...olderRes.degraded }));
+        }
+        if (olderRes.maintenance && olderRes.maintenance.length > 0) {
+          setRequestsMaintenance((prev) =>
+            Array.from(new Set([...prev, ...olderRes.maintenance!])),
+          );
+        }
+      } catch (err) {
+        if (isAbortError(err) || !mountedRef.current || baseSeq !== requestsSeqRef.current) {
+          return;
+        }
+        console.warn("Could not refresh older user requests:", err);
+      } finally {
+        if (olderRefreshAbortRef.current === controller) {
+          olderRefreshAbortRef.current = null;
+        }
+        olderRefreshInFlightRef.current = false;
+      }
+    },
+    [],
+  );
+  const refreshRetainedOlderRef = useRef(refreshRetainedOlderRequests);
+  refreshRetainedOlderRef.current = refreshRetainedOlderRequests;
+
   useEffect(() => {
     const unsubReq = subscribeApiCache<
       {
@@ -1215,12 +1388,21 @@ export default function RequestsPage() {
         setRequests(data.requests);
         setHasMore(Boolean(data.has_more));
       } else {
-        retainedOlderRequestsRef.current = reconcileRetainedOlderRequests(
+        const reconciled = reconcileRetainedOlderRequests(
           retainedOlderRequestsRef.current,
           data.requests,
-          { downloadsDegraded: isDownloadsTelemetryDegraded(data.degraded) },
+          {
+            downloadsDegraded: isDownloadsTelemetryDegraded(
+              data.degraded,
+              data.maintenance,
+            ),
+          },
         );
+        retainedOlderRequestsRef.current = reconciled.items;
         setRequests(mergeRequestPages(data.requests, retainedOlderRequestsRef.current));
+        if (reconciled.hasDepartedMoving) {
+          void refreshRetainedOlderRef.current(data.requests, requestsSeqRef.current);
+        }
       }
       setLoadFailed(false);
       setLoading(false);
@@ -1322,12 +1504,21 @@ export default function RequestsPage() {
         setRequests(res.requests);
         setHasMore(Boolean(res.has_more));
       } else if (loadedLimitRef.current > REQUESTS_PAGE_SIZE) {
-        retainedOlderRequestsRef.current = reconcileRetainedOlderRequests(
+        const reconciled = reconcileRetainedOlderRequests(
           retainedOlderRequestsRef.current,
           res.requests,
-          { downloadsDegraded: isDownloadsTelemetryDegraded(res.degraded) },
+          {
+            downloadsDegraded: isDownloadsTelemetryDegraded(
+              res.degraded,
+              res.maintenance,
+            ),
+          },
         );
+        retainedOlderRequestsRef.current = reconciled.items;
         setRequests(mergeRequestPages(res.requests, retainedOlderRequestsRef.current));
+        if (reconciled.hasDepartedMoving) {
+          void refreshRetainedOlderRef.current(res.requests, seq);
+        }
       } else {
         setRequests(res.requests);
         setHasMore(Boolean(res.has_more));
@@ -2085,6 +2276,11 @@ export default function RequestsPage() {
 
   const hasRequestsDegraded = Object.keys(requestsDegraded).length > 0;
   const hasRequestsMaintenance = requestsMaintenance.length > 0;
+  const requestsEmptyState = resolveEmptyStatePrecedence({
+    hasError: loadFailed,
+    maintenance: requestsMaintenance,
+    degraded: requestsDegraded,
+  });
   const hasLeavingDegraded = Object.keys(leavingDegraded).length > 0;
   const hasLeavingMaintenance = leavingMaintenance.length > 0;
   const requestsDegradedServices = useMemo(
@@ -2213,8 +2409,14 @@ export default function RequestsPage() {
     activeTab !== "completed" &&
     activeTab !== "watchlist" &&
     stuckRequests.length > 0;
+  const showQuotaAlerts = hasQuotaLimits && Boolean(quota);
   const shouldRenderQuotaAlerts =
-    activeTab !== "leaving" && ((hasQuotaLimits && Boolean(quota)) || showMobileStuck);
+    activeTab !== "leaving" && (showQuotaAlerts || showMobileStuck);
+  const quotaAlertsFallbackVariant = resolveQuotaAlertsFallbackVariant(
+    showMobileStuck,
+    showQuotaAlerts,
+    Boolean(quota?.any_exceeded),
+  );
 
   useEffect(() => {
     if (activeTab === "leaving") {
@@ -2392,10 +2594,10 @@ export default function RequestsPage() {
                   title={t("requests.loadFailed")}
                   onRetry={LazyQuotaAlerts.reset}
                 >
-                  <Suspense fallback={<MobileAlertStripSkeleton variant={showMobileStuck ? "stuck" : "quota"} />}>
+                  <Suspense fallback={<MobileAlertStripSkeleton variant={quotaAlertsFallbackVariant} />}>
                     <LazyQuotaAlerts
                       quota={quota}
-                      showQuota={hasQuotaLimits && Boolean(quota)}
+                      showQuota={showQuotaAlerts}
                       stuckCount={stuckRequests.length}
                       stuckSummary={stuckSummary}
                       showStuck={showMobileStuck}
@@ -2410,7 +2612,7 @@ export default function RequestsPage() {
                   title={t("requests.leavingLoadFailed")}
                   onRetry={LazyLeavingSoonTab.reset}
                 >
-                  <Suspense fallback={<RequestCardSkeleton />}>
+                  <Suspense fallback={<LeavingSoonCardSkeleton />}>
                     <LazyLeavingSoonTab
                       loading={leavingLoading}
                       items={leavingItems}
@@ -2446,7 +2648,7 @@ export default function RequestsPage() {
                       className="mb-4"
                     />
                   )}
-                  {!offline && !loadFailed && hasRequestsDegraded && (
+                  {!offline && !loadFailed && hasRequestsDegraded && requests.length > 0 && (
                     <InlineErrorBanner
                       message={t("requests.degradedWarning", {
                         services: requestsDegradedServices,
@@ -2525,7 +2727,7 @@ export default function RequestsPage() {
                         </div>
                       )}
                     </>
-                  ) : !offline && loadFailed && requests.length === 0 ? (
+                  ) : !offline && requests.length === 0 && requestsEmptyState === "error" ? (
                     /* A failed load is not an empty list — say which one it is. */
                     <EmptyState
                       tone="amber"
@@ -2542,7 +2744,7 @@ export default function RequestsPage() {
                         </button>
                       }
                     />
-                  ) : hasRequestsMaintenance && requests.length === 0 ? (
+                  ) : !offline && requests.length === 0 && requestsEmptyState === "maintenance" ? (
                     <ServiceStatusNotice
                       kind="maintenance"
                       variant="empty"
@@ -2550,6 +2752,17 @@ export default function RequestsPage() {
                       title={t("requests.maintenanceTitle")}
                       message={t("requests.maintenanceWarning", {
                         services: requestsMaintenanceServices,
+                      })}
+                      onRetry={() => void fetchMyRequests(true)}
+                    />
+                  ) : !offline && requests.length === 0 && requestsEmptyState === "degraded" ? (
+                    <ServiceStatusNotice
+                      kind="degraded"
+                      variant="empty"
+                      framed={false}
+                      title={t("requests.degradedTitle")}
+                      message={t("requests.degradedWarning", {
+                        services: requestsDegradedServices,
                       })}
                       onRetry={() => void fetchMyRequests(true)}
                     />
@@ -2960,7 +3173,7 @@ export const RequestCard = memo(function RequestCard({
   const eta = humanEtaLabel(item.eta, lang);
   const activeSpeed = getActiveDownloadSpeed(item.download_speed);
   const progress = Math.max(0, Math.min(100, Number(item.progress || 0)));
-  const showSyncingHint = !item.in_library && !isCompleted && !isCancelled && !item.held_reason;
+  const showSyncingHint = isQueued && !item.in_library && !item.held_reason;
   const showSubtitlesAction =
     subtitlesConfigured && (isCompleted || item.has_file === true) && !isCancelled;
   const showPlexLink = Boolean(

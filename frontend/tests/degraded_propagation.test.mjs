@@ -115,13 +115,19 @@ test("formatDegradedServices hides internal service names for non-admins and pre
   assert.equal(adminEn, "Radarr, qBittorrent, Pulsarr, Custom_svc");
 });
 
-test("Requests renders EmptyState below degraded warning and in degraded empty Leaving Soon", () => {
+test("Requests gates degraded banner on populated lists and uses degraded ServiceStatusNotice when empty", () => {
   const requestsSrc = readFileSync(path.join(SRC_DIR, "pages/Requests.tsx"), "utf8");
 
-  // Keeps the amber InlineErrorBanner for partial degradation on the main requests list
+  // Keeps the amber InlineErrorBanner for partial degradation above populated request lists
   assert.match(
     requestsSrc,
-    /!loadFailed && hasRequestsDegraded && \(\s*<InlineErrorBanner[\s\S]*?requests\.degradedWarning[\s\S]*?\/>/,
+    /!loadFailed && hasRequestsDegraded && requests\.length > 0 && \(\s*<InlineErrorBanner[\s\S]*?requests\.degradedWarning[\s\S]*?\/>/,
+  );
+
+  // Renders a degraded ServiceStatusNotice when requests are empty during partial degradation
+  assert.match(
+    requestsSrc,
+    /requests\.length === 0 && requestsEmptyState === "degraded" \? \(\s*<ServiceStatusNotice\s+kind="degraded"\s+variant="empty"\s+framed=\{false\}[\s\S]*?requests\.degradedTitle[\s\S]*?requests\.degradedWarning[\s\S]*?onRetry=\{\(\) => void fetchMyRequests\(true\)\}/,
   );
 
   // Does not suppress EmptyState with a null branch when requests are empty during partial degradation
@@ -232,4 +238,31 @@ test("Requests tracks leavingLoadFailed with error banner, amber EmptyState, and
   assert.notEqual(tEl("requests.leavingLoadFailed"), "requests.leavingLoadFailed");
   assert.notEqual(tEl("requests.leavingLoadFailedBlurb"), "requests.leavingLoadFailedBlurb");
 });
+
+test("degraded /status/integrations maps bypass cache and trigger active 10s polling on Admin Integrations tab", () => {
+  const apiSrc = readFileSync(path.join(SRC_DIR, "api.ts"), "utf8");
+  const adminSrc = readFileSync(path.join(SRC_DIR, "pages/Admin.tsx"), "utf8");
+
+  assert.match(
+    apiSrc,
+    /"\/status\/integrations":\s*LIVE,/,
+    "api.ts must assign LIVE cache policy to /status/integrations",
+  );
+  assert.match(
+    apiSrc,
+    /if \(pathname === "\/status\/integrations"\) \{[\s\S]*?entry\.configured !== true \|\| entry\.maintenance === true[\s\S]*?entry\.reachable === false[\s\S]*?state !== "closed"/,
+    "isDegradedErrorPayload must inspect per-service reachability and circuit_breaker state for /status/integrations",
+  );
+  assert.match(
+    adminSrc,
+    /export function hasUnhealthyIntegration\(/,
+    "Admin.tsx must expose hasUnhealthyIntegration for degraded/tripped integration detection",
+  );
+  assert.match(
+    adminSrc,
+    /\(tab === "integrations" && hasActiveIntegrationIssue\)/,
+    "Admin.tsx must activate 10s live polling on tab === 'integrations' when any active integration is unhealthy or tripped",
+  );
+});
+
 
