@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import {
@@ -6,7 +6,7 @@ import {
   evaluatePWAInstallBanner,
   usePWAInstall,
 } from "../utils/pwaInstall";
-import { ChunkErrorBoundary, retryableLazy as lazy } from "./ChunkErrorBoundary";
+import { LazySheetSlot, retryableLazy as lazy } from "./ChunkErrorBoundary";
 import { PhoneIcon, XIcon } from "./Icons";
 
 export { usePWAInstall };
@@ -74,15 +74,13 @@ export function PWAInstallBanner() {
       )}
 
       {hasOpenedModal && (
-        <ChunkErrorBoundary
-          variant="silent"
-          resetKey={showModal ? "open" : "closed"}
-          onRetry={PWAInstallModal.reset}
+        <LazySheetSlot
+          chunk={PWAInstallModal}
+          open={showModal}
+          onClose={() => setShowModal(false)}
         >
-          <Suspense fallback={null}>
-            <PWAInstallModal isOpen={showModal} onClose={() => setShowModal(false)} />
-          </Suspense>
-        </ChunkErrorBoundary>
+          <PWAInstallModal isOpen={showModal} onClose={() => setShowModal(false)} />
+        </LazySheetSlot>
       )}
     </>
   );
