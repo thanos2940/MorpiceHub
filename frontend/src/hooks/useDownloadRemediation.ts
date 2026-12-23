@@ -79,16 +79,24 @@ export function useDownloadRemediation({
       setBusyActions((prev) => ({ ...prev, [actionKey]: true }));
       onToastRef.current(null);
       try {
-        await api.remediateDownload(buildDownloadRemediatePayload(item, action, cleanTitle));
+        const res = await api.remediateDownload(
+          buildDownloadRemediatePayload(item, action, cleanTitle),
+        );
         if (!mountedRef.current) return true;
+        const blocklistPartial =
+          action === "blocklist_and_research" && res?.searched === false;
         onToastRef.current({
           id: `remediate-${Date.now()}`,
-          type: "success",
+          type: blocklistPartial ? "warning" : "success",
           title:
             action === "blocklist_and_research"
-              ? t("admin.ops.blocklistSuccessTitle")
+              ? blocklistPartial
+                ? t("admin.ops.blocklistPartialTitle")
+                : t("admin.ops.blocklistSuccessTitle")
               : t("admin.ops.resumeSuccessTitle"),
-          message: cleanTitle,
+          message: blocklistPartial
+            ? t("admin.ops.blocklistPartialMessage", { title: cleanTitle })
+            : cleanTitle,
         });
         await onRefreshRef.current?.();
         return true;

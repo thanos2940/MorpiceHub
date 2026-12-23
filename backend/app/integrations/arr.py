@@ -22,12 +22,14 @@ from typing import Any
 
 from app.config import settings
 from app.integrations.base import (
+    TRANSIENT_SERVICE_ERRORS,
     TTL_METADATA,
     TTL_QUERY,
     IntegrationError,
     ServiceClient,
     ServiceMaintenanceError,
     async_ttl_cache,
+    log_integration_failure,
 )
 from app.integrations.download_health import (
     diagnose,
@@ -348,11 +350,15 @@ class ArrClient(ServiceClient):
         tag_id = cat_tags.get(target_label)
         if tag_id is None:
             return False
-        item["tags"] = list(dict.fromkeys([*current_tags, tag_id]))
+        new_tags = list(dict.fromkeys([*current_tags, tag_id]))
         if update_remote and item.get("id"):
-            await self.put(f"{self.entity_path}/{item['id']}", json=item)
+            payload = {**item, "tags": new_tags}
+            await self.put(f"{self.entity_path}/{item['id']}", json=payload)
+            item["tags"] = new_tags
             if clear_caches:
                 self._clear_library_caches()
+        else:
+            item["tags"] = new_tags
         return True
 
     async def ensure_library_searchable_tags(self) -> int:
@@ -427,7 +433,9 @@ class ArrClient(ServiceClient):
         try:
             cat_tags = await self.get_category_tag_ids()
         except Exception as exc:  # noqa: BLE001 - best-effort category tag
-            log.warning("[%s] Failed to fetch category tags: %s", self.name, exc)
+            log_integration_failure(log, "Failed to fetch category tags", exc, service=self.name)
+            if isinstance(exc, TRANSIENT_SERVICE_ERRORS):
+                raise
             return []
         if not cat_tags:
             return []
@@ -611,7 +619,14 @@ class ArrClient(ServiceClient):
                                 ep_ids = [int(ep_id)]
                         break
             except Exception as exc:  # noqa: BLE001 - delete still proceeds
-                log.warning("[%s] Queue lookup before blocklist failed: %s", self.name, exc)
+                log_integration_failure(
+                    log,
+                    "Queue lookup before blocklist failed",
+                    exc,
+                    service=self.name,
+                )
+                if isinstance(exc, TRANSIENT_SERVICE_ERRORS):
+                    raise
 
         deleted = await self.delete_queue_item(
             queue_id, remove_from_client=True, blocklist=True
@@ -662,9 +677,9 @@ class ArrClient(ServiceClient):
         payload = await self.get("/api/v3/health")
         return payload if isinstance(payload, list) else []
 
-    def _prepare_existing_item_update(self, library_item: dict[str, Any], **_scope: Any) -> Any:
-        """Apply media-specific mutations before PUT; return a rollback callable if mutated."""
-        return None
+    def _prepare_existing_item_update(self, item_payload: dict[str, Any], **_scope: Any) -> bool:
+        """Apply media-specific mutations on a copied payload before PUT; return True if modified."""
+        return False
 
     async def _search_existing_item(
         self, library_item: dict[str, Any], item_id: int, *, search_now: bool, update_errors: list[str], **_scope: Any
@@ -749,35 +764,49 @@ class ArrClient(ServiceClient):
 
         if library_item:
             item_id = library_item["id"]
-            was_monitored = bool(library_item.get("monitored"))
+            working_item: dict[str, Any] = dict(library_item)
+            was_monitored = bool(working_item.get("monitored"))
             needs_update = False
             if monitored and not was_monitored:
-                library_item["monitored"] = True
+                working_item["monitored"] = True
                 needs_update = True
             try:
-                if await self.ensure_searchable_tag(library_item, media_type=self.media_type, update_remote=False):
+                if await self.ensure_searchable_tag(working_item, media_type=self.media_type, update_remote=False):
                     needs_update = True
+            except TRANSIENT_SERVICE_ERRORS as exc:
+                log_integration_failure(
+                    log,
+                    f"Searchable tag check failed for {self.entity_label.lower()} {item_id}",
+                    exc,
+                    service=self.name,
+                )
+                raise
             except Exception as exc:  # noqa: BLE001 - best-effort category tag
                 log.debug("[%s] Searchable tag check skipped for %s: %s", self.name, item_id, exc)
 
-            rollback_extra = self._prepare_existing_item_update(library_item, **scope)
-            if rollback_extra is not None:
+            if self._prepare_existing_item_update(working_item, **scope):
                 needs_update = True
 
+            effective_item = library_item
             update_errors: list[str] = []
             if needs_update:
                 try:
-                    await self.put(f"{self.entity_path}/{item_id}", json=library_item)
+                    await self.put(f"{self.entity_path}/{item_id}", json=working_item)
                     self._clear_library_caches()
+                    effective_item = working_item
                 except Exception as exc:
+                    log_integration_failure(
+                        log,
+                        f"Failed to update {self.entity_label.lower()} {item_id}",
+                        exc,
+                        service=self.name,
+                    )
+                    if isinstance(exc, TRANSIENT_SERVICE_ERRORS):
+                        raise
                     update_errors.append(str(exc))
-                    library_item["monitored"] = was_monitored
-                    if rollback_extra is not None:
-                        rollback_extra()
-                    log.warning("[%s] Failed to update %s %s: %s", self.name, self.entity_label.lower(), item_id, exc)
 
             search_info = await self._search_existing_item(
-                library_item, item_id, search_now=search_now, update_errors=update_errors, **scope
+                effective_item, item_id, search_now=search_now, update_errors=update_errors, **scope
             )
             if search_now and hasattr(self.get_queue, "cache_clear"):
                 self.get_queue.cache_clear()
@@ -1160,25 +1189,20 @@ class SonarrClient(ArrClient):
         return res if isinstance(res, list) else []
 
     def _prepare_existing_item_update(
-        self, library_item: dict[str, Any], *, season: int | None = None, **_scope: Any
-    ) -> Any:
+        self, item_payload: dict[str, Any], *, season: int | None = None, **_scope: Any
+    ) -> bool:
         if season is None:
-            return None
-        mutated = [
-            (s, bool(s.get("monitored")))
-            for s in (library_item.get("seasons") or [])
+            return False
+        seasons = item_payload.get("seasons") or []
+        if not any(s.get("seasonNumber") == season and not s.get("monitored") for s in seasons):
+            return False
+        item_payload["seasons"] = [
+            {**s, "monitored": True}
             if s.get("seasonNumber") == season and not s.get("monitored")
+            else s
+            for s in seasons
         ]
-        if not mutated:
-            return None
-        for s, _ in mutated:
-            s["monitored"] = True
-
-        def _rollback() -> None:
-            for s, prev in mutated:
-                s["monitored"] = prev
-
-        return _rollback
+        return True
 
     async def _search_existing_item(
         self,
@@ -1203,14 +1227,20 @@ class SonarrClient(ArrClient):
                 if target_ep:
                     ep_season = target_ep.get("seasonNumber", season or 1)
                     if not target_ep.get("monitored"):
-                        target_ep["monitored"] = True
+                        ep_payload = {**target_ep, "monitored": True}
                         try:
-                            await self.put(f"/api/v3/episode/{target_ep['id']}", json=target_ep)
+                            await self.put(f"/api/v3/episode/{target_ep['id']}", json=ep_payload)
                         except Exception as exc:
-                            target_ep["monitored"] = False
+                            log_integration_failure(
+                                log,
+                                f"Failed to update episode {target_ep.get('id')}",
+                                exc,
+                                service=self.name,
+                            )
+                            if isinstance(exc, TRANSIENT_SERVICE_ERRORS):
+                                raise
                             episode_monitor_ok = False
                             update_errors.append(str(exc))
-                            log.warning("[sonarr] Failed to update episode %s: %s", target_ep.get("id"), exc)
                     cmd = await self.search_episodes([target_ep["id"]])
                     action = "searched_existing_episode"
                     msg = f"Initiated search for S{ep_season:02d}E{episode:02d} of '{library_item.get('title')}'."
@@ -1261,9 +1291,13 @@ class SonarrClient(ArrClient):
     def _build_add_payload_extras(
         self, candidate: dict[str, Any], *, monitored: bool, search_now: bool, season: int | None = None, episode: int | None = None, **_scope: Any
     ) -> dict[str, Any]:
-        candidate_seasons = candidate.get("seasons") or []
-        for s in candidate_seasons:
-            s["monitored"] = (s.get("seasonNumber") == season) if season is not None else monitored
+        candidate_seasons = [
+            {
+                **s,
+                "monitored": (s.get("seasonNumber") == season) if season is not None else monitored,
+            }
+            for s in (candidate.get("seasons") or [])
+        ]
         return {
             "seasons": candidate_seasons,
             "addOptions": {"searchForMissingEpisodes": search_now if (season is None and episode is None) else False},

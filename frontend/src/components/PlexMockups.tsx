@@ -72,10 +72,6 @@ const LAZY_SCENE_GROUPS: Record<
   "request-content": retryableLazy(SCENE_LOADERS["request-content"]),
 };
 
-export function getSceneGroup(scene: PlexSceneId): GuideId {
-  return SCENE_GROUP_MAP[scene];
-}
-
 export function MockupFallback() {
   const { t } = useTranslation();
 

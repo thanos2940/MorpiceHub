@@ -14,7 +14,7 @@ import { EmptyState } from "../../components/EmptyState";
 import { InlineErrorBanner } from "../../components/InlineErrorBanner";
 import { Poster } from "../../components/Poster";
 import { ServiceStatusNotice } from "../../components/ServiceStatusNotice";
-import { RequestCardSkeleton } from "../../components/Skeleton";
+import { LeavingSoonCardSkeleton } from "../../components/Skeleton";
 
 export interface LeavingSoonTabProps {
   loading: boolean;
@@ -115,7 +115,7 @@ export default function LeavingSoonTab({
   const { t } = useTranslation();
 
   if (loading && items.length === 0) {
-    return <RequestCardSkeleton />;
+    return <LeavingSoonCardSkeleton />;
   }
 
   if (items.length > 0) {

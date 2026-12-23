@@ -4,7 +4,6 @@ import {
   Suspense,
   createElement,
   forwardRef,
-  lazy as reactLazy,
   useEffect,
   type ComponentPropsWithRef,
   type ComponentType,
@@ -22,31 +21,82 @@ import type { ToastData } from "./Toast";
 export type RetryableLazyComponent<T extends ComponentType<any>> = ComponentType<
   ComponentPropsWithRef<T>
 > & {
-  /** Discards the cached React.lazy payload so the next render retries the dynamic import. */
+  /** Clears a rejected load state so the next render retries the dynamic import. */
   reset: () => void;
 };
 
+type LazyLoadState<T extends ComponentType<any>> =
+  | { status: "idle" }
+  | { status: "pending"; promise: Promise<void> }
+  | { status: "resolved"; component: T }
+  | { status: "rejected"; error: unknown };
+
 /**
- * Retryable `React.lazy` factory: wraps a dynamic import loader so a rejected
+ * Retryable lazy component factory: wraps a dynamic import loader so a rejected
  * chunk load can be cleared via `.reset()` and retried without reloading the
- * entire app.
+ * entire app, while keeping a stable resolved component identity for mounted
+ * sibling instances.
  */
 export function retryableLazy<T extends ComponentType<any>>(
   loader: () => Promise<{ default: T }>,
 ): RetryableLazyComponent<T> {
-  let current = reactLazy(loader);
+  let state: LazyLoadState<T> = { status: "idle" };
 
-  const Retryable = forwardRef<unknown, Record<string, unknown>>((props, ref) =>
-    createElement(
-      current as unknown as ComponentType<Record<string, unknown>>,
+  function startLoad(): Promise<void> {
+    let rawPromise: Promise<{ default: T }>;
+    try {
+      rawPromise = loader();
+    } catch (error: unknown) {
+      state = { status: "rejected", error };
+      throw error;
+    }
+
+    let promise: Promise<void>;
+    promise = rawPromise.then(
+      (mod) => {
+        if (state.status === "pending" && state.promise === promise) {
+          if (mod && mod.default) {
+            state = { status: "resolved", component: mod.default };
+          } else {
+            state = {
+              status: "rejected",
+              error: new Error("Lazy module did not export a default component"),
+            };
+          }
+        }
+      },
+      (error: unknown) => {
+        if (state.status === "pending" && state.promise === promise) {
+          state = { status: "rejected", error };
+        }
+      },
+    );
+    state = { status: "pending", promise };
+    return promise;
+  }
+
+  const Retryable = forwardRef<unknown, Record<string, unknown>>((props, ref) => {
+    if (state.status === "idle") {
+      throw startLoad();
+    }
+    if (state.status === "pending") {
+      throw state.promise;
+    }
+    if (state.status === "rejected") {
+      throw state.error;
+    }
+    return createElement(
+      state.component as unknown as ComponentType<Record<string, unknown>>,
       ref ? { ...props, ref } : props,
-    ),
-  );
+    );
+  });
   Retryable.displayName = "RetryableLazy";
 
   const component = Retryable as unknown as RetryableLazyComponent<T>;
   component.reset = () => {
-    current = reactLazy(loader);
+    if (state.status === "rejected") {
+      state = { status: "idle" };
+    }
   };
   return component;
 }
@@ -163,13 +213,16 @@ export class ChunkErrorBoundary extends Component<
     prevProps: ChunkErrorBoundaryProps,
     prevState: ChunkErrorBoundaryState,
   ) {
-    if (
-      prevState.hasError &&
-      this.state.hasError &&
-      prevProps.resetKey !== this.props.resetKey
-    ) {
+    if (!prevState.hasError || !this.state.hasError || this.props.active === false) {
+      return;
+    }
+    const resetKeyChanged = prevProps.resetKey !== this.props.resetKey;
+    const becameActive = prevProps.active === false;
+    if (resetKeyChanged) {
       prevProps.onRetry?.();
       this.setState((s) => ({ hasError: false, retryKey: s.retryKey + 1 }));
+    } else if (becameActive) {
+      this.handleRetry();
     }
   }
 
@@ -179,8 +232,6 @@ export class ChunkErrorBoundary extends Component<
   };
 
   private handleDismiss = () => {
-    this.props.onRetry?.();
-    this.setState((s) => ({ hasError: false, retryKey: s.retryKey + 1 }));
     this.props.onDismiss?.();
   };
 

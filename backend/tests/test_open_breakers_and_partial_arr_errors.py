@@ -442,6 +442,8 @@ async def test_admin_get_quotas_open_breaker_stops_per_user_warnings(
     with caplog.at_level(logging.DEBUG, logger="app.services.admin_ops"):
         res1 = await admin_ops.get_quotas()
     assert "pulsarr" in res1["degraded"]
+    assert res1["circuit_breaker_open"] is True
+    assert res1["retry_after"] == 30
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
     # Case 2: bulk quota succeeds without pending_held, then per-user held count loop hits open breaker.
@@ -452,21 +454,74 @@ async def test_admin_get_quotas_open_breaker_stops_per_user_warnings(
         "get_bulk_quota_status",
         AsyncMock(return_value={f"pid-{i}": {"remaining": 5} for i in range(4)}),
     )
-    monkeypatch.setattr(
-        pulsarr,
-        "get_pending_held_count",
-        AsyncMock(side_effect=CircuitBreakerOpenError("pulsarr", 25)),
-    )
+    held_mock = AsyncMock(side_effect=CircuitBreakerOpenError("pulsarr", 25))
+    monkeypatch.setattr(pulsarr, "get_pending_held_count", held_mock)
 
     with caplog.at_level(logging.DEBUG, logger="app.services.admin_ops"):
         res2 = await admin_ops.get_quotas()
 
     assert "pulsarr" in res2["degraded"]
+    assert res2["circuit_breaker_open"] is True
+    assert res2["retry_after"] == 25
+    assert held_mock.await_count == 1
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
     assert any(
         r.levelno == logging.DEBUG and "circuit breaker open" in r.message
         for r in caplog.records
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exc", "expect_maintenance"),
+    [
+        (CircuitBreakerOpenError("pulsarr", 42), False),
+        (ServiceMaintenanceError("pulsarr"), True),
+    ],
+)
+async def test_admin_get_quotas_aborts_held_count_batch_on_breaker_or_maintenance(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    exc: Exception,
+    expect_maintenance: bool,
+):
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr:3003")
+    monkeypatch.setattr(pulsarr, "api_key", "p-key")
+
+    with Session(engine) as s:
+        for i in range(8):
+            s.add(
+                User(
+                    plex_user_id=f"batch-u-{i}",
+                    plex_uuid=f"batch-uuid-{i}",
+                    username=f"batchuser{i}",
+                    role=Role.USER,
+                    pulsarr_user_id=f"batch-pid-{i}",
+                )
+            )
+        s.commit()
+
+    monkeypatch.setattr(
+        pulsarr,
+        "get_bulk_quota_status",
+        AsyncMock(return_value={f"batch-pid-{i}": {"remaining": 5} for i in range(8)}),
+    )
+    held_mock = AsyncMock(side_effect=exc)
+    monkeypatch.setattr(pulsarr, "get_pending_held_count", held_mock)
+
+    with caplog.at_level(logging.DEBUG, logger="app.services.admin_ops"):
+        res = await admin_ops.get_quotas()
+
+    assert held_mock.await_count == 1
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    if expect_maintenance:
+        assert res["maintenance"] is True
+        assert res["degraded"] == {}
+        assert "circuit_breaker_open" not in res
+    else:
+        assert res["circuit_breaker_open"] is True
+        assert res["retry_after"] == 42
+        assert "pulsarr" in res["degraded"]
 
 
 # ---------------------------------------------------------------------------

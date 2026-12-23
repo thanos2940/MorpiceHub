@@ -71,17 +71,17 @@ export function ServiceStatusNotice({
     return (
       <div
         role={isMaintenance ? "status" : "alert"}
-        className={`flex items-center justify-between gap-3 rounded-card px-4 py-3 ring-1 ring-inset ${
+        className={`flex flex-col items-stretch gap-3 rounded-card px-4 py-3 ring-1 ring-inset sm:flex-row sm:items-center sm:justify-between ${
           isMaintenance
             ? "bg-warning/[0.08] ring-warning/20"
             : "bg-warning/[0.1] ring-warning/25"
         }${className ? ` ${className}` : ""}`}
       >
-        <div className="flex min-w-0 items-center gap-2.5 text-subhead text-label">
+        <div className="flex min-w-0 items-start gap-2.5 text-subhead text-label sm:items-center">
           {isMaintenance ? (
-            <WrenchIcon className="h-5 w-5 shrink-0 text-warning" />
+            <WrenchIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning sm:mt-0" />
           ) : (
-            <AlertIcon className="h-5 w-5 shrink-0 text-warning" />
+            <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning sm:mt-0" />
           )}
           <span className="min-w-0 break-words">{message}</span>
         </div>
@@ -90,7 +90,7 @@ export function ServiceStatusNotice({
             type="button"
             disabled={retrying}
             onClick={onRetry}
-            className="btn btn-sm btn-gray shrink-0"
+            className="btn btn-sm btn-gray shrink-0 w-full sm:w-auto"
           >
             {retryLabel ?? t("common.retry")}
           </button>

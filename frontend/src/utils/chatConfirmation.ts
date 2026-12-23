@@ -34,6 +34,136 @@ export interface ReconcileConfirmationNotices {
   expiredNotice?: string;
 }
 
+export interface HydrateConfirmationNotices {
+  inProgressNotice?: string;
+  expiredNotice?: string;
+}
+
+export interface HydratedConfirmationState {
+  state: Confirmation["state"];
+  outcome?: string;
+  reconcileExhausted?: boolean;
+  shouldReconcile: boolean;
+}
+
+/**
+ * Hydrate a persisted confirmation from `GET /api/chat/conversations/{id}`
+ * using backend `live_status` when the persisted state is still `pending`.
+ *
+ * - `running` -> render as `reconciling` and resume status polling.
+ * - `expired` -> render as closed `cancelled` with localized expiry notice.
+ * - `idle` or absent -> keep actionable `pending` state.
+ * - Terminal states (`resolved`, `cancelled`) pass through unchanged.
+ */
+export function hydratePersistedConfirmationState(
+  persisted: Pick<PersistedConfirmation, "state" | "outcome" | "live_status">,
+  notices?: HydrateConfirmationNotices,
+): HydratedConfirmationState {
+  if (persisted.state !== "pending") {
+    return {
+      state: persisted.state,
+      outcome: persisted.outcome ?? undefined,
+      shouldReconcile: false,
+    };
+  }
+
+  if (persisted.live_status === "running") {
+    return {
+      state: "reconciling",
+      outcome: persisted.outcome ?? notices?.inProgressNotice,
+      reconcileExhausted: false,
+      shouldReconcile: true,
+    };
+  }
+
+  if (persisted.live_status === "expired") {
+    return {
+      state: "cancelled",
+      outcome: persisted.outcome ?? notices?.expiredNotice,
+      reconcileExhausted: false,
+      shouldReconcile: false,
+    };
+  }
+
+  return {
+    state: "pending",
+    outcome: persisted.outcome ?? undefined,
+    shouldReconcile: false,
+  };
+}
+
+/**
+ * Collect `(messageId, token)` pairs for confirmations currently in the
+ * `reconciling` state so callers can resume status polling after loading
+ * initial or paginated history.
+ */
+export function collectReconcilingConfirmations(
+  messages: ReadonlyArray<{
+    id: string;
+    confirmations?: ReadonlyArray<Pick<Confirmation, "token" | "state">>;
+  }>,
+): Array<{ messageId: string; token: string }> {
+  const targets: Array<{ messageId: string; token: string }> = [];
+  for (const message of messages) {
+    for (const confirmation of message.confirmations ?? []) {
+      if (confirmation.state === "reconciling") {
+        targets.push({ messageId: message.id, token: confirmation.token });
+      }
+    }
+  }
+  return targets;
+}
+
+/**
+ * True when an in-flight confirmation resolution no longer belongs to the
+ * active mounted thread (e.g. user switched conversations, started a new chat,
+ * or navigated away before `api.confirm` settled).
+ */
+export function isConfirmationContextStale(params: {
+  mounted: boolean;
+  snapshotConversationId: number | null;
+  currentConversationId: number | null;
+  isEpochCurrent: boolean;
+}): boolean {
+  return (
+    !params.mounted ||
+    !params.isEpochCurrent ||
+    params.currentConversationId !== params.snapshotConversationId
+  );
+}
+
+/**
+ * Compute the local `reconciling` card state when a confirmation is still
+ * running or ended with an uncertain transport error. When no conversation ID
+ * is available yet, immediately enter the exhausted recovery state so the user
+ * gets a working Cancel action instead of an infinite spinner.
+ */
+export function getReconcilingConfirmationUpdate(params: {
+  conversationId: number | null;
+  pollingOutcome: string;
+  unavailableOutcome: string;
+}): {
+  state: "reconciling";
+  outcome: string;
+  reconcileExhausted: boolean;
+  shouldPoll: boolean;
+} {
+  if (params.conversationId == null) {
+    return {
+      state: "reconciling",
+      outcome: params.unavailableOutcome,
+      reconcileExhausted: true,
+      shouldPoll: false,
+    };
+  }
+  return {
+    state: "reconciling",
+    outcome: params.pollingOutcome,
+    reconcileExhausted: false,
+    shouldPoll: true,
+  };
+}
+
 export interface ReconcileConfirmationResult<
   TMessage extends { confirmations?: Confirmation[]; error?: string; errorText?: string },
 > {

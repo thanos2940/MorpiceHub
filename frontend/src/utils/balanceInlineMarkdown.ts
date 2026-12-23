@@ -8,6 +8,14 @@
  * raw text directly to the Markdown lexer.
  */
 
+import {
+  BLANK_LINE_RE,
+  matchFenceOpen,
+  matchesFenceClose,
+  stripQuotePrefix,
+  type FenceMarker,
+} from "./markdownSyntax";
+
 interface DelimEntry {
   char: "*" | "_" | "~";
   len: 1 | 2;
@@ -28,11 +36,6 @@ interface CodeSpanState {
   end: number;
 }
 
-interface FenceState {
-  char: "`" | "~";
-  length: number;
-}
-
 const MAX_HELD_LABEL_LEN = 120;
 
 function isWhitespace(ch: string | undefined): boolean {
@@ -41,35 +44,6 @@ function isWhitespace(ch: string | undefined): boolean {
 
 function isWordChar(ch: string | undefined): boolean {
   return ch !== undefined && /[A-Za-z0-9]/.test(ch);
-}
-
-function stripQuotePrefix(line: string): string {
-  let rest = line;
-  while (true) {
-    const match = rest.match(/^ {0,3}>[ \t]?/);
-    if (!match) break;
-    rest = rest.slice(match[0].length);
-  }
-  return rest;
-}
-
-function matchOpeningFence(line: string): FenceState | null {
-  const rest = stripQuotePrefix(line);
-  const match = rest.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-  if (!match) return null;
-  const marker = match[1];
-  const info = match[2];
-  const char = marker[0] as "`" | "~";
-  if (char === "`" && info.includes("`")) return null;
-  return { char, length: marker.length };
-}
-
-function matchesClosingFence(line: string, fence: FenceState): boolean {
-  const rest = stripQuotePrefix(line);
-  const match = rest.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
-  if (!match) return false;
-  const marker = match[1];
-  return marker[0] === fence.char && marker.length >= fence.length;
 }
 
 function hasNonWhitespace(text: string, from: number, to: number): boolean {
@@ -94,7 +68,7 @@ export function balanceStreamingInlineMarkdown(source: string): string {
   if (!source) return source;
 
   const n = source.length;
-  let fence: FenceState | null = null;
+  let fence: FenceMarker | null = null;
   let codeSpan: CodeSpanState | null = null;
   let link: LinkState | null = null;
   const delims: DelimEntry[] = [];
@@ -110,7 +84,7 @@ export function balanceStreamingInlineMarkdown(source: string): string {
       const line = source.slice(i, endOfLine);
 
       if (fence) {
-        if (matchesClosingFence(line, fence)) {
+        if (matchesFenceClose(stripQuotePrefix(line).rest, fence)) {
           fence = null;
         }
         i = lineEnd === -1 ? n : lineEnd + 1;
@@ -120,7 +94,7 @@ export function balanceStreamingInlineMarkdown(source: string): string {
 
       if (!codeSpan) {
         // Blank line resets CommonMark inline constructs.
-        if (/^[ \t]*$/.test(line)) {
+        if (BLANK_LINE_RE.test(line)) {
           delims.length = 0;
           link = null;
           i = lineEnd === -1 ? n : lineEnd + 1;
@@ -128,7 +102,7 @@ export function balanceStreamingInlineMarkdown(source: string): string {
           continue;
         }
 
-        const openedFence = matchOpeningFence(line);
+        const openedFence = matchFenceOpen(stripQuotePrefix(line).rest);
         if (openedFence) {
           fence = openedFence;
           delims.length = 0;
