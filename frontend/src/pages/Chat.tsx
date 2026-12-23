@@ -10,9 +10,7 @@ import {
   useRef,
   useState,
   type ClipboardEvent,
-  type ReactNode,
 } from "react";
-import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { Link, useLocation, useNavigate, useNavigationType } from "react-router-dom";
@@ -108,8 +106,8 @@ const LazyToast = retryableLazy(() =>
 const InlineErrorBanner = retryableLazy(() =>
   import("../components/InlineErrorBanner").then((m) => ({ default: m.InlineErrorBanner })),
 );
-const ChatHistorySheet = retryableLazy(() =>
-  import("../components/ChatHistorySheet").then((m) => ({ default: m.ChatHistorySheet })),
+const ChatHistoryContent = retryableLazy(() =>
+  import("../components/ChatHistorySheet").then((m) => ({ default: m.ChatHistoryContent })),
 );
 const PWAInstallBanner = retryableLazy(() =>
   import("../components/PWAInstallPrompt").then((m) => ({ default: m.PWAInstallBanner })),
@@ -129,7 +127,7 @@ import {
 import type { Confirmation } from "../components/ChatConfirmationCards";
 import type { ChatHistoryItem } from "../components/ChatHistorySheet";
 import { ChatThreadSkeleton } from "../components/ChatThreadSkeleton";
-import type { DrawerHandle } from "../components/Drawer";
+import { Drawer, type DrawerHandle } from "../components/Drawer";
 import { RowsSkeleton } from "../components/RowsSkeleton";
 import type { ReportIssueResult } from "../components/ReportIssueSheet";
 import {
@@ -139,7 +137,7 @@ import {
   ThinkingPill,
   type ChatComposerState,
 } from "../components/ChatEffects";
-import { NavBar } from "../components/NavBar";
+import { BarButton, NavBar } from "../components/NavBar";
 import { useReportIssue } from "../components/Layout";
 import { SidebarSlot } from "../components/SidebarSlot";
 import { useChatRequestLifecycle } from "../hooks/useChatRequestLifecycle";
@@ -3208,10 +3206,34 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   return (
     <div className="relative isolate flex h-full min-h-0 flex-1 flex-col overflow-hidden">
       <ChatStage phase={stagePhase} invokeKey={stageInvokeKey} active={active} />
-      {/* Only the title up here: History and New chat sit beside the
-          composer, where a thumb reaches them, and the owner is one message
-          to the Assistant away rather than a button in the corner. */}
-      <NavBar title={t("chat.title")} scrolled={!atTop} />
+      {/* On phones and tablets, History and New chat live in the NavBar so the
+          composer gets the full horizontal width (especially while a Plex stream
+          is attached or the soft keyboard is open). On desktop (`lg`+), the
+          sidebar hosts both actions and these BarButtons stay hidden. */}
+      <NavBar
+        title={t("chat.title")}
+        scrolled={!atTop}
+        leading={
+          <BarButton
+            label={t("chat.history")}
+            onClick={openHistory}
+            className="lg:hidden"
+          >
+            <HistoryIcon className="h-[22px] w-[22px]" />
+          </BarButton>
+        }
+        trailing={
+          canStartNewChat ? (
+            <BarButton
+              label={t("chat.newChat")}
+              onClick={startNewChat}
+              className="lg:hidden"
+            >
+              <ComposeIcon className="h-[21px] w-[21px]" />
+            </BarButton>
+          ) : undefined
+        }
+      />
 
       {/* Conversation history lives in the desktop sidebar rather than behind
           a button — on a wide screen there is room for it to simply be there. */}
@@ -3229,36 +3251,49 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         />
       )}
 
-      {/* History sheet (phones and tablets) */}
-      {hasOpenedHistory && (
-        <ChunkErrorBoundary
-          variant="overlay"
-          active={showHistory}
-          resetKey={showHistory ? "open" : "closed"}
-          title={t("chat.errors.chunk_history_failed")}
-          onRetry={ChatHistorySheet.reset}
-          onDismiss={closeHistory}
+      {/* History drawer shell (phones and tablets): mounted eagerly so the
+          very first right swipe tracks the finger at 60fps; the closed shell
+          renders null and adds zero DOM nodes, while the inner list chunk
+          loads lazily inside. */}
+      {!isDesktop && (
+        <Drawer
+          ref={historyDrawerRef}
+          open={showHistory}
+          peeking={historyPeeking}
+          onClose={closeHistory}
+          title={t("chat.history")}
+          footer={
+            <p className="pb-1 text-center text-footnote text-label-3 [@media(hover:hover)]:hidden">
+              {t("chat.historySwipeClose")}
+            </p>
+          }
         >
-          <Suspense
-            fallback={<ChatHistorySheetFallback open={showHistory} onClose={closeHistory} />}
-          >
-            <ChatHistorySheet
-              ref={historyDrawerRef}
-              open={showHistory}
-              peeking={historyPeeking}
-              onClose={closeHistory}
-              history={history}
-              loading={historyLoading}
-              error={historyError}
-              onRetry={retryHistory}
-              conversationId={conversationId}
-              lang={lang}
-              onNewChat={startNewChat}
-              onOpenConversation={openConversation}
-              onRemoveConversation={removeConversation}
-            />
-          </Suspense>
-        </ChunkErrorBoundary>
+          {hasOpenedHistory && (
+            <ChunkErrorBoundary
+              variant="card"
+              active={showHistory || historyPeeking}
+              resetKey={showHistory || historyPeeking ? "open" : "closed"}
+              title={t("chat.errors.chunk_history_failed")}
+              onRetry={ChatHistoryContent.reset}
+              onDismiss={closeHistory}
+            >
+              <Suspense fallback={<ChatHistoryBodySkeleton />}>
+                <ChatHistoryContent
+                  onClose={closeHistory}
+                  history={history}
+                  loading={historyLoading}
+                  error={historyError}
+                  onRetry={retryHistory}
+                  conversationId={conversationId}
+                  lang={lang}
+                  onNewChat={startNewChat}
+                  onOpenConversation={openConversation}
+                  onRemoveConversation={removeConversation}
+                />
+              </Suspense>
+            </ChunkErrorBoundary>
+          )}
+        </Drawer>
       )}
 
       <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
@@ -3500,31 +3535,21 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                         className="px-2"
                       />
                     )}
-                    <div className="flex items-end gap-2">
-                      <ComposerSideButton label={t("chat.history")} onClick={openHistory}>
-                        <HistoryIcon className="h-[22px] w-[22px]" />
-                      </ComposerSideButton>
-                      <div className="min-w-0 flex-1">
-                        <ChatComposer
-                          ref={landingComposerRef}
-                          variant="landing"
-                          offline={offline}
-                          hasPendingImage={Boolean(pendingImage)}
-                          attachedStream={attachedStream}
-                          activeSession={activeSession}
-                          onToggleStream={handleToggleStream}
-                          onAttachImageClick={handleAttachImageClick}
-                          onPaste={handlePaste}
-                          onSubmit={handleComposerSubmit}
-                          onBlur={handleLandingBlur}
-                          lang={lang}
-                        />
-                      </div>
-                      {canStartNewChat && (
-                        <ComposerSideButton label={t("chat.newChat")} onClick={startNewChat}>
-                          <ComposeIcon className="h-[21px] w-[21px]" />
-                        </ComposerSideButton>
-                      )}
+                    <div className="min-w-0">
+                      <ChatComposer
+                        ref={landingComposerRef}
+                        variant="landing"
+                        offline={offline}
+                        hasPendingImage={Boolean(pendingImage)}
+                        attachedStream={attachedStream}
+                        activeSession={activeSession}
+                        onToggleStream={handleToggleStream}
+                        onAttachImageClick={handleAttachImageClick}
+                        onPaste={handlePaste}
+                        onSubmit={handleComposerSubmit}
+                        onBlur={handleLandingBlur}
+                        lang={lang}
+                      />
                     </div>
                   </div>
 
@@ -3651,7 +3676,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           home screen the question field above takes its place. `touch-none`
           stops drags on the bar from chaining into viewport or shell scroll. */}
       <div
-        className={`relative z-10 shrink-0 touch-none select-none overscroll-none px-5 pt-2 transition-colors duration-[1600ms] sm:px-6 lg:px-8 ${
+        className={`relative z-10 shrink-0 touch-none select-none overscroll-none px-4 pt-2 transition-colors duration-[1600ms] sm:px-6 lg:px-8 ${
           stageActive ? "bg-transparent" : "bg-canvas/95"
         } ${(!loadingConversation && messages.length === 0) || threadLoadError !== null ? "hidden" : ""}`}
         style={{ paddingBottom: "max(var(--tabbar-space), 16px)" }}
@@ -3697,32 +3722,22 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
             className="mx-auto mb-2 w-full max-w-3xl px-2"
           />
         )}
-        <div className="mx-auto flex w-full max-w-3xl items-end gap-2">
-          <ComposerSideButton label={t("chat.history")} onClick={openHistory}>
-            <HistoryIcon className="h-[22px] w-[22px]" />
-          </ComposerSideButton>
-          <div className="min-w-0 flex-1">
-            <ChatComposer
-              ref={threadComposerRef}
-              variant="thread"
-              busy={busy}
-              offline={offline}
-              hasPendingImage={Boolean(pendingImage)}
-              attachedStream={attachedStream}
-              activeSession={activeSession}
-              onToggleStream={handleToggleStream}
-              onAttachImageClick={handleAttachImageClick}
-              onPaste={handlePaste}
-              onSubmit={handleComposerSubmit}
-              onStop={stopGenerating}
-              lang={lang}
-            />
-          </div>
-          {canStartNewChat && (
-            <ComposerSideButton label={t("chat.newChat")} onClick={startNewChat}>
-              <ComposeIcon className="h-[21px] w-[21px]" />
-            </ComposerSideButton>
-          )}
+        <div className="mx-auto w-full max-w-3xl">
+          <ChatComposer
+            ref={threadComposerRef}
+            variant="thread"
+            busy={busy}
+            offline={offline}
+            hasPendingImage={Boolean(pendingImage)}
+            attachedStream={attachedStream}
+            activeSession={activeSession}
+            onToggleStream={handleToggleStream}
+            onAttachImageClick={handleAttachImageClick}
+            onPaste={handlePaste}
+            onSubmit={handleComposerSubmit}
+            onStop={stopGenerating}
+            lang={lang}
+          />
         </div>
       </div>
       {hasShownToast && (
@@ -3746,32 +3761,6 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 });
 
 export default ChatPage;
-
-/**
- * A round button beside the composer, in the thumb's reach. Phones and
- * tablets only: on a desktop the sidebar holds History and New chat.
- */
-function ComposerSideButton({
-  label,
-  onClick,
-  children,
-}: {
-  label: string;
-  onClick: () => void;
-  children: ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      aria-label={label}
-      title={label}
-      onClick={onClick}
-      className="glass mb-1 flex h-12 w-12 shrink-0 items-center justify-center rounded-full text-label transition-transform duration-200 ease-spring animate-scale-in active:scale-90 lg:hidden"
-    >
-      {children}
-    </button>
-  );
-}
 
 interface AttachedStreamBarProps {
   attachedStream: PlaybackSession;
@@ -4088,56 +4077,14 @@ export const ChatComposer = memo(
 
 const NOOP_RETRY = () => {};
 
-function ChatHistorySheetFallback({
-  open,
-  onClose,
-}: {
-  open: boolean;
-  onClose: () => void;
-}) {
-  const { t } = useTranslation();
-  if (!open || typeof document === "undefined") return null;
-
-  return createPortal(
-    <div className="fixed inset-0 z-[60]">
-      <div
-        aria-hidden="true"
-        onClick={onClose}
-        className="absolute inset-0 bg-black/55"
-      />
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={t("chat.history")}
-        className="absolute inset-y-0 left-0 flex w-[min(320px,86vw)] flex-col border-r border-sep bg-surface-solid shadow-[10px_0_40px_rgb(0_0_0/0.45)] outline-none"
-        style={{
-          paddingTop: "calc(var(--safe-top) + 12px)",
-          paddingBottom: "max(var(--safe-bottom), 16px)",
-          paddingLeft: "var(--safe-left)",
-        }}
-      >
-        <div className="flex min-h-[52px] shrink-0 items-center gap-3 px-4">
-          <h2 className="min-w-0 flex-1 text-title2 font-bold text-label">
-            {t("chat.history")}
-          </h2>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label={t("common.close")}
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-fill-2 text-label transition-transform active:scale-90"
-          >
-            <XIcon className="h-[18px] w-[18px]" />
-          </button>
-        </div>
-        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-3 pt-2">
-          <div className="skeleton h-12 w-full rounded-full" aria-hidden="true" />
-          <div className="mt-4">
-            <RowsSkeleton count={4} />
-          </div>
-        </div>
+function ChatHistoryBodySkeleton() {
+  return (
+    <>
+      <div className="skeleton h-12 w-full rounded-full" aria-hidden="true" />
+      <div className="mt-4">
+        <RowsSkeleton count={4} />
       </div>
-    </div>,
-    document.body,
+    </>
   );
 }
 

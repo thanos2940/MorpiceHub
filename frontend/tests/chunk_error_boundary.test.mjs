@@ -640,11 +640,11 @@ test("main.tsx, Layout.tsx, ChatWidgets.tsx, Chat.tsx, PWAInstallPrompt.tsx, Adm
     "ChatWidgets.tsx must wrap AdminChatWidget in compact ChunkErrorBoundary",
   );
 
-  // Chat.tsx wraps ChatHistorySheet, PWAInstallBanner, and LazyToast
+  // Chat.tsx wraps ChatHistoryContent (inside eager Drawer), PWAInstallBanner, and LazyToast
   assert.match(
     chatSrc,
-    /<ChunkErrorBoundary[\s\S]*?variant="overlay"[\s\S]*?onRetry=\{ChatHistorySheet\.reset\}[\s\S]*?onDismiss=\{closeHistory\}[\s\S]*?<Suspense\s+fallback=\{<ChatHistorySheetFallback open=\{showHistory\} onClose=\{closeHistory\} \/>\}\s*>[\s\S]*?<ChatHistorySheet/,
-    "Chat.tsx must wrap ChatHistorySheet in overlay ChunkErrorBoundary with a drawer-shaped loading state",
+    /<Drawer[\s\S]*?<ChunkErrorBoundary[\s\S]*?onRetry=\{ChatHistoryContent\.reset\}[\s\S]*?onDismiss=\{closeHistory\}[\s\S]*?<Suspense fallback=\{<ChatHistoryBodySkeleton \/>\}>[\s\S]*?<ChatHistoryContent/,
+    "Chat.tsx must wrap lazy ChatHistoryContent in ChunkErrorBoundary with a skeleton inside eager Drawer",
   );
   assert.match(
     chatSrc,
