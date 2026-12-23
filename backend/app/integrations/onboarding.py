@@ -7,6 +7,7 @@ import json
 import logging
 import smtplib
 import sqlite3
+import time
 import xml.etree.ElementTree as ET
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -62,6 +63,13 @@ DEFAULT_WELCOME_PLAIN = WELCOME_PLAIN["el"]
 DEFAULT_LIBRARY_KEYS = {2, 7}
 DEFAULT_LIBRARY_TITLES = {"ταινίες", "σειρές", "movies", "tv shows"}
 
+# End-to-end monotonic deadlines sized strictly below frontend timeout limits:
+# - PLEX_LIBRARIES_TIMEOUT_MS = 25s -> 20s backend budget.
+# - INVITE_USER_TIMEOUT_MS = 75s -> 55s Plex budget + up to 15s optional SMTP.
+PLEX_LIBRARIES_DEADLINE_SECONDS = 20.0
+PLEX_INVITE_DEADLINE_SECONDS = 55.0
+SHARED_USER_LOOKUP_MIN_BUDGET_SECONDS = 1.0
+
 
 def _is_default_library(key: int | None, title: str) -> bool:
     if key in DEFAULT_LIBRARY_KEYS:
@@ -69,13 +77,18 @@ def _is_default_library(key: int | None, title: str) -> bool:
     return title.strip().lower() in DEFAULT_LIBRARY_TITLES
 
 
-async def get_plex_libraries() -> list[dict[str, Any]]:
+async def get_plex_libraries(deadline: float | None = None) -> list[dict[str, Any]]:
     """Fetch plex.tv library sections (with their cloud section IDs) for sharing."""
     if not settings.plex_token or not settings.plex_machine_id:
         raise IntegrationError("plex", "Plex token or machine ID is not configured")
     if is_service_in_maintenance("plex"):
         raise ServiceMaintenanceError("plex")
 
+    effective_deadline = (
+        deadline
+        if deadline is not None
+        else time.monotonic() + PLEX_LIBRARIES_DEADLINE_SECONDS
+    )
     url = f"{PLEX_TV}/api/v2/servers/{settings.plex_machine_id}"
     try:
         resp = await plex_tv._send(
@@ -83,6 +96,7 @@ async def get_plex_libraries() -> list[dict[str, Any]]:
             url,
             headers=plex_client_headers(settings.plex_token),
             timeout=build_timeout(15.0),
+            deadline=effective_deadline,
         )
     except IntegrationError:
         raise
@@ -99,10 +113,30 @@ async def get_plex_libraries() -> list[dict[str, Any]]:
             status_code=resp.status_code,
         )
 
-    data = resp.json()
-    sections = data.get("librarySections") or []
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise IntegrationError(
+            "plex",
+            "plex.tv returned invalid JSON while listing libraries",
+        ) from exc
+    if not isinstance(data, dict):
+        raise IntegrationError(
+            "plex",
+            "plex.tv returned unexpected library payload",
+        )
+
+    raw_sections = data.get("librarySections")
+    if raw_sections is not None and not isinstance(raw_sections, list):
+        raise IntegrationError(
+            "plex",
+            "plex.tv returned unexpected library payload",
+        )
+    sections = raw_sections or []
     result: list[dict[str, Any]] = []
     for sec in sections:
+        if not isinstance(sec, dict):
+            continue
         sec_id = sec.get("id")
         if sec_id is None:
             continue
@@ -144,7 +178,14 @@ def _extract_shared_user_from_xml(xml_text: str, identifier: str) -> dict[str, s
     return {"username": None, "email": None}
 
 
-async def _lookup_shared_user(identifier: str) -> dict[str, str | None]:
+async def _lookup_shared_user(
+    identifier: str,
+    deadline: float | None = None,
+) -> dict[str, str | None]:
+    if deadline is not None and deadline - time.monotonic() < SHARED_USER_LOOKUP_MIN_BUDGET_SECONDS:
+        log.debug("Shared server user lookup skipped: insufficient deadline budget")
+        return {"username": None, "email": None}
+
     url = f"{PLEX_TV}/api/servers/{settings.plex_machine_id}/shared_servers"
     try:
         resp = await plex_tv._send(
@@ -152,6 +193,8 @@ async def _lookup_shared_user(identifier: str) -> dict[str, str | None]:
             url,
             headers=plex_client_headers(settings.plex_token),
             timeout=build_timeout(15.0),
+            max_attempts=1,
+            deadline=deadline,
         )
         if resp.status_code == 200 and resp.text:
             return _extract_shared_user_from_xml(resp.text, identifier)
@@ -175,9 +218,11 @@ async def invite_plex_user(
     if is_service_in_maintenance("plex"):
         raise ServiceMaintenanceError("plex")
 
+    deadline = time.monotonic() + PLEX_INVITE_DEADLINE_SECONDS
+
     section_ids = library_section_ids
     if not section_ids:
-        libs = await get_plex_libraries()
+        libs = await get_plex_libraries(deadline=deadline)
         section_ids = [lib["id"] for lib in libs if lib["default_selected"]]
         if not section_ids:
             section_ids = [lib["id"] for lib in libs]
@@ -211,6 +256,7 @@ async def invite_plex_user(
             json=payload,
             timeout=build_timeout(20.0),
             connect_only_retries=True,
+            deadline=deadline,
         )
         if resp.status_code in {200, 201}:
             resolved = {"username": None, "email": None}
@@ -228,7 +274,7 @@ async def invite_plex_user(
                 resolved = _extract_shared_user_from_xml(resp.text, clean_id)
 
             if not resolved.get("email"):
-                looked_up = await _lookup_shared_user(clean_id)
+                looked_up = await _lookup_shared_user(clean_id, deadline=deadline)
                 resolved["email"] = looked_up.get("email") or resolved.get("email")
                 resolved["username"] = looked_up.get("username") or resolved.get("username")
 
@@ -243,7 +289,7 @@ async def invite_plex_user(
         detail = _extract_plex_error(resp)
         low = detail.lower()
         if resp.status_code == 422 and ("already" in low or "exists" in low or "sharing" in low):
-            looked_up = await _lookup_shared_user(clean_id)
+            looked_up = await _lookup_shared_user(clean_id, deadline=deadline)
             return {
                 "status": "already_shared",
                 "already_shared": True,
