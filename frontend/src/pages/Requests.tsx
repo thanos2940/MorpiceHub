@@ -74,6 +74,7 @@ import { PullToRefresh } from "../components/PullToRefresh";
 import { isTouchDevice } from "../utils/platform";
 import {
   FilterStripSkeleton,
+  LeavingSoonCardSkeleton,
   MobileAlertStripSkeleton,
   RequestCardSkeleton,
   SearchRowsSkeleton,
@@ -1116,6 +1117,17 @@ export function resolveMobileAlertSkeletonVariant(
     return hint.quotaExceeded ? "quota-exceeded" : "quota";
   }
   return null;
+}
+
+export function resolveQuotaAlertsFallbackVariant(
+  showStuck: boolean,
+  showQuota: boolean,
+  quotaExceeded: boolean,
+): MobileAlertStripSkeletonVariant {
+  if (showStuck) {
+    return showQuota ? "stuck-with-quota" : "stuck";
+  }
+  return showQuota && quotaExceeded ? "quota-exceeded" : "quota";
 }
 
 export default function RequestsPage() {
@@ -2397,8 +2409,14 @@ export default function RequestsPage() {
     activeTab !== "completed" &&
     activeTab !== "watchlist" &&
     stuckRequests.length > 0;
+  const showQuotaAlerts = hasQuotaLimits && Boolean(quota);
   const shouldRenderQuotaAlerts =
-    activeTab !== "leaving" && ((hasQuotaLimits && Boolean(quota)) || showMobileStuck);
+    activeTab !== "leaving" && (showQuotaAlerts || showMobileStuck);
+  const quotaAlertsFallbackVariant = resolveQuotaAlertsFallbackVariant(
+    showMobileStuck,
+    showQuotaAlerts,
+    Boolean(quota?.any_exceeded),
+  );
 
   useEffect(() => {
     if (activeTab === "leaving") {
@@ -2576,10 +2594,10 @@ export default function RequestsPage() {
                   title={t("requests.loadFailed")}
                   onRetry={LazyQuotaAlerts.reset}
                 >
-                  <Suspense fallback={<MobileAlertStripSkeleton variant={showMobileStuck ? "stuck" : "quota"} />}>
+                  <Suspense fallback={<MobileAlertStripSkeleton variant={quotaAlertsFallbackVariant} />}>
                     <LazyQuotaAlerts
                       quota={quota}
-                      showQuota={hasQuotaLimits && Boolean(quota)}
+                      showQuota={showQuotaAlerts}
                       stuckCount={stuckRequests.length}
                       stuckSummary={stuckSummary}
                       showStuck={showMobileStuck}
@@ -2594,7 +2612,7 @@ export default function RequestsPage() {
                   title={t("requests.leavingLoadFailed")}
                   onRetry={LazyLeavingSoonTab.reset}
                 >
-                  <Suspense fallback={<RequestCardSkeleton />}>
+                  <Suspense fallback={<LeavingSoonCardSkeleton />}>
                     <LazyLeavingSoonTab
                       loading={leavingLoading}
                       items={leavingItems}
