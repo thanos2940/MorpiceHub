@@ -59,6 +59,7 @@ const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
 const i18n = i18nMod.default;
 const {
   FilterStripSkeleton,
+  LeavingSoonCardSkeleton,
   MobileAlertStripSkeleton,
   RecentWatchedSkeleton,
   RequestCardSkeleton,
@@ -67,6 +68,7 @@ const {
   readRequestsAlertHint,
   writeRequestsAlertHint,
   resolveMobileAlertSkeletonVariant,
+  resolveQuotaAlertsFallbackVariant,
 } = await server.ssrLoadModule("./src/pages/Requests.tsx");
 
 test.after(() => server.close());
@@ -151,7 +153,7 @@ test("MobileAlertStripSkeleton is mobile-only (sm:hidden) and supports stuck and
   }
 });
 
-test("RequestCardSkeleton supports default and compact variants", async () => {
+test("RequestCardSkeleton supports default, compact, and explicit showProgress/showFooter combinations", async () => {
   const defaultHtml = await renderEl(
     React.createElement(RequestCardSkeleton, { count: 2, variant: "default" }),
     "en",
@@ -169,6 +171,65 @@ test("RequestCardSkeleton supports default and compact variants", async () => {
   assert.doesNotMatch(compactHtml, /h-1\.5 w-full rounded-full/, "Compact variant must omit progress track");
   const posters = compactHtml.match(/skeleton h-24 w-16 shrink-0 rounded-\[10px\]/g) ?? [];
   assert.equal(posters.length, 2, "Compact variant must keep poster placeholders");
+
+  const progressOnlyHtml = await renderEl(
+    React.createElement(RequestCardSkeleton, { count: 2, showProgress: true, showFooter: false }),
+    "en",
+  );
+  assert.ok(progressOnlyHtml.includes("h-1.5 w-full rounded-full"), "showProgress=true must render progress track");
+  assert.doesNotMatch(progressOnlyHtml, /border-t border-sep pt-3/, "showFooter=false must omit action footer");
+
+  const footerOnlyHtml = await renderEl(
+    React.createElement(RequestCardSkeleton, { count: 2, showProgress: false, showFooter: true }),
+    "en",
+  );
+  assert.doesNotMatch(footerOnlyHtml, /h-1\.5 w-full rounded-full/, "showProgress=false must omit progress track");
+  assert.ok(footerOnlyHtml.includes("border-t border-sep pt-3"), "showFooter=true must render action footer");
+
+  const compactWithProgressHtml = await renderEl(
+    React.createElement(RequestCardSkeleton, { count: 2, variant: "compact", showProgress: true }),
+    "en",
+  );
+  assert.ok(compactWithProgressHtml.includes("h-1.5 w-full rounded-full"), "Explicit showProgress=true overrides compact default");
+  assert.doesNotMatch(compactWithProgressHtml, /border-t border-sep pt-3/, "Omitted showFooter inherits compact default");
+});
+
+test("LeavingSoonCardSkeleton matches LeavingSoonCard geometry in EN and EL", async () => {
+  for (const lang of ["en", "el"]) {
+    const html = await renderEl(
+      React.createElement(LeavingSoonCardSkeleton, { count: 2 }),
+      lang,
+    );
+    const loadingLabel = i18n.getFixedT(lang)("common.loading");
+    assert.ok(html.includes('role="status"'), `Expected role="status" in ${lang}`);
+    assert.ok(
+      html.includes(`aria-label="${loadingLabel}"`),
+      `Expected localized aria-label "${loadingLabel}" in ${lang}`,
+    );
+    assert.match(html, /\bbg-surface\b/, "Expected warm dark OLED bg-surface card shell");
+    const posters = html.match(/skeleton h-24 w-16 shrink-0 rounded-\[10px\]/g) ?? [];
+    assert.equal(posters.length, 2, "Expected 2 poster placeholders");
+    const tagPills = html.match(/skeleton h-6 w-24 rounded-full/g) ?? [];
+    assert.equal(tagPills.length, 2, "Expected 1 countdown tag pill per card");
+    assert.doesNotMatch(html, /h-1\.5 w-full rounded-full/, "LeavingSoonCardSkeleton must omit progress track");
+    assert.doesNotMatch(html, /skeleton h-9 flex-1 rounded-full/, "LeavingSoonCardSkeleton must not render full-width flex-1 footer buttons");
+    const footers = html.match(/border-t border-sep pt-3/g) ?? [];
+    assert.equal(footers.length, 2, "Expected bordered footer on each card");
+    const primaryPills = html.match(/skeleton h-\[34px\] w-24 rounded-full/g) ?? [];
+    const secondaryPills = html.match(/skeleton h-\[34px\] w-32 rounded-full/g) ?? [];
+    assert.equal(primaryPills.length, 2, "Expected compact primary btn-sm pill per card");
+    assert.equal(secondaryPills.length, 2, "Expected compact secondary btn-sm pill per card");
+  }
+});
+
+test("resolveQuotaAlertsFallbackVariant resolves all four LazyQuotaAlerts Suspense fallback variants", () => {
+  assert.equal(resolveQuotaAlertsFallbackVariant(true, true, false), "stuck-with-quota");
+  assert.equal(resolveQuotaAlertsFallbackVariant(true, true, true), "stuck-with-quota");
+  assert.equal(resolveQuotaAlertsFallbackVariant(true, false, false), "stuck");
+  assert.equal(resolveQuotaAlertsFallbackVariant(true, false, true), "stuck");
+  assert.equal(resolveQuotaAlertsFallbackVariant(false, true, true), "quota-exceeded");
+  assert.equal(resolveQuotaAlertsFallbackVariant(false, true, false), "quota");
+  assert.equal(resolveQuotaAlertsFallbackVariant(false, false, false), "quota");
 });
 
 test("Requests mobile alert session hint persists and resolves per active tab", () => {
@@ -196,15 +257,27 @@ test("Requests mobile alert session hint persists and resolves per active tab", 
   assert.equal(readRequestsAlertHint(), null);
 });
 
-test("Requests.tsx and Subtitles.tsx wire geometry-matched skeletons in expected slots", () => {
+test("Requests.tsx, LeavingSoonTab.tsx, and Subtitles.tsx wire geometry-matched skeletons in expected slots", () => {
   const requestsSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Requests.tsx"), "utf8");
+  const leavingSoonSrc = fs.readFileSync(
+    path.join(frontendRoot, "src/pages/requests/LeavingSoonTab.tsx"),
+    "utf8",
+  );
   const subtitlesSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Subtitles.tsx"), "utf8");
 
   assert.match(requestsSrc, /loading \?\s*\(\s*<FilterStripSkeleton \/>\s*\)/);
   assert.match(requestsSrc, /<MobileAlertStripSkeleton variant=\{mobileAlertSkeletonVariant\} \/>/);
+  assert.match(
+    requestsSrc,
+    /<Suspense fallback=\{<MobileAlertStripSkeleton variant=\{quotaAlertsFallbackVariant\} \/>\}>/,
+  );
+  assert.match(requestsSrc, /<Suspense fallback=\{<LeavingSoonCardSkeleton \/>\}>/);
   assert.match(requestsSrc, /<RequestCardSkeleton variant="compact" \/>/);
+
+  assert.match(leavingSoonSrc, /return <LeavingSoonCardSkeleton \/>;/);
 
   assert.match(subtitlesSrc, /const \[recentLoading, setRecentLoading\] = useState/);
   assert.match(subtitlesSrc, /recentLoading \?\s*\(\s*<RecentWatchedSkeleton \/>\s*\)/);
   assert.match(subtitlesSrc, /mine === null && !mineError \?\s*\(\s*<FilterStripSkeleton className="mb-4" \/>\s*\)/);
+  assert.match(subtitlesSrc, /<RequestCardSkeleton count=\{2\} showProgress showFooter=\{false\} \/>/);
 });

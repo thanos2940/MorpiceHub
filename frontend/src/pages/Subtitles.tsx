@@ -1480,7 +1480,7 @@ export default function SubtitlesPage() {
                 }
               />
             ) : (
-              <RequestCardSkeleton count={2} />
+              <RequestCardSkeleton count={2} showProgress showFooter={false} />
             )
           ) : allRequests.length === 0 ? (
             <EmptyState
