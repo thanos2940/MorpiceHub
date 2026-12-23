@@ -233,3 +233,30 @@ test("Requests tracks leavingLoadFailed with error banner, amber EmptyState, and
   assert.notEqual(tEl("requests.leavingLoadFailedBlurb"), "requests.leavingLoadFailedBlurb");
 });
 
+test("degraded /status/integrations maps bypass cache and trigger active 10s polling on Admin Integrations tab", () => {
+  const apiSrc = readFileSync(path.join(SRC_DIR, "api.ts"), "utf8");
+  const adminSrc = readFileSync(path.join(SRC_DIR, "pages/Admin.tsx"), "utf8");
+
+  assert.match(
+    apiSrc,
+    /"\/status\/integrations":\s*LIVE,/,
+    "api.ts must assign LIVE cache policy to /status/integrations",
+  );
+  assert.match(
+    apiSrc,
+    /if \(pathname === "\/status\/integrations"\) \{[\s\S]*?entry\.configured !== true \|\| entry\.maintenance === true[\s\S]*?entry\.reachable === false[\s\S]*?state !== "closed"/,
+    "isDegradedErrorPayload must inspect per-service reachability and circuit_breaker state for /status/integrations",
+  );
+  assert.match(
+    adminSrc,
+    /export function hasUnhealthyIntegration\(/,
+    "Admin.tsx must expose hasUnhealthyIntegration for degraded/tripped integration detection",
+  );
+  assert.match(
+    adminSrc,
+    /\(tab === "integrations" && hasActiveIntegrationIssue\)/,
+    "Admin.tsx must activate 10s live polling on tab === 'integrations' when any active integration is unhealthy or tripped",
+  );
+});
+
+
