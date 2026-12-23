@@ -522,6 +522,26 @@ export function parseRetryAfterHeader(
   return Math.ceil(deltaMs / 1000);
 }
 
+function extractStreamRetryAfter(detail: unknown, response: Response): number | undefined {
+  let detailRetry: number | undefined;
+  if (detail && typeof detail === "object" && "retry_after" in detail) {
+    const raw = (detail as { retry_after?: unknown }).retry_after;
+    if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+      detailRetry = raw;
+    } else if (typeof raw === "string") {
+      detailRetry = parseRetryAfterHeader(raw);
+    }
+  }
+  if (typeof detailRetry === "number" && detailRetry > 0) {
+    return detailRetry;
+  }
+  const headerRetry = parseRetryAfterHeader(response.headers?.get?.("Retry-After"));
+  if (headerRetry !== undefined) {
+    return headerRetry;
+  }
+  return detailRetry;
+}
+
 export type ApiErrorTranslationNamespace =
   | "admin.errors"
   | "requests.errors"
@@ -1688,6 +1708,9 @@ export const api = {
       offer_push?: boolean;
       retryable?: boolean;
       in_progress?: boolean;
+      maintenance?: boolean;
+      circuit_breaker_open?: boolean;
+      retry_after?: number;
       error_code?: string;
       error_params?: Record<string, string | number>;
     }>(
@@ -2839,14 +2862,20 @@ export async function streamChat(
         return;
       }
       if (response.status === 429) {
-        const retry =
-          detail && typeof detail === "object" && "retry_after" in detail
-            ? (detail as { retry_after: number }).retry_after
-            : 0;
+        const retry = extractStreamRetryAfter(detail, response) ?? 0;
         onEvent({ type: "error", code: `rate_limited:${retry}` });
         return;
       }
-      if (response.status === 502 || response.status === 503 || response.status === 504) {
+      if (response.status === 503) {
+        const retryAfter = extractStreamRetryAfter(detail, response);
+        if (typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter > 0) {
+          onEvent({ type: "error", code: `assistant_unavailable:${Math.ceil(retryAfter)}` });
+          return;
+        }
+        onEvent({ type: "error", code: "assistant_unreachable" });
+        return;
+      }
+      if (response.status === 502 || response.status === 504) {
         onEvent({ type: "error", code: "assistant_unreachable" });
         return;
       }

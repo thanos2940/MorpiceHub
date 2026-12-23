@@ -312,6 +312,61 @@ describe("chat action error classifier and localized recovery", () => {
       /resolveConfirmationErrorText\(result, t\)/,
       "HTTP 200 ok: false resolveConfirmationErrorText handling must be preserved",
     );
+    assert.match(
+      block,
+      /resolveConfirmationCatchError\(err,\s*classifiedCode,\s*t\)/,
+      "resolveConfirmation catch block should delegate to resolveConfirmationCatchError",
+    );
+  });
+
+  it("resolveConfirmationErrorText and resolveConfirmationCatchError preserve maintenance copy and Retry-After cooldowns without leaking err.detail", async () => {
+    const { ApiError } = apiMod;
+    const { resolveConfirmationErrorText, resolveConfirmationCatchError } = chatMod;
+    const i18n = i18nMod.default;
+
+    for (const lng of ["en", "el"]) {
+      await i18n.changeLanguage(lng);
+      const t = i18n.t.bind(i18n);
+
+      const localizedMaintenance =
+        lng === "el"
+          ? "Το Sonarr είναι σε προγραμματισμένη συντήρηση."
+          : "Sonarr is in scheduled maintenance.";
+      assert.equal(
+        resolveConfirmationErrorText(
+          {
+            maintenance: true,
+            message: localizedMaintenance,
+            error_code: "approval_action_failed",
+          },
+          t,
+        ),
+        localizedMaintenance,
+      );
+
+      const catchBreaker = resolveConfirmationCatchError(
+        new ApiError(503, "Raw internal breaker detail", "service_temporarily_unavailable", 18),
+        "assistant_error",
+        t,
+      );
+      assert.equal(catchBreaker.error, undefined);
+      assert.equal(
+        catchBreaker.errorText,
+        t("admin.errors.service_temporarily_unavailable_retry", { seconds: 18 }),
+      );
+      assert.ok(!catchBreaker.errorText.includes("Raw internal breaker detail"));
+
+      const catchCooldown = resolveConfirmationCatchError(
+        new ApiError(503, "Raw 503 detail", undefined, 25),
+        "assistant_error",
+        t,
+      );
+      assert.deepEqual(catchCooldown, {
+        error: "assistant_unavailable:25",
+        errorText: undefined,
+      });
+    }
+    await i18n.changeLanguage("en");
   });
 
   it("ErrorNotice renders localized EN and EL copy for request_timeout, offline, conversation_not_found, and unauthorized", async () => {
