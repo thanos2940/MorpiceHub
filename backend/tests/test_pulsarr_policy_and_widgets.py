@@ -1608,3 +1608,411 @@ async def test_enrich_watchlist_items_concurrent_fallback_and_exception_isolatio
     assert all(enriched[i]["on_server"] is True for i in range(10) if i != 4)
     assert 2 <= max_in_flight <= 6
 
+
+def _make_user(
+    db: Session,
+    *,
+    username: str,
+    plex_id: str,
+    pulsarr_user_id: str | None = None,
+    role: Role = Role.USER,
+    locale: str = "en",
+) -> User:
+    user = User(
+        plex_uuid=plex_id,
+        plex_user_id=plex_id,
+        username=username,
+        role=role,
+        pulsarr_user_id=pulsarr_user_id,
+        locale=locale,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+@respx.mock
+async def test_enrich_watchlist_partial_show_live_telemetry_and_plex_url(monkeypatch, db: Session):
+    from app.config import settings
+    from app.integrations.arr import sonarr
+
+    _enable_radarr(monkeypatch)
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "sonarr-key")
+    monkeypatch.setattr(plex, "base_url", "http://plex.test:32400")
+    monkeypatch.setattr(plex, "token", "plex-tok")
+    monkeypatch.setattr(settings, "plex_machine_id", "machine-123")
+
+    respx.get("http://radarr.test:7878/api/v3/movie").respond(
+        json=[
+            {"id": 1, "title": "Complete Film", "year": 2024, "tmdbId": 5001, "hasFile": True, "monitored": True},
+        ]
+    )
+    respx.get("http://sonarr.test:8989/api/v3/series").respond(
+        json=[
+            {
+                "id": 10,
+                "title": "Severance",
+                "year": 2022,
+                "tvdbId": 371980,
+                "monitored": True,
+                "statistics": {"episodeFileCount": 3, "episodeCount": 10},
+            },
+            {
+                "id": 11,
+                "title": "Idle Partial Show",
+                "year": 2023,
+                "tvdbId": 371981,
+                "monitored": True,
+                "statistics": {"episodeFileCount": 2, "episodeCount": 8},
+            },
+            {
+                "id": 12,
+                "title": "Importing Show",
+                "year": 2024,
+                "tvdbId": 371982,
+                "monitored": True,
+                "statistics": {"episodeFileCount": 1, "episodeCount": 6},
+            },
+            {
+                "id": 13,
+                "title": "Stuck Show",
+                "year": 2024,
+                "tvdbId": 371983,
+                "monitored": True,
+                "statistics": {"episodeFileCount": 1, "episodeCount": 6},
+            },
+        ]
+    )
+    respx.get("http://plex.test:32400/search").mock(
+        side_effect=lambda req: httpx.Response(
+            200,
+            json={
+                "MediaContainer": {
+                    "Metadata": [
+                        {
+                            "title": req.url.params.get("query", ""),
+                            "type": "movie" if req.url.params.get("query") == "Complete Film" else "show",
+                            "year": 2022 if req.url.params.get("query") == "Severance" else 2024,
+                            "ratingKey": f"rk-{req.url.params.get('query', '').replace(' ', '-')}",
+                        }
+                    ]
+                }
+            },
+        )
+    )
+
+    user = _make_user(db, username="alice", plex_id="plex-alice")
+    telemetry_calls: list[dict] = []
+
+    async def _fake_telemetry(u, *, include_tags=False, include_queue_records=False):
+        telemetry_calls.append({"user": u.username, "include_queue_records": include_queue_records})
+        return {
+            "available": True,
+            "downloads": [
+                {
+                    "title": "Severance S02E04",
+                    "base_title": "Severance",
+                    "media_type": "show",
+                    "state": "downloading",
+                    "progress": 62.5,
+                    "download_speed_human": "11.2 MB/s",
+                    "eta_human": "9m",
+                    "stuck": False,
+                },
+                {
+                    "title": "Importing Show S01E02",
+                    "base_title": "Importing Show",
+                    "media_type": "show",
+                    "state": "importing",
+                    "progress": 100.0,
+                    "stuck": False,
+                },
+                {
+                    "title": "Stuck Show S01E02",
+                    "base_title": "Stuck Show",
+                    "media_type": "show",
+                    "state": "stalledDL",
+                    "progress": 14.0,
+                    "stuck": True,
+                    "stuck_reason": "no_disk_space",
+                    "stuck_message": "Server disk is full.",
+                    "needs_owner": True,
+                },
+            ],
+        }
+
+    monkeypatch.setattr(handlers, "get_filtered_download_telemetry", _fake_telemetry)
+
+    raw_items = [
+        {"title": "Severance", "year": 2022, "media_type": "show", "rating_key": "wl-1", "status": "watchlisted"},
+        {"title": "Idle Partial Show", "year": 2023, "media_type": "show", "rating_key": "wl-2", "status": "watchlisted"},
+        {"title": "Importing Show", "year": 2024, "media_type": "show", "rating_key": "wl-3", "status": "watchlisted"},
+        {"title": "Stuck Show", "year": 2024, "media_type": "show", "rating_key": "wl-4", "status": "watchlisted"},
+        {"title": "Complete Film", "year": 2024, "media_type": "movie", "rating_key": "wl-5", "status": "watchlisted"},
+    ]
+
+    enriched = await handlers._enrich_watchlist_items(raw_items, user=user)
+    by_title = {item["title"]: item for item in enriched}
+
+    assert telemetry_calls == [{"user": "alice", "include_queue_records": True}]
+
+    # Partial TV show actively downloading: on_server=True, is_complete=False, status=downloading, Watch on Plex preserved
+    sev = by_title["Severance"]
+    assert sev["on_server"] is True
+    assert sev["is_complete"] is False
+    assert sev["status"] == "downloading"
+    assert sev["plex_url"] is not None
+    assert sev["progress"] == 62.5
+    assert sev["download_speed"] == "11.2 MB/s"
+    assert sev["eta"] == "9m"
+
+    # Partial TV show with no active download: queued, NEVER available
+    idle_partial = by_title["Idle Partial Show"]
+    assert idle_partial["on_server"] is True
+    assert idle_partial["is_complete"] is False
+    assert idle_partial["status"] == "queued"
+
+    # Partial TV show importing
+    imp = by_title["Importing Show"]
+    assert imp["on_server"] is True
+    assert imp["is_complete"] is False
+    assert imp["status"] == "importing"
+    assert imp["progress"] == 100.0
+
+    # Partial TV show stuck with needs_owner
+    stuck = by_title["Stuck Show"]
+    assert stuck["on_server"] is True
+    assert stuck["is_complete"] is False
+    assert stuck["status"] == "stuck"
+    assert stuck["stuck_reason"] == "no_disk_space"
+    assert stuck["stuck_explanation"] == "Server disk is full."
+    assert stuck["needs_owner"] is True
+
+    # Completed movie
+    movie = by_title["Complete Film"]
+    assert movie["on_server"] is True
+    assert movie["is_complete"] is True
+    assert movie["status"] == "available"
+    assert "progress" not in movie
+
+    # Compact model payload exposes live fields without bloating completed items
+    compact = {it["title"]: it for it in handlers._compact_watchlist_for_model(enriched)}
+    assert compact["Severance"]["is_complete"] is False
+    assert compact["Severance"]["progress"] == 62.5
+    assert compact["Severance"]["download_speed"] == "11.2 MB/s"
+    assert compact["Severance"]["eta"] == "9m"
+    assert compact["Stuck Show"]["stuck_reason"] == "no_disk_space"
+    assert compact["Stuck Show"]["stuck_explanation"] == "Server disk is full."
+    assert compact["Stuck Show"]["needs_owner"] is True
+    assert compact["Complete Film"]["is_complete"] is True
+    assert "progress" not in compact["Complete Film"]
+
+
+@respx.mock
+async def test_get_my_requests_over_quota_skips_partial_show_and_selects_complete_movie(
+    monkeypatch, db: Session
+):
+    from app.integrations.arr import sonarr
+
+    _enable_pulsarr(monkeypatch)
+    _enable_radarr(monkeypatch)
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "sonarr-key")
+
+    respx.get("http://radarr.test:7878/api/v3/movie").respond(
+        json=[
+            {"id": 1, "title": "Completed Movie", "year": 2024, "tmdbId": 9001, "hasFile": True, "monitored": True},
+        ]
+    )
+    respx.get("http://sonarr.test:8989/api/v3/series").respond(
+        json=[
+            {
+                "id": 2,
+                "title": "Partial Show",
+                "year": 2023,
+                "tvdbId": 9002,
+                "monitored": True,
+                "statistics": {"episodeFileCount": 4, "episodeCount": 10},
+            },
+        ]
+    )
+    respx.get("http://pulsarr.test:3003/v1/users/pul-oq/requests").respond(json=[])
+    respx.get("http://pulsarr.test:3003/v1/approval/requests").respond(json=[])
+    respx.get("http://pulsarr.test:3003/v1/quota/users/pul-oq/status", params={"contentType": "movie"}).respond(
+        json={"success": True, "quotaStatus": {"used": 5, "limit": 5, "remaining": 0, "exceeded": True}}
+    )
+    respx.get("http://pulsarr.test:3003/v1/quota/users/pul-oq/status", params={"contentType": "show"}).respond(
+        json={"success": True, "quotaStatus": {"used": 1, "limit": 2, "remaining": 1, "exceeded": False}}
+    )
+    respx.get("http://pulsarr.test:3003/v1/quota/users/pul-oq/pending-held-count").respond(
+        json={"movieCount": 0, "showCount": 0}
+    )
+    respx.get("http://pulsarr.test:3003/v1/users/pul-oq/watchlist").respond(
+        json={
+            "data": {
+                "items": [
+                    {"title": "Partial Show", "year": 2023, "contentType": "show", "ratingKey": "rk-partial", "status": "watchlist"},
+                    {"title": "Completed Movie", "year": 2024, "contentType": "movie", "ratingKey": "rk-done", "status": "watchlist"},
+                ]
+            }
+        }
+    )
+
+    async def _fake_telemetry(_u, **_kwargs):
+        return {
+            "available": True,
+            "downloads": [
+                {
+                    "title": "Partial Show S01E05",
+                    "base_title": "Partial Show",
+                    "media_type": "show",
+                    "state": "downloading",
+                    "progress": 40.0,
+                    "download_speed_human": "5.0 MB/s",
+                    "eta_human": "15m",
+                    "stuck": False,
+                }
+            ],
+        }
+
+    monkeypatch.setattr(handlers, "get_filtered_download_telemetry", _fake_telemetry)
+
+    user = _make_user(db, username="overquota", plex_id="plex-oq", pulsarr_user_id="pul-oq", locale="en")
+    ctx = ToolContext(user=user, session=db)
+
+    res = await handlers.get_my_requests(ctx)
+    options = res.get("_options") or []
+    remove_labels = [opt["label"] for opt in options if opt["label"].startswith("Remove ")]
+    assert remove_labels == ["Remove Completed Movie"]
+
+
+@respx.mock
+async def test_enrich_watchlist_enforces_user_scoped_download_telemetry(monkeypatch, db: Session):
+    from app.integrations.arr import sonarr
+
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "sonarr-key")
+
+    respx.get("http://sonarr.test:8989/api/v3/series").respond(
+        json=[
+            {
+                "id": 100,
+                "title": "Shared Show",
+                "year": 2024,
+                "tvdbId": 77701,
+                "monitored": True,
+                "statistics": {"episodeFileCount": 1, "episodeCount": 8},
+            },
+        ]
+    )
+    # Sonarr queue contains Bob's download (tag 2), NOT Alice's (tag 1)
+    respx.get("http://sonarr.test:8989/api/v3/tag").respond(
+        json=[
+            {"id": 1, "label": "pulsarr-alice"},
+            {"id": 2, "label": "pulsarr-bob"},
+        ]
+    )
+    respx.get("http://sonarr.test:8989/api/v3/queue").respond(
+        json={
+            "records": [
+                {
+                    "id": 501,
+                    "title": "Shared.Show.S01E02.1080p",
+                    "status": "downloading",
+                    "trackedDownloadStatus": "ok",
+                    "trackedDownloadState": "downloading",
+                    "size": 1000,
+                    "sizeleft": 400,
+                    "timeleft": "00:10:00",
+                    "series": {"id": 100, "title": "Shared Show", "year": 2024, "tags": [2]},
+                    "episode": {"seasonNumber": 1, "episodeNumber": 2},
+                }
+            ]
+        }
+    )
+
+    alice = _make_user(db, username="alice", plex_id="plex-alice-scope")
+    bob = _make_user(db, username="bob", plex_id="plex-bob-scope")
+    raw = [{"title": "Shared Show", "year": 2024, "media_type": "show", "rating_key": "rk-s", "status": "watchlisted"}]
+
+    alice_enriched = await handlers._enrich_watchlist_items(raw, user=alice)
+    assert alice_enriched[0]["on_server"] is True
+    assert alice_enriched[0]["is_complete"] is False
+    assert alice_enriched[0]["status"] == "queued"
+    assert "progress" not in alice_enriched[0]
+
+    bob_enriched = await handlers._enrich_watchlist_items(raw, user=bob)
+    assert bob_enriched[0]["status"] == "downloading"
+    assert bob_enriched[0]["progress"] == 60.0
+
+
+@respx.mock
+@pytest.mark.parametrize("failure_mode", ["maintenance", "integration_error"])
+async def test_get_my_requests_degrades_gracefully_when_telemetry_unavailable(
+    monkeypatch, db: Session, failure_mode: str
+):
+    from app.integrations.arr import sonarr
+    from app.integrations.base import IntegrationError, ServiceMaintenanceError
+
+    _enable_pulsarr(monkeypatch)
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "sonarr-key")
+
+    respx.get("http://sonarr.test:8989/api/v3/series").respond(
+        json=[
+            {
+                "id": 20,
+                "title": "Partial Maintenance Show",
+                "year": 2024,
+                "tvdbId": 88801,
+                "monitored": True,
+                "statistics": {"episodeFileCount": 2, "episodeCount": 10},
+            },
+        ]
+    )
+    respx.get("http://pulsarr.test:3003/v1/users/pul-deg/requests").respond(json=[])
+    respx.get("http://pulsarr.test:3003/v1/approval/requests").respond(json=[])
+    respx.get("http://pulsarr.test:3003/v1/quota/users/pul-deg/status", params={"contentType": "movie"}).respond(
+        json={"success": True, "quotaStatus": {"used": 0, "limit": 5, "remaining": 5, "exceeded": False}}
+    )
+    respx.get("http://pulsarr.test:3003/v1/quota/users/pul-deg/status", params={"contentType": "show"}).respond(
+        json={"success": True, "quotaStatus": {"used": 1, "limit": 5, "remaining": 4, "exceeded": False}}
+    )
+    respx.get("http://pulsarr.test:3003/v1/quota/users/pul-deg/pending-held-count").respond(
+        json={"movieCount": 0, "showCount": 0}
+    )
+    respx.get("http://pulsarr.test:3003/v1/users/pul-deg/watchlist").respond(
+        json={
+            "data": {
+                "items": [
+                    {"title": "Partial Maintenance Show", "year": 2024, "contentType": "show", "ratingKey": "rk-m", "status": "watchlist"},
+                ]
+            }
+        }
+    )
+
+    async def _failing_telemetry(_u, **_kwargs):
+        if failure_mode == "maintenance":
+            raise ServiceMaintenanceError("sonarr")
+        raise IntegrationError("qbittorrent", "connection refused")
+
+    monkeypatch.setattr(handlers, "get_filtered_download_telemetry", _failing_telemetry)
+
+    user = _make_user(db, username="deguser", plex_id="plex-deg", pulsarr_user_id="pul-deg", locale="en")
+    ctx = ToolContext(user=user, session=db)
+
+    res = await handlers.get_my_requests(ctx)
+    assert "error" not in res
+    assert res["watchlist"][0]["title"] == "Partial Maintenance Show"
+    assert res["watchlist"][0]["on_server"] is True
+    assert res["watchlist"][0]["is_complete"] is False
+    assert res["watchlist"][0]["status"] == "queued"
+    assert "Live download telemetry is temporarily unavailable" in res["note"]
+    if failure_mode == "maintenance":
+        assert "planned maintenance" in res["note"]
+    else:
+        assert "degraded" in res
+
+

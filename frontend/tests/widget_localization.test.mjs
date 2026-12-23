@@ -504,7 +504,7 @@ test("QuotaWatchlistWidget resolves on-server items to available and localizes r
   assert.doesNotMatch(elHtml, />watchlist<|>synced<|>unknown_future_token</);
 });
 
-test("QuotaWatchlistWidget renders tag-blue Importing badge in EN and EL for importing and importpending items while preserving on_server precedence", async () => {
+test("QuotaWatchlistWidget renders tag-blue Importing badge in EN and EL with live status precedence over on_server", async () => {
   const widget = {
     kind: "quota_watchlist",
     limited: false,
@@ -520,6 +520,7 @@ test("QuotaWatchlistWidget renders tag-blue Importing badge in EN and EL for imp
         status: "importing",
         thumb: null,
         on_server: false,
+        is_complete: false,
         plex_url: null,
       },
       {
@@ -530,17 +531,31 @@ test("QuotaWatchlistWidget renders tag-blue Importing badge in EN and EL for imp
         status: "importpending",
         thumb: null,
         on_server: false,
+        is_complete: false,
         plex_url: null,
       },
       {
-        title: "Stale Importing On Server",
+        title: "Partial Importing Show",
         year: 2024,
-        media_type: "movie",
+        media_type: "show",
         rating_key: "rk-imp-3",
         status: "importing",
         thumb: null,
         on_server: true,
-        plex_url: null,
+        is_complete: false,
+        plex_url: "https://plex.example/show/3",
+        progress: 92,
+      },
+      {
+        title: "Completed Movie",
+        year: 2024,
+        media_type: "movie",
+        rating_key: "rk-comp-4",
+        status: "available",
+        thumb: null,
+        on_server: true,
+        is_complete: true,
+        plex_url: "https://plex.example/movie/4",
       },
     ],
   };
@@ -548,14 +563,83 @@ test("QuotaWatchlistWidget renders tag-blue Importing badge in EN and EL for imp
   const enHtml = await renderInLang("en", React.createElement(ChatWidgets, { widgets: [widget] }));
   assert.match(enHtml, /Importing Movie[\s\S]*?tag tag-wrap tag-blue[^>]*>Importing</);
   assert.match(enHtml, /Import Pending Show[\s\S]*?tag tag-wrap tag-blue[^>]*>Importing</);
-  assert.match(enHtml, /Stale Importing On Server[\s\S]*?tag tag-wrap tag-green[^>]*>On Plex</);
+  assert.match(enHtml, /Partial Importing Show[\s\S]*?tag tag-wrap tag-blue[^>]*>Importing</);
+  assert.match(enHtml, /Partial Importing Show[\s\S]*?Partial on Plex/);
+  assert.match(enHtml, /Partial Importing Show[\s\S]*?Watch on Plex/);
+  assert.match(enHtml, /Partial Importing Show[\s\S]*?92%/);
+  assert.match(enHtml, /Completed Movie[\s\S]*?tag tag-wrap tag-green[^>]*>On Plex</);
   assert.doesNotMatch(enHtml, /In Watchlist/);
 
   const elHtml = await renderInLang("el", React.createElement(ChatWidgets, { widgets: [widget] }));
   assert.match(elHtml, /Importing Movie[\s\S]*?tag tag-wrap tag-blue[^>]*>Εισαγωγή</);
   assert.match(elHtml, /Import Pending Show[\s\S]*?tag tag-wrap tag-blue[^>]*>Εισαγωγή</);
-  assert.match(elHtml, /Stale Importing On Server[\s\S]*?tag tag-wrap tag-green[^>]*>Στο Plex</);
+  assert.match(elHtml, /Partial Importing Show[\s\S]*?tag tag-wrap tag-blue[^>]*>Εισαγωγή</);
+  assert.match(elHtml, /Partial Importing Show[\s\S]*?Μερικώς στο Plex/);
+  assert.match(elHtml, /Completed Movie[\s\S]*?tag tag-wrap tag-green[^>]*>Στο Plex</);
   assert.doesNotMatch(elHtml, /Στο Watchlist/);
+});
+
+test("QuotaWatchlistWidget renders inline downloading progress, ETA/speed, stuck explanation, and owner escalation in EN and EL", async () => {
+  const widget = {
+    kind: "quota_watchlist",
+    limited: true,
+    media_type_limited: "show",
+    movie_quota: null,
+    show_quota: null,
+    items: [
+      {
+        title: "Severance",
+        year: 2022,
+        media_type: "show",
+        rating_key: "rk-sev",
+        status: "downloading",
+        thumb: null,
+        on_server: true,
+        is_complete: false,
+        plex_url: "https://plex.example/show/sev",
+        progress: 64.4,
+        download_speed: "12.5 MB/s",
+        eta: "8m",
+      },
+      {
+        title: "Stuck Show",
+        year: 2025,
+        media_type: "show",
+        rating_key: "rk-stuck",
+        status: "stuck",
+        thumb: null,
+        on_server: true,
+        is_complete: false,
+        plex_url: null,
+        progress: 18,
+        stuck_reason: "no_disk_space",
+        stuck_explanation: "Server disk is full.",
+        needs_owner: true,
+      },
+    ],
+  };
+
+  const noopEscalate = () => {};
+  const enHtml = await renderInLang(
+    "en",
+    React.createElement(ChatWidgets, { widgets: [widget], onEscalate: noopEscalate }),
+  );
+  assert.match(enHtml, /Severance[\s\S]*?tag tag-wrap tag-orange[^>]*>Downloading</);
+  assert.match(enHtml, /Severance[\s\S]*?12\.5 MB\/s/);
+  assert.match(enHtml, /Severance[\s\S]*?64%/);
+  assert.match(enHtml, /Severance[\s\S]*?Watch on Plex/);
+  assert.match(enHtml, /Stuck Show[\s\S]*?tag tag-wrap tag-amber[^>]*>Stuck</);
+  assert.match(enHtml, /Stuck Show[\s\S]*?18%/);
+  assert.match(enHtml, /Stuck Show[\s\S]*?Notify /);
+
+  const elHtml = await renderInLang(
+    "el",
+    React.createElement(ChatWidgets, { widgets: [widget], onEscalate: noopEscalate }),
+  );
+  assert.match(elHtml, /Severance[\s\S]*?tag tag-wrap tag-orange[^>]*>Σε λήψη</);
+  assert.match(elHtml, /Severance[\s\S]*?64%/);
+  assert.match(elHtml, /Stuck Show[\s\S]*?tag tag-wrap tag-amber[^>]*>Κόλλησε</);
+  assert.match(elHtml, /Stuck Show[\s\S]*?Ενημέρωσε τον /);
 });
 
 test("MediaStatusWidget and DownloadsWidget render tag-blue Importing badge without pulsing dot in EN and EL", async () => {

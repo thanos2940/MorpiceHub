@@ -372,6 +372,7 @@ export const en = {
       removed: "Removed",
       removedAnnouncement: "Removed {{title}} from your watchlist.",
       removeFailed: "Couldn't remove {{title}}. Please try again.",
+      partialEpisodes: "Partial on Plex",
       itemStatus: {
         pending_approval: "Held · Limit",
         pending: "Pending",
@@ -1744,6 +1745,7 @@ export const el: typeof en = {
       removed: "Αφαιρέθηκε",
       removedAnnouncement: "Το «{{title}}» αφαιρέθηκε από το Watchlist σου.",
       removeFailed: "Δεν μπόρεσε να αφαιρεθεί το «{{title}}». Δοκίμασε ξανά.",
+      partialEpisodes: "Μερικώς στο Plex",
       itemStatus: {
         pending_approval: "Κρατημένο · Όριο",
         pending: "Εκκρεμεί",

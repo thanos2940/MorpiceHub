@@ -38,6 +38,10 @@ from app.integrations.base import (
     ServiceMaintenanceError,
     sanitize_error_message,
 )
+from app.integrations.downloads import (
+    download_monitoring_configured,
+    get_filtered_download_telemetry,
+)
 from app.integrations.maintainerr import maintainerr
 from app.integrations.omnisub import OmnisubError, omnisub
 from app.integrations.plex import plex
@@ -52,6 +56,8 @@ from app.integrations.qbittorrent import qbittorrent
 from app.integrations.tautulli import tautulli
 from app.media_requests import (
     _AvailabilityIndex,
+    _DownloadIndex,
+    _QueueIndex,
     _matches_title,
     _normalize_title,
     _resolve_plex_url,
@@ -62,6 +68,7 @@ from app.media_requests import (
     is_library_item_research_allowed,
     is_media_available_on_server,
     remove_watchlist_request,
+    resolve_media_completion_and_queue_status,
     submit_watchlist_request,
     warm_plex_lookups,
 )
@@ -172,16 +179,129 @@ async def _fetch_limit_summary(ctx: ToolContext) -> dict[str, Any] | None:
         return None
 
 
-async def _enrich_watchlist_items(raw_items: list[dict]) -> list[dict]:
-    """Attach best-effort library availability (`on_server`) and `plex_url` to watchlist items."""
+_HELD_WATCHLIST_STATUSES = frozenset(
+    {"pending_approval", "held", "quota_exceeded", "watchlist_cap"}
+)
+_ACTIVE_WATCHLIST_TELEMETRY_STATUSES = frozenset({"downloading", "importing", "stuck"})
+
+
+def _is_removable_completed_item(item: dict[str, Any]) -> bool:
+    """Return True only when a watchlist item is fully complete and not actively downloading/stuck."""
+    if not item.get("title"):
+        return False
+    status_val = str(item.get("status") or "").strip().lower()
+    if status_val in _ACTIVE_WATCHLIST_TELEMETRY_STATUSES:
+        return False
+    is_complete = item.get("is_complete")
+    if is_complete is not None:
+        return bool(is_complete)
+    is_show = str(item.get("media_type") or "").strip().lower() in {"show", "series"}
+    return bool(item.get("on_server")) and not is_show
+
+
+async def _enrich_watchlist_items(
+    raw_items: list[dict],
+    *,
+    user: User | None = None,
+    telemetry_state: dict[str, Any] | None = None,
+) -> list[dict]:
+    """Attach library availability (`on_server`), completion (`is_complete`), `plex_url`,
+    and optional user-scoped live download telemetry to watchlist items."""
     if not raw_items:
         return []
 
-    try:
-        index = await build_availability_index()
-    except Exception as exc:  # noqa: BLE001
-        log.debug("Availability index unavailable while enriching watchlist: %s", exc)
-        index = _AvailabilityIndex()
+    async def _load_availability() -> _AvailabilityIndex:
+        try:
+            return await build_availability_index()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Availability index unavailable while enriching watchlist: %s", exc)
+            return _AvailabilityIndex()
+
+    async def _load_telemetry() -> dict[str, Any] | None:
+        if user is None or not download_monitoring_configured():
+            return None
+        try:
+            return await get_filtered_download_telemetry(
+                user,
+                include_queue_records=True,
+            )
+        except ServiceMaintenanceError as exc:
+            log.info(
+                "Download telemetry skipped while enriching watchlist for %s: %s in maintenance",
+                getattr(user, "username", "unknown"),
+                exc.service,
+            )
+            if telemetry_state is not None:
+                telemetry_state["unavailable"] = True
+                telemetry_state["maintenance"] = True
+                telemetry_state["reason"] = sanitize_error_message(exc)
+            return None
+        except CircuitBreakerOpenError as exc:
+            log.info(
+                "Download telemetry skipped while enriching watchlist for %s: %s breaker open",
+                getattr(user, "username", "unknown"),
+                exc.service,
+            )
+            if telemetry_state is not None:
+                telemetry_state["unavailable"] = True
+                telemetry_state["reason"] = sanitize_error_message(exc)
+                degraded_map = telemetry_state.setdefault("degraded", {})
+                degraded_map[str(exc.service or "downloads")] = sanitize_error_message(exc)
+            return None
+        except Exception as exc:  # noqa: BLE001
+            sanitized = sanitize_error_message(exc)
+            log.warning(
+                "Download telemetry unavailable while enriching watchlist for %s: %s",
+                getattr(user, "username", "unknown"),
+                sanitized,
+            )
+            if telemetry_state is not None:
+                telemetry_state["unavailable"] = True
+                telemetry_state["reason"] = sanitized
+                degraded_map = telemetry_state.setdefault("degraded", {})
+                src = exc.service if isinstance(exc, IntegrationError) and exc.service else "downloads"
+                degraded_map[str(src)] = sanitized
+            return None
+
+    index, telemetry = await asyncio.gather(_load_availability(), _load_telemetry())
+
+    active_downloads: list[dict[str, Any]] = []
+    user_radarr_queue: list[dict[str, Any]] = []
+    user_sonarr_queue: list[dict[str, Any]] = []
+    if isinstance(telemetry, dict):
+        if isinstance(telemetry.get("degraded"), dict) and telemetry["degraded"]:
+            if telemetry_state is not None:
+                degraded_map = telemetry_state.setdefault("degraded", {})
+                for src, err_msg in telemetry["degraded"].items():
+                    degraded_map.setdefault(str(src), sanitize_error_message(err_msg))
+        if telemetry.get("available") is False:
+            if telemetry_state is not None:
+                telemetry_state["unavailable"] = True
+                if telemetry.get("maintenance"):
+                    telemetry_state["maintenance"] = True
+                if telemetry.get("reason"):
+                    telemetry_state["reason"] = sanitize_error_message(telemetry["reason"])
+                elif not telemetry.get("maintenance"):
+                    telemetry_state.setdefault("reason", "Download telemetry unavailable")
+        else:
+            active_downloads = [
+                dl for dl in (telemetry.get("downloads") or []) if isinstance(dl, dict)
+            ]
+            for dl in active_downloads:
+                recs = dl.get("_arr_records") or []
+                if not recs:
+                    continue
+                if str(dl.get("media_type") or "").strip().lower() == "movie":
+                    user_radarr_queue.extend(r for r in recs if isinstance(r, dict))
+                else:
+                    user_sonarr_queue.extend(r for r in recs if isinstance(r, dict))
+
+    download_index = _DownloadIndex(active_downloads) if active_downloads else None
+    queue_index = (
+        _QueueIndex(user_radarr_queue, user_sonarr_queue)
+        if (user_radarr_queue or user_sonarr_queue)
+        else None
+    )
 
     normalized_items: list[dict[str, Any]] = []
     for raw in raw_items:
@@ -199,6 +319,9 @@ async def _enrich_watchlist_items(raw_items: list[dict]) -> list[dict]:
                 "rating_key": rating_key,
                 "thumb": raw.get("thumb"),
                 "raw_status": raw.get("status"),
+                "tmdb_id": raw.get("tmdb_id"),
+                "tvdb_id": raw.get("tvdb_id"),
+                "season": raw.get("season"),
             }
         )
 
@@ -228,9 +351,17 @@ async def _enrich_watchlist_items(raw_items: list[dict]) -> list[dict]:
         rating_key = item["rating_key"]
         thumb = item["thumb"]
         raw_status = item["raw_status"]
+        tmdb_id = item["tmdb_id"]
+        tvdb_id = item["tvdb_id"]
+        season = item["season"]
+
+        raw_normalized = normalize_watchlist_status(raw_status)
+        is_held = raw_normalized in _HELD_WATCHLIST_STATUSES
 
         on_server = False
+        is_complete = False
         plex_url: str | None = None
+        resolution: dict[str, Any] | None = None
 
         if title:
             async with sem:
@@ -240,9 +371,39 @@ async def _enrich_watchlist_items(raw_items: list[dict]) -> list[dict]:
                         year=year,
                         media_type=media_type,
                         index=index,
+                        tmdb_id=tmdb_id,
+                        tvdb_id=tvdb_id,
                     )
                 except Exception:  # noqa: BLE001
                     on_server = False
+
+                fallback_status = (
+                    "queued"
+                    if raw_normalized in {"available", "completed"}
+                    else raw_normalized
+                )
+                try:
+                    resolution = await resolve_media_completion_and_queue_status(
+                        title=title,
+                        year=year,
+                        media_type=media_type,
+                        availability=index,
+                        on_server=on_server,
+                        season=season,
+                        tmdb_id=tmdb_id,
+                        tvdb_id=tvdb_id,
+                        download_index=download_index,
+                        queue_index=queue_index,
+                        user_radarr_queue=user_radarr_queue,
+                        user_sonarr_queue=user_sonarr_queue,
+                        consume_download=False,
+                        fallback_status=fallback_status,
+                        completed_status="available",
+                    )
+                    is_complete = bool(resolution["is_complete"])
+                except Exception:  # noqa: BLE001
+                    is_complete = bool(on_server) and media_type != "show"
+                    resolution = None
 
                 if not thumb:
                     meta = index.get_metadata(title, year, media_type)
@@ -254,11 +415,22 @@ async def _enrich_watchlist_items(raw_items: list[dict]) -> list[dict]:
                     except Exception:  # noqa: BLE001
                         plex_url = None
 
-        status_val = normalize_watchlist_status(raw_status)
-        if on_server and status_val in {"watchlisted", "pending", "queued"}:
+        if is_held:
+            status_val = raw_normalized
+        elif resolution is not None and resolution["matched_live"]:
+            status_val = resolution["status"]
+        elif raw_normalized == "stuck":
+            status_val = "stuck"
+        elif is_complete:
             status_val = "available"
+        elif on_server and media_type == "show":
+            status_val = "queued"
+        elif resolution is not None:
+            status_val = resolution["status"]
+        else:
+            status_val = raw_normalized
 
-        return {
+        enriched_item: dict[str, Any] = {
             "title": title or "Unknown",
             "year": year,
             "media_type": media_type,
@@ -266,10 +438,53 @@ async def _enrich_watchlist_items(raw_items: list[dict]) -> list[dict]:
             "status": status_val,
             "thumb": thumb,
             "on_server": bool(on_server),
+            "is_complete": bool(is_complete),
             "plex_url": plex_url,
         }
 
+        if resolution is not None and resolution["matched_live"] and not is_held:
+            if resolution.get("progress") is not None:
+                enriched_item["progress"] = resolution["progress"]
+            if resolution.get("download_speed"):
+                enriched_item["download_speed"] = resolution["download_speed"]
+            if resolution.get("eta"):
+                enriched_item["eta"] = resolution["eta"]
+            if resolution.get("stuck_reason"):
+                enriched_item["stuck_reason"] = resolution["stuck_reason"]
+            if resolution.get("stuck_explanation"):
+                enriched_item["stuck_explanation"] = resolution["stuck_explanation"]
+            if resolution.get("needs_owner"):
+                enriched_item["needs_owner"] = True
+
+        return enriched_item
+
     return list(await asyncio.gather(*(_enrich_one(item) for item in normalized_items)))
+
+
+_DEFAULT_ENRICH_WATCHLIST_ITEMS = _enrich_watchlist_items
+
+
+async def _call_enrich_watchlist(
+    raw_items: list[dict],
+    *,
+    user: User | None = None,
+    telemetry_state: dict[str, Any] | None = None,
+) -> list[dict]:
+    """Invoke `_enrich_watchlist_items`, preserving compatibility with 1-arg test stubs."""
+    if _enrich_watchlist_items is _DEFAULT_ENRICH_WATCHLIST_ITEMS:
+        return await _enrich_watchlist_items(
+            raw_items,
+            user=user,
+            telemetry_state=telemetry_state,
+        )
+    try:
+        return await _enrich_watchlist_items(
+            raw_items,
+            user=user,
+            telemetry_state=telemetry_state,
+        )
+    except TypeError:
+        return await _enrich_watchlist_items(raw_items)
 
 
 def _build_quota_watchlist_widget(
@@ -2744,6 +2959,13 @@ def _compact_watchlist_for_model(items: list[dict]) -> list[dict[str, Any]]:
                 "media_type": item.get("media_type"),
                 "status": item.get("status"),
                 "on_server": item.get("on_server"),
+                "is_complete": item.get("is_complete"),
+                "progress": item.get("progress"),
+                "download_speed": item.get("download_speed"),
+                "eta": item.get("eta"),
+                "stuck_reason": item.get("stuck_reason"),
+                "stuck_explanation": item.get("stuck_explanation"),
+                "needs_owner": item.get("needs_owner") if item.get("needs_owner") else None,
             }.items()
             if v is not None
         }
@@ -2793,7 +3015,7 @@ async def get_my_requests(ctx: ToolContext) -> dict:
             except IntegrationError:
                 watchlist_fallback = []
         if watchlist_fallback:
-            enriched = await _enrich_watchlist_items(watchlist_fallback)
+            enriched = await _call_enrich_watchlist(watchlist_fallback, user=ctx.user)
             retry_s = max(0, int(exc.retry_after))
             out_breaker_fb: dict[str, Any] = {
                 "requests": [],
@@ -2821,7 +3043,7 @@ async def get_my_requests(ctx: ToolContext) -> dict:
             except IntegrationError:
                 watchlist_fallback = []
         if watchlist_fallback:
-            enriched = await _enrich_watchlist_items(watchlist_fallback)
+            enriched = await _call_enrich_watchlist(watchlist_fallback, user=ctx.user)
             out_outage_fb: dict[str, Any] = {
                 "requests": [],
                 "watchlist": _compact_watchlist_for_model(enriched),
@@ -2855,7 +3077,7 @@ async def get_my_requests(ctx: ToolContext) -> dict:
             except IntegrationError:
                 watchlist_fallback = []
         if watchlist_fallback:
-            enriched = await _enrich_watchlist_items(watchlist_fallback)
+            enriched = await _call_enrich_watchlist(watchlist_fallback, user=ctx.user)
             out_fb: dict[str, Any] = {
                 "requests": [],
                 "watchlist": _compact_watchlist_for_model(enriched),
@@ -2934,7 +3156,12 @@ async def get_my_requests(ctx: ToolContext) -> dict:
         except IntegrationError:
             raw_watchlist = []
 
-    enriched_items = await _enrich_watchlist_items(raw_watchlist)
+    telemetry_state: dict[str, Any] = {}
+    enriched_items = await _call_enrich_watchlist(
+        raw_watchlist,
+        user=ctx.user,
+        telemetry_state=telemetry_state,
+    )
     widget = _build_quota_watchlist_widget(limit_summary, enriched_items)
 
     any_exceeded = bool((limit_summary or {}).get("any_exceeded"))
@@ -2977,6 +3204,32 @@ async def get_my_requests(ctx: ToolContext) -> dict:
                 "system is currently degraded; warn the user that some quota details could not be loaded."
             )
 
+    if telemetry_state.get("degraded"):
+        for src, err_msg in telemetry_state["degraded"].items():
+            degraded.setdefault(str(src), err_msg)
+    if telemetry_state.get("unavailable"):
+        if telemetry_state.get("maintenance"):
+            note = (
+                f"{note} Live download telemetry is temporarily unavailable due to planned "
+                "maintenance (not an outage); mention this plainly and do NOT offer to notify "
+                "the server owner about maintenance."
+            )
+        else:
+            if not telemetry_state.get("degraded"):
+                degraded.setdefault(
+                    "downloads",
+                    str(telemetry_state.get("reason") or "Download telemetry unavailable"),
+                )
+            note = (
+                f"{note} Live download telemetry is temporarily unavailable right now, so "
+                "active download progress and ETA could not be loaded."
+            )
+    elif telemetry_state.get("degraded"):
+        note = (
+            f"{note} Live download telemetry is partially unavailable right now, so some "
+            "active download progress or ETA details may be incomplete."
+        )
+
     compact_requests = [
         {
             k: v
@@ -3016,7 +3269,7 @@ async def get_my_requests(ctx: ToolContext) -> dict:
 
     if any_exceeded:
         limit_opts: list[dict[str, str]] = []
-        removable = next((i for i in enriched_items if i.get("on_server") and i.get("title")), None)
+        removable = next((i for i in enriched_items if _is_removable_completed_item(i)), None)
         if removable:
             r_title = str(removable["title"])
             limit_opts.append(
@@ -3978,7 +4231,7 @@ async def prepare_download_media(
                     raw_watchlist = await plex_discover.get_watchlist(token)
                 except IntegrationError:
                     raw_watchlist = []
-            enriched_items = await _enrich_watchlist_items(raw_watchlist)
+            enriched_items = await _call_enrich_watchlist(raw_watchlist, user=ctx.user)
             widget = _build_quota_watchlist_widget(
                 limit_summary,
                 enriched_items,
@@ -4232,7 +4485,7 @@ async def prepare_request_media(
                 raw_watchlist = await plex_discover.get_watchlist(token)
             except IntegrationError:
                 raw_watchlist = []
-        enriched_items = await _enrich_watchlist_items(raw_watchlist)
+        enriched_items = await _call_enrich_watchlist(raw_watchlist, user=ctx.user)
         out["_widgets"] = [
             _build_quota_watchlist_widget(
                 limit_summary,
