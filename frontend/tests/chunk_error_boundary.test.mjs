@@ -869,6 +869,7 @@ export function PWAInstallModal({ isOpen, onClose }) {
       assert.equal(alerts.length, 0, "dismissing overlay must hide the error card");
 
       // Second tap on banner button while still offline -> retries chunk load and shows overlay again.
+      mockState.invalidate();
       const attemptsBeforeReopen = mockState.attempts;
       await act(async () => {
         findHowBtn().click();
@@ -888,6 +889,7 @@ export function PWAInstallModal({ isOpen, onClose }) {
 
       // Network recovers -> clicking Try again inside the overlay retries and opens the modal.
       mockState.fail = false;
+      mockState.invalidate();
       const attemptsBeforeRetry = mockState.attempts;
       const retryBtn = dom.findAll(
         container,
