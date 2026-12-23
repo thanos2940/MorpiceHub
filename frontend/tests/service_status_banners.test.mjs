@@ -42,6 +42,12 @@ const { InlineErrorBanner } = await server.ssrLoadModule(
 const { ServiceStatusNotice, resolveEmptyStatePrecedence } = await server.ssrLoadModule(
   "./src/components/ServiceStatusNotice.tsx",
 );
+const { default: DiscoverSearchSection } = await server.ssrLoadModule(
+  "./src/pages/requests/DiscoverSearchSection.tsx",
+);
+const { default: DownloadsTab } = await server.ssrLoadModule(
+  "./src/pages/admin/DownloadsTab.tsx",
+);
 const { fetchRequestsWindow } = await server.ssrLoadModule("./src/pages/Requests.tsx");
 
 test.after(async () => {
@@ -394,4 +400,100 @@ test("api.ts, Subtitles.tsx, Requests.tsx, and Chat.tsx wire shared service stat
   assert.match(chatSrc, /const inMaintenance = Boolean\(mineRes\.value\.maintenance\)/);
   assert.match(chatSrc, /return \{ activeSession, activeDownloads, streamMaintenance, checkTelemetry \}/);
   assert.match(chatSrc, /home\.streamTelemetryMaintenance/);
+});
+
+test("DiscoverSearchSection renders framed ServiceStatusNotice with Retry and Clear search during maintenance in EN and EL", async () => {
+  for (const lang of ["en", "el"]) {
+    const tFixed = i18n.getFixedT(lang);
+    const html = await renderInLang(
+      lang,
+      React.createElement(DiscoverSearchSection, {
+        searchType: "all",
+        onSearchTypeChange: () => {},
+        searching: false,
+        hasSearched: true,
+        searchError: false,
+        searchMaintenance: true,
+        committedQuery: "Dune",
+        candidates: [],
+        visibleRequests: [],
+        requestingKeys: {},
+        requestedKeys: {},
+        hiddenWatchlistKeys: new Set(),
+        onRetrySearch: () => {},
+        onClearSearch: () => {},
+        onRequest: () => {},
+      }),
+    );
+
+    assert.match(html, /role="status"/);
+    assert.doesNotMatch(html, /role="alert"/);
+    assert.match(html, /card px-6 py-10/);
+    assert.match(html, new RegExp(tFixed("requests.searchMaintenanceTitle")));
+    assert.match(html, new RegExp(tFixed("requests.searchMaintenanceBlurb")));
+    assert.match(html, new RegExp(`>${tFixed("common.retry")}<`));
+    assert.match(html, new RegExp(`>${tFixed("requests.clearSearch")}<`));
+  }
+});
+
+test("DownloadsTab renders framed ServiceStatusNotice with Retry for maintenance and unavailable states in EN and EL", async () => {
+  for (const lang of ["en", "el"]) {
+    const tFixed = i18n.getFixedT(lang);
+
+    const maintHtml = await renderInLang(
+      lang,
+      React.createElement(DownloadsTab, {
+        downloads: { available: false, maintenance: true, downloads: [] },
+        lang,
+        onRequestConfirm: () => {},
+        onToast: () => {},
+        onRefreshDownloads: async () => {},
+      }),
+    );
+    assert.match(maintHtml, /role="status"/);
+    assert.doesNotMatch(maintHtml, /role="alert"/);
+    assert.match(maintHtml, /card px-6 py-10/);
+    assert.match(maintHtml, new RegExp(tFixed("status.downloadsMaintenanceTitle")));
+    assert.match(maintHtml, new RegExp(tFixed("status.downloadsMaintenance")));
+    assert.match(maintHtml, new RegExp(`>${tFixed("common.retry")}<`));
+
+    const unavailHtml = await renderInLang(
+      lang,
+      React.createElement(DownloadsTab, {
+        downloads: {
+          available: false,
+          maintenance: false,
+          downloads: [],
+          degraded: { qbittorrent: "timeout" },
+        },
+        lang,
+        onRequestConfirm: () => {},
+        onToast: () => {},
+        onRefreshDownloads: async () => {},
+      }),
+    );
+    assert.match(unavailHtml, /role="alert"/);
+    assert.match(unavailHtml, /card px-6 py-10/);
+    assert.match(unavailHtml, new RegExp(tFixed("status.downloadsUnavailableTitle")));
+    assert.match(unavailHtml, /qBittorrent/);
+    assert.match(unavailHtml, new RegExp(`>${tFixed("common.retry")}<`));
+  }
+
+  // DownloadsTab wires local retrying state and onRefreshDownloads
+  const downloadsSrc = fs.readFileSync(path.join(SRC_DIR, "pages/admin/DownloadsTab.tsx"), "utf8");
+  assert.match(downloadsSrc, /const \[retrying, setRetrying\] = useState\(false\);/);
+  assert.match(downloadsSrc, /await onRefreshDownloads\(\);/);
+  assert.match(downloadsSrc, /retrying=\{retrying\}/);
+
+  // All new title keys exist in EN and EL
+  for (const lang of ["en", "el"]) {
+    const tFixed = i18n.getFixedT(lang);
+    for (const key of [
+      "requests.degradedTitle",
+      "status.downloadsMaintenanceTitle",
+      "status.downloadsUnavailableTitle",
+    ]) {
+      assert.ok(tFixed(key) && tFixed(key) !== key, `Missing ${lang} translation for ${key}`);
+    }
+  }
 });

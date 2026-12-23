@@ -115,13 +115,19 @@ test("formatDegradedServices hides internal service names for non-admins and pre
   assert.equal(adminEn, "Radarr, qBittorrent, Pulsarr, Custom_svc");
 });
 
-test("Requests renders EmptyState below degraded warning and in degraded empty Leaving Soon", () => {
+test("Requests gates degraded banner on populated lists and uses degraded ServiceStatusNotice when empty", () => {
   const requestsSrc = readFileSync(path.join(SRC_DIR, "pages/Requests.tsx"), "utf8");
 
-  // Keeps the amber InlineErrorBanner for partial degradation on the main requests list
+  // Keeps the amber InlineErrorBanner for partial degradation above populated request lists
   assert.match(
     requestsSrc,
-    /!loadFailed && hasRequestsDegraded && \(\s*<InlineErrorBanner[\s\S]*?requests\.degradedWarning[\s\S]*?\/>/,
+    /!loadFailed && hasRequestsDegraded && requests\.length > 0 && \(\s*<InlineErrorBanner[\s\S]*?requests\.degradedWarning[\s\S]*?\/>/,
+  );
+
+  // Renders a degraded ServiceStatusNotice when requests are empty during partial degradation
+  assert.match(
+    requestsSrc,
+    /requests\.length === 0 && requestsEmptyState === "degraded" \? \(\s*<ServiceStatusNotice\s+kind="degraded"\s+variant="empty"\s+framed=\{false\}[\s\S]*?requests\.degradedTitle[\s\S]*?requests\.degradedWarning[\s\S]*?onRetry=\{\(\) => void fetchMyRequests\(true\)\}/,
   );
 
   // Does not suppress EmptyState with a null branch when requests are empty during partial degradation
