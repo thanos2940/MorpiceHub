@@ -186,6 +186,18 @@ def _queue_stuck_info(
     return info
 
 
+def _download_item_status(item: dict[str, Any]) -> str:
+    """Map a download telemetry item to a UserRequestItem status."""
+    if item.get("stuck"):
+        return "stuck"
+    state = str(item.get("state") or "").strip().lower()
+    if state == "importing":
+        return "importing"
+    if state in {"queued", "paused"}:
+        return "queued"
+    return "downloading"
+
+
 def _is_active_queue_record(record: dict[str, Any] | None, *, media_type: str | None = None) -> bool:
     """Return True when a Radarr/Sonarr queue record is actively downloading, importing, or stuck."""
     if not record:
@@ -1527,12 +1539,7 @@ async def get_my_requests(
                 matched_dl = prematched_dl or download_index.pop_match(audit.title)
 
                 if matched_dl:
-                    if matched_dl.get("stuck"):
-                        status_val = "stuck"
-                    elif str(matched_dl.get("state") or "").strip().lower() == "importing":
-                        status_val = "importing"
-                    else:
-                        status_val = "downloading"
+                    status_val = _download_item_status(matched_dl)
                     progress_val = float(matched_dl.get("progress", 0.0))
                     speed_val = matched_dl.get("download_speed_human")
                     eta_val = matched_dl.get("eta_human")
@@ -1817,15 +1824,7 @@ async def get_my_requests(
                     "has_file": bool(dl_has_file),
                     "in_library": dl_in_library,
                     "held_reason": None,
-                    "status": (
-                        "stuck"
-                        if dl.get("stuck")
-                        else (
-                            "importing"
-                            if str(dl.get("state") or "").strip().lower() == "importing"
-                            else "downloading"
-                        )
-                    ),
+                    "status": _download_item_status(dl),
                     "progress": float(dl.get("progress", 0.0)),
                     "download_speed": dl.get("download_speed_human"),
                     "eta": dl.get("eta_human"),

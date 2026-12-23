@@ -61,6 +61,28 @@ _RELEASE_TAGS_RE = re.compile(
 )
 _RELEASE_GROUP_RE = re.compile(r"-[A-Za-z0-9_]+$")
 _NORM_KEY_RE = re.compile(r"[^\w]+")
+_ARR_TIMESPAN_RE = re.compile(r"^(?:(\d+)\.)?(\d{1,2}):([0-5]\d):([0-5]\d)(?:\.\d+)?$")
+
+
+def parse_arr_timeleft(raw: Any) -> int | None:
+    """Parse a Radarr/Sonarr .NET TimeSpan string ([days.]HH:MM:SS[.fraction]) into positive seconds."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    match = _ARR_TIMESPAN_RE.match(text)
+    if not match:
+        return None
+    days_str, hours_str, minutes_str, seconds_str = match.groups()
+    days = int(days_str) if days_str is not None else 0
+    hours = int(hours_str)
+    minutes = int(minutes_str)
+    seconds = int(seconds_str)
+    if hours >= 24 or minutes >= 60 or seconds >= 60:
+        return None
+    total_seconds = days * 86_400 + hours * 3_600 + minutes * 60 + seconds
+    return total_seconds if total_seconds > 0 else None
 
 
 def clean_torrent_name(raw_name: str) -> str:
@@ -121,14 +143,51 @@ def clean_media_title(
 def is_arr_record_downloading(record: dict) -> bool:
     """Check if a Radarr or Sonarr queue record is actively downloading.
 
-    Returns False for completed, imported, failed, or non-downloading items.
+    Returns False for completed, imported, failed, queued, paused, or non-downloading items.
     """
     if not record:
         return False
     status = str(record.get("status") or "").strip().lower()
     tracked_state = str(record.get("trackedDownloadState") or "").strip().lower()
 
-    # Reject items that are already completed, imported, delayed, or errored out
+    # Reject items that are already completed, imported, delayed, queued, paused, or errored out
+    if status in {
+        "completed",
+        "downloaded",
+        "failed",
+        "error",
+        "imported",
+        "importing",
+        "importpending",
+        "delay",
+        "queued",
+        "paused",
+    }:
+        return False
+    if tracked_state in {"failed", "importpending", "imported", "importing", "queued"}:
+        return False
+
+    # Accept standard active downloading states
+    if status in {"downloading", "warning"}:
+        return True
+    if tracked_state == "downloading":
+        return True
+
+    # If neither status nor tracked state was specified (e.g. minimal test mock),
+    # treat presence in the active queue as downloading
+    if not status and not tracked_state:
+        return True
+
+    return False
+
+
+def is_arr_record_queued_or_paused(record: dict) -> bool:
+    """Check if a Radarr or Sonarr queue record is queued or paused (excluding delayed/terminal)."""
+    if not record:
+        return False
+    status = str(record.get("status") or "").strip().lower()
+    tracked_state = str(record.get("trackedDownloadState") or "").strip().lower()
+
     if status in {
         "completed",
         "downloaded",
@@ -143,18 +202,7 @@ def is_arr_record_downloading(record: dict) -> bool:
     if tracked_state in {"failed", "importpending", "imported", "importing"}:
         return False
 
-    # Accept standard active downloading states
-    if status in {"downloading", "warning", "queued", "paused"}:
-        return True
-    if tracked_state in {"downloading", "queued"}:
-        return True
-
-    # If neither status nor tracked state was specified (e.g. minimal test mock),
-    # treat presence in the active queue as downloading
-    if not status and not tracked_state:
-        return True
-
-    return False
+    return status in {"queued", "paused"} or tracked_state == "queued"
 
 
 def is_arr_record_importing(record: dict) -> bool:
@@ -408,16 +456,19 @@ def _item_from_record(record: dict) -> dict[str, Any]:
         else 0.0
     )
 
+    eta_seconds = parse_arr_timeleft(record.get("timeleft"))
+
     return {
         "hash": str(record.get("downloadId") or "").strip().lower(),
         "name": str(record.get("title") or "Unknown"),
         "progress": progress,
         "download_speed": 0,
         "download_speed_human": format_speed(0),
+        "has_live_speed": False,
         "upload_speed": 0,
         "upload_speed_human": format_speed(0),
-        "eta": None,
-        "eta_human": format_eta(None),
+        "eta": eta_seconds,
+        "eta_human": format_eta(eta_seconds),
         "state": queue_status(record),
         "raw_state": str(record.get("status") or ""),
         "size": size,
@@ -581,6 +632,7 @@ async def get_filtered_download_telemetry(
         visible = []
         for raw in telemetry.get("downloads", []):
             item = dict(raw)
+            item["has_live_speed"] = True
             item["clean_title"] = clean_torrent_name(item["name"])
             item["title"] = item["name"]
             health = diagnose(identity=item.get("hash") or item["name"], torrent=item)
@@ -849,7 +901,7 @@ async def get_filtered_download_telemetry(
         group["torrent"] = group["torrent"] or torrent
         if is_arr_record_importing(record):
             group["active"] = True
-        elif is_arr_record_downloading(record) and (
+        elif (is_arr_record_downloading(record) or is_arr_record_queued_or_paused(record)) and (
             torrent is None
             or _is_active_download(torrent)
             or qb_unavailable
@@ -871,7 +923,11 @@ async def get_filtered_download_telemetry(
         if not health and not group["active"]:
             continue
 
-        item = dict(torrent) if torrent else _item_from_record(representative)
+        if torrent:
+            item = dict(torrent)
+            item["has_live_speed"] = True
+        else:
+            item = _item_from_record(representative)
         if is_arr_record_importing(representative) and (
             not torrent or not _is_active_download(torrent)
         ):
@@ -1269,6 +1325,7 @@ async def fetch_targeted_download_enrichment(
         )
         if identity not in diagnosed_cache:
             item = dict(torrent)
+            item["has_live_speed"] = True
             item.setdefault("title", clean_torrent_name(str(item.get("name") or "")))
             health = diagnose(identity=identity, torrent=torrent)
             diagnosed_cache[identity] = _apply_health(item, health, is_admin=is_admin)
