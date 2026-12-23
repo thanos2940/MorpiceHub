@@ -17,7 +17,7 @@ from typing import Any, Literal
 from sqlmodel import Session, col, func, select
 
 from app import push, subtitles
-from app.async_utils import empty_dict, empty_list
+from app.async_utils import empty_dict
 from app.db import engine, open_session
 from app.integrations import downloads as downloads_mod
 from app.integrations import onboarding
@@ -1377,53 +1377,32 @@ async def get_downloads(admin: User) -> dict[str, Any]:
             "downloads": [],
         }
 
-    telemetry, rad_queue, son_queue = await asyncio.gather(
-        downloads_mod.get_filtered_download_telemetry(admin),
-        radarr.get_queue() if radarr.configured else empty_list(),
-        sonarr.get_queue() if sonarr.configured else empty_list(),
-        return_exceptions=True,
-    )
-    if isinstance(telemetry, IntegrationError):
+    try:
+        telemetry = await downloads_mod.get_filtered_download_telemetry(
+            admin,
+            include_queue_records=True,
+        )
+    except IntegrationError as exc:
         raise AdminOpsError(
             "upstream",
-            str(telemetry),
-            public_message=telemetry.public_message,
-            cause=telemetry,
+            str(exc),
+            public_message=exc.public_message,
+            cause=exc,
             error_code="downloads_load_failed",
-        ) from telemetry
-    if isinstance(telemetry, Exception):
+        ) from exc
+    except Exception as exc:
         raise AdminOpsError(
             "upstream",
-            redact_secrets(str(telemetry)),
+            redact_secrets(str(exc)),
             public_message="[downloads] request failed",
-            cause=telemetry,
+            cause=exc,
             error_code="downloads_load_failed",
-        ) from telemetry
+        ) from exc
 
-    rad_records = rad_queue if isinstance(rad_queue, list) else []
-    son_records = son_queue if isinstance(son_queue, list) else []
-
-    by_hash: dict[str, list[dict[str, Any]]] = {}
-    for media_type, records in (("movie", rad_records), ("show", son_records)):
-        for rec in records:
-            if not isinstance(rec, dict):
-                continue
-            dl_id = str(rec.get("downloadId") or "").strip().lower()
-            if dl_id:
-                by_hash.setdefault(dl_id, []).append({"media_type": media_type, **rec})
+    telemetry.pop("_integration_errors", None)
 
     for dl in telemetry.get("downloads") or []:
-        dl_hash = str(dl.get("hash") or "").strip().lower()
-        matches = by_hash.get(dl_hash, []) if dl_hash else []
-        if not matches:
-            target_records = rad_records if dl.get("media_type") == "movie" else son_records
-            dl_title = str(dl.get("title") or dl.get("name") or "")
-            for rec in target_records:
-                entity = rec.get("movie" if dl.get("media_type") == "movie" else "series") or {}
-                rec_title = str(entity.get("title") or rec.get("title") or "")
-                if dl_title and rec_title and _matches_title(dl_title, rec_title):
-                    matches.append({"media_type": dl.get("media_type"), **rec})
-
+        matches = [m for m in (dl.pop("_arr_records", None) or []) if isinstance(m, dict)]
         if matches:
             first = matches[0]
             qids = [int(m["id"]) for m in matches if m.get("id") is not None]
