@@ -11,6 +11,7 @@ import {
 } from "../../components/Icons";
 import { EmptyState } from "../../components/EmptyState";
 import { Poster } from "../../components/Poster";
+import { ServiceStatusNotice } from "../../components/ServiceStatusNotice";
 import { SearchRowsSkeleton } from "../../components/Skeleton";
 import {
   DISCOVER_STATUS_BADGE,
@@ -68,63 +69,65 @@ const DiscoverCandidateRow = memo(function DiscoverCandidateRow({
       ? "bg-positive/[0.14] text-positive"
       : "btn-tinted";
 
+  const metadataLine = [candidate.year, mediaTypeLabel].filter(Boolean).join(" · ");
+
   return (
-    <li className="row gap-3.5 py-3">
-      <Poster src={candidate.thumb} alt={candidate.title} className="h-[72px] w-12 rounded-lg" />
-      <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-center gap-1.5">
+    <li className="row items-start gap-3.5 py-3 sm:items-center">
+      <Poster
+        src={candidate.thumb}
+        alt={candidate.title}
+        className="h-[72px] w-12 shrink-0 rounded-lg"
+      />
+      <div className="flex min-w-0 flex-1 flex-col gap-2.5 sm:flex-row sm:items-center sm:gap-3.5">
+        <div className="min-w-0 flex-1">
           <p
-            className="min-w-0 truncate text-body font-semibold text-label"
+            className="line-clamp-2 text-body font-semibold text-label"
             title={candidate.title}
           >
             {candidate.title}
           </p>
-          {candidate.year != null && (
-            <span className="inline-flex shrink-0 items-center rounded-md bg-fill-2 px-2 py-0.5 text-caption font-medium tabular-nums text-label-2">
-              {candidate.year}
-            </span>
-          )}
-          <span className="inline-flex shrink-0 items-center rounded-md bg-fill-2 px-2 py-0.5 text-caption font-medium text-label-2">
-            {mediaTypeLabel}
-          </span>
-        </div>
-        {candidate.summary && (
-          <p className="mt-1 line-clamp-1 text-footnote text-label-3">
-            {candidate.summary}
+          <p className="mt-0.5 text-subhead tabular-nums text-label-2">
+            {metadataLine}
           </p>
-        )}
-      </div>
-      <button
-        type="button"
-        disabled={isRequesting || isRequested}
-        onClick={() => void onRequest(candidate)}
-        className={[
-          "btn btn-sm shrink-0 disabled:opacity-100",
-          statusToneClass,
-        ].join(" ")}
-      >
-        {isRequesting ? (
-          <Spinner className="h-4 w-4" />
-        ) : badgeConfig ? (
-          <>
-            {badgeConfig.icon === "check" ? (
+          {candidate.summary && (
+            <p className="mt-1 line-clamp-2 text-footnote text-label-3 sm:line-clamp-1">
+              {candidate.summary}
+            </p>
+          )}
+        </div>
+        <button
+          type="button"
+          disabled={isRequesting || isRequested}
+          onClick={() => void onRequest(candidate)}
+          className={[
+            "btn btn-sm shrink-0 disabled:opacity-100",
+            "self-start whitespace-nowrap sm:self-center",
+            statusToneClass,
+          ].join(" ")}
+        >
+          {isRequesting ? (
+            <Spinner className="h-4 w-4" />
+          ) : badgeConfig ? (
+            <>
+              {badgeConfig.icon === "check" ? (
+                <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
+              ) : badgeConfig.icon === "alert" ? (
+                <AlertIcon className="h-4 w-4 [stroke-width:2.2]" />
+              ) : (
+                <ClockIcon className="h-4 w-4 [stroke-width:2.2]" />
+              )}
+              <span>{t(badgeConfig.labelKey)}</span>
+            </>
+          ) : isSessionRequested ? (
+            <>
               <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
-            ) : badgeConfig.icon === "alert" ? (
-              <AlertIcon className="h-4 w-4 [stroke-width:2.2]" />
-            ) : (
-              <ClockIcon className="h-4 w-4 [stroke-width:2.2]" />
-            )}
-            <span>{t(badgeConfig.labelKey)}</span>
-          </>
-        ) : isSessionRequested ? (
-          <>
-            <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
-            <span>{t("requests.requested")}</span>
-          </>
-        ) : (
-          <span>{t("requests.request")}</span>
-        )}
-      </button>
+              <span>{t("requests.requested")}</span>
+            </>
+          ) : (
+            <span>{t("requests.request")}</span>
+          )}
+        </button>
+      </div>
     </li>
   );
 });
@@ -205,13 +208,19 @@ export default function DiscoverSearchSection({
         </ul>
       ) : hasSearched && !searching ? (
         searchMaintenance && !searchError ? (
-          <div role="status" className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
-            <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
-              <ClockIcon className="h-6 w-6" />
-            </span>
-            <p className="mt-3 text-body font-semibold text-label">{t("requests.searchMaintenanceTitle")}</p>
-            <p className="mt-1.5 max-w-sm text-subhead text-label-2">{t("requests.searchMaintenanceBlurb")}</p>
-          </div>
+          <ServiceStatusNotice
+            kind="maintenance"
+            variant="empty"
+            framed
+            title={t("requests.searchMaintenanceTitle")}
+            message={t("requests.searchMaintenanceBlurb")}
+            onRetry={onRetrySearch}
+            secondaryAction={
+              <button type="button" onClick={onClearSearch} className="btn btn-plain">
+                {t("requests.clearSearch")}
+              </button>
+            }
+          />
         ) : searchError ? (
           <div role="alert" className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
             <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">

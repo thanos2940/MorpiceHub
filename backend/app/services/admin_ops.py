@@ -671,11 +671,53 @@ async def remediate_download(
                     "radarr_not_configured" if client.name == "radarr" else "sonarr_not_configured"
                 ),
             )
-        qids = [int(q) for q in (queue_ids or [queue_id]) if q is not None]
-        if not qids:
-            qids = [int(queue_id)]
+        primary_qid = int(queue_id)
+        qids: list[int] = [primary_qid]
+        for q in queue_ids or ():
+            if q is not None:
+                qid = int(q)
+                if qid not in qids:
+                    qids.append(qid)
+
+        resolved_item_id = item_id
+        resolved_episode_ids: list[int] = []
+        for eid in episode_ids or ():
+            if eid is not None:
+                ep_int = int(eid)
+                if ep_int not in resolved_episode_ids:
+                    resolved_episode_ids.append(ep_int)
+
+        target_hash = (torrent_hash or "").strip().lower()
+        if media_type == "show" and len(qids) < 2 and target_hash and allow_queue_lookup:
+            try:
+                queue_records = await client.get_queue()
+            except IntegrationError as exc:
+                log_integration_failure(
+                    log,
+                    f"Failed to fetch {client.name} queue during fast-path sibling lookup",
+                    exc,
+                )
+            else:
+                for rec in queue_records or []:
+                    if str(rec.get("downloadId") or "").strip().lower() != target_hash:
+                        continue
+                    rec_qid = rec.get("id")
+                    if rec_qid is not None:
+                        qid = int(rec_qid)
+                        if qid not in qids:
+                            qids.append(qid)
+                    if resolved_item_id is None:
+                        resolved_item_id = rec.get("seriesId") or (
+                            rec.get("series") or {}
+                        ).get("id")
+                    ep_id = rec.get("episodeId") or (rec.get("episode") or {}).get("id")
+                    if ep_id is not None:
+                        ep_int = int(ep_id)
+                        if ep_int not in resolved_episode_ids:
+                            resolved_episode_ids.append(ep_int)
+
         return await _execute_arr_blocklist_and_research(
-            client, norm_action, qids, item_id, episode_ids
+            client, norm_action, qids, resolved_item_id, resolved_episode_ids
         )
 
     if not allow_queue_lookup:

@@ -450,9 +450,9 @@ describe("streamChat abort gating", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 3. api.prepareEscalation AbortSignal propagation & race suppression
+// 3. api.escalationPreview AbortSignal propagation & race suppression
 // ---------------------------------------------------------------------------
-describe("api.prepareEscalation abort propagation", () => {
+describe("api.escalationPreview abort propagation", () => {
   it("aborts the underlying fetch when the caller signal aborts", async () => {
     const controller = new AbortController();
     let seenSignal = null;
@@ -468,7 +468,7 @@ describe("api.prepareEscalation abort propagation", () => {
       });
     };
 
-    const promise = api.prepareEscalation("buffering issue", 10, controller.signal);
+    const promise = api.escalationPreview(controller.signal);
     await flushMicrotasks();
     assert.ok(seenSignal, "fetch must receive an AbortSignal");
     assert.equal(seenSignal.aborted, false);
@@ -582,28 +582,28 @@ describe("Forced handoff preemption and stale callback isolation", () => {
     hook.unmount();
   });
 
-  it("prevents an aborted prepareEscalation response or error from mutating state", async () => {
+  it("prevents an aborted escalationPreview response or error from mutating state", async () => {
     const hook = renderHook(() => useChatRequestLifecycle());
-    const pendingEsc = createDeferred();
+    const pendingPreview = createDeferred();
 
     globalThis.fetch = async () => ({
       ok: true,
       status: 200,
       async json() {
-        return pendingEsc.promise;
+        return pendingPreview.promise;
       },
     });
 
-    let activeConversationId = 50;
+    let activeSeverity = null;
     const messages = [];
 
-    const runEscalation = async () => {
+    const runPreview = async () => {
       const { epoch, signal } = hook.current.begin();
       try {
-        const resp = await api.prepareEscalation("help", activeConversationId, signal);
+        const resp = await api.escalationPreview(signal);
         if (!hook.current.isCurrent(epoch) || signal.aborted) return;
-        activeConversationId = resp.conversation_id;
-        messages.push({ kind: "escalation", token: resp.token });
+        activeSeverity = resp.severity ?? null;
+        messages.push({ kind: "preview", severity: resp.severity });
       } catch {
         if (!hook.current.isCurrent(epoch) || signal.aborted) return;
         messages.push({ kind: "error" });
@@ -612,26 +612,25 @@ describe("Forced handoff preemption and stale callback isolation", () => {
       }
     };
 
-    const escPromise = runEscalation();
+    const previewPromise = runPreview();
     await flushMicrotasks();
     assert.equal(hook.current.isBusy(), true);
 
-    // User resets chat while escalation is in flight
+    // User resets chat while escalation preview is in flight
     hook.current.abort();
-    activeConversationId = null;
+    activeSeverity = null;
     assert.equal(hook.current.isBusy(), false);
 
-    // Late escalation response resolves after abort
-    pendingEsc.resolve({
-      token: "tok-stale",
-      kind: "contact_owner",
-      payload: { summary: "help" },
-      conversation_id: 999,
+    // Late preview response resolves after abort
+    pendingPreview.resolve({
+      severity: "high",
+      session_count: 1,
+      active_stream: null,
     });
-    await escPromise;
+    await previewPromise;
 
-    assert.equal(activeConversationId, null, "aborted escalation must not overwrite conversationId");
-    assert.deepEqual(messages, [], "aborted escalation must not append confirmation or error");
+    assert.equal(activeSeverity, null, "aborted escalation preview must not overwrite state");
+    assert.deepEqual(messages, [], "aborted escalation preview must not append preview or error");
     assert.equal(hook.current.isBusy(), false);
 
     hook.unmount();
@@ -653,11 +652,6 @@ describe("Chat.tsx lifecycle wiring", () => {
       src,
       /const forceNew = Boolean\(extra\?\.forceNewConversation\);\s*\n\s*if \(\(!trimmed && !hasImage\) \|\| \(isBusy\(\) && !forceNew\)\) return;/,
       "send() must allow forceNewConversation while busy",
-    );
-    assert.doesNotMatch(
-      src,
-      /api\.prepareEscalation/,
-      "Chat.tsx must not call api.prepareEscalation now that escalation uses the global ReportIssueSheet",
     );
   });
 });
