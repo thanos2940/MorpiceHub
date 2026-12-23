@@ -63,7 +63,7 @@ import {
 } from "../components/ChunkErrorBoundary";
 import { EmptyState } from "../components/EmptyState";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
-import { ServiceStatusNotice } from "../components/ServiceStatusNotice";
+import { ServiceStatusNotice, resolveEmptyStatePrecedence } from "../components/ServiceStatusNotice";
 import { formatDegradedServices, formatServiceNames } from "../utils/statusMappers";
 import { useReportIssue } from "../components/Layout";
 import { AnimatedProgress } from "../components/Motion";
@@ -2083,6 +2083,11 @@ export default function RequestsPage() {
 
   const hasRequestsDegraded = Object.keys(requestsDegraded).length > 0;
   const hasRequestsMaintenance = requestsMaintenance.length > 0;
+  const requestsEmptyState = resolveEmptyStatePrecedence({
+    hasError: loadFailed,
+    maintenance: requestsMaintenance,
+    degraded: requestsDegraded,
+  });
   const hasLeavingDegraded = Object.keys(leavingDegraded).length > 0;
   const hasLeavingMaintenance = leavingMaintenance.length > 0;
   const requestsDegradedServices = useMemo(
@@ -2423,7 +2428,7 @@ export default function RequestsPage() {
                       className="mb-4"
                     />
                   )}
-                  {!loadFailed && hasRequestsDegraded && (
+                  {!loadFailed && hasRequestsDegraded && requests.length > 0 && (
                     <InlineErrorBanner
                       message={t("requests.degradedWarning", {
                         services: requestsDegradedServices,
@@ -2501,7 +2506,7 @@ export default function RequestsPage() {
                         </div>
                       )}
                     </>
-                  ) : loadFailed && requests.length === 0 ? (
+                  ) : requests.length === 0 && requestsEmptyState === "error" ? (
                     /* A failed load is not an empty list — say which one it is. */
                     <EmptyState
                       tone="amber"
@@ -2518,7 +2523,7 @@ export default function RequestsPage() {
                         </button>
                       }
                     />
-                  ) : hasRequestsMaintenance && requests.length === 0 ? (
+                  ) : requests.length === 0 && requestsEmptyState === "maintenance" ? (
                     <ServiceStatusNotice
                       kind="maintenance"
                       variant="empty"
@@ -2526,6 +2531,17 @@ export default function RequestsPage() {
                       title={t("requests.maintenanceTitle")}
                       message={t("requests.maintenanceWarning", {
                         services: requestsMaintenanceServices,
+                      })}
+                      onRetry={() => void fetchMyRequests(true)}
+                    />
+                  ) : requests.length === 0 && requestsEmptyState === "degraded" ? (
+                    <ServiceStatusNotice
+                      kind="degraded"
+                      variant="empty"
+                      framed={false}
+                      title={t("requests.degradedTitle")}
+                      message={t("requests.degradedWarning", {
+                        services: requestsDegradedServices,
                       })}
                       onRetry={() => void fetchMyRequests(true)}
                     />

@@ -11,6 +11,7 @@ import {
 } from "../../components/Icons";
 import { EmptyState } from "../../components/EmptyState";
 import { Poster } from "../../components/Poster";
+import { ServiceStatusNotice } from "../../components/ServiceStatusNotice";
 import { SearchRowsSkeleton } from "../../components/Skeleton";
 import {
   DISCOVER_STATUS_BADGE,
@@ -205,13 +206,19 @@ export default function DiscoverSearchSection({
         </ul>
       ) : hasSearched && !searching ? (
         searchMaintenance && !searchError ? (
-          <div role="status" className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
-            <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
-              <ClockIcon className="h-6 w-6" />
-            </span>
-            <p className="mt-3 text-body font-semibold text-label">{t("requests.searchMaintenanceTitle")}</p>
-            <p className="mt-1.5 max-w-sm text-subhead text-label-2">{t("requests.searchMaintenanceBlurb")}</p>
-          </div>
+          <ServiceStatusNotice
+            kind="maintenance"
+            variant="empty"
+            framed
+            title={t("requests.searchMaintenanceTitle")}
+            message={t("requests.searchMaintenanceBlurb")}
+            onRetry={onRetrySearch}
+            secondaryAction={
+              <button type="button" onClick={onClearSearch} className="btn btn-plain">
+                {t("requests.clearSearch")}
+              </button>
+            }
+          />
         ) : searchError ? (
           <div role="alert" className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
             <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">

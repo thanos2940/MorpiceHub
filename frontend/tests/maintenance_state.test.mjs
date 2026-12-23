@@ -317,7 +317,7 @@ test("Admin Downloads and Streams tabs check maintenance before unavailable with
   assert.match(apiSrc, /export interface AdminSessionsResponse[\s\S]*?maintenance\?: boolean;/);
   assert.match(
     downloadsSrc,
-    /\{downloads\?\.maintenance \? \([\s\S]*?role="status"[\s\S]*?status\.downloadsMaintenance[\s\S]*?\) : downloads && !downloads\.available \? \(/,
+    /\{downloads\?\.maintenance \? \([\s\S]*?<ServiceStatusNotice[\s\S]*?kind="maintenance"[\s\S]*?status\.downloadsMaintenanceTitle[\s\S]*?status\.downloadsMaintenance[\s\S]*?\) : downloads && !downloads\.available \? \(/,
   );
   assert.match(
     streamsSrc,
@@ -456,7 +456,7 @@ test("Requests separates search maintenance notice and cancel maintenance info t
   assert.match(requestsSrc, /searchMaintenance=\{searchMaintenance\}/);
   assert.match(
     discoverSrc,
-    /searchMaintenance && !searchError \? \([\s\S]*?role="status"[\s\S]*?requests\.searchMaintenanceTitle[\s\S]*?requests\.searchMaintenanceBlurb[\s\S]*?\) : searchError \? \(/,
+    /searchMaintenance && !searchError \? \([\s\S]*?<ServiceStatusNotice[\s\S]*?kind="maintenance"[\s\S]*?requests\.searchMaintenanceTitle[\s\S]*?requests\.searchMaintenanceBlurb[\s\S]*?onRetry=\{onRetrySearch\}[\s\S]*?onClearSearch[\s\S]*?\) : searchError \? \(/,
   );
   assert.match(
     requestsSrc,
