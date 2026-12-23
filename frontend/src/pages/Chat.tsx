@@ -158,6 +158,7 @@ import {
   formatCooldownDuration,
   isCooldownErrorCode,
   parseCooldownSeconds,
+  resolveConfirmationApiErrorMessage,
 } from "../utils/chatErrors";
 import {
   appendUniqueWidget,
@@ -2516,10 +2517,15 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           m.id === messageId
             ? {
                 ...m,
-                error: undefined,
-                errorText: undefined,
                 confirmations: (m.confirmations ?? []).map((c) =>
-                  c.token === token ? { ...c, state: "sending" as const } : c,
+                  c.token === token
+                    ? {
+                        ...c,
+                        state: "sending" as const,
+                        errorCode: undefined,
+                        errorText: undefined,
+                      }
+                    : c,
                 ),
               }
             : m,
@@ -2535,8 +2541,6 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
               m.id === messageId
                 ? {
                     ...m,
-                    error: undefined,
-                    errorText: undefined,
                     confirmations: (m.confirmations ?? []).map((c) =>
                       c.token === token
                         ? {
@@ -2544,6 +2548,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                             state: "resolved" as const,
                             outcome: result.message,
                             offerPush: Boolean(result.offer_push),
+                            errorCode: undefined,
+                            errorText: undefined,
                           }
                         : c,
                     ),
@@ -2558,11 +2564,16 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
               m.id === messageId
                 ? {
                     ...m,
-                    error: undefined,
-                    errorText: undefined,
                     confirmations: (m.confirmations ?? []).map((c) =>
                       c.token === token
-                        ? { ...c, state: "reconciling" as const, outcome, reconcileExhausted: false }
+                        ? {
+                            ...c,
+                            state: "reconciling" as const,
+                            outcome,
+                            reconcileExhausted: false,
+                            errorCode: undefined,
+                            errorText: undefined,
+                          }
                         : c,
                     ),
                   }
@@ -2584,16 +2595,21 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                     confirmations: (m.confirmations ?? []).map((c) =>
                       c.token === token
                         ? retryable
-                          ? { ...c, state: "pending" as const }
+                          ? {
+                              ...c,
+                              state: "pending" as const,
+                              errorCode: undefined,
+                              errorText,
+                            }
                           : {
                               ...c,
                               state: "cancelled" as const,
                               outcome: t("chat.confirm.closed"),
+                              errorCode: undefined,
+                              errorText,
                             }
                         : c,
                     ),
-                    error: undefined,
-                    errorText,
                   }
                 : m,
             ),
@@ -2611,11 +2627,16 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
               m.id === messageId
                 ? {
                     ...m,
-                    error: undefined,
-                    errorText: undefined,
                     confirmations: (m.confirmations ?? []).map((c) =>
                       c.token === token
-                        ? { ...c, state: "reconciling" as const, outcome, reconcileExhausted: false }
+                        ? {
+                            ...c,
+                            state: "reconciling" as const,
+                            outcome,
+                            reconcileExhausted: false,
+                            errorCode: undefined,
+                            errorText: undefined,
+                          }
                         : c,
                     ),
                   }
@@ -2631,20 +2652,25 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         const classifiedCode = classifyChatActionError(err, {
           fallbackCode: "assistant_error",
         });
-        const localizedAdminError =
-          classifiedCode === "assistant_error" && err instanceof ApiError && err.errorCode
-            ? t(`admin.errors.${err.errorCode}`, { defaultValue: "" })
-            : "";
+        const resolvedErrorText =
+          classifiedCode === "unauthorized"
+            ? undefined
+            : resolveConfirmationApiErrorMessage(err, t, targetConfirm.kind);
         setMessages((current) =>
           current.map((m) =>
             m.id === messageId
               ? {
                   ...m,
                   confirmations: (m.confirmations ?? []).map((c) =>
-                    c.token === token ? { ...c, state: "pending" as const } : c,
+                    c.token === token
+                      ? {
+                          ...c,
+                          state: "pending" as const,
+                          errorCode: classifiedCode,
+                          errorText: resolvedErrorText,
+                        }
+                      : c,
                   ),
-                  error: localizedAdminError ? undefined : classifiedCode,
-                  errorText: localizedAdminError || undefined,
                 }
               : m,
           ),
@@ -2693,7 +2719,13 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
               ...m,
               confirmations: (m.confirmations ?? []).map((c) =>
                 c.token === token
-                  ? { ...c, state: "cancelled" as const, reconcileExhausted: false }
+                  ? {
+                      ...c,
+                      state: "cancelled" as const,
+                      reconcileExhausted: false,
+                      errorCode: undefined,
+                      errorText: undefined,
+                    }
                   : c,
               ),
             }
@@ -2710,7 +2742,14 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   ...m,
                   confirmations: (m.confirmations ?? []).map((c) =>
                     c.token === token
-                      ? { ...c, state: "cancelled" as const, outcome: res.message, reconcileExhausted: false }
+                      ? {
+                          ...c,
+                          state: "cancelled" as const,
+                          outcome: res.message,
+                          reconcileExhausted: false,
+                          errorCode: undefined,
+                          errorText: undefined,
+                        }
                       : c,
                   ),
                 }

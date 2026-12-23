@@ -1,12 +1,23 @@
 /** Helpers for classifying chat action errors and formatting live cooldown error codes in Chat. */
 
-import { ApiError, NetworkError, RequestTimeoutError } from "../api";
+import type { TFunction } from "i18next";
+
+import {
+  ApiError,
+  NetworkError,
+  RequestTimeoutError,
+  resolveApiErrorCodeMessage,
+  type ApiErrorTranslationNamespace,
+  type ConfirmationKind,
+} from "../api";
 
 export type ChatActionErrorCode =
   | "unauthorized"
   | "request_timeout"
   | "offline"
   | "conversation_not_found"
+  | "rate_limited"
+  | "assistant_unavailable"
   | "escalation_failed"
   | "assistant_error"
   | (string & {});
@@ -37,8 +48,74 @@ export function classifyChatActionError(
     if (conversationScoped && err.status === 404) {
       return "conversation_not_found";
     }
+    if (err.status === 429) {
+      if (
+        typeof err.retryAfterSeconds === "number" &&
+        Number.isFinite(err.retryAfterSeconds) &&
+        err.retryAfterSeconds > 0
+      ) {
+        return `rate_limited:${Math.ceil(err.retryAfterSeconds)}`;
+      }
+      return "rate_limited";
+    }
+    if (
+      err.status === 503 &&
+      typeof err.retryAfterSeconds === "number" &&
+      Number.isFinite(err.retryAfterSeconds) &&
+      err.retryAfterSeconds > 0
+    ) {
+      return `assistant_unavailable:${Math.ceil(err.retryAfterSeconds)}`;
+    }
   }
   return fallbackCode;
+}
+
+const CONFIRMATION_ERROR_NAMESPACES: readonly ApiErrorTranslationNamespace[] = [
+  "requests.errors",
+  "subtitles.errors",
+  "admin.errors",
+];
+
+export function getConfirmationErrorNamespaces(
+  kind?: ConfirmationKind,
+): ApiErrorTranslationNamespace[] {
+  let primary: ApiErrorTranslationNamespace = "requests.errors";
+  if (kind?.startsWith("admin_")) {
+    primary = "admin.errors";
+  } else if (kind === "request_subtitles" || kind === "fix_subtitle_timing") {
+    primary = "subtitles.errors";
+  }
+  return [primary, ...CONFIRMATION_ERROR_NAMESPACES.filter((ns) => ns !== primary)];
+}
+
+/**
+ * Resolve a structured `ApiError.errorCode` for a chat confirmation across
+ * `admin.errors`, `requests.errors`, and `subtitles.errors` (prioritizing the
+ * namespace matching `ConfirmationKind`), formatting the `Retry-After` variant
+ * when `retryAfterSeconds` is positive. Never exposes raw `ApiError.detail`.
+ */
+export function resolveConfirmationApiErrorMessage(
+  err: unknown,
+  t: TFunction,
+  kind?: ConfirmationKind,
+): string | undefined {
+  if (!(err instanceof ApiError)) return undefined;
+  const errorCode = err.errorCode?.trim();
+  if (!errorCode) return undefined;
+
+  for (const namespace of getConfirmationErrorNamespaces(kind)) {
+    const resolved = resolveApiErrorCodeMessage(
+      errorCode,
+      err.retryAfterSeconds,
+      t,
+      namespace,
+      "",
+    );
+    if (resolved) {
+      return resolved;
+    }
+  }
+  return undefined;
 }
 
 export function parseCooldownSeconds(code?: string): number {
