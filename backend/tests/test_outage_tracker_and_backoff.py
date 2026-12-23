@@ -27,7 +27,7 @@ from app.integrations.pulsarr import pulsarr
 from app.integrations.qbittorrent import qbittorrent
 from app.integrations.tautulli import tautulli
 from app.models import PushSubscription, RequestAudit, Role, SubtitleRequest, User, utcnow
-from app.resilience import AdaptiveBackoff, OutageTracker
+from app.resilience import AdaptiveBackoff, OutageTracker, run_adaptive_poll_loop
 
 
 # ---------------------------------------------------------------------------
@@ -111,6 +111,116 @@ def test_adaptive_backoff_growth_cap_overflow_and_reset():
 
     # Dynamic base_seconds override is respected.
     assert backoff.record_failure(base_seconds=20) == 40.0
+
+
+@pytest.mark.asyncio
+async def test_run_adaptive_poll_loop_backoff_degraded_recovery_and_dynamic_interval(
+    caplog: pytest.LogCaptureFixture,
+):
+    tracker = OutageTracker()
+    logger = logging.getLogger("test.adaptive.poll.loop")
+    sleeps: list[float] = []
+    state = {"base": 10.0, "degraded": False, "idx": 0}
+    # Plan:
+    # 1. exception -> WARNING, backoff 10 -> 20
+    # 2. exception -> DEBUG, backoff 20 -> 40
+    # 3. degraded ok -> INFO recovery, backoff 40 -> 50 (capped at 50)
+    # 4. healthy ok + update base interval to 15 -> reset backoff to new base (15)
+    # 5. degraded ok -> backoff 15 -> 30
+    # 6. healthy ok -> reset backoff to 15
+    plan = ["error", "error", "degraded", "ok_change_base", "degraded", "ok"]
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        if len(sleeps) > len(plan):
+            raise asyncio.CancelledError
+
+    async def fake_tick() -> None:
+        action = plan[state["idx"]]
+        state["idx"] += 1
+        if action == "error":
+            state["degraded"] = False
+            raise RuntimeError(f"boom-{state['idx']}")
+        if action == "degraded":
+            state["degraded"] = True
+            return
+        if action == "ok_change_base":
+            state["degraded"] = False
+            state["base"] = 15.0
+            return
+        state["degraded"] = False
+
+    with caplog.at_level(logging.DEBUG, logger="test.adaptive.poll.loop"):
+        with pytest.raises(asyncio.CancelledError):
+            await run_adaptive_poll_loop(
+                fake_tick,
+                get_base_interval=lambda: state["base"],
+                max_backoff_seconds=50.0,
+                outages=tracker,
+                outage_key="worker",
+                logger=logger,
+                is_degraded=lambda: state["degraded"],
+                failure_message="Worker poll failed: %s",
+                repeat_failure_message="Worker poll still failing: %s",
+                recovery_message="Worker poll recovered",
+                sleep=fake_sleep,
+            )
+
+    # Sleep schedule:
+    # before tick 1: 10.0 (base=10, failures=0)
+    # after tick 1 (error): 20.0 (base=10, failures=1)
+    # after tick 2 (error): 40.0 (base=10, failures=2)
+    # after tick 3 (degraded): 50.0 (base=10, failures=3 -> capped at 50)
+    # after tick 4 (ok + base=15): 15.0 (reset, dynamic base=15)
+    # after tick 5 (degraded): 30.0 (base=15, failures=1)
+    # after tick 6 (ok): 15.0 (reset, base=15)
+    assert sleeps == [10.0, 20.0, 40.0, 50.0, 15.0, 30.0, 15.0]
+    assert tracker.is_in_outage("worker") is False
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    debugs = [r for r in caplog.records if r.levelno == logging.DEBUG]
+    infos = [r for r in caplog.records if r.levelno == logging.INFO]
+    assert len(warnings) == 1
+    assert "Worker poll failed: boom-1" in warnings[0].message
+    assert len(debugs) == 1
+    assert "Worker poll still failing: boom-2" in debugs[0].message
+    assert len(infos) == 1
+    assert "Worker poll recovered" in infos[0].message
+
+
+@pytest.mark.asyncio
+async def test_run_adaptive_poll_loop_propagates_cancellation_without_logging_outage(
+    caplog: pytest.LogCaptureFixture,
+):
+    tracker = OutageTracker()
+    logger = logging.getLogger("test.adaptive.poll.cancel")
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    async def cancelling_tick() -> None:
+        raise asyncio.CancelledError
+
+    with caplog.at_level(logging.DEBUG, logger="test.adaptive.poll.cancel"):
+        with pytest.raises(asyncio.CancelledError):
+            await run_adaptive_poll_loop(
+                cancelling_tick,
+                get_base_interval=lambda: 12.0,
+                max_backoff_seconds=60.0,
+                outages=tracker,
+                outage_key="cancel_worker",
+                logger=logger,
+                is_degraded=lambda: False,
+                failure_message="Worker poll failed: %s",
+                repeat_failure_message="Worker poll still failing: %s",
+                recovery_message="Worker poll recovered",
+                sleep=fake_sleep,
+            )
+
+    assert sleeps == [12.0]
+    assert tracker.is_in_outage("cancel_worker") is False
+    assert caplog.records == []
 
 
 # ---------------------------------------------------------------------------

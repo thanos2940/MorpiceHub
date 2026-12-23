@@ -51,7 +51,7 @@ from app.integrations.base import (
 from app.integrations.omnisub import OmnisubError, omnisub
 from app.integrations.plex import plex
 from app.models import Role, SubtitleRequest, User, ensure_utc, utcnow
-from app.resilience import AdaptiveBackoff, OutageTracker, run_bounded_batch
+from app.resilience import OutageTracker, run_adaptive_poll_loop, run_bounded_batch
 
 log = logging.getLogger(__name__)
 
@@ -1347,37 +1347,18 @@ async def poll_once() -> int:
 
 async def poll_loop() -> None:
     """Background watcher: keeps statuses current and refreshes Plex as episodes land."""
-    backoff = AdaptiveBackoff(
-        base_seconds=max(15, settings.subtitle_poll_interval),
-        max_seconds=SUBTITLE_POLL_MAX_BACKOFF_SECONDS,
+    await run_adaptive_poll_loop(
+        tick=lambda: poll_once(),
+        get_base_interval=lambda: max(15, settings.subtitle_poll_interval),
+        max_backoff_seconds=SUBTITLE_POLL_MAX_BACKOFF_SECONDS,
+        outages=_subtitle_outages,
+        outage_key=_SUBTITLE_POLL_OUTAGE_KEY,
+        logger=log,
+        is_degraded=lambda: _last_refresh_degraded,
+        failure_message="Subtitle request poll failed: %s",
+        repeat_failure_message="Subtitle request poll still failing: %s",
+        recovery_message="Subtitle request poll recovered",
     )
-    while True:
-        base_interval = max(15, settings.subtitle_poll_interval)
-        await asyncio.sleep(backoff.current_delay(base_seconds=base_interval))
-        try:
-            await poll_once()
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # a bad poll must not end the loop
-            _subtitle_outages.record_failure(
-                _SUBTITLE_POLL_OUTAGE_KEY,
-                log,
-                "Subtitle request poll failed: %s",
-                exc,
-                repeat_message="Subtitle request poll still failing: %s",
-            )
-            backoff.record_failure(base_seconds=base_interval)
-            continue
-
-        _subtitle_outages.record_recovery(
-            _SUBTITLE_POLL_OUTAGE_KEY,
-            log,
-            "Subtitle request poll recovered",
-        )
-        if _last_refresh_degraded:
-            backoff.record_failure(base_seconds=base_interval)
-        else:
-            backoff.reset()
 
 
 # --------------------------------------------------------------------------
