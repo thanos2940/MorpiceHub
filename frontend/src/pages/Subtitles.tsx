@@ -133,7 +133,12 @@ const TONE: Record<string, string> = {
 };
 
 const ACTIVE_STATUSES = new Set(["in_progress", "queued", "extracting", "translating", "paused"]);
-const PROBLEM_STATUSES = new Set(["failed", "errored", "unavailable", "partial", "paused"]);
+const RETRYABLE_FAILURE_STATUSES = new Set(["failed", "errored", "unavailable", "partial"]);
+const PROBLEM_STATUSES = new Set([...RETRYABLE_FAILURE_STATUSES, "paused"]);
+
+export function isRetryableFailureStatus(status: string): boolean {
+  return RETRYABLE_FAILURE_STATUSES.has(status);
+}
 
 function episodeLabel(e: { season: number | null; episode: number | null }): string | null {
   if (e.season == null || e.episode == null) return null;
@@ -1082,11 +1087,7 @@ export default function SubtitlesPage() {
   }, [actionsTarget, allRequests]);
 
   const activeSheetIsFailure = Boolean(
-    activeSheetRequest &&
-      (activeSheetRequest.status === "failed" ||
-        activeSheetRequest.status === "errored" ||
-        activeSheetRequest.status === "unavailable" ||
-        activeSheetRequest.status === "partial"),
+    activeSheetRequest && isRetryableFailureStatus(activeSheetRequest.status),
   );
   const activeSheetCanCancel = Boolean(
     activeSheetRequest &&
@@ -1928,10 +1929,8 @@ const RequestCard = memo(function RequestCard({
     PROBLEM_STATUSES.has(request.status) ||
     Boolean(inlineError) ||
     Boolean(request.throughput?.reason);
-  const isFailure =
-    request.status === "failed" ||
-    request.status === "errored" ||
-    request.status === "unavailable";
+  const isFailure = isRetryableFailureStatus(request.status);
+  const isHardFailure = isFailure && request.status !== "partial";
 
   return (
     <article className="flex h-full flex-col rounded-card bg-surface p-4 transition-colors duration-200 hover:bg-surface-2 sm:p-5">
@@ -1969,7 +1968,7 @@ const RequestCard = memo(function RequestCard({
             className="mt-1.5"
             ariaLabel={t("subtitles.progressAria", { title: request.title })}
             toneClass={
-              isFailure
+              isHardFailure
                 ? "bg-danger"
                 : working
                   ? "bg-accent"
@@ -1992,11 +1991,11 @@ const RequestCard = memo(function RequestCard({
       {inlineError && (
         <div
           className={`mt-3 flex items-start gap-2 rounded-[12px] px-3 py-2.5 text-footnote text-label ${
-            isFailure ? "bg-danger/[0.1]" : "bg-warning/[0.1]"
+            isHardFailure ? "bg-danger/[0.1]" : "bg-warning/[0.1]"
           }`}
         >
           <AlertIcon
-            className={`mt-px h-4 w-4 shrink-0 ${isFailure ? "text-danger" : "text-warning"}`}
+            className={`mt-px h-4 w-4 shrink-0 ${isHardFailure ? "text-danger" : "text-warning"}`}
           />
           <span className="min-w-0 break-words">{inlineError}</span>
         </div>

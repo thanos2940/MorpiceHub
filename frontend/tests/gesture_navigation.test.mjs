@@ -95,14 +95,25 @@ test("swiping right on the chat pulls History out as a left drawer that swipes a
   assert.match(drawer, /createPortal\(/);
 });
 
-test("History and New chat sit beside the composer instead of in the header", () => {
+test("History and New chat sit in the mobile NavBar so the composer keeps full width", () => {
   const chat = readSrc("pages/Chat.tsx");
-  assert.match(chat, /<NavBar title=\{t\("chat\.title"\)\} scrolled=\{!atTop\} \/>/);
-  const sideButtons = chat.match(/<ComposerSideButton label=\{t\("chat\.history"\)\} onClick=\{openHistory\}>/g) ?? [];
-  assert.equal(sideButtons.length, 2, "History beside both the landing and the thread composer");
-  const newChat = chat.match(/<ComposerSideButton label=\{t\("chat\.newChat"\)\} onClick=\{startNewChat\}>/g) ?? [];
-  assert.equal(newChat.length, 2, "New chat beside both composers once there is a chat to leave");
-  assert.match(chat, /function ComposerSideButton[\s\S]*h-12 w-12[\s\S]*lg:hidden/);
+  assert.match(chat, /import \{ BarButton, NavBar \} from "\.\.\/components\/NavBar";/);
+  assert.match(
+    chat,
+    /<NavBar[\s\S]*?title=\{t\("chat\.title"\)\}[\s\S]*?scrolled=\{!atTop\}[\s\S]*?leading=\{[\s\S]*?<BarButton[\s\S]*?label=\{t\("chat\.history"\)\}[\s\S]*?onClick=\{openHistory\}[\s\S]*?className="lg:hidden"[\s\S]*?<HistoryIcon/,
+    "History BarButton must render in NavBar leading slot and hide at lg+",
+  );
+  assert.match(
+    chat,
+    /trailing=\{[\s\S]*?canStartNewChat \? \([\s\S]*?<BarButton[\s\S]*?label=\{t\("chat\.newChat"\)\}[\s\S]*?onClick=\{startNewChat\}[\s\S]*?className="lg:hidden"[\s\S]*?<ComposeIcon/,
+    "New chat BarButton must render in NavBar trailing slot when canStartNewChat is true and hide at lg+",
+  );
+  assert.doesNotMatch(chat, /ComposerSideButton/, "ComposerSideButton should be removed from Chat.tsx");
+  assert.match(
+    chat,
+    /px-4 pt-2 transition-colors duration-\[1600ms\] sm:px-6 lg:px-8/,
+    "Active thread composer wrapper must align mobile horizontal padding to px-4 sm:px-6 lg:px-8",
+  );
 });
 
 test("touch screens pull to refresh instead of reaching for a corner button", () => {
