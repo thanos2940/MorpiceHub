@@ -36,6 +36,9 @@ const i18n = i18nMod.default;
 const { formatServiceNames, formatDegradedServices } = await server.ssrLoadModule(
   "./src/utils/statusMappers.ts",
 );
+const { InlineErrorBanner } = await server.ssrLoadModule(
+  "./src/components/InlineErrorBanner.tsx",
+);
 const { ServiceStatusNotice, resolveEmptyStatePrecedence } = await server.ssrLoadModule(
   "./src/components/ServiceStatusNotice.tsx",
 );
@@ -230,6 +233,75 @@ test("ServiceStatusNotice renders distinct maintenance and degraded banners and 
     assert.match(degradedEmpty, /role="alert"/);
     assert.match(degradedEmpty, /bg-warning\/\[0\.12\] text-warning/);
     assert.match(degradedEmpty, new RegExp(tFixed("subtitles.searchDegradedTitle")));
+  }
+});
+
+test("InlineErrorBanner and ServiceStatusNotice banners stack vertically on mobile in EN and EL", async () => {
+  for (const lang of ["en", "el"]) {
+    const tFixed = i18n.getFixedT(lang);
+
+    // InlineErrorBanner stacks vertically on phones and aligns horizontally on sm+
+    const inlineBanner = await renderInLang(
+      lang,
+      React.createElement(InlineErrorBanner, {
+        message: tFixed("requests.degradedWarning", { services: "Radarr" }),
+        onRetry: () => {},
+      }),
+    );
+    assert.match(inlineBanner, /role="alert"/);
+    assert.match(inlineBanner, /flex-col items-stretch gap-3/);
+    assert.match(inlineBanner, /sm:flex-row sm:items-center sm:justify-between/);
+    assert.match(inlineBanner, /items-start gap-2\.5[^"]*sm:items-center/);
+    assert.match(inlineBanner, /mt-0\.5[^"]*sm:mt-0/);
+    assert.match(inlineBanner, /btn btn-sm btn-gray shrink-0 w-full sm:w-auto/);
+    assert.match(inlineBanner, new RegExp(tFixed("common.retry")));
+
+    // InlineErrorBanner with a longer custom retry label preserves full-width wrapping pill
+    const customLabel =
+      lang === "el" ? "Επανάληψη φόρτωσης λίστας" : "Retry loading requests";
+    const customRetryBanner = await renderInLang(
+      lang,
+      React.createElement(InlineErrorBanner, {
+        message: tFixed("chat.historyLoadFailed"),
+        onRetry: () => {},
+        retryLabel: customLabel,
+      }),
+    );
+    assert.match(customRetryBanner, /btn btn-sm btn-gray shrink-0 w-full sm:w-auto/);
+    assert.match(customRetryBanner, new RegExp(customLabel));
+
+    // ServiceStatusNotice (maintenance banner with retry) stacks identically
+    const maintWithRetry = await renderInLang(
+      lang,
+      React.createElement(ServiceStatusNotice, {
+        kind: "maintenance",
+        variant: "banner",
+        message: tFixed("requests.maintenanceWarning", { services: "Radarr" }),
+        onRetry: () => {},
+      }),
+    );
+    assert.match(maintWithRetry, /role="status"/);
+    assert.match(maintWithRetry, /flex-col items-stretch gap-3/);
+    assert.match(maintWithRetry, /sm:flex-row sm:items-center sm:justify-between/);
+    assert.match(maintWithRetry, /items-start gap-2\.5[^"]*sm:items-center/);
+    assert.match(maintWithRetry, /mt-0\.5[^"]*sm:mt-0/);
+    assert.match(maintWithRetry, /btn btn-sm btn-gray shrink-0 w-full sm:w-auto/);
+
+    // ServiceStatusNotice (degraded banner without retry) stacks cleanly with no button
+    const degradedNoRetry = await renderInLang(
+      lang,
+      React.createElement(ServiceStatusNotice, {
+        kind: "degraded",
+        variant: "banner",
+        message: tFixed("requests.degradedWarning", { services: "Sonarr" }),
+      }),
+    );
+    assert.match(degradedNoRetry, /role="alert"/);
+    assert.match(degradedNoRetry, /flex-col items-stretch gap-3/);
+    assert.match(degradedNoRetry, /sm:flex-row sm:items-center sm:justify-between/);
+    assert.match(degradedNoRetry, /items-start gap-2\.5[^"]*sm:items-center/);
+    assert.match(degradedNoRetry, /mt-0\.5[^"]*sm:mt-0/);
+    assert.doesNotMatch(degradedNoRetry, /<button/);
   }
 });
 
