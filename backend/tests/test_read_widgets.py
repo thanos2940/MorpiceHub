@@ -189,7 +189,7 @@ async def test_admin_get_escalations_emits_admin_escalations_widget(db):
     assert len(res_en["_widgets"]) == 1
     w_en = res_en["_widgets"][0]
     assert w_en["kind"] == "admin_escalations"
-    assert w_en["title"] == "User escalations"
+    assert "title" not in w_en
     assert w_en["status_filter"] == "open"
     assert len(w_en["items"]) == 1
     assert w_en["items"][0]["user"] == "nikos"
@@ -199,7 +199,7 @@ async def test_admin_get_escalations_emits_admin_escalations_widget(db):
     res_el = await handlers.admin_get_escalations(
         ToolContext(user=admin, session=db),
     )
-    assert res_el["_widgets"][0]["title"] == "Αναφορές χρηστών"
+    assert "title" not in res_el["_widgets"][0]
 
 
 @pytest.mark.asyncio
@@ -255,7 +255,7 @@ async def test_admin_get_all_quotas_emits_admin_quotas_widget(db, monkeypatch):
     assert len(res_en["_widgets"]) == 1
     w = res_en["_widgets"][0]
     assert w["kind"] == "admin_quotas"
-    assert w["title"] == "User request quotas"
+    assert "title" not in w
     assert w["configured"] is True
     assert len(w["users"]) == 1
     assert w["users"][0]["username"] == "eleni"
@@ -266,7 +266,7 @@ async def test_admin_get_all_quotas_emits_admin_quotas_widget(db, monkeypatch):
     res_el = await handlers.admin_get_all_quotas(
         ToolContext(user=admin, session=db)
     )
-    assert res_el["_widgets"][0]["title"] == "Όρια αιτημάτων χρηστών"
+    assert "title" not in res_el["_widgets"][0]
 
 
 @pytest.mark.asyncio
