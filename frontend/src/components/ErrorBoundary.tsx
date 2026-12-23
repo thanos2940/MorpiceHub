@@ -2,13 +2,15 @@ import { Component, type ErrorInfo, type ReactNode } from "react";
 
 import i18n from "i18next";
 
-import { api } from "../api";
+import { api, subscribeApiTransport } from "../api";
 import { AlertIcon } from "./Icons";
 
 interface Props {
   children: ReactNode;
   /** Changing this clears the error — used to recover on navigation. */
   resetKey?: string;
+  /** Invoked before retrying on Try again, reconnect, navigation, or unmount while errored. */
+  onRetry?: () => void;
 }
 
 interface State {
@@ -42,6 +44,7 @@ const COPY = {
 export default class ErrorBoundary extends Component<Props, State> {
   state: State = { error: null, ownerName: "Thanos" };
   private mounted = false;
+  private unsubscribeTransport: (() => void) | null = null;
 
   static getDerivedStateFromError(error: Error): Partial<State> {
     return { error };
@@ -49,6 +52,11 @@ export default class ErrorBoundary extends Component<Props, State> {
 
   componentDidMount() {
     this.mounted = true;
+    this.unsubscribeTransport = subscribeApiTransport((event) => {
+      if (event.type === "reconnect" && this.state.error) {
+        this.handleRetry();
+      }
+    });
     void api
       .config()
       .then((cfg) => {
@@ -63,19 +71,30 @@ export default class ErrorBoundary extends Component<Props, State> {
 
   componentWillUnmount() {
     this.mounted = false;
+    this.unsubscribeTransport?.();
+    this.unsubscribeTransport = null;
+    if (this.state.error) {
+      this.props.onRetry?.();
+    }
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error("Render error caught by ErrorBoundary:", error, info);
   }
 
-  componentDidUpdate(prev: Props) {
+  componentDidUpdate(prev: Props, prevState: State) {
     // Navigating away from a broken page should give the user a working app
     // again rather than a sticky error screen.
-    if (this.state.error && prev.resetKey !== this.props.resetKey) {
+    if (prevState.error && this.state.error && prev.resetKey !== this.props.resetKey) {
+      prev.onRetry?.();
       this.setState({ error: null });
     }
   }
+
+  private handleRetry = () => {
+    this.props.onRetry?.();
+    this.setState({ error: null });
+  };
 
   render() {
     if (!this.state.error) return this.props.children;
@@ -112,7 +131,7 @@ export default class ErrorBoundary extends Component<Props, State> {
           <div className="mt-8 flex w-full flex-col gap-2.5">
             <button
               type="button"
-              onClick={() => this.setState({ error: null })}
+              onClick={this.handleRetry}
               className="btn btn-lg btn-filled w-full"
             >
               {retry}
@@ -120,7 +139,7 @@ export default class ErrorBoundary extends Component<Props, State> {
             <button
               type="button"
               onClick={() => {
-                window.location.href = import.meta.env.BASE_URL || "/";
+                window.location.reload();
               }}
               className="btn btn-lg btn-gray w-full"
             >

@@ -57,8 +57,8 @@ test("Admin.tsx lazy-loads and prefetches all 8 non-default tabs with ErrorBound
   for (const name of LAZY_TAB_MODULES) {
     assert.match(
       adminSrc,
-      new RegExp(`lazy\\(\\s*\\(\\)\\s*=>\\s*import\\(["']\\./admin/${name}["']\\)\\s*\\)`),
-      `Admin.tsx must lazy-load ./admin/${name} with React.lazy`,
+      new RegExp(`retryableLazy\\(\\s*\\(\\)\\s*=>\\s*import\\(["']\\./admin/${name}["']\\)\\s*\\)`),
+      `Admin.tsx must lazy-load ./admin/${name} with retryableLazy`,
     );
     assert.match(
       adminSrc,

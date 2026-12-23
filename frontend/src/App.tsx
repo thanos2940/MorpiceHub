@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 
@@ -6,6 +6,7 @@ import { api } from "./api";
 import { prefetchAppConfig } from "./appConfig";
 import { hasSignedInHint, useAuth } from "./auth";
 import { Ambient } from "./components/Ambient";
+import { retryableLazy } from "./components/ChunkErrorBoundary";
 import ErrorBoundary from "./components/ErrorBoundary";
 import Layout, { BrandMark } from "./components/Layout";
 import { SkipToContentLink } from "./components/SkipToContentLink";
@@ -16,13 +17,13 @@ import { clearReturnPath, peekReturnPath, saveReturnPath } from "./utils/returnP
 // Split off route pages so signed-out visitors on /login or /guides never
 // download ChatPage, and signed-in users never download LoginPage, Guides,
 // or owner-only dashboards on initial load.
-const ChatPage = lazy(() => import("./pages/Chat"));
-const LoginPage = lazy(() => import("./pages/Login"));
-const RequestsPage = lazy(() => import("./pages/Requests"));
-const SubtitlesPage = lazy(() => import("./pages/Subtitles"));
-const GuidesPage = lazy(() => import("./pages/Guides"));
-const AdminPage = lazy(() => import("./pages/Admin"));
-const AccountPage = lazy(() => import("./pages/Account"));
+const ChatPage = retryableLazy(() => import("./pages/Chat"));
+const LoginPage = retryableLazy(() => import("./pages/Login"));
+const RequestsPage = retryableLazy(() => import("./pages/Requests"));
+const SubtitlesPage = retryableLazy(() => import("./pages/Subtitles"));
+const GuidesPage = retryableLazy(() => import("./pages/Guides"));
+const AdminPage = retryableLazy(() => import("./pages/Admin"));
+const AccountPage = retryableLazy(() => import("./pages/Account"));
 
 export type RouteChunkKey =
   | "chat"
@@ -42,6 +43,32 @@ const ROUTE_PREFETCHERS: Record<RouteChunkKey, () => Promise<unknown>> = {
   admin: () => import("./pages/Admin"),
   guides: () => import("./pages/Guides"),
 };
+
+const ROUTE_CHUNK_RESETTERS: Record<RouteChunkKey, () => void> = {
+  chat: ChatPage.reset,
+  login: LoginPage.reset,
+  requests: RequestsPage.reset,
+  subtitles: SubtitlesPage.reset,
+  account: AccountPage.reset,
+  admin: AdminPage.reset,
+  guides: GuidesPage.reset,
+};
+
+function resetSignedOutRouteChunk(pathname: string): void {
+  const key = resolveRouteChunkKey(pathname);
+  if (key === "guides") {
+    GuidesPage.reset();
+  } else {
+    LoginPage.reset();
+  }
+}
+
+function resetAuthenticatedSubRouteChunk(pathname: string): void {
+  const key = resolveRouteChunkKey(pathname);
+  if (key && key !== "chat") {
+    ROUTE_CHUNK_RESETTERS[key]();
+  }
+}
 
 /**
  * Resolve the route chunk key for a router-relative pathname so we can
@@ -294,7 +321,10 @@ export default function App() {
           tabIndex={-1}
           className="relative z-[1] flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden overscroll-contain focus:outline-none"
         >
-          <ErrorBoundary resetKey={location.pathname}>
+          <ErrorBoundary
+            resetKey={location.pathname}
+            onRetry={() => resetSignedOutRouteChunk(location.pathname)}
+          >
             <Suspense fallback={<RouteFallback variant="signed-out" />}>
               <Routes>
                 {/* Guides stay readable signed-out: someone who can't get Plex
@@ -321,7 +351,7 @@ export default function App() {
     <Layout prefetchRoute={prefetchTabRoute}>
       {shouldMountChat && (
         <div className={onChat ? "flex h-full min-h-0 flex-1 flex-col overflow-hidden" : "hidden"}>
-          <ErrorBoundary resetKey={location.pathname}>
+          <ErrorBoundary resetKey={location.pathname} onRetry={ChatPage.reset}>
             <Suspense fallback={<RouteFallback />}>
               <ChatPage active={onChat} />
             </Suspense>
@@ -330,7 +360,10 @@ export default function App() {
       )}
 
       {!onChat && (
-        <ErrorBoundary resetKey={location.pathname}>
+        <ErrorBoundary
+          resetKey={location.pathname}
+          onRetry={() => resetAuthenticatedSubRouteChunk(location.pathname)}
+        >
           <Suspense fallback={<RouteFallback />}>
             {/* Keyed by section, not full path: moving within Guides keeps
                 its own state and animates its own steps. */}

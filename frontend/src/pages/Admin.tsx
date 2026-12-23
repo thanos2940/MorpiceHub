@@ -1,14 +1,12 @@
 import {
   Component,
   Suspense,
-  lazy,
   memo,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
-  type ComponentType,
   type KeyboardEvent,
   type MutableRefObject,
   type ReactNode,
@@ -137,16 +135,14 @@ const OVERVIEW_POLL_MS = 60_000;
 
 // Lazy-load all 8 non-default admin tabs so default /admin (escalations) loads
 // without downloading inactive tab UI or tab-exclusive shared chunks.
-const LAZY_TAB_FACTORIES = {
-  approvals: () => lazy(() => import("./admin/ApprovalsTab")),
-  downloads: () => lazy(() => import("./admin/DownloadsTab")),
-  streams: () => lazy(() => import("./admin/StreamsTab")),
-  quotas: () => lazy(() => import("./admin/QuotasTab")),
-  users: () => lazy(() => import("./admin/UsersTab")),
-  mutations: () => lazy(() => import("./admin/MutationsTab")),
-  requests: () => lazy(() => import("./admin/RequestsTab")),
-  integrations: () => lazy(() => import("./admin/IntegrationsTab")),
-} as const;
+const ApprovalsTab = retryableLazy(() => import("./admin/ApprovalsTab"));
+const DownloadsTab = retryableLazy(() => import("./admin/DownloadsTab"));
+const StreamsTab = retryableLazy(() => import("./admin/StreamsTab"));
+const QuotasTab = retryableLazy(() => import("./admin/QuotasTab"));
+const UsersTab = retryableLazy(() => import("./admin/UsersTab"));
+const MutationsTab = retryableLazy(() => import("./admin/MutationsTab"));
+const RequestsTab = retryableLazy(() => import("./admin/RequestsTab"));
+const IntegrationsTab = retryableLazy(() => import("./admin/IntegrationsTab"));
 
 const LAZY_TAB_PREFETCHERS: Record<LazyTab, () => Promise<unknown>> = {
   approvals: () => import("./admin/ApprovalsTab"),
@@ -159,25 +155,16 @@ const LAZY_TAB_PREFETCHERS: Record<LazyTab, () => Promise<unknown>> = {
   integrations: () => import("./admin/IntegrationsTab"),
 };
 
-type LazyTabComponentMap = {
-  [K in LazyTab]: ReturnType<(typeof LAZY_TAB_FACTORIES)[K]>;
+const LAZY_TAB_RESETTERS: Record<LazyTab, () => void> = {
+  approvals: ApprovalsTab.reset,
+  downloads: DownloadsTab.reset,
+  streams: StreamsTab.reset,
+  quotas: QuotasTab.reset,
+  users: UsersTab.reset,
+  mutations: MutationsTab.reset,
+  requests: RequestsTab.reset,
+  integrations: IntegrationsTab.reset,
 };
-
-const lazyTabComponents: LazyTabComponentMap = {
-  approvals: LAZY_TAB_FACTORIES.approvals(),
-  downloads: LAZY_TAB_FACTORIES.downloads(),
-  streams: LAZY_TAB_FACTORIES.streams(),
-  quotas: LAZY_TAB_FACTORIES.quotas(),
-  users: LAZY_TAB_FACTORIES.users(),
-  mutations: LAZY_TAB_FACTORIES.mutations(),
-  requests: LAZY_TAB_FACTORIES.requests(),
-  integrations: LAZY_TAB_FACTORIES.integrations(),
-};
-
-function resetLazyTab(target: LazyTab) {
-  (lazyTabComponents as Record<LazyTab, ComponentType<never>>)[target] =
-    LAZY_TAB_FACTORIES[target]() as ComponentType<never>;
-}
 
 function prefetchAdminTab(target: Tab) {
   if (target === "escalations") return;
@@ -200,23 +187,20 @@ interface AdminTabErrorBoundaryProps {
   children: ReactNode;
 }
 
-class AdminTabErrorBoundary extends Component<AdminTabErrorBoundaryProps> {
-  private handleRetry = () => {
-    if (this.props.resetKey !== "escalations") {
-      this.props.onRetryChunk(this.props.resetKey);
-    }
-  };
-
+export class AdminTabErrorBoundary extends Component<AdminTabErrorBoundaryProps> {
   render() {
+    const { resetKey, errorTitle, retryLabel, onRetryChunk, children } = this.props;
+    const handleRetry =
+      resetKey !== "escalations" ? () => onRetryChunk(resetKey) : undefined;
     return (
       <ChunkErrorBoundary
         variant="card"
-        resetKey={this.props.resetKey}
-        title={this.props.errorTitle}
-        retryLabel={this.props.retryLabel}
-        onRetry={this.handleRetry}
+        resetKey={resetKey}
+        title={errorTitle}
+        retryLabel={retryLabel}
+        onRetry={handleRetry}
       >
-        {this.props.children}
+        {children}
       </ChunkErrorBoundary>
     );
   }
@@ -447,11 +431,9 @@ export default function AdminPage() {
   }, [pendingConfirm]);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [confirmError, setConfirmError] = useState<string | null>(null);
-  const [, setChunkRetryVersion] = useState(0);
 
   const handleRetryChunk = useCallback((target: LazyTab) => {
-    resetLazyTab(target);
-    setChunkRetryVersion((v) => v + 1);
+    LAZY_TAB_RESETTERS[target]();
   }, []);
 
   // Invite & onboarding library state
@@ -1137,15 +1119,6 @@ export default function AdminPage() {
             ? "bg-accent/[0.15] text-accent-text"
             : "bg-fill-2 text-label-2";
 
-  const ApprovalsTab = lazyTabComponents.approvals;
-  const DownloadsTab = lazyTabComponents.downloads;
-  const StreamsTab = lazyTabComponents.streams;
-  const QuotasTab = lazyTabComponents.quotas;
-  const UsersTab = lazyTabComponents.users;
-  const MutationsTab = lazyTabComponents.mutations;
-  const RequestsTab = lazyTabComponents.requests;
-  const IntegrationsTab = lazyTabComponents.integrations;
-
   return (
     <div className="pb-tabbar">
       {isDesktop && (
@@ -1339,77 +1312,77 @@ export default function AdminPage() {
             </button>
           </div>
         ) : (
-          <div key={tab} className="animate-fade-in">
-            {currentTabError && loadedTabs.has(tab) && (
-              <InlineErrorBanner
-                message={currentTabError.message}
-                onRetry={() => void loadTab(tab, true)}
-                retrying={refreshing || tabLoading}
-                className="mb-4"
-              />
-            )}
-            {tab === "escalations" ? (
-              <div className="space-y-4">
-                <ScrollFadeStrip scrollClassName="pb-1">
-                  {(
-                    [
-                      { key: "all", label: t("requests.tabs.all"), count: escalations.length },
-                      { key: "open", label: t("admin.escalationFilterOpen"), count: openEscalationsCount },
-                      {
-                        key: "resolved",
-                        label: t("admin.escalationFilterResolved"),
-                        count: resolvedEscalationsCount,
-                      },
-                    ] as const
-                  ).map((f) => (
-                    <button
-                      key={f.key}
-                      type="button"
-                      aria-pressed={escalationFilter === f.key}
-                      onClick={() => setEscalationFilter(f.key)}
-                      className="pill"
-                    >
-                      <span>{f.label}</span>
-                      <span
-                        className={`tabular-nums font-normal ${
-                          escalationFilter === f.key ? "" : "text-label-3"
-                        }`}
+          <AdminTabErrorBoundary
+            resetKey={tab}
+            errorTitle={t("admin.loadError")}
+            retryLabel={t("common.retry")}
+            onRetryChunk={handleRetryChunk}
+          >
+            <div key={tab} className="animate-fade-in">
+              {currentTabError && loadedTabs.has(tab) && (
+                <InlineErrorBanner
+                  message={currentTabError.message}
+                  onRetry={() => void loadTab(tab, true)}
+                  retrying={refreshing || tabLoading}
+                  className="mb-4"
+                />
+              )}
+              {tab === "escalations" ? (
+                <div className="space-y-4">
+                  <ScrollFadeStrip scrollClassName="pb-1">
+                    {(
+                      [
+                        { key: "all", label: t("requests.tabs.all"), count: escalations.length },
+                        { key: "open", label: t("admin.escalationFilterOpen"), count: openEscalationsCount },
+                        {
+                          key: "resolved",
+                          label: t("admin.escalationFilterResolved"),
+                          count: resolvedEscalationsCount,
+                        },
+                      ] as const
+                    ).map((f) => (
+                      <button
+                        key={f.key}
+                        type="button"
+                        aria-pressed={escalationFilter === f.key}
+                        onClick={() => setEscalationFilter(f.key)}
+                        className="pill"
                       >
-                        {f.count}
-                      </span>
-                    </button>
-                  ))}
-                </ScrollFadeStrip>
-
-                {filteredEscalations.length === 0 ? (
-                  <EmptyState
-                    framed
-                    icon={<ChatIcon className="h-7 w-7" />}
-                    title={t("admin.noEscalations")}
-                    blurb={t("admin.noEscalationsBlurb")}
-                  />
-                ) : (
-                  <div className="space-y-3">
-                    {filteredEscalations.map((item) => (
-                      <EscalationCard
-                        key={item.id}
-                        item={item}
-                        lang={lang}
-                        draftsRef={replyDraftsRef}
-                        saving={savingId === item.id}
-                        onUpdateStatus={handleUpdateEscalation}
-                      />
+                        <span>{f.label}</span>
+                        <span
+                          className={`tabular-nums font-normal ${
+                            escalationFilter === f.key ? "" : "text-label-3"
+                          }`}
+                        >
+                          {f.count}
+                        </span>
+                      </button>
                     ))}
-                  </div>
-                )}
-              </div>
-            ) : (
-              <AdminTabErrorBoundary
-                resetKey={tab}
-                errorTitle={t("admin.loadError")}
-                retryLabel={t("common.retry")}
-                onRetryChunk={handleRetryChunk}
-              >
+                  </ScrollFadeStrip>
+
+                  {filteredEscalations.length === 0 ? (
+                    <EmptyState
+                      framed
+                      icon={<ChatIcon className="h-7 w-7" />}
+                      title={t("admin.noEscalations")}
+                      blurb={t("admin.noEscalationsBlurb")}
+                    />
+                  ) : (
+                    <div className="space-y-3">
+                      {filteredEscalations.map((item) => (
+                        <EscalationCard
+                          key={item.id}
+                          item={item}
+                          lang={lang}
+                          draftsRef={replyDraftsRef}
+                          saving={savingId === item.id}
+                          onUpdateStatus={handleUpdateEscalation}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
                 <Suspense fallback={renderTabSkeleton(tab)}>
                   {tab === "approvals" && (
                     <ApprovalsTab
@@ -1494,9 +1467,9 @@ export default function AdminPage() {
                     />
                   )}
                 </Suspense>
-              </AdminTabErrorBoundary>
-            )}
-          </div>
+              )}
+            </div>
+          </AdminTabErrorBoundary>
         )}
       </AdminPanelContainer>
 

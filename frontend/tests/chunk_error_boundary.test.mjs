@@ -676,7 +676,8 @@ test("main.tsx, Layout.tsx, ChatWidgets.tsx, Chat.tsx, PWAInstallPrompt.tsx, Adm
     "DeviceFrameErrorBoundary must reuse ChunkErrorBoundary",
   );
 
-  // Guardrail: ChunkErrorBoundary must not statically import any UI_SHARED_MODULES at runtime.
+  // Guardrail: ChunkErrorBoundary and ErrorBoundary must not statically import any UI_SHARED_MODULES at runtime.
+  const errorBoundarySrc = readSrc("components/ErrorBoundary.tsx");
   for (const forbidden of [
     "Sheet",
     "InlineErrorBanner",
@@ -695,12 +696,428 @@ test("main.tsx, Layout.tsx, ChatWidgets.tsx, Chat.tsx, PWAInstallPrompt.tsx, Adm
       new RegExp(`^\\s*import\\s+(?!type\\b)[^;]*["'][^"']*${forbidden}["']`, "m"),
       `ChunkErrorBoundary.tsx must not statically import ${forbidden}`,
     );
+    assert.doesNotMatch(
+      errorBoundarySrc,
+      new RegExp(`^\\s*import\\s+(?!type\\b)[^;]*["'][^"']*${forbidden}["']`, "m"),
+      `ErrorBoundary.tsx must not statically import ${forbidden}`,
+    );
   }
   assert.doesNotMatch(
     chunkBoundarySrc,
     /^\s*import\s+(?!type\b)[^;]*["']\.\/Toast["']/m,
     "ChunkErrorBoundary.tsx must only type-import Toast",
   );
+  assert.doesNotMatch(
+    errorBoundarySrc,
+    /^\s*import\s+(?!type\b)[^;]*["']\.\/Toast["']/m,
+    "ErrorBoundary.tsx must not statically import Toast",
+  );
+
+  // App.tsx wires onRetry on all three route ErrorBoundary instances
+  const appSrc = readSrc("App.tsx");
+  assert.equal(
+    (appSrc.match(/<ErrorBoundary\b[\s\S]*?onRetry=/g) ?? []).length,
+    3,
+    "App.tsx must wire onRetry on all three ErrorBoundary instances",
+  );
+
+  // Admin.tsx places AdminTabErrorBoundary outside <div key={tab}>
+  assert.match(
+    adminSrc,
+    /<AdminTabErrorBoundary[\s\S]*?>\s*<div key=\{tab\}/,
+    "Admin.tsx must place AdminTabErrorBoundary outside <div key={tab}> so tab switches do not unmount it",
+  );
+
+  // PlexMockups.tsx uses retryableLazy and wraps SceneGroup in ChunkErrorBoundary
+  const plexMockupsSrc = readSrc("components/PlexMockups.tsx");
+  for (const group of [
+    "playback-quality",
+    "subtitles",
+    "pin-libraries",
+    "getting-started",
+    "request-content",
+  ]) {
+    assert.match(
+      plexMockupsSrc,
+      new RegExp(`retryableLazy\\(SCENE_LOADERS(?:\\["${group}"\\]|\\.${group})\\)`),
+      `PlexMockups.tsx must wrap ${group} with retryableLazy`,
+    );
+  }
+  assert.match(
+    plexMockupsSrc,
+    /<ChunkErrorBoundary[\s\S]*?resetKey=\{group\}[\s\S]*?onRetry=\{SceneGroup\.reset\}[\s\S]*?<Suspense fallback=\{<MockupFallback \/>\}>[\s\S]*?<SceneGroup/,
+    "PlexMockups.tsx must wrap SceneGroup in ChunkErrorBoundary with resetKey={group} and onRetry={SceneGroup.reset}",
+  );
+});
+
+test("ErrorBoundary calls onRetry on Try again, auto-retries on reconnect, cleans up on unmount/navigation, and reloads in place", async () => {
+  const { ErrorBoundary, retryableLazy, emitConnectivityRecovery, i18n } = await getModules();
+  await i18n.changeLanguage("en");
+
+  let attempts = 0;
+  const FlakyRoute = retryableLazy(() => {
+    attempts += 1;
+    if (attempts === 1) return Promise.reject(new Error("Chunk failed"));
+    return Promise.resolve({
+      default: () => React.createElement("div", { "data-route": "ok" }, "Requests loaded"),
+    });
+  });
+
+  await withDom(async ({ dom, container, root }) => {
+    const deepUrl = "http://localhost/hub/requests?status=pending#top";
+    let reloadCalls = 0;
+    dom.win.location = {
+      href: deepUrl,
+      pathname: "/hub/requests",
+      reload() {
+        reloadCalls += 1;
+      },
+    };
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ErrorBoundary,
+          { resetKey: "/requests", onRetry: FlakyRoute.reset },
+          React.createElement(
+            Suspense,
+            { fallback: null },
+            React.createElement(FlakyRoute),
+          ),
+        ),
+      );
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    assert.equal(attempts, 1);
+    const alert = dom.findAll(container, (el) => el.getAttribute("role") === "alert")[0];
+    assert.ok(alert, "ErrorBoundary must render alert on route chunk failure");
+
+    // Clicking secondary reload button calls window.location.reload() and preserves deep link URL.
+    const reloadBtn = dom.findAll(
+      container,
+      (el) => el.tagName === "BUTTON" && el.textContent.includes("Reload app"),
+    )[0];
+    assert.ok(reloadBtn, "Reload button should be rendered");
+    reloadBtn.click();
+    assert.equal(reloadCalls, 1, "Reload button must call window.location.reload()");
+    assert.equal(dom.win.location.href, deepUrl, "Reload must not overwrite window.location.href");
+
+    // Clicking Try again resets the retryableLazy route and loads cleanly.
+    const retryBtn = dom.findAll(
+      container,
+      (el) => el.tagName === "BUTTON" && el.textContent.includes("Try again"),
+    )[0];
+    assert.ok(retryBtn, "Try again button should be rendered");
+    await act(async () => {
+      retryBtn.click();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    assert.equal(attempts, 2);
+    assert.equal(
+      dom.findAll(container, (el) => el.getAttribute("data-route") === "ok").length,
+      1,
+    );
+  });
+
+  // Reconnect auto-retry inside ErrorBoundary
+  let reconnectAttempts = 0;
+  const ReconnectRoute = retryableLazy(() => {
+    reconnectAttempts += 1;
+    if (reconnectAttempts === 1) return Promise.reject(new Error("Offline"));
+    return Promise.resolve({
+      default: () => React.createElement("div", { "data-reconnected": "true" }, "Back online"),
+    });
+  });
+
+  await withDom(async ({ dom, container, root }) => {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ErrorBoundary,
+          { resetKey: "/guides/subtitles", onRetry: ReconnectRoute.reset },
+          React.createElement(
+            Suspense,
+            { fallback: null },
+            React.createElement(ReconnectRoute),
+          ),
+        ),
+      );
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    assert.equal(reconnectAttempts, 1);
+    assert.equal(dom.findAll(container, (el) => el.getAttribute("role") === "alert").length, 1);
+
+    await act(async () => {
+      emitConnectivityRecovery();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    assert.equal(reconnectAttempts, 2, "reconnect event must auto-retry ErrorBoundary");
+    assert.equal(
+      dom.findAll(container, (el) => el.getAttribute("data-reconnected") === "true").length,
+      1,
+    );
+  });
+
+  // Navigation resetKey change calls previous onRetry, and unmount while errored calls onRetry.
+  const resetLog = [];
+  function BrokenChild() {
+    throw new Error("Route crash");
+  }
+  function HealthyChild() {
+    return React.createElement("div", { "data-healthy": "true" }, "Healthy");
+  }
+
+  await withDom(async ({ dom, container, root }) => {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ErrorBoundary,
+          { resetKey: "/requests", onRetry: () => resetLog.push("requests") },
+          React.createElement(BrokenChild),
+        ),
+      );
+    });
+    assert.equal(dom.findAll(container, (el) => el.getAttribute("role") === "alert").length, 1);
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ErrorBoundary,
+          { resetKey: "/subtitles", onRetry: () => resetLog.push("subtitles") },
+          React.createElement(HealthyChild),
+        ),
+      );
+    });
+    assert.deepEqual(resetLog, ["requests"], "resetKey change must reset the previously failed route only");
+    assert.equal(
+      dom.findAll(container, (el) => el.getAttribute("data-healthy") === "true").length,
+      1,
+    );
+
+    // Trigger error again and unmount -> onRetry must run on unmount.
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ErrorBoundary,
+          { resetKey: "/admin", onRetry: () => resetLog.push("admin") },
+          React.createElement(BrokenChild),
+        ),
+      );
+    });
+    await act(async () => {
+      root.render(null);
+    });
+    assert.deepEqual(resetLog, ["requests", "admin"], "unmounting errored ErrorBoundary must call onRetry");
+  });
+});
+
+test("ChunkErrorBoundary calls onRetry on unmount when errored and resets previous chunk on resetKey change", async () => {
+  const { ChunkErrorBoundary, retryableLazy, i18n } = await getModules();
+  await i18n.changeLanguage("en");
+
+  let attempts = 0;
+  const FlakyChunk = retryableLazy(() => {
+    attempts += 1;
+    if (attempts === 1) return Promise.reject(new Error("Transient 503"));
+    return Promise.resolve({
+      default: () => React.createElement("div", { "data-unmount-recovered": "true" }, "Clean"),
+    });
+  });
+
+  await withDom(async ({ dom, container, root }) => {
+    // First mount fails -> unmount must clear the cached rejection.
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ChunkErrorBoundary,
+          { resetKey: "step-1", onRetry: FlakyChunk.reset },
+          React.createElement(Suspense, { fallback: null }, React.createElement(FlakyChunk)),
+        ),
+      );
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    assert.equal(attempts, 1);
+    assert.equal(dom.findAll(container, (el) => el.getAttribute("role") === "alert").length, 1);
+
+    await act(async () => {
+      root.render(null);
+    });
+
+    // Remounting later should retry cleanly without clicking Retry.
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ChunkErrorBoundary,
+          { resetKey: "step-1", onRetry: FlakyChunk.reset },
+          React.createElement(Suspense, { fallback: null }, React.createElement(FlakyChunk)),
+        ),
+      );
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    assert.equal(attempts, 2, "unmount cleanup must reset the rejected retryableLazy cache");
+    assert.equal(
+      dom.findAll(container, (el) => el.getAttribute("data-unmount-recovered") === "true").length,
+      1,
+    );
+
+    // Unmounting while healthy must NOT invoke onRetry.
+    let healthyUnmountResets = 0;
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ChunkErrorBoundary,
+          { resetKey: "ok", onRetry: () => { healthyUnmountResets += 1; } },
+          React.createElement("div", null, "OK"),
+        ),
+      );
+    });
+    await act(async () => {
+      root.render(null);
+    });
+    assert.equal(healthyUnmountResets, 0, "unmounting a healthy ChunkErrorBoundary must not call onRetry");
+  });
+});
+
+test("PlexMockup scene retry recovers cleanly with localized message and AdminTabErrorBoundary resets failed tab on switch", async () => {
+  const { ChunkErrorBoundary, retryableLazy, i18n } = await getModules();
+  const adminMod = await viteServer.ssrLoadModule("/src/pages/Admin.tsx");
+  const { AdminTabErrorBoundary } = adminMod;
+  await i18n.changeLanguage("en");
+
+  // 1. Guide scene group failure -> localized retry control -> Retry loads scene.
+  let sceneAttempts = 0;
+  const FlakySceneGroup = retryableLazy(() => {
+    sceneAttempts += 1;
+    if (sceneAttempts === 1) return Promise.reject(new Error("Scene chunk failed"));
+    return Promise.resolve({
+      default: ({ scene }) => React.createElement("div", { "data-scene": scene }, `Scene ${scene}`),
+    });
+  });
+
+  await withDom(async ({ dom, container, root }) => {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ChunkErrorBoundary,
+          {
+            resetKey: "subtitles",
+            onRetry: FlakySceneGroup.reset,
+            message: i18n.t("guides.mockupLoadFailed"),
+          },
+          React.createElement(
+            Suspense,
+            { fallback: null },
+            React.createElement(FlakySceneGroup, { scene: "tv-subtitles-1", lang: "en" }),
+          ),
+        ),
+      );
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    assert.equal(sceneAttempts, 1);
+    const alert = dom.findAll(container, (el) => el.getAttribute("role") === "alert")[0];
+    assert.ok(alert);
+    assert.match(alert.textContent, /Couldn't load the visual preview/);
+
+    const retryBtn = dom.findAll(
+      container,
+      (el) => el.tagName === "BUTTON" && el.textContent.includes("Try again"),
+    )[0];
+    assert.ok(retryBtn);
+    await act(async () => {
+      retryBtn.click();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    assert.equal(sceneAttempts, 2);
+    assert.equal(
+      dom.findAll(container, (el) => el.getAttribute("data-scene") === "tv-subtitles-1").length,
+      1,
+    );
+  });
+
+  // 2. AdminTabErrorBoundary: failed Streams tab -> switch to Downloads -> switch back to Streams recovers without clicking Retry.
+  let streamsAttempts = 0;
+  const FlakyStreamsTab = retryableLazy(() => {
+    streamsAttempts += 1;
+    if (streamsAttempts === 1) return Promise.reject(new Error("Streams chunk failed"));
+    return Promise.resolve({
+      default: () => React.createElement("div", { "data-admin-tab": "streams" }, "Streams live"),
+    });
+  });
+  const HealthyDownloadsTab = retryableLazy(() =>
+    Promise.resolve({
+      default: () => React.createElement("div", { "data-admin-tab": "downloads" }, "Downloads live"),
+    }),
+  );
+
+  const retriedTabs = [];
+  const resetters = {
+    streams: FlakyStreamsTab.reset,
+    downloads: HealthyDownloadsTab.reset,
+  };
+  const onRetryChunk = (tab) => {
+    retriedTabs.push(tab);
+    resetters[tab]?.();
+  };
+
+  function renderAdminTab(tab) {
+    return React.createElement(
+      AdminTabErrorBoundary,
+      {
+        resetKey: tab,
+        errorTitle: "Couldn't load tab",
+        retryLabel: "Try again",
+        onRetryChunk,
+      },
+      React.createElement(
+        "div",
+        { key: tab },
+        tab === "escalations"
+          ? React.createElement("div", { "data-admin-tab": "escalations" }, "Escalations")
+          : React.createElement(
+              Suspense,
+              { fallback: null },
+              tab === "streams"
+                ? React.createElement(FlakyStreamsTab)
+                : React.createElement(HealthyDownloadsTab),
+            ),
+      ),
+    );
+  }
+
+  await withDom(async ({ dom, container, root }) => {
+    await act(async () => {
+      root.render(renderAdminTab("streams"));
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    assert.equal(streamsAttempts, 1);
+    assert.equal(dom.findAll(container, (el) => el.getAttribute("role") === "alert").length, 1);
+
+    // Switch to escalations -> resets streams, renders escalations cleanly.
+    await act(async () => {
+      root.render(renderAdminTab("escalations"));
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    assert.deepEqual(retriedTabs, ["streams"], "switching away from failed Streams tab must reset Streams");
+    assert.equal(
+      dom.findAll(container, (el) => el.getAttribute("data-admin-tab") === "escalations").length,
+      1,
+    );
+
+    // Switch back to streams -> loads cleanly on attempt 2 without clicking Retry.
+    await act(async () => {
+      root.render(renderAdminTab("streams"));
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    assert.equal(streamsAttempts, 2, "returning to Streams after tab switch must retry chunk cleanly");
+    assert.equal(
+      dom.findAll(container, (el) => el.getAttribute("data-admin-tab") === "streams").length,
+      1,
+    );
+  });
 });
 
 test("page-level lazy sheets, toasts and prompts are isolated so a failed chunk cannot take the page down", () => {

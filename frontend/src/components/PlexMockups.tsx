@@ -1,7 +1,12 @@
-import { Suspense, lazy, type ComponentType } from "react";
+import { Suspense, type ComponentType } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { GuideId, GuideLang, PlexSceneId } from "../data/guidesTypes";
+import {
+  ChunkErrorBoundary,
+  retryableLazy,
+  type RetryableLazyComponent,
+} from "./ChunkErrorBoundary";
 import type { SceneRendererProps } from "./plexMockups/playbackQualityScenes";
 
 export type { PlexSceneId };
@@ -56,12 +61,15 @@ const SCENE_LOADERS: Record<GuideId, () => Promise<{ default: ComponentType<Scen
   "request-content": () => import("./plexMockups/requestContentScenes"),
 };
 
-const LAZY_SCENE_GROUPS: Record<GuideId, ComponentType<SceneRendererProps>> = {
-  "playback-quality": lazy(SCENE_LOADERS["playback-quality"]),
-  subtitles: lazy(SCENE_LOADERS.subtitles),
-  "pin-libraries": lazy(SCENE_LOADERS["pin-libraries"]),
-  "getting-started": lazy(SCENE_LOADERS["getting-started"]),
-  "request-content": lazy(SCENE_LOADERS["request-content"]),
+const LAZY_SCENE_GROUPS: Record<
+  GuideId,
+  RetryableLazyComponent<ComponentType<SceneRendererProps>>
+> = {
+  "playback-quality": retryableLazy(SCENE_LOADERS["playback-quality"]),
+  subtitles: retryableLazy(SCENE_LOADERS.subtitles),
+  "pin-libraries": retryableLazy(SCENE_LOADERS["pin-libraries"]),
+  "getting-started": retryableLazy(SCENE_LOADERS["getting-started"]),
+  "request-content": retryableLazy(SCENE_LOADERS["request-content"]),
 };
 
 export function getSceneGroup(scene: PlexSceneId): GuideId {
@@ -95,12 +103,19 @@ export function MockupFallback() {
 }
 
 export function PlexMockup({ scene, lang }: PlexMockupProps) {
+  const { t } = useTranslation();
   const group = SCENE_GROUP_MAP[scene];
   const SceneGroup = LAZY_SCENE_GROUPS[group];
 
   return (
-    <Suspense fallback={<MockupFallback />}>
-      <SceneGroup scene={scene} lang={lang} />
-    </Suspense>
+    <ChunkErrorBoundary
+      resetKey={group}
+      onRetry={SceneGroup.reset}
+      message={t("guides.mockupLoadFailed")}
+    >
+      <Suspense fallback={<MockupFallback />}>
+        <SceneGroup scene={scene} lang={lang} />
+      </Suspense>
+    </ChunkErrorBoundary>
   );
 }
