@@ -29,6 +29,8 @@ export interface ChatRequestLifecycle {
   abort: () => number;
   /** Returns true iff `epoch` is still the active request epoch. */
   isCurrent: (epoch: number) => boolean;
+  /** Synchronous read of the current monotonic request epoch. */
+  getEpoch: () => number;
   /**
    * Release busy state and active controller ownership iff `epoch` is still
    * current. Returns true when ownership was released.
@@ -52,6 +54,8 @@ export function useChatRequestLifecycle(): ChatRequestLifecycle {
   const isBusy = useCallback(() => busyRef.current, []);
 
   const isCurrent = useCallback((epoch: number) => epochRef.current === epoch, []);
+
+  const getEpoch = useCallback(() => epochRef.current, []);
 
   const begin = useCallback((options?: ChatRequestBeginOptions): ChatRequestClaim => {
     const nextBusy = options?.busy ?? true;
@@ -99,6 +103,7 @@ export function useChatRequestLifecycle(): ChatRequestLifecycle {
     begin,
     abort,
     isCurrent,
+    getEpoch,
     finish,
   };
 }
