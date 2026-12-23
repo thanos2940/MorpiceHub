@@ -2,6 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 
+import {
+  claimGestureLock,
+  getGestureLock,
+  releaseGestureLock,
+  resetGestureLock,
+} from "../utils/gestureLock";
 import { haptic } from "../utils/haptics";
 import { isModalOpen, isTouchDevice } from "../utils/platform";
 import { ArrowDownIcon, Spinner } from "./Icons";
@@ -9,8 +15,185 @@ import { ArrowDownIcon, Spinner } from "./Icons";
 const THRESHOLD = 64; // px of (damped) pull that arms a refresh
 const MAX_PULL = 110;
 const MIN_SPIN_MS = 600; // long enough to register as "it did something"
+const PULL_LOCK_PX = 10; // movement before claiming vertical ownership
 
 type PullPhase = "idle" | "armed" | "refreshing";
+
+export interface AttachPullToRefreshOptions {
+  scroller: HTMLElement;
+  getIndicator: () => HTMLDivElement | null;
+  getArrow: () => HTMLSpanElement | null;
+  onRefresh: () => Promise<unknown>;
+  setPhase: (phase: PullPhase) => void;
+}
+
+export function attachPullToRefresh({
+  scroller,
+  getIndicator,
+  getArrow,
+  onRefresh,
+  setPhase,
+}: AttachPullToRefreshOptions): () => void {
+  let startX: number | null = null;
+  let startY: number | null = null;
+  let locked = false;
+  let armed = false;
+  let current = 0;
+  let busy = false;
+  let rafId: number | null = null;
+
+  const applyVisual = (pullPx: number, isRefreshing: boolean) => {
+    const el = getIndicator();
+    if (!el) return;
+    const visible = isRefreshing || pullPx > 4;
+    const progress = isRefreshing ? 1 : Math.min(1, pullPx / THRESHOLD);
+    el.style.opacity = visible ? String(progress) : "0";
+    el.style.transform = visible
+      ? `translateY(${isRefreshing ? 0 : (progress - 1) * 16}px) scale(${0.7 + progress * 0.3})`
+      : "translateY(-16px) scale(0.7)";
+    el.style.transition = isRefreshing || !visible ? "transform 0.3s, opacity 0.3s" : "none";
+    const arrow = getArrow();
+    if (arrow) {
+      arrow.style.transform = progress >= 1 ? "rotate(180deg)" : "none";
+    }
+  };
+
+  const scheduleVisual = (isRefreshing: boolean) => {
+    if (rafId !== null) return;
+    rafId = window.requestAnimationFrame(() => {
+      rafId = null;
+      applyVisual(current, isRefreshing);
+    });
+  };
+
+  const resetPull = () => {
+    startX = null;
+    startY = null;
+    locked = false;
+    armed = false;
+    current = 0;
+    if (rafId !== null) {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    applyVisual(0, false);
+    setPhase("idle");
+  };
+
+  const onStart = (event: TouchEvent) => {
+    if (event.touches.length !== 1) {
+      resetGestureLock();
+      if (startY !== null || locked || armed || current > 0) {
+        resetPull();
+      }
+      return;
+    }
+    resetGestureLock();
+    startX = null;
+    startY = null;
+    locked = false;
+    if (busy || scroller.scrollTop > 0) return;
+    if (isModalOpen()) return;
+    startX = event.touches[0].clientX;
+    startY = event.touches[0].clientY;
+    armed = false;
+  };
+
+  const onMove = (event: TouchEvent) => {
+    if (startY === null || startX === null) return;
+    if (event.defaultPrevented || getGestureLock() === "horizontal") {
+      if (locked) releaseGestureLock("vertical");
+      resetPull();
+      return;
+    }
+    const touch = event.touches[0];
+    if (!touch) return;
+    const dx = touch.clientX - startX;
+    const dy = touch.clientY - startY;
+    if (scroller.scrollTop > 0 || dy <= 0) {
+      if (current) {
+        current = 0;
+        scheduleVisual(false);
+      }
+      if (armed) {
+        armed = false;
+        setPhase("idle");
+      }
+      return;
+    }
+    if (!locked) {
+      if (Math.abs(dx) < PULL_LOCK_PX && dy < PULL_LOCK_PX) return;
+      if (dy <= Math.abs(dx)) {
+        resetPull();
+        return;
+      }
+      if (!claimGestureLock("vertical")) {
+        resetPull();
+        return;
+      }
+      locked = true;
+    }
+    current = Math.min(MAX_PULL, dy * 0.5);
+    scheduleVisual(false);
+    if (current >= THRESHOLD && !armed) {
+      armed = true;
+      setPhase("armed");
+      haptic();
+    } else if (current < THRESHOLD && armed) {
+      armed = false;
+      setPhase("idle");
+    }
+  };
+
+  const onEnd = async () => {
+    releaseGestureLock("vertical");
+    if (startY === null) return;
+    startX = null;
+    startY = null;
+    locked = false;
+    if (armed) {
+      armed = false;
+      busy = true;
+      setPhase("refreshing");
+      applyVisual(THRESHOLD, true);
+      const started = performance.now();
+      try {
+        await onRefresh();
+      } catch {
+        /* the page shows its own error state */
+      }
+      const remaining = MIN_SPIN_MS - (performance.now() - started);
+      if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, remaining));
+      busy = false;
+    }
+    current = 0;
+    if (rafId !== null) {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    applyVisual(0, false);
+    setPhase("idle");
+  };
+
+  const onCancel = () => {
+    releaseGestureLock("vertical");
+    if (startY === null && !locked && !armed && current === 0) return;
+    resetPull();
+  };
+
+  scroller.addEventListener("touchstart", onStart, { passive: true });
+  scroller.addEventListener("touchmove", onMove, { passive: true });
+  scroller.addEventListener("touchend", onEnd, { passive: true });
+  scroller.addEventListener("touchcancel", onCancel, { passive: true });
+  return () => {
+    releaseGestureLock("vertical");
+    if (rafId !== null) window.cancelAnimationFrame(rafId);
+    scroller.removeEventListener("touchstart", onStart);
+    scroller.removeEventListener("touchmove", onMove);
+    scroller.removeEventListener("touchend", onEnd);
+    scroller.removeEventListener("touchcancel", onCancel);
+  };
+}
 
 /**
  * Pull down at the top of a list to refresh it.
@@ -34,107 +217,13 @@ export function PullToRefresh({ onRefresh }: { onRefresh: () => Promise<unknown>
     const scroller = anchorRef.current?.closest<HTMLElement>(".overflow-y-auto");
     if (!scroller) return;
 
-    let startY: number | null = null;
-    let armed = false;
-    let current = 0;
-    let busy = false;
-    let rafId: number | null = null;
-
-    const applyVisual = (pullPx: number, isRefreshing: boolean) => {
-      const el = indicatorRef.current;
-      if (!el) return;
-      const visible = isRefreshing || pullPx > 4;
-      const progress = isRefreshing ? 1 : Math.min(1, pullPx / THRESHOLD);
-      el.style.opacity = visible ? String(progress) : "0";
-      el.style.transform = visible
-        ? `translateY(${isRefreshing ? 0 : (progress - 1) * 16}px) scale(${0.7 + progress * 0.3})`
-        : "translateY(-16px) scale(0.7)";
-      el.style.transition = isRefreshing || !visible ? "transform 0.3s, opacity 0.3s" : "none";
-      if (arrowRef.current) {
-        arrowRef.current.style.transform = progress >= 1 ? "rotate(180deg)" : "none";
-      }
-    };
-
-    const scheduleVisual = (isRefreshing: boolean) => {
-      if (rafId !== null) return;
-      rafId = window.requestAnimationFrame(() => {
-        rafId = null;
-        applyVisual(current, isRefreshing);
-      });
-    };
-
-    const onStart = (event: TouchEvent) => {
-      startY = null;
-      if (busy || event.touches.length !== 1 || scroller.scrollTop > 0) return;
-      if (isModalOpen()) return;
-      startY = event.touches[0].clientY;
-      armed = false;
-    };
-
-    const onMove = (event: TouchEvent) => {
-      if (startY === null) return;
-      const dy = event.touches[0].clientY - startY;
-      if (scroller.scrollTop > 0 || dy <= 0) {
-        if (current) {
-          current = 0;
-          scheduleVisual(false);
-        }
-        if (armed) {
-          armed = false;
-          setPhase("idle");
-        }
-        return;
-      }
-      current = Math.min(MAX_PULL, dy * 0.5);
-      scheduleVisual(false);
-      if (current >= THRESHOLD && !armed) {
-        armed = true;
-        setPhase("armed");
-        haptic();
-      } else if (current < THRESHOLD && armed) {
-        armed = false;
-        setPhase("idle");
-      }
-    };
-
-    const onEnd = async () => {
-      if (startY === null) return;
-      startY = null;
-      if (armed) {
-        armed = false;
-        busy = true;
-        setPhase("refreshing");
-        applyVisual(THRESHOLD, true);
-        const started = performance.now();
-        try {
-          await onRefreshRef.current();
-        } catch {
-          /* the page shows its own error state */
-        }
-        const remaining = MIN_SPIN_MS - (performance.now() - started);
-        if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, remaining));
-        busy = false;
-      }
-      current = 0;
-      if (rafId !== null) {
-        window.cancelAnimationFrame(rafId);
-        rafId = null;
-      }
-      applyVisual(0, false);
-      setPhase("idle");
-    };
-
-    scroller.addEventListener("touchstart", onStart, { passive: true });
-    scroller.addEventListener("touchmove", onMove, { passive: true });
-    scroller.addEventListener("touchend", onEnd, { passive: true });
-    scroller.addEventListener("touchcancel", onEnd, { passive: true });
-    return () => {
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
-      scroller.removeEventListener("touchstart", onStart);
-      scroller.removeEventListener("touchmove", onMove);
-      scroller.removeEventListener("touchend", onEnd);
-      scroller.removeEventListener("touchcancel", onEnd);
-    };
+    return attachPullToRefresh({
+      scroller,
+      getIndicator: () => indicatorRef.current,
+      getArrow: () => arrowRef.current,
+      onRefresh: () => onRefreshRef.current(),
+      setPhase,
+    });
   }, []);
 
   const refreshing = phase === "refreshing";

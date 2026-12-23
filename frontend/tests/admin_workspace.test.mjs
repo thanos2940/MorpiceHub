@@ -405,3 +405,391 @@ test("Admin.tsx escalations tab distinguishes global empty state from filtered-e
     assert.ok(i18n.includes(token), `i18n.ts must contain ${token}`);
   }
 });
+
+test("Admin.tsx enables active 10s polling on Integrations tab when any configured non-maintenance service is unreachable or tripped", async () => {
+  const { createServer } = await import("vite");
+  const frontendRoot = path.resolve(__dirname, "..");
+  if (!globalThis.document) {
+    globalThis.document = { documentElement: { lang: "en" } };
+  }
+  const server = await createServer({
+    root: frontendRoot,
+    server: { middlewareMode: true, hmr: false, ws: false },
+    optimizeDeps: { noDiscovery: true },
+    appType: "custom",
+    logLevel: "silent",
+  });
+  try {
+    const { hasUnhealthyIntegration } = await server.ssrLoadModule("./src/pages/Admin.tsx");
+
+    assert.equal(
+      hasUnhealthyIntegration({
+        plex: { configured: true, reachable: true, circuit_breaker: { state: "closed", failures: 0, threshold: 3, retry_after_seconds: 0 } },
+        sonarr: { configured: false, reachable: false },
+        radarr: { configured: true, reachable: false, maintenance: true, circuit_breaker: { state: "open", failures: 3, threshold: 3, retry_after_seconds: 20 } },
+      }),
+      false,
+      "healthy, unconfigured, and maintenance services must keep idle 45s polling",
+    );
+
+    assert.equal(
+      hasUnhealthyIntegration({
+        plex: { configured: true, reachable: false },
+      }),
+      true,
+      "configured non-maintenance unreachable service must activate 10s polling",
+    );
+
+    assert.equal(
+      hasUnhealthyIntegration({
+        radarr: { configured: true, reachable: true, circuit_breaker: { state: "open", failures: 3, threshold: 3, retry_after_seconds: 15 } },
+      }),
+      true,
+      "configured non-maintenance open breaker must activate 10s polling",
+    );
+
+    assert.equal(
+      hasUnhealthyIntegration({
+        radarr: { configured: true, reachable: true, circuit_breaker: { state: "half_open", failures: 3, threshold: 3, retry_after_seconds: 0 } },
+      }),
+      true,
+      "configured non-maintenance half_open breaker must activate 10s polling",
+    );
+  } finally {
+    await server.close();
+  }
+});
+
+test("IntegrationsTab ticks open breaker countdown every second, stops at zero/close, and guards Force Refresh against per-service races", async () => {
+  const src = readSrc("pages/admin/IntegrationsTab.tsx");
+
+  // Controls lock while Force Refresh is active and handlers guard against overlapping Force Refresh
+  assert.match(
+    src,
+    /disabled=\{\s*forceRefreshingIntegrations\s*\|\|\s*isResetting\s*\|\|\s*isTesting\s*\|\|\s*isToggling\s*\}/,
+    "Reset Breaker must be disabled during Force Refresh",
+  );
+  assert.match(
+    src,
+    /disabled=\{\s*forceRefreshingIntegrations\s*\|\|\s*inMaintenance\s*\|\|\s*isTesting\s*\|\|\s*isToggling\s*\|\|\s*isResetting\s*\}/,
+    "Test Now must be disabled during Force Refresh",
+  );
+  assert.match(
+    src,
+    /disabled=\{\s*forceRefreshingIntegrations\s*\|\|\s*isToggling\s*\|\|\s*isTesting\s*\|\|\s*isResetting\s*\}/,
+    "Maintenance Switch must be disabled during Force Refresh",
+  );
+  assert.match(
+    src,
+    /const refreshSeq = \+\+actionSeqRef\.current;[\s\S]*?const fresh = await api\.integrations\(true\);[\s\S]*?if \(refreshSeq !== actionSeqRef\.current\) return;/,
+    "handleForceRefreshIntegrations must guard state updates with a monotonic sequence check",
+  );
+
+  // Runtime verification of live 1s countdown and Force Refresh sequence guard via React hook harness
+  const React = (await import("react")).default;
+  const { createServer } = await import("vite");
+  const frontendRoot = path.resolve(__dirname, "..");
+  if (!globalThis.document) {
+    globalThis.document = { documentElement: { lang: "en" } };
+  }
+  const server = await createServer({
+    root: frontendRoot,
+    server: { middlewareMode: true, hmr: false, ws: false },
+    optimizeDeps: { noDiscovery: true },
+    appType: "custom",
+    logLevel: "silent",
+  });
+
+  const realSetInterval = globalThis.setInterval;
+  const realClearInterval = globalThis.clearInterval;
+  const intervals = new Map();
+  let nextTimerId = 1;
+
+  globalThis.setInterval = (fn, ms) => {
+    const id = nextTimerId++;
+    intervals.set(id, { fn, ms, cleared: false });
+    return id;
+  };
+  globalThis.clearInterval = (id) => {
+    const entry = intervals.get(id);
+    if (entry) entry.cleared = true;
+    intervals.delete(id);
+  };
+
+  try {
+    const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
+    await i18nMod.default.changeLanguage("en");
+    const apiMod = await server.ssrLoadModule("./src/api.ts");
+    const { default: IntegrationsTab } = await server.ssrLoadModule("./src/pages/admin/IntegrationsTab.tsx");
+
+    const ReactInternals = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED;
+    const depsChanged = (prev, next) =>
+      !prev || !next || prev.length !== next.length || prev.some((v, i) => !Object.is(v, next[i]));
+
+    function mountComponent(ComponentFn, initialProps) {
+      const states = [];
+      const effects = [];
+      const effectSlots = new Map();
+      let cursor = 0;
+      let props = initialProps;
+      let tree;
+
+      const dispatcher = {
+        useState(initial) {
+          const idx = cursor++;
+          if (!(idx in states)) states[idx] = typeof initial === "function" ? initial() : initial;
+          const setState = (next) => {
+            const val = typeof next === "function" ? next(states[idx]) : next;
+            if (!Object.is(val, states[idx])) {
+              states[idx] = val;
+              render();
+            }
+          };
+          return [states[idx], setState];
+        },
+        useRef(initial) {
+          const idx = cursor++;
+          if (!(idx in states)) states[idx] = { current: initial };
+          return states[idx];
+        },
+        useEffect(create, deps) {
+          const idx = cursor++;
+          effects.push({ idx, create, deps });
+        },
+        useCallback(fn, deps) {
+          const idx = cursor++;
+          const prev = states[idx];
+          if (!prev || depsChanged(prev.deps, deps)) states[idx] = { fn, deps };
+          return states[idx].fn;
+        },
+        useMemo(factory, deps) {
+          const idx = cursor++;
+          const prev = states[idx];
+          if (!prev || depsChanged(prev.deps, deps)) states[idx] = { value: factory(), deps };
+          return states[idx].value;
+        },
+        useContext(ctx) {
+          return ctx._currentValue;
+        },
+      };
+
+      function render() {
+        cursor = 0;
+        effects.length = 0;
+        const prevDisp = ReactInternals.ReactCurrentDispatcher.current;
+        ReactInternals.ReactCurrentDispatcher.current = dispatcher;
+        try {
+          tree = ComponentFn(props);
+        } finally {
+          ReactInternals.ReactCurrentDispatcher.current = prevDisp;
+        }
+        for (const eff of effects) {
+          const prev = effectSlots.get(eff.idx);
+          if (!prev || depsChanged(prev.deps, eff.deps)) {
+            if (prev?.cleanup) prev.cleanup();
+            const cleanup = eff.create();
+            effectSlots.set(eff.idx, {
+              deps: eff.deps,
+              cleanup: typeof cleanup === "function" ? cleanup : undefined,
+            });
+          }
+        }
+      }
+
+      render();
+      return {
+        get tree() {
+          return tree;
+        },
+        rerender(nextProps) {
+          props = nextProps;
+          render();
+        },
+        unmount() {
+          for (const slot of effectSlots.values()) {
+            if (slot.cleanup) slot.cleanup();
+          }
+          effectSlots.clear();
+        },
+      };
+    }
+
+    function collectText(node) {
+      if (node == null || typeof node === "boolean") return "";
+      if (typeof node === "string" || typeof node === "number") return String(node);
+      if (Array.isArray(node)) return node.map(collectText).join(" ");
+      if (typeof node === "object" && node.props) return collectText(node.props.children);
+      return "";
+    }
+
+    function findElements(node, predicate, out = []) {
+      if (!node || typeof node !== "object") return out;
+      if (Array.isArray(node)) {
+        for (const child of node) findElements(child, predicate, out);
+        return out;
+      }
+      if (predicate(node)) out.push(node);
+      if (node.props?.children) findElements(node.props.children, predicate, out);
+      return out;
+    }
+
+    let currentIntegrations = {
+      radarr: {
+        configured: true,
+        reachable: false,
+        maintenance: false,
+        checked_at: "2026-12-23T10:00:00Z",
+        circuit_breaker: { state: "open", failures: 3, threshold: 3, retry_after_seconds: 2 },
+      },
+    };
+    let overviewReloads = 0;
+    const baseProps = () => ({
+      integrations: currentIntegrations,
+      lang: "en",
+      onSetIntegrations: (updater) => {
+        currentIntegrations =
+          typeof updater === "function" ? updater(currentIntegrations) : updater;
+      },
+      onMarkLoaded: () => {},
+      onReloadOverview: () => {
+        overviewReloads += 1;
+      },
+      onToast: () => {},
+    });
+
+    const mounted = mountComponent(IntegrationsTab, baseProps());
+
+    // Initial render shows 2s countdown and starts a 1s interval
+    assert.match(collectText(mounted.tree), /2s/, "initial open breaker countdown must show 2s");
+    assert.equal(intervals.size, 1, "active open breaker must register one 1s interval");
+    const [activeTimer] = Array.from(intervals.values());
+    assert.equal(activeTimer.ms, 1_000);
+
+    // Tick 1: 2s -> 1s
+    activeTimer.fn();
+    assert.match(collectText(mounted.tree), /1s/, "countdown must decrement to 1s after 1s");
+    assert.equal(intervals.size, 1, "interval must remain active while countdown > 0");
+
+    // Tick 2: 1s -> 0s (timer stops automatically)
+    activeTimer.fn();
+    assert.doesNotMatch(collectText(mounted.tree), /\b1s\b|\b2s\b/, "countdown must clear retry seconds at 0");
+    assert.equal(intervals.size, 0, "interval must stop when countdown reaches 0");
+
+    // Resetting to open breaker restarts timer, and closing the breaker stops the timer immediately
+    currentIntegrations = {
+      radarr: {
+        configured: true,
+        reachable: false,
+        maintenance: false,
+        checked_at: "2026-12-23T10:01:00Z",
+        circuit_breaker: { state: "open", failures: 3, threshold: 3, retry_after_seconds: 10 },
+      },
+    };
+    mounted.rerender(baseProps());
+    assert.equal(intervals.size, 1, "new open breaker must restart 1s interval");
+
+    currentIntegrations = {
+      radarr: {
+        configured: true,
+        reachable: true,
+        maintenance: false,
+        checked_at: "2026-12-23T10:01:05Z",
+        circuit_breaker: { state: "closed", failures: 0, threshold: 3, retry_after_seconds: 0 },
+      },
+    };
+    mounted.rerender(baseProps());
+    assert.equal(intervals.size, 0, "closing the breaker must stop the 1s interval");
+
+    // Force Refresh race guard: an in-flight Test Now finishing after Force Refresh starts must not be overwritten by the slower Force Refresh
+    let resolveTest;
+    let resolveForce;
+    const origTest = apiMod.api.testIntegration;
+    const origIntegrations = apiMod.api.integrations;
+    apiMod.api.testIntegration = () => new Promise((r) => { resolveTest = r; });
+    apiMod.api.integrations = () => new Promise((r) => { resolveForce = r; });
+
+    try {
+      const buttons = findElements(mounted.tree, (el) => el.type === "button");
+      const forceBtn = buttons.find((b) => collectText(b).includes("Force refresh"));
+      const testBtn = buttons.find((b) => collectText(b).includes("Test now"));
+      assert.ok(forceBtn && testBtn, "Force refresh and Test now buttons must be present");
+
+      // Start Test Now first, then Force Refresh while Test Now is in flight
+      const testPromise = testBtn.props.onClick();
+      const forcePromise = forceBtn.props.onClick();
+
+      // While Force Refresh is in flight, Test Now button is disabled
+      const buttonsDuringForce = findElements(mounted.tree, (el) => el.type === "button");
+      const testBtnDuringForce = buttonsDuringForce.find((b) =>
+        collectText(b).includes("Test now") || collectText(b).includes("Testing"),
+      );
+      assert.equal(testBtnDuringForce?.props.disabled, true, "Test now must be disabled while Force Refresh runs");
+
+      // Newer Test Now resolves first with reachable: true
+      resolveTest({
+        ok: true,
+        service: "radarr",
+        configured: true,
+        reachable: true,
+        maintenance: false,
+        latency_ms: 42,
+        checked_at: "2026-12-23T10:02:00Z",
+        circuit_breaker: { state: "closed", failures: 0, threshold: 3, retry_after_seconds: 0 },
+      });
+      await testPromise;
+      assert.equal(currentIntegrations.radarr.reachable, true);
+      assert.equal(currentIntegrations.radarr.latency_ms, 42);
+      const reloadsAfterTest = overviewReloads;
+
+      // Slower Force Refresh resolves afterwards with stale reachable: false — must be ignored!
+      resolveForce({
+        radarr: {
+          configured: true,
+          reachable: false,
+          maintenance: false,
+          checked_at: "2026-12-23T10:01:50Z",
+          circuit_breaker: { state: "open", failures: 3, threshold: 3, retry_after_seconds: 30 },
+        },
+      });
+      await forcePromise;
+      assert.equal(
+        currentIntegrations.radarr.reachable,
+        true,
+        "stale Force Refresh must not overwrite newer Test Now result",
+      );
+      assert.equal(currentIntegrations.radarr.latency_ms, 42);
+      assert.equal(overviewReloads, reloadsAfterTest, "stale Force Refresh must not trigger duplicate overview reload");
+    } finally {
+      apiMod.api.testIntegration = origTest;
+      apiMod.api.integrations = origIntegrations;
+      mounted.unmount();
+    }
+  } finally {
+    globalThis.setInterval = realSetInterval;
+    globalThis.clearInterval = realClearInterval;
+    await server.close();
+  }
+});
+
+test("Admin.tsx subscribes to background SWR cache revalidation for all non-live Admin tabs", () => {
+  const admin = readSrc("pages/Admin.tsx");
+  const expectedSubscriptions = [
+    ["/admin/overview", "setOverview"],
+    ["/admin/escalations", "setEscalations"],
+    ["/admin/approvals", "setApprovals"],
+    ["/admin/quotas", "setQuotas"],
+    ["/admin/shared-mutations", "setMutations"],
+    ["/admin/requests", "setRequests"],
+    ["/admin/users", "setUsers"],
+    ["/admin/plex/libraries", "applyLibrariesResponse"],
+  ];
+
+  for (const [endpoint, setter] of expectedSubscriptions) {
+    const escaped = endpoint.replace(/\//g, "\\/");
+    assert.match(
+      admin,
+      new RegExp(`subscribeApiCache<[\\s\\S]*?>\\("${escaped}",[\\s\\S]*?${setter}`),
+      `Admin.tsx must subscribe to ${endpoint} and update state via ${setter}`,
+    );
+  }
+});

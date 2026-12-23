@@ -37,6 +37,7 @@ export function buildDownloadRemediatePayload(
   return {
     action,
     queue_id: item.queue_id ?? null,
+    queue_ids: item.queue_ids ?? null,
     item_id: item.item_id ?? null,
     episode_ids: item.episode_ids ?? null,
     torrent_hash: item.hash || null,
