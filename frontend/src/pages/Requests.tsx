@@ -2931,7 +2931,7 @@ export const RequestCard = memo(function RequestCard({
   const eta = humanEtaLabel(item.eta, lang);
   const activeSpeed = getActiveDownloadSpeed(item.download_speed);
   const progress = Math.max(0, Math.min(100, Number(item.progress || 0)));
-  const showSyncingHint = !item.in_library && !isCompleted && !isCancelled && !item.held_reason;
+  const showSyncingHint = isQueued && !item.in_library && !item.held_reason;
   const showSubtitlesAction =
     subtitlesConfigured && (isCompleted || item.has_file === true) && !isCancelled;
   const showPlexLink = Boolean(
