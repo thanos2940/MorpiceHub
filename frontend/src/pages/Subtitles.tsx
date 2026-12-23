@@ -299,6 +299,9 @@ export default function SubtitlesPage() {
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const { user, sessionExpired } = useAuth();
+  const { offline } = useAuth();
+  const offlineRef = useRef(offline);
+  offlineRef.current = offline;
   const isAdmin = user?.role === "admin";
   const { owner_name: owner } = useAppConfig();
 
@@ -638,8 +641,8 @@ export default function SubtitlesPage() {
   // Library search: only titles the server actually has (debounced 400 ms in SubtitleSearchInput).
   useEffect(() => {
     const trimmed = committedQuery.trim();
-    if (!trimmed || !configured) {
-      if (configured && skipNextDebounceRef.current) {
+    if (!trimmed || !configured || offline) {
+      if (configured && !offline && skipNextDebounceRef.current) {
         return;
       }
       skipNextDebounceRef.current = null;
@@ -697,7 +700,7 @@ export default function SubtitlesPage() {
         searchAbortRef.current = null;
       }
     };
-  }, [committedQuery, configured, searchNonce, t]);
+  }, [committedQuery, configured, offline, searchNonce, t]);
 
   const isShow = selected?.media_type === "show";
   const isWhole = isShow && scope === "all";
@@ -857,7 +860,7 @@ export default function SubtitlesPage() {
   }, []);
 
   const submit = async () => {
-    if (!selected || selectionCount === 0) return;
+    if (!selected || selectionCount === 0 || offlineRef.current) return;
     setSubmitting(true);
     try {
       const chosenSeasons =
@@ -972,7 +975,7 @@ export default function SubtitlesPage() {
 
   const retryFailedRequest = useCallback(
     async (req: SubtitleRequestItem) => {
-      if (retryingIdRef.current !== null) return;
+      if (retryingIdRef.current !== null || offlineRef.current) return;
       setRetryingId(req.id);
       setToast(null);
       try {
@@ -1222,7 +1225,25 @@ export default function SubtitlesPage() {
             : "space-y-8"
         }`}
       >
-        {((configured && hasQuery && !selected) || Boolean(selected)) && (
+        {configured && hasQuery && !selected && offline ? (
+          <section className="animate-fade-in">
+            <EmptyState
+              framed
+              icon={<SearchIcon className="h-7 w-7" />}
+              title={t("subtitles.offlineSearchTitle")}
+              blurb={t("subtitles.offlineSearchBlurb")}
+              action={
+                <button
+                  type="button"
+                  onClick={handleClearSearch}
+                  className="btn btn-gray"
+                >
+                  {t("subtitles.clearSearch")}
+                </button>
+              }
+            />
+          </section>
+        ) : ((configured && hasQuery && !selected) || Boolean(selected)) && (
           <ChunkErrorBoundary
             resetKey={selected ? `selected:${selected.key}` : "search"}
             title={t("subtitles.loadFailed")}
@@ -1417,7 +1438,7 @@ export default function SubtitlesPage() {
             </ChunkErrorBoundary>
           )}
 
-          {mine !== null && mineError && (
+          {!offline && mine !== null && mineError && (
             <InlineErrorBanner
               message={mineError}
               onRetry={() => void fetchMine()}
@@ -1458,7 +1479,14 @@ export default function SubtitlesPage() {
           ) : null}
 
           {mine === null ? (
-            mineError ? (
+            offline ? (
+              <EmptyState
+                framed
+                icon={<SubtitlesIcon className="h-7 w-7 text-accent-text" />}
+                title={t("subtitles.emptyTitle")}
+                blurb={t("subtitles.offlineEmptyBlurb")}
+              />
+            ) : mineError ? (
               <EmptyState
                 framed
                 tone="amber"
@@ -1549,7 +1577,7 @@ export default function SubtitlesPage() {
           <div className="mx-auto w-full max-w-3xl px-5 pt-3 sm:px-6 lg:px-8">
             <button
               type="button"
-              disabled={submitting || selectionCount === 0}
+              disabled={offline || submitting || selectionCount === 0}
               onClick={() => void submit()}
               className="btn btn-lg btn-filled w-full shadow-[0_10px_30px_-8px_rgb(0_0_0/0.7)] disabled:opacity-100 disabled:bg-surface-3 disabled:text-label-3"
             >
@@ -1557,6 +1585,11 @@ export default function SubtitlesPage() {
                 <>
                   <Spinner className="h-5 w-5" />
                   <span>{t("subtitles.requesting")}</span>
+                </>
+              ) : offline ? (
+                <>
+                  <SubtitlesIcon className="h-5 w-5 shrink-0" />
+                  <span>{t("subtitles.offlineSubmit")}</span>
                 </>
               ) : (
                 <>
@@ -1851,6 +1884,7 @@ const RequestCard = memo(function RequestCard({
         ? Math.round((request.done / request.total) * 100)
         : 0;
   const canCancel = request.can_cancel ?? working;
+  const { offline } = useAuth();
 
   const scope = request.whole_show
     ? t("subtitles.wholeShow")
@@ -2063,7 +2097,7 @@ const RequestCard = memo(function RequestCard({
               {isFailure ? (
                 <button
                   type="button"
-                  disabled={retrying}
+                  disabled={retrying || offline}
                   onClick={() => onRetry(request)}
                   aria-label={`${t("common.retry")} — ${request.title}`}
                   className="btn btn-filled btn-wrap min-w-0 flex-1 gap-1.5 px-4"

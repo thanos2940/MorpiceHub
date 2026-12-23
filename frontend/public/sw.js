@@ -59,6 +59,7 @@ self.addEventListener("install", (event) => {
       // 2. Discover and precache entry JS/CSS bundles referenced in index.html
       // This guarantees the app shell scripts/styles are cached before first offline use
       // while reusing the immutable HTTP cache populated during page boot.
+      const cachedBundleUrls = new Set();
       try {
         if (indexResponse && indexResponse.ok) {
           const htmlText = await indexResponse.clone().text();
@@ -70,6 +71,7 @@ self.addEventListener("install", (event) => {
           }
           await Promise.all(
             Array.from(bundleUrls).map(async (bundleUrl) => {
+              cachedBundleUrls.add(bundleUrl);
               try {
                 await cache.add(bundleUrl);
               } catch (err) {
@@ -80,6 +82,43 @@ self.addEventListener("install", (event) => {
         }
       } catch (err) {
         console.warn("[SW] Could not parse index.html for bundle precaching", err);
+      }
+
+      // 3. Precache all remaining lazy route, shared, widget, and guide chunks
+      // listed in the build-generated precache-manifest.json so every tab and guide
+      // works offline without having been visited online first.
+      try {
+        if (typeof fetch === "function") {
+          const manifestRes = await fetch(`${SCOPE_PATH}/precache-manifest.json`, {
+            cache: "reload",
+          });
+          if (manifestRes && manifestRes.ok) {
+            const manifest = await manifestRes.json();
+            const entries = Array.isArray(manifest)
+              ? manifest
+              : manifest && Array.isArray(manifest.assets)
+                ? manifest.assets
+                : [];
+            const toCache = entries
+              .filter((entry) => typeof entry === "string" && entry.length > 0)
+              .map((entry) =>
+                entry.startsWith("/") ? entry : `${SCOPE_PATH}/${entry.replace(/^\.?\//, "")}`
+              )
+              .filter((url) => !cachedBundleUrls.has(url));
+
+            await Promise.all(
+              toCache.map(async (assetUrl) => {
+                try {
+                  await cache.add(assetUrl);
+                } catch (err) {
+                  console.warn("[SW] Could not precache manifest asset", assetUrl, err);
+                }
+              })
+            );
+          }
+        }
+      } catch (err) {
+        console.warn("[SW] Could not load precache-manifest.json", err);
       }
     })
   );

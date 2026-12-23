@@ -85,7 +85,7 @@ test("ChatComposer uses a two-row mobile card collapsing to single-row at lg+ wi
   const attachIdx = composerSrc.indexOf("aria-label={attachLabel}");
   const streamIdx = composerSrc.indexOf("aria-pressed={Boolean(attachedStream)}");
   const newChatIdx = composerSrc.indexOf('aria-label={t("chat.newChat")}');
-  const sendIdx = composerSrc.indexOf('aria-label={t("chat.send")}');
+  const sendIdx = composerSrc.search(/aria-label=\{[^}]*t\("chat\.send"\)/);
 
   assert.ok(textareaIdx > 0, "Expected textarea in ChatComposer");
   assert.ok(textareaIdx < historyIdx, "Textarea should precede History in DOM focus order");

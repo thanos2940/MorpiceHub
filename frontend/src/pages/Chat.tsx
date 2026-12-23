@@ -832,7 +832,9 @@ function useIsDesktop(): boolean {
 
 const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean }) {
   const { t, i18n } = useTranslation();
-  const { user, sessionExpired } = useAuth();
+  const { user, offline, sessionExpired } = useAuth();
+  const offlineRef = useRef(offline);
+  offlineRef.current = offline;
   const { announce } = useLiveAnnouncer();
   const isAdminRef = useRef(user?.role === "admin");
   isAdminRef.current = user?.role === "admin";
@@ -1795,6 +1797,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       const hasImage = Boolean(
         imageToUse?.base64 || (chatOptions?.imageBase64 && chatOptions?.imageMimeType),
       );
+      if (offlineRef.current) return;
       const forceNew = Boolean(extra?.forceNewConversation);
       if ((!trimmed && !hasImage) || (isBusy() && !forceNew)) return;
 
@@ -3104,6 +3107,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           ) : threadLoadError !== null ? (
             <ThreadLoadRecoveryCard
               error={threadLoadError}
+              offline={offline}
               onRetry={openConversation}
               onNewChat={startNewChat}
             />
@@ -3304,6 +3308,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                     <ChatComposer
                       ref={landingComposerRef}
                       variant="landing"
+                      offline={offline}
                       hasPendingImage={Boolean(pendingImage)}
                       attachedStream={attachedStream}
                       activeSession={activeSession}
@@ -3324,7 +3329,9 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                       <button
                         key={key}
                         type="button"
+                        disabled={offline}
                         onClick={() => {
+                          if (offline) return;
                           const streamOverride = resolveQuickAskStream(stream, activeSession);
                           if (streamOverride) {
                             externalStreamHandoffRef.current = false;
@@ -3334,10 +3341,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                           }
                           void send(prompt, streamOverride);
                         }}
-                        className={`inline-flex min-h-[44px] min-w-[44px] items-center gap-1.5 whitespace-nowrap rounded-full px-3.5 py-2 text-footnote font-medium transition-[transform,background-color] duration-500 ease-spring active:scale-95 sm:px-4 sm:py-2.5 sm:text-subhead ${
+                        className={`inline-flex min-h-[44px] min-w-[44px] items-center gap-1.5 whitespace-nowrap rounded-full px-3.5 py-2 text-footnote font-medium transition-[transform,background-color,opacity] duration-500 ease-spring active:scale-95 disabled:opacity-45 sm:px-4 sm:py-2.5 sm:text-subhead ${
                           key === "owner"
                             ? "bg-accent/[0.14] text-accent-text shadow-[inset_0_0_0_1px_rgb(235_166_118/0.28)] hover:bg-accent/[0.2]"
-                            : "bg-surface-2 text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.12),inset_0_0_0_1px_rgb(255_255_255/0.08)] hover:bg-surface-3"
+                            : "bg-surface-2 text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.12),inset_0_0_0_1px_rgb(255_255_255/0.08)] hover:bg-surface-3 disabled:hover:bg-surface-2"
                         }`}
                       >
                         {key === "owner" && <SendIcon className="h-4 w-4 shrink-0" />}
@@ -3490,6 +3497,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
             ref={threadComposerRef}
             variant="thread"
             busy={busy}
+            offline={offline}
             hasPendingImage={Boolean(pendingImage)}
             attachedStream={attachedStream}
             activeSession={activeSession}
@@ -3574,6 +3582,7 @@ export const AttachedStreamBar = memo(function AttachedStreamBar({
 interface ChatComposerProps {
   variant: "landing" | "thread";
   busy?: boolean;
+  offline?: boolean;
   hasPendingImage: boolean;
   attachedStream?: PlaybackSession | null;
   activeSession?: PlaybackSession | null;
@@ -3594,6 +3603,7 @@ export const ChatComposer = memo(
     {
       variant,
       busy = false,
+      offline = false,
       hasPendingImage,
       attachedStream = null,
       activeSession = null,
@@ -3691,10 +3701,10 @@ export const ChatComposer = memo(
 
     const submitCurrent = useCallback(() => {
       const trimmed = input.trim();
-      if ((!trimmed && !hasPendingImage) || busy) return;
+      if ((!trimmed && !hasPendingImage) || busy || offline) return;
       onSubmit(input);
       clear();
-    }, [input, hasPendingImage, busy, onSubmit, clear]);
+    }, [input, hasPendingImage, busy, offline, onSubmit, clear]);
 
     const attachLabel = t("chat.attachImage", {
       defaultValue: lang === "el" ? "Επισύναψη εικόνας" : "Attach screenshot",
@@ -3709,7 +3719,11 @@ export const ChatComposer = memo(
           : "idle";
 
     const isLanding = variant === "landing";
-    const placeholderText = isLanding ? t("home.placeholder") : t("chat.placeholder");
+    const placeholderText = offline
+      ? t("chat.offlinePlaceholder")
+      : isLanding
+        ? t("home.placeholder")
+        : t("chat.placeholder");
     const textareaAriaLabel = isLanding ? t("home.inputLabel") : t("chat.inputLabel");
     const iconSizeClass = isLanding ? "h-5 w-5" : "h-[19px] w-[19px]";
     const attachedStreamTitle =
@@ -3788,10 +3802,11 @@ export const ChatComposer = memo(
               )}
               <button
                 type="button"
+                disabled={offline}
                 onClick={onAttachImageClick}
                 aria-label={attachLabel}
                 title={attachLabel}
-                className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-[transform,background-color,color] duration-200 active:scale-90 ${
+                className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-[transform,background-color,color] duration-200 active:scale-90 disabled:opacity-40 ${
                   hasPendingImage
                     ? "bg-accent/[0.16] text-accent-text ring-1 ring-inset ring-accent/30 lg:ring-0"
                     : "bg-surface-2 text-label-2 ring-1 ring-inset ring-sep hover:bg-surface-3 hover:text-label lg:bg-transparent lg:text-label-3 lg:ring-0 lg:hover:bg-transparent lg:hover:text-label"
@@ -3852,8 +3867,8 @@ export const ChatComposer = memo(
               ) : (
                 <button
                   type="submit"
-                  disabled={input.trim().length === 0 && !hasPendingImage}
-                  aria-label={t("chat.send")}
+                  disabled={offline || (input.trim().length === 0 && !hasPendingImage)}
+                  aria-label={offline ? t("chat.offlinePlaceholder") : t("chat.send")}
                   className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-accent-grad-from to-accent-grad-to text-accent-on active:scale-90 ${
                     isLanding
                       ? "shadow-[0_6px_18px_-6px_rgb(216_140_90/0.8)] transition-[transform,opacity,filter] duration-500 ease-spring disabled:opacity-40 disabled:saturate-50"
@@ -4759,21 +4774,28 @@ function CopyMessageButton({ text }: { text: string }) {
 
 export function ThreadLoadRecoveryCard({
   error,
+  offline = false,
   onRetry,
   onNewChat,
 }: {
   error: ThreadLoadError;
+  offline?: boolean;
   onRetry: (id: number) => void;
   onNewChat: () => void;
 }) {
   const { t } = useTranslation();
   const isNotFound = error.kind === "not_found";
+  const isOffline = offline && !isNotFound;
   const title = isNotFound
     ? t("chat.errors.conversation_not_found_title")
-    : t("chat.errors.conversation_load_failed_title");
+    : isOffline
+      ? t("chat.errors.conversation_offline_title")
+      : t("chat.errors.conversation_load_failed_title");
   const description = isNotFound
     ? t("chat.errors.conversation_not_found")
-    : t("chat.errors.conversation_load_failed");
+    : isOffline
+      ? t("chat.errors.conversation_offline")
+      : t("chat.errors.conversation_load_failed");
 
   return (
     <section
