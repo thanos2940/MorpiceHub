@@ -81,7 +81,7 @@ test("Layout swipes between the tab roots in tab-bar order and lets the pill fol
 test("swiping right on the chat pulls History out as a left drawer that swipes away", () => {
   const chat = readSrc("pages/Chat.tsx");
   assert.match(chat, /useTabSwipeLeading\(active \? historySwipe : null\)/);
-  assert.match(chat, /import type \{ DrawerHandle \} from "\.\.\/components\/Drawer";/);
+  assert.match(chat, /import \{ Drawer, type DrawerHandle \} from "\.\.\/components\/Drawer";/);
   assert.match(chat, /peeking=\{historyPeeking\}/);
 
   const sheet = readSrc("components/ChatHistorySheet.tsx");
