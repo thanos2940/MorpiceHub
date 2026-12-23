@@ -8,6 +8,14 @@
  * - Literal source characters inside codespans and code blocks are preserved.
  */
 
+import {
+  BLANK_LINE_RE,
+  THEMATIC_BREAK_RE,
+  QUOTE_PREFIX_RE,
+  matchFenceOpen,
+  matchesFenceClose,
+} from "./markdownSyntax";
+
 export interface HeadingToken {
   type: "heading";
   depth: 1 | 2 | 3 | 4 | 5 | 6;
@@ -156,12 +164,8 @@ type RefLinkMap = Map<string, RefLink>;
 const ASCII_PUNCT = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
 const HTML_BLOCK_TAG_RE =
   /^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[\s>]|\/?>|$)/i;
-const BLANK_RE = /^[ \t]*$/;
-const HR_RE = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
 const ATX_RE = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$/;
 const SETEXT_RE = /^ {0,3}(=+|-+)[ \t]*$/;
-const FENCE_RE = /^( {0,3})(`{3,}|~{3,})(.*)$/;
-const QUOTE_RE = /^ {0,3}>[ \t]?/;
 const LIST_RE = /^( {0,3})(?:([-+*])|(\d{1,9})([.)]))(?:([ \t]+)(.*)|())$/;
 const TASK_RE = /^\[([ xX])\](?:[ \t]+|$)/;
 const HTML1_OPEN_RE = /^ {0,3}<(?:pre|script|style|textarea)(?:[\s>]|$)/i;
@@ -218,11 +222,6 @@ function stripCols(line: string, maxCols: number): string {
     }
   }
   return line.slice(i);
-}
-
-function isOpenFence(line: string): RegExpMatchArray | null {
-  const m = line.match(FENCE_RE);
-  return m && !(m[2][0] === "`" && m[3].includes("`")) ? m : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -349,7 +348,7 @@ function htmlBlockType(line: string): number {
   if (s.startsWith("<![CDATA[")) return 5;
   if (HTML_BLOCK_TAG_RE.test(line)) return 6;
   const end = scanInlineHtml(s, 0);
-  if (end !== -1 && BLANK_RE.test(s.slice(end))) return 7;
+  if (end !== -1 && BLANK_LINE_RE.test(s.slice(end))) return 7;
   return 0;
 }
 
@@ -424,7 +423,7 @@ function tryParseRefDef(lines: string[], startIdx: number, links: RefLinkMap): n
 
   let rest = s.slice(close + 2).trimStart();
   let consumed = 1;
-  if (!rest && startIdx + 1 < lines.length && !BLANK_RE.test(lines[startIdx + 1])) {
+  if (!rest && startIdx + 1 < lines.length && !BLANK_LINE_RE.test(lines[startIdx + 1])) {
     rest = lines[startIdx + 1].trimStart();
     consumed = 2;
   }
@@ -437,12 +436,12 @@ function tryParseRefDef(lines: string[], startIdx: number, links: RefLinkMap): n
   if (trimmedAfter) {
     if (after[0] !== " " && after[0] !== "\t") return 0;
     const t = parseTitle(trimmedAfter, 0);
-    if (!t || !BLANK_RE.test(trimmedAfter.slice(t.end))) return 0;
+    if (!t || !BLANK_LINE_RE.test(trimmedAfter.slice(t.end))) return 0;
     title = t.title;
   } else if (startIdx + consumed < lines.length) {
     const next = lines[startIdx + consumed].trim();
     const t = parseTitle(next, 0);
-    if (t && BLANK_RE.test(next.slice(t.end))) {
+    if (t && BLANK_LINE_RE.test(next.slice(t.end))) {
       title = t.title;
       consumed += 1;
     }
@@ -465,7 +464,7 @@ interface ListMarker {
 }
 
 function matchListMarker(line: string): ListMarker | null {
-  if (HR_RE.test(line)) return null;
+  if (THEMATIC_BREAK_RE.test(line)) return null;
   const m = line.match(LIST_RE);
   if (!m) return null;
   const indent = m[1].length;
@@ -493,11 +492,11 @@ function matchListMarker(line: string): ListMarker | null {
 function canInterruptParagraph(lines: string[], idx: number): boolean {
   const line = lines[idx];
   if (
-    BLANK_RE.test(line) ||
+    BLANK_LINE_RE.test(line) ||
     ATX_RE.test(line) ||
-    HR_RE.test(line) ||
-    QUOTE_RE.test(line) ||
-    isOpenFence(line)
+    THEMATIC_BREAK_RE.test(line) ||
+    QUOTE_PREFIX_RE.test(line) ||
+    matchFenceOpen(line)
   ) {
     return true;
   }
@@ -519,7 +518,7 @@ function parseBlocks(lines: string[], links: RefLinkMap): BlockToken[] {
   while (i < lines.length) {
     const line = lines[i];
 
-    if (BLANK_RE.test(line)) {
+    if (BLANK_LINE_RE.test(line)) {
       i += 1;
       continue;
     }
@@ -529,7 +528,7 @@ function parseBlocks(lines: string[], links: RefLinkMap): BlockToken[] {
       const code: string[] = [];
       let last = -1;
       while (i < lines.length) {
-        if (BLANK_RE.test(lines[i])) {
+        if (BLANK_LINE_RE.test(lines[i])) {
           code.push("");
           i += 1;
         } else if (indentCols(lines[i]) >= 4) {
@@ -545,17 +544,14 @@ function parseBlocks(lines: string[], links: RefLinkMap): BlockToken[] {
     }
 
     // Fenced code block
-    const fence = isOpenFence(line);
+    const fence = matchFenceOpen(line);
     if (fence) {
-      const openIndent = fence[1].length;
-      const ch = fence[2][0];
-      const len = fence[2].length;
-      const info = unescape(fence[3].trim());
+      const openIndent = fence.indent;
+      const info = unescape(fence.info.trim());
       const code: string[] = [];
       i += 1;
       while (i < lines.length) {
-        const cm = lines[i].match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
-        if (cm && cm[1][0] === ch && cm[1].length >= len) {
+        if (matchesFenceClose(lines[i], fence)) {
           i += 1;
           break;
         }
@@ -577,17 +573,17 @@ function parseBlocks(lines: string[], links: RefLinkMap): BlockToken[] {
     }
 
     // Horizontal rule
-    if (HR_RE.test(line)) {
+    if (THEMATIC_BREAK_RE.test(line)) {
       tokens.push({ type: "hr" });
       i += 1;
       continue;
     }
 
     // Blockquote
-    if (QUOTE_RE.test(line)) {
+    if (QUOTE_PREFIX_RE.test(line)) {
       const qlines: string[] = [];
       while (i < lines.length) {
-        const qm = lines[i].match(QUOTE_RE);
+        const qm = lines[i].match(QUOTE_PREFIX_RE);
         if (!qm) break;
         qlines.push(lines[i].slice(qm[0].length));
         i += 1;
@@ -615,7 +611,7 @@ function parseBlocks(lines: string[], links: RefLinkMap): BlockToken[] {
         }
       } else {
         i += 1;
-        while (i < lines.length && !BLANK_RE.test(lines[i])) i += 1;
+        while (i < lines.length && !BLANK_LINE_RE.test(lines[i])) i += 1;
       }
       continue;
     }
@@ -654,7 +650,7 @@ function parseBlocks(lines: string[], links: RefLinkMap): BlockToken[] {
         let blanks = 0;
 
         while (i < lines.length) {
-          if (BLANK_RE.test(lines[i])) {
+          if (BLANK_LINE_RE.test(lines[i])) {
             blanks += 1;
             i += 1;
             continue;
@@ -712,11 +708,11 @@ function parseBlocks(lines: string[], links: RefLinkMap): BlockToken[] {
           while (i < lines.length) {
             const rl = lines[i];
             if (
-              BLANK_RE.test(rl) ||
+              BLANK_LINE_RE.test(rl) ||
               ATX_RE.test(rl) ||
-              HR_RE.test(rl) ||
-              QUOTE_RE.test(rl) ||
-              isOpenFence(rl) ||
+              THEMATIC_BREAK_RE.test(rl) ||
+              QUOTE_PREFIX_RE.test(rl) ||
+              matchFenceOpen(rl) ||
               matchListMarker(rl) !== null
             ) {
               break;
@@ -736,7 +732,7 @@ function parseBlocks(lines: string[], links: RefLinkMap): BlockToken[] {
     i += 1;
     let setext: 1 | 2 | null = null;
     while (i < lines.length) {
-      if (BLANK_RE.test(lines[i])) break;
+      if (BLANK_LINE_RE.test(lines[i])) break;
       const sm = lines[i].match(SETEXT_RE);
       if (sm) {
         setext = sm[1][0] === "=" ? 1 : 2;
