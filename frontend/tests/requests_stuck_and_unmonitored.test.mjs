@@ -359,3 +359,131 @@ test("Requests progress status labels omit truncate and allow wrapping on mobile
   }
 });
 
+test("Watchlist syncing hint is hidden on active downloading, idle downloading, importing, and stuck cards with in_library: false", async () => {
+  const cases = [
+    {
+      name: "active downloading",
+      item: {
+        status: "downloading",
+        progress: 42,
+        eta: "14m",
+        download_speed: "12.4 MB/s",
+        in_library: false,
+        held_reason: null,
+        stuck_reason: null,
+        stuck_message: null,
+      },
+      expectedActionKey: "requests.cancelRequest",
+    },
+    {
+      name: "idle downloading",
+      item: {
+        status: "downloading",
+        progress: 0,
+        eta: null,
+        download_speed: "0 B/s",
+        in_library: false,
+        held_reason: null,
+        stuck_reason: null,
+        stuck_message: null,
+      },
+      expectedActionKey: "requests.cancelRequest",
+    },
+    {
+      name: "importing",
+      item: {
+        status: "importing",
+        progress: 100,
+        eta: null,
+        download_speed: "0 B/s",
+        in_library: false,
+        held_reason: null,
+        stuck_reason: null,
+        stuck_message: null,
+      },
+      expectedActionKey: "requests.cancelRequest",
+    },
+    {
+      name: "stuck",
+      item: {
+        status: "stuck",
+        progress: 42,
+        in_library: false,
+        held_reason: null,
+        needs_owner: false,
+      },
+      expectedActionKey: "common.moreActions",
+    },
+  ];
+
+  for (const lang of ["en", "el"]) {
+    const syncingHint = i18n.getFixedT(lang)("requests.syncingFromWatchlist");
+    for (const { name, item, expectedActionKey } of cases) {
+      const html = await renderCard(item, { lang });
+      assert.ok(
+        !html.includes(syncingHint),
+        `${name} card (${lang}) with in_library: false must not render syncingFromWatchlist hint`,
+      );
+      assert.ok(
+        html.includes(i18n.getFixedT(lang)(expectedActionKey)),
+        `${name} card (${lang}) must keep its valid footer action`,
+      );
+    }
+  }
+});
+
+test("Watchlist syncing hint renders on unheld queued cards outside the library in EN and EL", async () => {
+  for (const lang of ["en", "el"]) {
+    const syncingHint = i18n.getFixedT(lang)("requests.syncingFromWatchlist");
+
+    const queuedHtml = await renderCard(
+      {
+        status: "queued",
+        progress: 0,
+        in_library: false,
+        held_reason: null,
+        stuck_reason: null,
+        stuck_message: null,
+      },
+      { lang },
+    );
+    assert.ok(
+      queuedHtml.includes(syncingHint),
+      `Unheld queued card (${lang}) with in_library: false must render syncingFromWatchlist hint`,
+    );
+
+    const heldQueuedHtml = await renderCard(
+      {
+        status: "queued",
+        progress: 0,
+        in_library: false,
+        held_reason: "pending_approval",
+        stuck_reason: null,
+        stuck_message: null,
+      },
+      { lang },
+    );
+    assert.ok(
+      !heldQueuedHtml.includes(syncingHint),
+      `Held queued card (${lang}) must not render syncingFromWatchlist hint`,
+    );
+
+    const inLibraryQueuedHtml = await renderCard(
+      {
+        status: "queued",
+        progress: 0,
+        in_library: true,
+        held_reason: null,
+        stuck_reason: null,
+        stuck_message: null,
+      },
+      { lang },
+    );
+    assert.ok(
+      !inLibraryQueuedHtml.includes(syncingHint),
+      `Queued card (${lang}) already in library must not render syncingFromWatchlist hint`,
+    );
+  }
+});
+
+

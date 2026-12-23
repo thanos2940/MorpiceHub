@@ -20,6 +20,19 @@ const server = await createServer({
 const { splitStreamingMarkdownBlocks } = await server.ssrLoadModule(
   "./src/utils/markdownBlocks.ts",
 );
+const { balanceStreamingInlineMarkdown } = await server.ssrLoadModule(
+  "./src/utils/balanceInlineMarkdown.ts",
+);
+const {
+  BLANK_LINE_RE,
+  THEMATIC_BREAK_RE,
+  QUOTE_PREFIX_RE,
+  FENCE_OPEN_RE,
+  FENCE_CLOSE_RE,
+  stripQuotePrefix,
+  matchFenceOpen,
+  matchesFenceClose,
+} = await server.ssrLoadModule("./src/utils/markdownSyntax.ts");
 const { default: Markdown } = await server.ssrLoadModule("./src/components/Markdown.tsx");
 test.after(() => server.close());
 
@@ -763,4 +776,124 @@ test("index.css keeps overflow-wrap: anywhere on .prose-hub while resetting tabl
   assert.ok(tdRuleMatch, "Expected .prose-hub td rule in index.css");
   assert.match(tdRuleMatch[1], /max-width:\s*260px;/, ".prose-hub td must cap cell width for verbose descriptions");
 });
+
+test("markdownSyntax helpers handle nested blockquotes, backtick info-string guards, and relaxed fence indents", () => {
+  // Exported CommonMark regexes
+  assert.ok(BLANK_LINE_RE.test("   \t "));
+  assert.ok(!BLANK_LINE_RE.test(" a "));
+  assert.ok(THEMATIC_BREAK_RE.test("   - - - "));
+  assert.ok(QUOTE_PREFIX_RE.test("  > quoted"));
+  assert.ok(FENCE_OPEN_RE.test("  ```ts"));
+  assert.ok(FENCE_CLOSE_RE.test("   ```  "));
+
+  // Nested blockquote stripping
+  assert.deepEqual(stripQuotePrefix("plain line"), { depth: 0, rest: "plain line" });
+  assert.deepEqual(stripQuotePrefix("> >   nested"), { depth: 2, rest: "  nested" });
+  assert.deepEqual(stripQuotePrefix("   > >\t```js"), { depth: 2, rest: "```js" });
+
+  // Opening fence matching & CommonMark backtick-in-info-string guard
+  assert.deepEqual(matchFenceOpen("  ```ts"), {
+    char: "`",
+    length: 3,
+    indent: 2,
+    info: "ts",
+  });
+  assert.equal(matchFenceOpen("    ```ts"), null, "4-space indent is not a CommonMark opening fence");
+  assert.equal(
+    matchFenceOpen("```js `inline`"),
+    null,
+    "Backtick fence info string must not contain backticks",
+  );
+  assert.deepEqual(matchFenceOpen("~~~js `ok`"), {
+    char: "~",
+    length: 3,
+    indent: 0,
+    info: "js `ok`",
+  });
+
+  // Closing fence matching (strict vs. relaxed indent)
+  const fence = { char: "`", length: 4 };
+  assert.equal(matchesFenceClose("   ````  ", fence), true);
+  assert.equal(matchesFenceClose("   `````", fence), true);
+  assert.equal(matchesFenceClose("```", fence), false, "Shorter closing fence must not match");
+  assert.equal(matchesFenceClose("~~~~", fence), false, "Mismatched fence char must not match");
+  assert.equal(matchesFenceClose("```` trailing", fence), false, "Trailing text invalidates close");
+  assert.equal(matchesFenceClose("    ````", fence), false, "Strict close rejects 4-space indent");
+  assert.equal(
+    matchesFenceClose("    ````\t", fence, true),
+    true,
+    "Relaxed close allows list-indented closing fences",
+  );
+});
+
+test("Markdown utilities handle nested blockquote fences, list-indented fences, backtick info guards, and openIndent stripping", () => {
+  // Blockquote-nested fence stays intact across quoted blank lines and exits on shallower depth
+  const quotedFence = [
+    "> > ```ts",
+    "> > const a = 1;",
+    "> >",
+    "> > const b = 2;",
+    ">",
+    "> After shallower quote",
+    "",
+    "Following paragraph.",
+  ].join("\n");
+  const quotedRes = splitStreamingMarkdownBlocks(quotedFence);
+  assert.deepEqual(quotedRes.completed, [
+    "> > ```ts\n> > const a = 1;\n> >\n> > const b = 2;\n>\n> After shallower quote",
+  ]);
+  assert.equal(quotedRes.tail, "Following paragraph.");
+
+  // Nested blockquote fence in balanceStreamingInlineMarkdown does not auto-close delimiters inside code
+  const quotedOpenFence = "> > ```ts\n> > const x = **not bold";
+  assert.equal(balanceStreamingInlineMarkdown(quotedOpenFence), quotedOpenFence);
+
+  // List-indented fences stay intact across blank lines and split cleanly after closing
+  const listIndentedFence = [
+    "- Step 1:",
+    "    ```bash",
+    "    echo one",
+    "",
+    "    echo two",
+    "    ```",
+    "",
+    "After list.",
+  ].join("\n");
+  const listFenceRes = splitStreamingMarkdownBlocks(listIndentedFence);
+  assert.deepEqual(listFenceRes.completed, [
+    "- Step 1:\n    ```bash\n    echo one\n\n    echo two\n    ```",
+  ]);
+  assert.equal(listFenceRes.tail, "After list.");
+
+  // Backtick info-string guard prevents false fence opening across splitter, balancer, and renderer
+  const backtickInfoDoc = "```bad`info\n**still bold\n\nNext paragraph.";
+  const backtickInfoBlocks = splitStreamingMarkdownBlocks(backtickInfoDoc);
+  assert.deepEqual(backtickInfoBlocks.completed, ["```bad`info\n**still bold"]);
+  assert.equal(backtickInfoBlocks.tail, "Next paragraph.");
+  assert.equal(
+    balanceStreamingInlineMarkdown("```code``` **still bold"),
+    "```code``` **still bold**",
+  );
+  assert.equal(
+    balanceStreamingInlineMarkdown("```bad`info\n**still bold"),
+    "```bad`info\n**still bold```",
+  );
+  const backtickInfoHtml = renderMarkdownHtml("```bad`info\nplain");
+  assert.ok(!backtickInfoHtml.includes("<pre><code"), `Must not render code block: ${backtickInfoHtml}`);
+
+  // Tilde fence allows backticks in info string
+  const tildeBacktickInfoHtml = renderMarkdownHtml("~~~foo`bar\nconst x = 1;\n~~~");
+  assert.ok(
+    tildeBacktickInfoHtml.includes("<pre><code") && tildeBacktickInfoHtml.includes("const x = 1;"),
+    `Expected tilde fence with backtick in info string to render code block: ${tildeBacktickInfoHtml}`,
+  );
+
+  // Indented opening fence strips up to openIndent leading spaces from code lines
+  const indentedFenceHtml = renderMarkdownHtml("  ```js\n  const a = 1;\n    const b = 2;\n  ```");
+  assert.ok(
+    indentedFenceHtml.includes('<pre><code class="language-js">const a = 1;\n  const b = 2;</code></pre>'),
+    `Expected openIndent leading spaces to be stripped: ${indentedFenceHtml}`,
+  );
+});
+
 

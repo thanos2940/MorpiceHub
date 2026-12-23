@@ -15,7 +15,7 @@ import { useReportIssue } from "./Layout";
  */
 
 /** Reason codes the copy catalogue covers; anything else falls back to `unknown`. */
-const KNOWN_REASONS: StuckReason[] = [
+export const KNOWN_REASONS: readonly StuckReason[] = [
   "no_space",
   "import_failed",
   "import_stuck",
@@ -29,19 +29,25 @@ const KNOWN_REASONS: StuckReason[] = [
   "unknown",
 ];
 
+export function isKnownStuckReason(
+  reason: string | null | undefined,
+): reason is StuckReason {
+  return Boolean(reason) && (KNOWN_REASONS as readonly string[]).includes(reason!);
+}
+
 export function useStuckCopy() {
   const { t } = useTranslation();
   const { owner_name: owner } = useAppConfig();
 
   return (reason: StuckReason | null | undefined, fallbackBlurb?: string | null) => {
-    const key: StuckReason =
-      reason && KNOWN_REASONS.includes(reason) ? reason : "unknown";
+    const known = isKnownStuckReason(reason);
+    const key: StuckReason = known ? reason : "unknown";
     return {
       title: t(`status.stuck.reasons.${key}.title`),
       // A reason code the frontend has not learned yet still has the backend's
       // own sentence attached; prefer that over the generic "something's wrong".
       blurb:
-        reason && !KNOWN_REASONS.includes(reason) && fallbackBlurb
+        reason && !known && fallbackBlurb
           ? fallbackBlurb
           : t(`status.stuck.reasons.${key}.blurb`, { owner }),
     };
