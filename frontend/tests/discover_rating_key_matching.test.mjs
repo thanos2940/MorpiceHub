@@ -16,7 +16,7 @@ const server = await createServer({
 const requestsMod = await server.ssrLoadModule("./src/pages/Requests.tsx");
 
 const {
-  buildDiscoverRequestIndex,
+  buildDiscoverStatusIndex,
   matchDiscoverCandidateStatus,
   buildWatchlistKeyIndex,
   resolveItemRatingKey,
@@ -44,7 +44,7 @@ function makeRequest(overrides = {}) {
 }
 
 test("matchDiscoverCandidateStatus matches exact rating_key and does not collide on remakes", () => {
-  const index = buildDiscoverRequestIndex([
+  const index = buildDiscoverStatusIndex([
     makeRequest({
       id: "10",
       rating_key: "rk-dune-2021",
@@ -73,7 +73,7 @@ test("matchDiscoverCandidateStatus matches exact rating_key and does not collide
 });
 
 test("matchDiscoverCandidateStatus disambiguates movie and show pairs sharing a title", () => {
-  const index = buildDiscoverRequestIndex([
+  const index = buildDiscoverStatusIndex([
     makeRequest({
       id: "20",
       rating_key: null,
@@ -119,7 +119,7 @@ test("matchDiscoverCandidateStatus disambiguates movie and show pairs sharing a 
 });
 
 test("matchDiscoverCandidateStatus handles null-year fallback safely without crashing", () => {
-  const index = buildDiscoverRequestIndex([
+  const index = buildDiscoverStatusIndex([
     makeRequest({
       id: "30",
       rating_key: null,
@@ -165,7 +165,7 @@ test("matchDiscoverCandidateStatus handles null-year fallback safely without cra
 });
 
 test("matchDiscoverCandidateStatus skips composite fallback when both sides have distinct rating_keys", () => {
-  const index = buildDiscoverRequestIndex([
+  const index = buildDiscoverStatusIndex([
     makeRequest({
       id: "40",
       rating_key: "rk-dune-2021",
@@ -185,8 +185,8 @@ test("matchDiscoverCandidateStatus skips composite fallback when both sides have
   );
 });
 
-test("buildDiscoverRequestIndex ignores cancelled requests and hiddenWatchlistKeys", () => {
-  const index = buildDiscoverRequestIndex(
+test("buildDiscoverStatusIndex ignores cancelled requests and hiddenWatchlistKeys", () => {
+  const index = buildDiscoverStatusIndex(
     [
       makeRequest({
         id: "50",
@@ -329,7 +329,10 @@ test("Requests.tsx clears requestedKeys on cancel and watchlist removal and rend
     discoverSrc.includes("matchDiscoverCandidateStatus(c, discoverStatusIndex)"),
     "Discover rows must match via matchDiscoverCandidateStatus",
   );
-  // Distinct year and media type badges
-  assert.match(discoverSrc, /\{(?:c|candidate)\.year != null && \(\s*<span[^>]*>\s*\{(?:c|candidate)\.year\}/);
-  assert.match(discoverSrc, /<span[^>]*>\s*\{mediaTypeLabel\}/);
+  // Dedicated dot-separated year and media type metadata line
+  assert.match(
+    discoverSrc,
+    /\[(?:c|candidate)\.year,\s*mediaTypeLabel\]\.filter\(Boolean\)\.join\(" · "\)/,
+  );
+  assert.match(discoverSrc, /<p[^>]*>\s*\{metadataLine\}\s*<\/p>/);
 });

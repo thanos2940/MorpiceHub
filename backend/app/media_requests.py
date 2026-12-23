@@ -37,6 +37,7 @@ from app.integrations.base import (
     async_ttl_cache,
     call_integration,
     is_service_in_maintenance,
+    log_integration_failure,
 )
 from app.integrations.download_health import (
     diagnose as diagnose_download_health,
@@ -882,7 +883,7 @@ async def is_media_complete_on_server(
     return await _plex_has_title(title, year, media_type)
 
 
-@async_ttl_cache(ttl=TTL_METADATA, maxsize=512)
+@async_ttl_cache(ttl=TTL_METADATA, maxsize=512, cache_none=False, service="plex")
 async def _resolve_plex_url(
     title: str,
     year: int | None,
@@ -1527,11 +1528,22 @@ async def _fetch_pulsarr_limit_summary(
 ) -> dict[str, Any] | None:
     if not pulsarr.configured:
         return None
+    if is_service_in_maintenance("pulsarr"):
+        log.debug(
+            "Skipping Pulsarr limit summary for %s (pulsarr in maintenance mode)",
+            user.username,
+        )
+        return None
     try:
         if pid := await ensure_pulsarr_user_id(user, session):
             return await pulsarr.get_user_limit_summary(pid)
     except Exception as exc:  # noqa: BLE001 - best-effort limit lookup
-        log.warning("Could not fetch Pulsarr limit summary for %s: %s", user.username, exc)
+        log_integration_failure(
+            log,
+            f"Could not fetch Pulsarr limit summary for {user.username}",
+            exc,
+            service="pulsarr",
+        )
     return None
 
 
@@ -1905,11 +1917,21 @@ async def remove_watchlist_request(
 
     limit_summary: dict[str, Any] | None = None
     if refresh_quota and pulsarr.configured:
-        try:
-            if pid := await ensure_pulsarr_user_id(user, session):
-                limit_summary = await pulsarr.get_user_limit_summary(pid)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("Could not refresh Pulsarr quota after watchlist removal: %s", exc)
+        if is_service_in_maintenance("pulsarr"):
+            log.debug(
+                "Skipping Pulsarr quota refresh after watchlist removal (pulsarr in maintenance mode)"
+            )
+        else:
+            try:
+                if pid := await ensure_pulsarr_user_id(user, session):
+                    limit_summary = await pulsarr.get_user_limit_summary(pid)
+            except Exception as exc:  # noqa: BLE001
+                log_integration_failure(
+                    log,
+                    "Could not refresh Pulsarr quota after watchlist removal",
+                    exc,
+                    service="pulsarr",
+                )
 
     return {
         "ok": True,
@@ -2017,6 +2039,14 @@ async def fetch_upcoming_and_recent(
         else _noop_result("sonarr", []),
     )
 
+    circuit_breakers: dict[str, int] = {}
+    for outcome in (recent_outcome, radarr_outcome, sonarr_outcome):
+        exc = outcome.exception
+        if isinstance(exc, CircuitBreakerOpenError):
+            svc = (outcome.service or exc.service or "").strip().lower()
+            if svc:
+                circuit_breakers[svc] = max(0, int(exc.retry_after))
+
     recently_added: list[dict[str, Any]] = []
     if include_recent and isinstance(recent_outcome.value, list):
         recently_added = recent_outcome.value
@@ -2045,4 +2075,5 @@ async def fetch_upcoming_and_recent(
         "shows_upcoming": shows_upcoming,
         "degraded": degraded,
         "maintenance": maintenance,
+        "circuit_breakers": circuit_breakers,
     }

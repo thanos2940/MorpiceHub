@@ -12,6 +12,7 @@ from sqlmodel import Session
 from app import media_requests, subtitles
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
+    CircuitBreakerOpenError,
     IntegrationError,
     ServiceMaintenanceError,
     call_integration,
@@ -596,3 +597,103 @@ def test_playback_checkup_maintenance_and_degraded(
     assert body_err["maintenance"] == []
     assert "tautulli" in body_err["degraded"]
     assert "CHECKUP_SECRET_42" not in body_err["degraded"]["tautulli"]
+
+
+def test_playback_checkup_propagates_stream_data_failures_without_caching(
+    as_viewer: TestClient,
+    monkeypatch,
+    caplog,
+):
+    status_router._compute_playback_checkup.cache_clear()
+    monkeypatch.setattr(tautulli, "base_url", "http://tautulli.test:8181")
+    monkeypatch.setattr(tautulli, "api_key", "tautulli-key")
+
+    transcode_rows = [
+        {
+            "row_id": 501,
+            "title": "Dune",
+            "player": "Samsung TV",
+            "platform": "Tizen",
+            "transcode_decision": "transcode",
+        },
+        {
+            "row_id": 502,
+            "title": "Arrival",
+            "player": "Samsung TV",
+            "platform": "Tizen",
+            "transcode_decision": "transcode",
+        },
+    ]
+
+    async def fake_history(tautulli_user_id, length=10, *, grouping=None):
+        return transcode_rows
+
+    monkeypatch.setattr(tautulli, "get_user_history", fake_history)
+
+    # 1. IntegrationError from get_stream_data -> degraded["tautulli"], not cached.
+    async def fail_stream_integration(row_id):
+        raise IntegrationError(
+            "tautulli",
+            "HTTP 503: stream lookup failed (apikey=STREAM_SECRET_77)",
+            status_code=503,
+        )
+
+    monkeypatch.setattr(tautulli, "get_stream_data", fail_stream_integration)
+    resp_err = as_viewer.get("/api/status/playback-checkup")
+    assert resp_err.status_code == 200
+    body_err = resp_err.json()
+    assert body_err["issue"] is None
+    assert body_err["maintenance"] == []
+    assert "tautulli" in body_err["degraded"]
+    assert "STREAM_SECRET_77" not in body_err["degraded"]["tautulli"]
+    assert status_router._compute_playback_checkup.cache_has("1001") is False
+
+    # 2. CircuitBreakerOpenError from get_stream_data -> degraded["tautulli"], no warnings, not cached.
+    async def fail_stream_breaker(row_id):
+        raise CircuitBreakerOpenError("tautulli", retry_after=30)
+
+    monkeypatch.setattr(tautulli, "get_stream_data", fail_stream_breaker)
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="app.routers.status"):
+        resp_cb = as_viewer.get("/api/status/playback-checkup")
+    assert resp_cb.status_code == 200
+    body_cb = resp_cb.json()
+    assert body_cb["issue"] is None
+    assert body_cb["maintenance"] == []
+    assert "tautulli" in body_cb["degraded"]
+    assert _warnings_only(caplog.records) == []
+    assert status_router._compute_playback_checkup.cache_has("1001") is False
+
+    # 3. ServiceMaintenanceError from get_stream_data -> maintenance: ["tautulli"], no warnings, not cached.
+    async def fail_stream_maint(row_id):
+        raise ServiceMaintenanceError("tautulli")
+
+    monkeypatch.setattr(tautulli, "get_stream_data", fail_stream_maint)
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="app.routers.status"):
+        resp_maint = as_viewer.get("/api/status/playback-checkup")
+    assert resp_maint.status_code == 200
+    assert resp_maint.json() == {
+        "issue": None,
+        "degraded": {},
+        "maintenance": ["tautulli"],
+    }
+    assert _warnings_only(caplog.records) == []
+    assert status_router._compute_playback_checkup.cache_has("1001") is False
+
+    # 4. Once Tautulli recovers, the next call succeeds immediately and caches the diagnosis.
+    async def ok_stream_data(row_id):
+        return {
+            "video_full_resolution": "1080p",
+            "stream_video_full_resolution": "720p",
+            "stream_subtitle_decision": "copy",
+        }
+
+    monkeypatch.setattr(tautulli, "get_stream_data", ok_stream_data)
+    resp_ok = as_viewer.get("/api/status/playback-checkup")
+    assert resp_ok.status_code == 200
+    body_ok = resp_ok.json()
+    assert body_ok["degraded"] == {}
+    assert body_ok["maintenance"] == []
+    assert body_ok["issue"]["kind"] == "quality_downscale"
+    assert status_router._compute_playback_checkup.cache_has("1001") is True

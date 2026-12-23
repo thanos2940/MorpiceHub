@@ -4,9 +4,21 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { I18nextProvider } from "react-i18next";
+import { MemoryRouter } from "react-router-dom";
 import { createServer } from "vite";
 
+if (!globalThis.document) {
+  globalThis.document = { documentElement: { lang: "en" } };
+}
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const chatPageSrc = fs.readFileSync(
+  path.resolve(__dirname, "../src/pages/Chat.tsx"),
+  "utf8",
+);
 const chatWidgetsSrc = fs.readFileSync(
   path.resolve(__dirname, "../src/components/ChatWidgets.tsx"),
   "utf8",
@@ -40,7 +52,21 @@ const {
   resolveQuotaWatchlistStatus,
   sliceWidgetItems,
 } = await server.ssrLoadModule("./src/utils/chatWidgets.ts");
+const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
+const i18n = i18nMod.default;
+const { ChatWidgets } = await server.ssrLoadModule("./src/components/ChatWidgets.tsx");
 test.after(() => server.close());
+
+async function renderWidgetsInLang(lang, props) {
+  await i18n.changeLanguage(lang);
+  return renderToStaticMarkup(
+    React.createElement(
+      I18nextProvider,
+      { i18n },
+      React.createElement(MemoryRouter, null, React.createElement(ChatWidgets, props)),
+    ),
+  );
+}
 
 test("stripDiacritics removes Greek tonos and preserves base letters", () => {
   assert.equal(stripDiacritics("Επιλογές"), "Επιλογες");
@@ -681,4 +707,167 @@ test("resolveQuotaWatchlistStatus prioritizes held, stuck, importing, and downlo
     resolveQuotaWatchlistStatus({ status: "watchlisted", on_server: true }).resolvedStatus,
     "available",
   );
+});
+
+test("Chat.tsx computes canRequestMedia and forwards canRequest through MessageBubble to ChatWidgets", () => {
+  assert.match(
+    chatPageSrc,
+    /const canRequestMedia = Boolean\(user && \(user\.role === "admin" \|\| user\.can_request\)\);/,
+    "ChatPage must compute canRequestMedia matching backend admin-or-can_request rule",
+  );
+  assert.match(
+    chatPageSrc,
+    /<MessageBubble[\s\S]*?canRequest=\{canRequestMedia\}/,
+    "ChatPage must pass canRequest={canRequestMedia} to MessageBubble",
+  );
+  assert.match(
+    chatPageSrc,
+    /export const MessageBubble = memo\(function MessageBubble\(\{[\s\S]*?canRequest = false,/,
+    "MessageBubble must default canRequest to false (fail closed)",
+  );
+  assert.match(
+    chatPageSrc,
+    /<ChatWidgets[\s\S]*?canRequest=\{canRequest\}/,
+    "MessageBubble must forward canRequest to ChatWidgets",
+  );
+});
+
+test("MediaStatusWidget gates Request and Search again actions on canRequest while preserving read-only actions", async () => {
+  const onActionPrompt = () => {};
+
+  const requestableWidget = {
+    kind: "media_status",
+    title: "Arrival",
+    year: 2016,
+    media_type: "movie",
+    poster: null,
+    on_server: false,
+    in_library: false,
+    held_by_limit: false,
+  };
+
+  // Default (omitted canRequest) fails closed: no Request button and no empty action bar
+  const omittedHtml = await renderWidgetsInLang("en", {
+    widgets: [requestableWidget],
+    onActionPrompt,
+  });
+  assert.doesNotMatch(omittedHtml, /Request — Arrival/);
+  assert.doesNotMatch(omittedHtml, /border-t border-separator px-3\.5 py-2\.5/);
+
+  // Explicit canRequest=false also hides Request button
+  const deniedHtml = await renderWidgetsInLang("en", {
+    widgets: [requestableWidget],
+    onActionPrompt,
+    canRequest: false,
+  });
+  assert.doesNotMatch(deniedHtml, /Request — Arrival/);
+  assert.doesNotMatch(deniedHtml, /border-t border-separator px-3\.5 py-2\.5/);
+
+  // canRequest=true shows Request button
+  const allowedHtml = await renderWidgetsInLang("en", {
+    widgets: [requestableWidget],
+    onActionPrompt,
+    canRequest: true,
+  });
+  assert.match(allowedHtml, /Request — Arrival/);
+
+  const searchAgainWidget = {
+    kind: "media_status",
+    title: "Blade Runner 2049",
+    year: 2017,
+    media_type: "movie",
+    poster: null,
+    on_server: false,
+    in_library: true,
+    downloading: null,
+  };
+
+  const deniedSearchHtml = await renderWidgetsInLang("en", {
+    widgets: [searchAgainWidget],
+    onActionPrompt,
+    canRequest: false,
+  });
+  assert.doesNotMatch(deniedSearchHtml, /Search again — Blade Runner 2049/);
+  assert.doesNotMatch(deniedSearchHtml, /border-t border-separator px-3\.5 py-2\.5/);
+
+  const allowedSearchHtml = await renderWidgetsInLang("en", {
+    widgets: [searchAgainWidget],
+    onActionPrompt,
+    canRequest: true,
+  });
+  assert.match(allowedSearchHtml, /Search again — Blade Runner 2049/);
+
+  // Watch on Plex and Check subtitles remain available when canRequest=false
+  const onServerWidget = {
+    kind: "media_status",
+    title: "Interstellar",
+    year: 2014,
+    media_type: "movie",
+    poster: null,
+    on_server: true,
+    in_library: true,
+    plex_url: "https://plex.example/interstellar",
+  };
+
+  const onServerDeniedHtml = await renderWidgetsInLang("en", {
+    widgets: [onServerWidget],
+    onActionPrompt,
+    canRequest: false,
+  });
+  assert.match(onServerDeniedHtml, /Watch on Plex/);
+  assert.match(onServerDeniedHtml, /Check subtitles — Interstellar/);
+});
+
+test("WhatsNewWidget labels unacquired upcoming items as Monitored without a Request button in EN and EL", async () => {
+  const widget = {
+    kind: "whats_new",
+    recently_added: [
+      {
+        title: "Anora",
+        year: 2024,
+        media_type: "movie",
+        added_at: "2026-12-20T12:00:00Z",
+      },
+    ],
+    upcoming: [
+      {
+        title: "Severance",
+        media_type: "show",
+        season: 2,
+        episode: 5,
+        episode_title: "Trojan's Horse",
+        release_date: "2026-12-27",
+        has_file: false,
+      },
+      {
+        title: "Dune: Prophecy",
+        media_type: "show",
+        season: 1,
+        episode: 6,
+        release_date: "2026-12-22",
+        has_file: true,
+      },
+    ],
+  };
+
+  const enHtml = await renderWidgetsInLang("en", {
+    widgets: [widget],
+    onActionPrompt: () => {},
+    canRequest: true,
+  });
+  assert.match(enHtml, /class="tag tag-blue">Monitored<\/span>/);
+  assert.match(enHtml, /class="tag tag-green">Ready<\/span>/);
+  assert.match(enHtml, /aria-label="Check — Anora"/);
+  assert.match(enHtml, /aria-label="Check — Dune: Prophecy"/);
+  assert.doesNotMatch(enHtml, /aria-label="Request — Severance"/);
+  assert.doesNotMatch(enHtml, /btn-filled/);
+
+  const elHtml = await renderWidgetsInLang("el", {
+    widgets: [widget],
+    onActionPrompt: () => {},
+    canRequest: true,
+  });
+  assert.match(elHtml, /class="tag tag-blue">Παρακολουθείται<\/span>/);
+  assert.match(elHtml, /class="tag tag-green">Διαθέσιμο<\/span>/);
+  assert.doesNotMatch(elHtml, /btn-filled/);
 });

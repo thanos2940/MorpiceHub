@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { after, afterEach, before, describe, it } from "node:test";
 
 import React from "react";
@@ -442,10 +443,15 @@ describe("mutation timeout budgets, RequestTimeoutError, and confirmation reconc
       const tLang = i18n.getFixedT(lang);
       // Verify EN & EL localization parity for all recovery keys
       for (const key of [
+        "chat.confirm.reconcilingTitle",
+        "chat.confirm.reconcilingTimeout",
+        "chat.confirm.reconcilingOffline",
+        "chat.confirm.reconcilingInProgress",
         "chat.confirm.reconcilingIdle",
         "chat.confirm.reconcilingExpired",
         "chat.confirm.reconcilingExhaustedTitle",
         "chat.confirm.reconcilingExhausted",
+        "chat.confirm.reconcilingUnavailable",
       ]) {
         const value = tLang(key);
         assert.ok(value && value !== key, `Missing ${lang} translation for ${key}`);
@@ -517,5 +523,243 @@ describe("mutation timeout budgets, RequestTimeoutError, and confirmation reconc
       adminLocMod.resolveAdminError(new apiMod.RequestTimeoutError(75_000), tEl, "fallback"),
       { message: tEl("common.requestTimeout") },
     );
+  });
+
+  it("hydrates persisted confirmation live_status (running, expired, idle, absent) and collects reconciling targets", () => {
+    for (const lang of ["en", "el"]) {
+      const tLang = i18n.getFixedT(lang);
+      const notices = {
+        inProgressNotice: tLang("chat.confirm.reconcilingInProgress"),
+        expiredNotice: tLang("chat.confirm.reconcilingExpired"),
+      };
+
+      const running = chatConfirmMod.hydratePersistedConfirmationState(
+        { state: "pending", outcome: null, live_status: "running" },
+        notices,
+      );
+      assert.deepEqual(running, {
+        state: "reconciling",
+        outcome: notices.inProgressNotice,
+        reconcileExhausted: false,
+        shouldReconcile: true,
+      });
+
+      const expired = chatConfirmMod.hydratePersistedConfirmationState(
+        { state: "pending", outcome: null, live_status: "expired" },
+        notices,
+      );
+      assert.deepEqual(expired, {
+        state: "cancelled",
+        outcome: notices.expiredNotice,
+        reconcileExhausted: false,
+        shouldReconcile: false,
+      });
+
+      const idle = chatConfirmMod.hydratePersistedConfirmationState(
+        { state: "pending", outcome: null, live_status: "idle" },
+        notices,
+      );
+      assert.deepEqual(idle, {
+        state: "pending",
+        outcome: undefined,
+        shouldReconcile: false,
+      });
+
+      const absent = chatConfirmMod.hydratePersistedConfirmationState(
+        { state: "pending", outcome: null },
+        notices,
+      );
+      assert.deepEqual(absent, {
+        state: "pending",
+        outcome: undefined,
+        shouldReconcile: false,
+      });
+
+      const resolved = chatConfirmMod.hydratePersistedConfirmationState(
+        { state: "resolved", outcome: "Done.", live_status: "expired" },
+        notices,
+      );
+      assert.deepEqual(resolved, {
+        state: "resolved",
+        outcome: "Done.",
+        shouldReconcile: false,
+      });
+    }
+
+    const targets = chatConfirmMod.collectReconcilingConfirmations([
+      {
+        id: "msg-1",
+        confirmations: [
+          { token: "tok-run-1", state: "reconciling" },
+          { token: "tok-exp-1", state: "cancelled" },
+        ],
+      },
+      {
+        id: "msg-2",
+        confirmations: [
+          { token: "tok-idle-1", state: "pending" },
+          { token: "tok-run-2", state: "reconciling" },
+        ],
+      },
+    ]);
+    assert.deepEqual(targets, [
+      { messageId: "msg-1", token: "tok-run-1" },
+      { messageId: "msg-2", token: "tok-run-2" },
+    ]);
+  });
+
+  it("detects stale confirmation context on thread switch, epoch change, or unmount", () => {
+    // Active thread unchanged
+    assert.equal(
+      chatConfirmMod.isConfirmationContextStale({
+        mounted: true,
+        snapshotConversationId: 42,
+        currentConversationId: 42,
+        isEpochCurrent: true,
+      }),
+      false,
+    );
+
+    // Switched to another thread
+    assert.equal(
+      chatConfirmMod.isConfirmationContextStale({
+        mounted: true,
+        snapshotConversationId: 42,
+        currentConversationId: 99,
+        isEpochCurrent: true,
+      }),
+      true,
+    );
+
+    // Switched away and back to the same thread (epoch advanced)
+    assert.equal(
+      chatConfirmMod.isConfirmationContextStale({
+        mounted: true,
+        snapshotConversationId: 42,
+        currentConversationId: 42,
+        isEpochCurrent: false,
+      }),
+      true,
+    );
+
+    // Started a new chat when snapshot was null (epoch advanced)
+    assert.equal(
+      chatConfirmMod.isConfirmationContextStale({
+        mounted: true,
+        snapshotConversationId: null,
+        currentConversationId: null,
+        isEpochCurrent: false,
+      }),
+      true,
+    );
+
+    // Component unmounted
+    assert.equal(
+      chatConfirmMod.isConfirmationContextStale({
+        mounted: false,
+        snapshotConversationId: 42,
+        currentConversationId: 42,
+        isEpochCurrent: true,
+      }),
+      true,
+    );
+  });
+
+  it("falls back immediately to exhausted recovery state with Cancel when conversationId is null", async () => {
+    for (const lang of ["en", "el"]) {
+      const tLang = i18n.getFixedT(lang);
+      const pollingUpdate = chatConfirmMod.getReconcilingConfirmationUpdate({
+        conversationId: 7,
+        pollingOutcome: tLang("chat.confirm.reconcilingTimeout"),
+        unavailableOutcome: tLang("chat.confirm.reconcilingUnavailable"),
+      });
+      assert.deepEqual(pollingUpdate, {
+        state: "reconciling",
+        outcome: tLang("chat.confirm.reconcilingTimeout"),
+        reconcileExhausted: false,
+        shouldPoll: true,
+      });
+
+      const nullConvUpdate = chatConfirmMod.getReconcilingConfirmationUpdate({
+        conversationId: null,
+        pollingOutcome: tLang("chat.confirm.reconcilingTimeout"),
+        unavailableOutcome: tLang("chat.confirm.reconcilingUnavailable"),
+      });
+      assert.deepEqual(nullConvUpdate, {
+        state: "reconciling",
+        outcome: tLang("chat.confirm.reconcilingUnavailable"),
+        reconcileExhausted: true,
+        shouldPoll: false,
+      });
+
+      const html = await renderInLang(
+        lang,
+        React.createElement(ConfirmationCard, {
+          confirmation: {
+            token: "tok-null-conv",
+            kind: "request_subtitles",
+            state: nullConvUpdate.state,
+            outcome: nullConvUpdate.outcome,
+            reconcileExhausted: nullConvUpdate.reconcileExhausted,
+          },
+          username: "alex",
+          onConfirm: () => {},
+          onCancel: () => {},
+          onCheckStatus: () => {},
+        }),
+      );
+      assert.ok(html.includes(tLang("chat.confirm.reconcilingUnavailable")));
+      assert.ok(html.includes(tLang("chat.confirm.cancel")));
+      assert.ok(!html.includes("animate-spin"));
+    }
+  });
+
+  it("wires live_status hydration, snapshot/epoch guards, and null conversationId fallback in Chat.tsx", () => {
+    const chatSrc = readFileSync(new URL("../src/pages/Chat.tsx", import.meta.url), "utf8");
+
+    // 1. mapHistoryMessage hydrates live_status
+    const mapStart = chatSrc.indexOf("function mapHistoryMessage(");
+    const mapEnd = chatSrc.indexOf("const ImageAttachIcon", mapStart);
+    const mapBlock = chatSrc.slice(mapStart, mapEnd);
+    assert.match(mapBlock, /hydratePersistedConfirmationState\(c,\s*notices\)/);
+
+    // 2. openConversation hydrates and resumes reconciliation for running cards
+    const openStart = chatSrc.indexOf("const openConversation = useCallback(");
+    const openEnd = chatSrc.indexOf("const loadEarlierMessages = useCallback(", openStart);
+    const openBlock = chatSrc.slice(openStart, openEnd);
+    assert.match(openBlock, /mapHistoryMessage\(m,\s*historyNotices\)/);
+    assert.match(openBlock, /collectReconcilingConfirmations\(hydratedMessages\)/);
+    assert.match(openBlock, /reconcileConfirmation\(id,\s*messageId,\s*token\)/);
+
+    // 3. loadEarlierMessages hydrates and resumes reconciliation for running cards
+    const earlierStart = chatSrc.indexOf("const loadEarlierMessages = useCallback(");
+    const earlierEnd = chatSrc.indexOf("const resolveConfirmation = useCallback(", earlierStart);
+    const earlierBlock = chatSrc.slice(earlierStart, earlierEnd);
+    assert.match(earlierBlock, /mapHistoryMessage\(m,\s*historyNotices\)/);
+    assert.match(earlierBlock, /collectReconcilingConfirmations\(earlierMessages\)/);
+    assert.match(earlierBlock, /reconcileConfirmation\(targetConvId,\s*messageId,\s*token\)/);
+
+    // 4. resolveConfirmation snapshots conversationId & epoch before api.confirm and never re-reads conversationIdRef for polling
+    const resolveStart = chatSrc.indexOf("const resolveConfirmation = useCallback(");
+    const resolveEnd = chatSrc.indexOf("const checkConfirmationStatus = useCallback(", resolveStart);
+    const resolveBlock = chatSrc.slice(resolveStart, resolveEnd);
+    assert.match(resolveBlock, /const snapshotConversationId = conversationIdRef\.current;/);
+    assert.match(resolveBlock, /const snapshotEpoch = getRequestEpoch\(\);/);
+    assert.match(resolveBlock, /if \(isStaleContext\(\)\) return;/);
+    assert.match(resolveBlock, /getReconcilingConfirmationUpdate\(/);
+    assert.match(resolveBlock, /reconcileConfirmation\(snapshotConversationId,\s*messageId,\s*token\)/);
+    assert.doesNotMatch(
+      resolveBlock,
+      /const convId = conversationIdRef\.current/,
+      "resolveConfirmation must not re-read conversationIdRef.current after awaiting api.confirm",
+    );
+
+    // 5. checkConfirmationStatus transitions to exhausted recovery state when conversationIdRef.current is null
+    const checkStart = chatSrc.indexOf("const checkConfirmationStatus = useCallback(");
+    const checkEnd = chatSrc.indexOf("const cancelConfirmation = useCallback(", checkStart);
+    const checkBlock = chatSrc.slice(checkStart, checkEnd);
+    assert.match(checkBlock, /if \(convId == null\)/);
+    assert.match(checkBlock, /reconcileExhausted:\s*true/);
+    assert.match(checkBlock, /reconcilingUnavailable/);
   });
 });
