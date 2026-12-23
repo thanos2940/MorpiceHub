@@ -11,14 +11,15 @@ import { flushSync } from "react-dom";
 import { haptic } from "../utils/haptics";
 import { isModalOpen } from "../utils/platform";
 import { prefersReducedMotion } from "../utils/scroll";
+import { SWIPE_BACK_EDGE_PX } from "./useSwipeBack";
 
 /** A quarter of the screen commits, as does a quick flick past 40 px. */
 export const TAB_SWIPE_COMMIT_FRACTION = 0.25;
 export const TAB_SWIPE_COMMIT_VELOCITY = 0.45; // px per ms
 /** Movement before the gesture picks a direction; vertical wins ties. */
 export const TAB_SWIPE_LOCK_PX = 10;
-/** Starts this close to a screen edge belong to the system back gesture. */
-export const TAB_SWIPE_EDGE_PX = 20;
+/** Starts this close to a screen edge belong to the system/iOS back gesture. */
+export const TAB_SWIPE_EDGE_PX = SWIPE_BACK_EDGE_PX + 2;
 /** Past the last tab the page only gives a little, so the end is felt. */
 const RUBBER_BAND = 0.3;
 /** The prototype's pager curve: quick off the mark, long soft landing. */

@@ -3,7 +3,7 @@ import { useEffect, useRef, type RefObject } from "react";
 import { haptic } from "../utils/haptics";
 import { isIOS, isModalOpen, isStandalone } from "../utils/platform";
 
-const EDGE = 26; // px from the left edge where the gesture may start
+export const SWIPE_BACK_EDGE_PX = 26; // px from the left edge where the gesture may start
 const COMMIT_FRACTION = 0.32; // of the screen width
 const COMMIT_VELOCITY = 0.5; // px per ms
 
@@ -51,7 +51,7 @@ export function useSwipeBack(
       // A sheet or dialog on top owns the screen.
       if (isModalOpen()) return;
       const touch = event.touches[0];
-      if (touch.clientX > EDGE) return;
+      if (touch.clientX > SWIPE_BACK_EDGE_PX) return;
       start = { x: touch.clientX, y: touch.clientY, t: performance.now() };
       tracking = false;
       dx = 0;

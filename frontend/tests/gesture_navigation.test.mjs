@@ -123,3 +123,78 @@ test("new gesture strings exist in English and Greek", () => {
     assert.equal(matches.length, 2, `Expected one EN and one EL entry for ${key}`);
   }
 });
+
+test("tab-swipe edge zone sits strictly outside the iOS swipe-back edge zone", async () => {
+  const { SWIPE_BACK_EDGE_PX } = await server.ssrLoadModule("./src/hooks/useSwipeBack.ts");
+  const { TAB_SWIPE_EDGE_PX } = await server.ssrLoadModule("./src/hooks/useTabSwipe.ts");
+
+  assert.equal(SWIPE_BACK_EDGE_PX, 26);
+  assert.ok(
+    TAB_SWIPE_EDGE_PX > SWIPE_BACK_EDGE_PX,
+    `Expected TAB_SWIPE_EDGE_PX (${TAB_SWIPE_EDGE_PX}) > SWIPE_BACK_EDGE_PX (${SWIPE_BACK_EDGE_PX})`,
+  );
+
+  const swipeBackSrc = readSrc("hooks/useSwipeBack.ts");
+  assert.match(swipeBackSrc, /export const SWIPE_BACK_EDGE_PX = 26/);
+  assert.match(swipeBackSrc, /touch\.clientX > SWIPE_BACK_EDGE_PX/);
+});
+
+test("in-tab sub-views opt out of tab swipes while keeping root screens swipeable", () => {
+  const subtitles = readSrc("pages/Subtitles.tsx");
+  assert.match(
+    subtitles,
+    /data-no-tab-swipe=\{selected \? "" : undefined\}/,
+    "Subtitles detail view must opt out of tab swipes when selected is truthy",
+  );
+
+  const guides = readSrc("pages/Guides.tsx");
+  assert.match(
+    guides,
+    /if \(wizardSelectedGuide\)[\s\S]*?<div ref=\{rootRef\} data-no-tab-swipe=""/,
+    "Guides Step 2 must opt out of tab swipes when wizardSelectedGuide is truthy",
+  );
+
+  const requests = readSrc("pages/Requests.tsx");
+  assert.match(
+    requests,
+    /data-no-tab-swipe=\{searchActive \? "" : undefined\}/,
+    "Requests Discover search must opt out of tab swipes when searchActive is true",
+  );
+});
+
+test("PullToRefresh locks to vertical pulls and rejects horizontal, diagonal, and upward drags", async () => {
+  const { PULL_AXIS_LOCK_PX, resolvePullAxis } = await server.ssrLoadModule(
+    "./src/components/PullToRefresh.tsx",
+  );
+
+  assert.equal(PULL_AXIS_LOCK_PX, 10);
+
+  // Before crossing the lock threshold, axis stays pending so the indicator stays hidden.
+  assert.equal(resolvePullAxis("pending", 0, 0), "pending");
+  assert.equal(resolvePullAxis("pending", 9, 4), "pending");
+  assert.equal(resolvePullAxis("pending", 4, 9), "pending");
+
+  // Angled horizontal drags and diagonal ties are rejected.
+  assert.equal(resolvePullAxis("pending", 12, 6), "rejected", "rightward angled drag");
+  assert.equal(resolvePullAxis("pending", -12, 6), "rejected", "leftward angled drag");
+  assert.equal(resolvePullAxis("pending", 10, 10), "rejected", "diagonal tie rejects pull");
+  assert.equal(resolvePullAxis("pending", -10, 10), "rejected", "left diagonal tie rejects pull");
+
+  // Upward or zero-vertical drags are rejected.
+  assert.equal(resolvePullAxis("pending", 0, -10), "rejected", "upward scroll");
+  assert.equal(resolvePullAxis("pending", 10, 0), "rejected", "pure horizontal drag");
+  assert.equal(resolvePullAxis("pending", 2, -14), "rejected", "mostly upward drag");
+
+  // Straight or predominantly downward drags lock to vertical.
+  assert.equal(resolvePullAxis("pending", 0, 10), "vertical", "straight downward pull");
+  assert.equal(resolvePullAxis("pending", 4, 12), "vertical", "slightly angled downward pull");
+
+  // Once resolved, the axis stays latched for the rest of the gesture.
+  assert.equal(resolvePullAxis("rejected", 0, 140), "rejected");
+  assert.equal(resolvePullAxis("vertical", 80, 10), "vertical");
+
+  const ptrSrc = readSrc("components/PullToRefresh.tsx");
+  assert.match(ptrSrc, /startX = touch\.clientX/);
+  assert.match(ptrSrc, /startY = touch\.clientY/);
+  assert.match(ptrSrc, /addEventListener\("touchmove", onMove, \{ passive: true \}\)/);
+});

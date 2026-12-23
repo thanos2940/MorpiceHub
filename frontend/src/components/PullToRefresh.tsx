@@ -9,8 +9,23 @@ import { ArrowDownIcon, Spinner } from "./Icons";
 const THRESHOLD = 64; // px of (damped) pull that arms a refresh
 const MAX_PULL = 110;
 const MIN_SPIN_MS = 600; // long enough to register as "it did something"
+export const PULL_AXIS_LOCK_PX = 10; // movement before committing to vertical pull vs rejecting
 
 type PullPhase = "idle" | "armed" | "refreshing";
+export type PullAxis = "pending" | "vertical" | "rejected";
+
+/**
+ * Decides whether a touch starting at the top of a list is a downward pull or
+ * should be rejected (horizontal swipe / diagonal tie / upward scroll).
+ */
+export function resolvePullAxis(axis: PullAxis, dx: number, dy: number): PullAxis {
+  if (axis !== "pending") return axis;
+  const absX = Math.abs(dx);
+  const absY = Math.abs(dy);
+  if (absX < PULL_AXIS_LOCK_PX && absY < PULL_AXIS_LOCK_PX) return "pending";
+  if (dy <= 0 || absX >= absY) return "rejected";
+  return "vertical";
+}
 
 /**
  * Pull down at the top of a list to refresh it.
@@ -34,7 +49,9 @@ export function PullToRefresh({ onRefresh }: { onRefresh: () => Promise<unknown>
     const scroller = anchorRef.current?.closest<HTMLElement>(".overflow-y-auto");
     if (!scroller) return;
 
+    let startX: number | null = null;
     let startY: number | null = null;
+    let axis: PullAxis = "rejected";
     let armed = false;
     let current = 0;
     let busy = false;
@@ -64,16 +81,34 @@ export function PullToRefresh({ onRefresh }: { onRefresh: () => Promise<unknown>
     };
 
     const onStart = (event: TouchEvent) => {
+      startX = null;
       startY = null;
+      axis = "rejected";
       if (busy || event.touches.length !== 1 || scroller.scrollTop > 0) return;
       if (isModalOpen()) return;
-      startY = event.touches[0].clientY;
+      const touch = event.touches[0];
+      startX = touch.clientX;
+      startY = touch.clientY;
+      axis = "pending";
       armed = false;
     };
 
     const onMove = (event: TouchEvent) => {
-      if (startY === null) return;
-      const dy = event.touches[0].clientY - startY;
+      if (startX === null || startY === null || axis === "rejected") return;
+      const touch = event.touches[0];
+      if (!touch) return;
+      const dx = touch.clientX - startX;
+      const dy = touch.clientY - startY;
+
+      if (axis === "pending") {
+        if (scroller.scrollTop > 0) {
+          axis = "rejected";
+          return;
+        }
+        axis = resolvePullAxis(axis, dx, dy);
+        if (axis !== "vertical") return;
+      }
+
       if (scroller.scrollTop > 0 || dy <= 0) {
         if (current) {
           current = 0;
@@ -99,7 +134,10 @@ export function PullToRefresh({ onRefresh }: { onRefresh: () => Promise<unknown>
 
     const onEnd = async () => {
       if (startY === null) return;
+      startX = null;
       startY = null;
+      axis = "rejected";
+      if (!armed && current === 0 && rafId === null) return;
       if (armed) {
         armed = false;
         busy = true;

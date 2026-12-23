@@ -1170,7 +1170,11 @@ export default function SubtitlesPage() {
   const showDockedSubmit = Boolean(selected && !lookupLoading && !lookupError && lookup && hasWork);
 
   return (
-    <div ref={rootRef} className={selected ? "flex min-h-full flex-col" : "pb-tabbar"}>
+    <div
+      ref={rootRef}
+      data-no-tab-swipe={selected ? "" : undefined}
+      className={selected ? "flex min-h-full flex-col" : "pb-tabbar"}
+    >
       <PullToRefresh onRefresh={refreshActiveView} />
       <NavBar
         title={selected ? selected.title : t("subtitles.title")}
