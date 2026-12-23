@@ -2100,10 +2100,22 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
     el = ctx.locale == "el"
     degraded = calendar["degraded"]
     maintenance_services = set(calendar.get("maintenance") or ())
+    raw_breakers = calendar.get("circuit_breakers")
+    circuit_breakers: dict[str, int] = (
+        {
+            str(src).strip().lower(): max(0, int(retry_after))
+            for src, retry_after in raw_breakers.items()
+            if str(src).strip()
+        }
+        if isinstance(raw_breakers, dict)
+        else {}
+    )
     errors: list[str] = []
     partial_sources: list[str] = []
     maintenance_labels: list[str] = []
     maintenance_errors: list[ServiceMaintenanceError] = []
+    breaker_labels: list[str] = []
+    breaker_errors: list[CircuitBreakerOpenError] = []
     requested_configured_count = (
         (1 if (want_recent and plex.configured) else 0)
         + (1 if (want_upcoming and radarr.configured) else 0)
@@ -2117,6 +2129,11 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
         if svc_key in maintenance_services:
             maintenance_errors.append(ServiceMaintenanceError(svc_key))
             maintenance_labels.append(el_label if el else label)
+        elif svc_key in circuit_breakers:
+            breaker_errors.append(
+                CircuitBreakerOpenError(svc_key, retry_after=circuit_breakers[svc_key])
+            )
+            breaker_labels.append(el_label if el else label)
         elif svc_key in degraded:
             errors.append(label)
             partial_sources.append(source_code)
@@ -2188,10 +2205,14 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
         ]
         if len(upcoming) > _max_whats_new_llm:
             out["upcoming_truncated"] = True
-    if requested_configured_count > 0 and len(maintenance_errors) == requested_configured_count and not errors:
-        if len(maintenance_errors) == 1:
-            raise maintenance_errors[0]
-        return build_maintenance_tool_result("media", ctx.locale)
+    deferred_errors: list[IntegrationError] = [*maintenance_errors, *breaker_errors]
+    if requested_configured_count > 0 and len(deferred_errors) == requested_configured_count and not errors:
+        if len(deferred_errors) == 1:
+            raise deferred_errors[0]
+        if maintenance_errors and not breaker_errors:
+            return build_maintenance_tool_result("media", ctx.locale)
+        max_retry = max(e.retry_after for e in breaker_errors)
+        return build_circuit_breaker_tool_result("media", max_retry, ctx.locale)
 
     if errors:
         out["partial"] = f"Could not load {', '.join(errors)}."
@@ -2199,6 +2220,13 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
     if maintenance_labels:
         out["maintenance"] = True
         out["maintenance_note"] = _partial_maintenance_note(maintenance_labels, ctx.locale)
+    if breaker_labels:
+        max_retry = max(e.retry_after for e in breaker_errors)
+        out["circuit_breaker_open"] = True
+        out["retry_after"] = max_retry
+        out["circuit_breaker_note"] = _partial_circuit_breaker_note(
+            breaker_labels, max_retry, ctx.locale
+        )
     out["_widgets"] = [
         {
             "kind": "whats_new",
@@ -2388,6 +2416,19 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         if isinstance(raw_degraded, dict)
         else {}
     )
+    raw_breakers = telemetry.get("circuit_breakers")
+    circuit_breakers: dict[str, int] = (
+        {
+            str(src).strip().lower(): max(0, int(retry_after))
+            for src, retry_after in raw_breakers.items()
+            if str(src).strip()
+        }
+        if isinstance(raw_breakers, dict)
+        else {}
+    )
+    non_breaker_degraded = [
+        src for src in (k.strip().lower() for k in degraded) if src not in circuit_breakers
+    ]
 
     if telemetry.get("available") is False:
         if telemetry.get("maintenance"):
@@ -2395,6 +2436,22 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
             return {
                 "available": False,
                 **build_maintenance_tool_result("downloads", ctx.locale),
+            }
+        if circuit_breakers and not non_breaker_degraded:
+            service_name = (
+                next(iter(circuit_breakers))
+                if len(circuit_breakers) == 1
+                else "downloads"
+            )
+            max_retry = max(circuit_breakers.values())
+            log.info(
+                "get_download_status skipped: %s circuit breaker open (retry in %ds)",
+                service_name,
+                max_retry,
+            )
+            return {
+                "available": False,
+                **build_circuit_breaker_tool_result(service_name, max_retry, ctx.locale),
             }
         reason = telemetry.get("reason")
         sanitized_reason = sanitize_error_message(reason) if reason else ""
@@ -2411,6 +2468,26 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         if degraded:
             out_unavail["degraded"] = degraded
         return out_unavail
+
+    _download_breaker_labels: dict[str, tuple[str, str]] = {
+        "radarr": ("the movie manager", "η διαχείριση ταινιών"),
+        "sonarr": ("the series manager", "η διαχείριση σειρών"),
+        "qbittorrent": ("the download service", "η υπηρεσία λήψεων"),
+    }
+
+    def _attach_partial_breakers(target_payload: dict[str, Any]) -> None:
+        if not circuit_breakers:
+            return
+        labels = [
+            _download_breaker_labels.get(svc, (svc, svc))[1 if el else 0]
+            for svc in sorted(circuit_breakers)
+        ]
+        max_retry = max(circuit_breakers.values())
+        target_payload["circuit_breaker_open"] = True
+        target_payload["retry_after"] = max_retry
+        target_payload["circuit_breaker_note"] = _partial_circuit_breaker_note(
+            labels, max_retry, ctx.locale
+        )
 
     has_live_speed = qbittorrent.configured
     downloads = telemetry.get("downloads", [])
@@ -2452,6 +2529,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
             }
             if degraded:
                 out["degraded"] = degraded
+            _attach_partial_breakers(out)
             if stuck_info.get("stuck"):
                 out["note"] = _stuck_note([match])
                 stuck_options = _stuck_download_options(ctx.locale, [match], ctx.user)
@@ -2494,6 +2572,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         }
         if degraded:
             out_missing["degraded"] = degraded
+        _attach_partial_breakers(out_missing)
         if downloads:
             out_missing["_widgets"] = [
                 {
@@ -2524,6 +2603,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         }
         if degraded:
             out_empty["degraded"] = degraded
+        _attach_partial_breakers(out_empty)
         return out_empty
 
     stuck = [d for d in downloads if d.get("stuck")]
@@ -2567,6 +2647,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
     }
     if degraded:
         payload["degraded"] = degraded
+    _attach_partial_breakers(payload)
     if len(downloads) > len(llm_downloads):
         payload["omitted_active_count"] = len(downloads) - len(llm_downloads)
     if stuck:

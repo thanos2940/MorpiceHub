@@ -1630,6 +1630,14 @@ async def fetch_upcoming_and_recent(
         else _noop_result("sonarr", []),
     )
 
+    circuit_breakers: dict[str, int] = {}
+    for outcome in (recent_outcome, radarr_outcome, sonarr_outcome):
+        exc = outcome.exception
+        if isinstance(exc, CircuitBreakerOpenError):
+            svc = (outcome.service or exc.service or "").strip().lower()
+            if svc:
+                circuit_breakers[svc] = max(0, int(exc.retry_after))
+
     recently_added: list[dict[str, Any]] = []
     if include_recent and isinstance(recent_outcome.value, list):
         recently_added = recent_outcome.value
@@ -1658,4 +1666,5 @@ async def fetch_upcoming_and_recent(
         "shows_upcoming": shows_upcoming,
         "degraded": degraded,
         "maintenance": maintenance,
+        "circuit_breakers": circuit_breakers,
     }
