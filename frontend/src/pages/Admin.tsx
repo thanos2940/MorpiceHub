@@ -1381,12 +1381,28 @@ export default function AdminPage() {
                   ))}
                 </ScrollFadeStrip>
 
-                {filteredEscalations.length === 0 ? (
+                {escalations.length === 0 ? (
                   <EmptyState
                     framed
                     icon={<ChatIcon className="h-7 w-7" />}
                     title={t("admin.noEscalations")}
                     blurb={t("admin.noEscalationsBlurb")}
+                  />
+                ) : filteredEscalations.length === 0 && escalationFilter !== "all" ? (
+                  <EmptyState
+                    framed
+                    icon={<ChatIcon className="h-7 w-7" />}
+                    title={t("admin.noEscalationsForFilter")}
+                    blurb={t("admin.noEscalationsForFilterBlurb")}
+                    action={
+                      <button
+                        type="button"
+                        onClick={() => setEscalationFilter("all")}
+                        className="btn btn-sm btn-gray"
+                      >
+                        {t("admin.showAllEscalations")}
+                      </button>
+                    }
                   />
                 ) : (
                   <div className="space-y-3">
