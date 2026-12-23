@@ -36,6 +36,7 @@ from app.integrations.base import (
     CircuitBreakerOpenError,
     IntegrationError,
     ServiceMaintenanceError,
+    log_integration_failure,
     sanitize_error_message,
 )
 from app.integrations.maintainerr import maintainerr
@@ -5066,8 +5067,11 @@ async def execute_contact_owner(ctx: ToolContext, payload: dict) -> dict:
                 transcript=payload.get("transcript"),
             )
             delivered = True
+        except TRANSIENT_SERVICE_ERRORS as exc:
+            log_integration_failure(log, "Discord escalation deferred", exc, service="discord")
+            # Still recorded below, so the report survives in the admin panel.
         except IntegrationError as exc:
-            log.error("Discord escalation failed: %s", exc)
+            log.error("Discord escalation failed: %s", sanitize_error_message(exc))
             # Still recorded below, so the report survives in the admin panel.
 
     escalation = Escalation(
@@ -5313,6 +5317,9 @@ async def admin_get_live_sessions(ctx: ToolContext) -> dict:
     except AdminOpsError as exc:
         return build_integration_tool_error(exc, ctx.locale, prefix="Stream monitoring failed")
 
+    if res.get("maintenance"):
+        return build_maintenance_tool_result("tautulli", ctx.locale)
+
     if not res["available"]:
         return res
 
@@ -5481,12 +5488,7 @@ async def admin_get_pulsarr_approvals(
         }
 
     if res.get("maintenance"):
-        return {
-            "configured": True,
-            "maintenance": True,
-            "count": 0,
-            "items": [],
-        }
+        return build_maintenance_tool_result("pulsarr", ctx.locale)
 
     _max_approvals = 15
     items = [item for item in res["approvals"] if isinstance(item, dict)]
@@ -5687,6 +5689,10 @@ async def admin_get_all_quotas(ctx: ToolContext) -> dict:
         return build_maintenance_tool_result("pulsarr", ctx.locale)
     configured = bool(res.get("configured"))
     raw_users = list(res.get("users") or [])
+    breaker_open = bool(res.get("circuit_breaker_open"))
+    breaker_retry_after = max(0, int(res.get("retry_after") or 0))
+    if breaker_open and not any(isinstance(entry.get("quota"), dict) for entry in raw_users):
+        return build_circuit_breaker_tool_result("pulsarr", breaker_retry_after, ctx.locale)
     degraded = res.get("degraded") or {}
     is_degraded = bool(degraded)
     _max_quota_users = 25
@@ -5729,6 +5735,14 @@ async def admin_get_all_quotas(ctx: ToolContext) -> dict:
         out_quotas["unmetered_users_count"] = unmetered_count
     if degraded:
         out_quotas["degraded"] = dict(degraded)
+    if breaker_open:
+        out_quotas["circuit_breaker_open"] = True
+        out_quotas["retryable"] = True
+        out_quotas["retry_after"] = breaker_retry_after
+        out_quotas["circuit_breaker_note"] = format_circuit_breaker_message(
+            "pulsarr", breaker_retry_after, ctx.locale
+        )
+        out_quotas["note"] = CIRCUIT_BREAKER_MODEL_NOTE
     # The card gets full rows: `_widgets` is popped before the model sees the
     # result, so it does not cost context the way `users` above would.
     widget_keys = ("user_id", "username", "role", "pulsarr_user_id", "can_request", "pending_held", "quota")

@@ -23,6 +23,7 @@ from app.integrations import downloads as downloads_mod
 from app.integrations import onboarding
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
+    CircuitBreakerOpenError,
     IntegrationError,
     ServiceMaintenanceError,
     ensure_maintenance_state_loaded,
@@ -43,6 +44,7 @@ from app.models import (
     utcnow,
 )
 from app.redaction import redact_secrets
+from app.resilience import run_bounded_batch
 from app.routers import status as status_router
 from app.routers.requests import _matches_title
 
@@ -1221,6 +1223,14 @@ async def get_quotas() -> dict[str, Any]:
 
     async def _load() -> dict[str, Any]:
         degraded: dict[str, str] = {}
+        breaker_retry_after: int | None = None
+
+        def _record_breaker(exc: CircuitBreakerOpenError) -> None:
+            nonlocal breaker_retry_after
+            retry_s = max(0, int(exc.retry_after))
+            breaker_retry_after = (
+                retry_s if breaker_retry_after is None else max(breaker_retry_after, retry_s)
+            )
 
         # Lazily map any unmapped Hub users in a single list_users() call.
         unmapped = [u for u in user_snapshots if not u["pulsarr_user_id"]]
@@ -1261,6 +1271,8 @@ async def get_quotas() -> dict[str, Any]:
                 log.debug("Admin quotas skipped Pulsarr user mapping (maintenance mode)")
                 raise
             except Exception as exc:  # noqa: BLE001
+                if isinstance(exc, CircuitBreakerOpenError):
+                    _record_breaker(exc)
                 sanitized = log_integration_failure(
                     log, "Could not refresh Pulsarr user mappings", exc
                 )
@@ -1277,6 +1289,8 @@ async def get_quotas() -> dict[str, Any]:
                 raise
             except Exception as exc:  # noqa: BLE001
                 bulk_failed = True
+                if isinstance(exc, CircuitBreakerOpenError):
+                    _record_breaker(exc)
                 sanitized = log_integration_failure(log, "Bulk quota fetch failed", exc)
                 degraded["pulsarr"] = sanitized
 
@@ -1297,33 +1311,37 @@ async def get_quotas() -> dict[str, Any]:
                 )
             ]
             if missing_held_pids:
-                sem = asyncio.Semaphore(MISSING_HELD_CONCURRENCY)
-
-                async def _fetch_held(pid: str) -> dict[str, int]:
-                    async with sem:
-                        return await pulsarr.get_pending_held_count(pid)
-
-                held_results = await asyncio.gather(
-                    *(_fetch_held(pid) for pid in missing_held_pids),
-                    return_exceptions=True,
+                outcome = await run_bounded_batch(
+                    missing_held_pids,
+                    pulsarr.get_pending_held_count,
+                    concurrency=MISSING_HELD_CONCURRENCY,
                 )
-                for pid, hres in zip(missing_held_pids, held_results, strict=True):
-                    if isinstance(hres, dict):
-                        held_by_pid[pid] = {
-                            "movie": int(hres.get("movie") or 0),
-                            "show": int(hres.get("show") or 0),
+                if isinstance(outcome.aborted_by, ServiceMaintenanceError):
+                    log.debug(
+                        "Pending held count batch aborted (Pulsarr in maintenance mode, %d skipped)",
+                        outcome.skipped_count,
+                    )
+                    raise outcome.aborted_by
+                if isinstance(outcome.aborted_by, CircuitBreakerOpenError):
+                    _record_breaker(outcome.aborted_by)
+                    sanitized = log_integration_failure(
+                        log,
+                        "Pending held count batch aborted",
+                        outcome.aborted_by,
+                    )
+                    degraded.setdefault("pulsarr", sanitized)
+                for entry in outcome.succeeded:
+                    if isinstance(entry.value, dict):
+                        held_by_pid[entry.item] = {
+                            "movie": int(entry.value.get("movie") or 0),
+                            "show": int(entry.value.get("show") or 0),
                         }
-                    elif isinstance(hres, ServiceMaintenanceError):
-                        log.debug(
-                            "Pending held count skipped for Pulsarr user %s (maintenance mode)",
-                            pid,
-                        )
-                        raise hres
-                    elif isinstance(hres, Exception):
+                for entry in outcome.errors:
+                    if entry.error is not None:
                         sanitized = log_integration_failure(
                             log,
-                            f"Pending held count failed for Pulsarr user {pid}",
-                            hres,
+                            f"Pending held count failed for Pulsarr user {entry.item}",
+                            entry.error,
                         )
                         degraded.setdefault("pulsarr", sanitized)
 
@@ -1356,7 +1374,11 @@ async def get_quotas() -> dict[str, Any]:
                     "pending_held": held,
                 }
             )
-        return {"configured": True, "users": items, "degraded": degraded}
+        result: dict[str, Any] = {"configured": True, "users": items, "degraded": degraded}
+        if breaker_retry_after is not None:
+            result["circuit_breaker_open"] = True
+            result["retry_after"] = breaker_retry_after
+        return result
 
     return await _run_pulsarr_read(_load, _maintenance_response)
 

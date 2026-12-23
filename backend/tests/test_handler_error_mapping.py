@@ -15,6 +15,7 @@ from app import subtitles
 from app.agent import handlers
 from app.agent.handlers import (
     CIRCUIT_BREAKER_MODEL_NOTE,
+    MAINTENANCE_MODEL_NOTE,
     ToolContext,
     _subtitle_error,
     admin_get_all_quotas,
@@ -161,6 +162,91 @@ async def test_admin_get_all_quotas_surfaces_degraded_without_unmetered_inflatio
     assert "unmetered_users_count" not in res
     assert res["total_users"] == 2
     assert res["count"] == 1  # bob (can_request=False) still surfaced
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+async def test_admin_get_all_quotas_maps_open_circuit_breaker_full_and_partial(
+    owner: User,
+    db,
+    monkeypatch,
+    locale: str,
+):
+    # 1. Fully blocked by open circuit breaker -> returns build_circuit_breaker_tool_result.
+    monkeypatch.setattr(
+        admin_ops,
+        "get_quotas",
+        AsyncMock(
+            return_value={
+                "configured": True,
+                "users": [
+                    {
+                        "user_id": 1,
+                        "username": "alice",
+                        "role": "viewer",
+                        "pulsarr_user_id": "10",
+                        "can_request": True,
+                        "quota": None,
+                        "pending_held": {"movie": 0, "show": 0},
+                    }
+                ],
+                "degraded": {"pulsarr": "[pulsarr] temporarily unavailable (retry in 30s)"},
+                "circuit_breaker_open": True,
+                "retry_after": 30,
+            }
+        ),
+    )
+
+    res_full = await admin_get_all_quotas(_ctx(owner, db, locale=locale))
+    assert res_full["circuit_breaker_open"] is True
+    assert res_full["retryable"] is True
+    assert res_full["retry_after"] == 30
+    assert res_full["note"] == CIRCUIT_BREAKER_MODEL_NOTE
+    assert "30" in res_full["error"]
+    assert "_widgets" not in res_full
+    if locale == "el":
+        assert "δευτερόλεπτα" in res_full["error"]
+    else:
+        assert "cooling down" in res_full["error"].lower()
+
+    # 2. Partially degraded (bulk quota succeeded, held-count fallback hit open breaker).
+    monkeypatch.setattr(
+        admin_ops,
+        "get_quotas",
+        AsyncMock(
+            return_value={
+                "configured": True,
+                "users": [
+                    {
+                        "user_id": 1,
+                        "username": "alice",
+                        "role": "viewer",
+                        "pulsarr_user_id": "10",
+                        "can_request": True,
+                        "quota": {"movie": {"used": 1, "limit": 5, "remaining": 4, "exceeded": False}},
+                        "pending_held": {"movie": 0, "show": 0},
+                    }
+                ],
+                "degraded": {"pulsarr": "[pulsarr] temporarily unavailable (retry in 18s)"},
+                "circuit_breaker_open": True,
+                "retry_after": 18,
+            }
+        ),
+    )
+
+    res_partial = await admin_get_all_quotas(_ctx(owner, db, locale=locale))
+    assert res_partial["configured"] is True
+    assert res_partial["count"] == 1
+    assert res_partial["circuit_breaker_open"] is True
+    assert res_partial["retryable"] is True
+    assert res_partial["retry_after"] == 18
+    assert res_partial["note"] == CIRCUIT_BREAKER_MODEL_NOTE
+    assert "18" in res_partial["circuit_breaker_note"]
+    assert "_widgets" in res_partial
+    if locale == "el":
+        assert "δευτερόλεπτα" in res_partial["circuit_breaker_note"]
+    else:
+        assert "cooling down" in res_partial["circuit_breaker_note"].lower()
 
 
 # ---------------------------------------------------------------------------
@@ -484,6 +570,60 @@ async def test_admin_get_pulsarr_approvals_maps_maintenance_breaker_and_sanitize
     assert res_err["error"] == "Could not load Pulsarr approvals: [pulsarr] HTTP 500"
     assert "SQLITE_BUSY" not in res_err["error"]
     assert "10.1.2.3" not in res_err["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+async def test_admin_live_sessions_and_approvals_return_localized_maintenance_result(
+    owner: User,
+    db,
+    monkeypatch,
+    locale: str,
+):
+    ctx = _ctx(owner, db, locale=locale)
+
+    # 1. admin_get_live_sessions during maintenance -> build_maintenance_tool_result.
+    monkeypatch.setattr(
+        admin_ops,
+        "get_live_sessions",
+        AsyncMock(
+            return_value={
+                "available": False,
+                "maintenance": True,
+                "sessions": [],
+                "server_load": None,
+            }
+        ),
+    )
+    res_sessions = await admin_get_live_sessions(ctx)
+    assert res_sessions["maintenance"] is True
+    assert res_sessions["retryable"] is True
+    assert res_sessions["note"] == MAINTENANCE_MODEL_NOTE
+    assert ("συντήρηση" if locale == "el" else "maintenance") in res_sessions["error"].lower()
+
+    # 2. admin_get_live_sessions when unconfigured (no maintenance) -> unchanged dict.
+    unconfigured = {"available": False, "sessions": [], "server_load": None}
+    monkeypatch.setattr(admin_ops, "get_live_sessions", AsyncMock(return_value=unconfigured))
+    assert await admin_get_live_sessions(ctx) == unconfigured
+
+    # 3. admin_get_pulsarr_approvals during maintenance -> build_maintenance_tool_result.
+    monkeypatch.setattr(
+        admin_ops,
+        "get_pulsarr_approvals",
+        AsyncMock(
+            return_value={
+                "configured": True,
+                "maintenance": True,
+                "approvals": [],
+                "stats": {},
+            }
+        ),
+    )
+    res_approvals = await admin_get_pulsarr_approvals(ctx)
+    assert res_approvals["maintenance"] is True
+    assert res_approvals["retryable"] is True
+    assert res_approvals["note"] == MAINTENANCE_MODEL_NOTE
+    assert ("συντήρηση" if locale == "el" else "maintenance") in res_approvals["error"].lower()
 
 
 # ---------------------------------------------------------------------------
