@@ -412,11 +412,12 @@ async def confirm(
     choice = {"rating_key": payload.rating_key} if payload.rating_key else None
     result = await execute_confirmation(ctx, payload.token, choice)
 
-    # Record the outcome so it survives a page reload and queue a compact delta
+    # Record terminal outcomes so they survive a page reload and queue a compact delta
     # so the next model turn knows what happened without dropping interaction cache.
     conversation_id = result.pop("conversation_id", None)
     confirmation_kind = result.pop("_confirmation_kind", None)
-    if conversation_id is not None:
+    is_terminal = bool(result.get("ok")) or result.get("retryable") is False
+    if conversation_id is not None and is_terminal:
         with open_session() as session:
             conversation = session.get(Conversation, conversation_id)
             if conversation is not None and conversation.user_id == user.id:

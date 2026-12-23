@@ -35,7 +35,7 @@ const ConfirmSheet = lazy(() =>
  */
 export default function AccountPage() {
   const { t, i18n } = useTranslation();
-  const { user, signOut, setLocale } = useAuth();
+  const { user, offline, signOut, setLocale } = useAuth();
   const { showToast } = useToast();
   const { isStandalone } = usePWAInstall();
   const [showInstall, setShowInstall] = useState(false);
@@ -101,6 +101,11 @@ export default function AccountPage() {
               { value: "en", label: "English" },
             ]}
           />
+          {offline && (
+            <p className="group-footer" aria-live="polite">
+              {t("account.languageOffline")}
+            </p>
+          )}
         </section>
 
         <NotificationSettings onRequestInstall={() => setShowInstall(true)} />
