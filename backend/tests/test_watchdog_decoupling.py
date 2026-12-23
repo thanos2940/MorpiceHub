@@ -15,12 +15,14 @@ from sqlmodel import Session
 from app import main, push, watchdog
 from app.integrations import arr as arr_mod
 from app.integrations.arr import radarr, sonarr
+from app.integrations.base import CircuitBreakerOpenError, ServiceMaintenanceError
 from app.integrations.downloads import user_can_see_media_download
 from app.integrations.maintainerr import maintainerr
 from app.integrations.pulsarr import pulsarr
 from app.integrations.qbittorrent import qbittorrent
 from app.integrations.tautulli import tautulli
 from app.models import PushSubscription, RequestAudit, Role, User, WatchdogStateEntry, utcnow
+from app.resilience import OutageTracker
 
 
 @pytest.mark.asyncio
@@ -849,4 +851,126 @@ async def test_stuck_downloads_isolates_single_arr_tag_fetch_outage(
         (alice.id, "Sonarr Show", "stalled"),
         (alice.id, "Untyped Sonarr", "stalled"),
     }
+
+
+def test_suppress_service_outage_handles_maintenance_breaker_and_repeated_failures(
+    caplog: pytest.LogCaptureFixture,
+):
+    """_suppress_service_outage logs DEBUG on skips, transitions WARNING->DEBUG on repeats, and never catches CancelledError."""
+    tracker = OutageTracker()
+
+    with caplog.at_level(logging.DEBUG, logger="app.watchdog"):
+        with watchdog._suppress_service_outage(
+            tracker,
+            "qbit_throttle",
+            "Plex-aware qBittorrent throttle",
+            fail_label="Plex-aware qBittorrent throttle update",
+        ):
+            raise ServiceMaintenanceError("qbittorrent")
+
+        assert tracker.is_in_outage("qbit_throttle") is False
+        assert [r.message for r in caplog.records] == [
+            "Plex-aware qBittorrent throttle skipped (maintenance mode)"
+        ]
+        assert caplog.records[0].levelno == logging.DEBUG
+
+        caplog.clear()
+        with watchdog._suppress_service_outage(
+            tracker,
+            "qbit_throttle",
+            "Plex-aware qBittorrent throttle",
+            fail_label="Plex-aware qBittorrent throttle update",
+        ):
+            raise CircuitBreakerOpenError("qbittorrent", retry_after=15)
+
+        assert tracker.is_in_outage("qbit_throttle") is False
+        assert len(caplog.records) == 1
+        assert caplog.records[0].levelno == logging.DEBUG
+        assert "Plex-aware qBittorrent throttle skipped (circuit breaker open):" in caplog.records[0].message
+
+        caplog.clear()
+        with watchdog._suppress_service_outage(
+            tracker,
+            "qbit_throttle",
+            "Plex-aware qBittorrent throttle",
+            fail_label="Plex-aware qBittorrent throttle update",
+        ):
+            raise RuntimeError("boom 1")
+
+        assert tracker.is_in_outage("qbit_throttle") is True
+        assert len(caplog.records) == 1
+        assert caplog.records[0].levelno == logging.WARNING
+        assert caplog.records[0].message == "Plex-aware qBittorrent throttle update failed: boom 1"
+
+        caplog.clear()
+        with watchdog._suppress_service_outage(
+            tracker,
+            "qbit_throttle",
+            "Plex-aware qBittorrent throttle",
+            fail_label="Plex-aware qBittorrent throttle update",
+        ):
+            raise RuntimeError("boom 2")
+
+        assert tracker.is_in_outage("qbit_throttle") is True
+        assert len(caplog.records) == 1
+        assert caplog.records[0].levelno == logging.DEBUG
+        assert caplog.records[0].message == "Plex-aware qBittorrent throttle update still failing: boom 2"
+
+        # Target-formatted logs and outages=None fallback
+        caplog.clear()
+        with watchdog._suppress_service_outage(
+            None,
+            "arr_searchable_tags:radarr",
+            "Searchable tag sync",
+            target="radarr",
+        ):
+            raise RuntimeError("radarr down")
+
+        assert len(caplog.records) == 1
+        assert caplog.records[0].levelno == logging.WARNING
+        assert caplog.records[0].message == "Searchable tag sync failed for radarr: radarr down"
+
+    with pytest.raises(asyncio.CancelledError):
+        with watchdog._suppress_service_outage(tracker, "qbit_throttle", "Plex-aware qBittorrent throttle"):
+            raise asyncio.CancelledError()
+
+
+@pytest.mark.asyncio
+async def test_sync_qbit_vpn_interface_without_state_handles_skips_and_warning_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """sync_qbit_vpn_interface(state=None) logs DEBUG on skips and WARNING on generic exceptions."""
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qbit.test:8080")
+    exc_to_raise: list[Exception] = [ServiceMaintenanceError("qbittorrent")]
+
+    async def fake_get_preferences():
+        raise exc_to_raise[0]
+
+    monkeypatch.setattr(qbittorrent, "get_preferences", fake_get_preferences)
+
+    with caplog.at_level(logging.DEBUG, logger="app.watchdog"):
+        res_maint = await watchdog.sync_qbit_vpn_interface(state=None)
+        assert res_maint == {"skipped": True, "rebound": False}
+        assert [r.message for r in caplog.records] == [
+            "qBittorrent VPN interface check skipped (maintenance mode)"
+        ]
+        assert caplog.records[0].levelno == logging.DEBUG
+
+        caplog.clear()
+        exc_to_raise[0] = CircuitBreakerOpenError("qbittorrent", retry_after=10)
+        res_breaker = await watchdog.sync_qbit_vpn_interface(state=None)
+        assert res_breaker == {"skipped": True, "rebound": False}
+        assert len(caplog.records) == 1
+        assert caplog.records[0].levelno == logging.DEBUG
+        assert "qBittorrent VPN interface check skipped (circuit breaker open):" in caplog.records[0].message
+
+        caplog.clear()
+        exc_to_raise[0] = RuntimeError("qbit offline")
+        res_err = await watchdog.sync_qbit_vpn_interface(state=None)
+        assert res_err == {"skipped": True, "rebound": False}
+        assert len(caplog.records) == 1
+        assert caplog.records[0].levelno == logging.WARNING
+        assert caplog.records[0].message == "qBittorrent VPN interface check failed: qbit offline"
+
 

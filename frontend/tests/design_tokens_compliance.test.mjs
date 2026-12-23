@@ -34,6 +34,19 @@ test("new semantic color tokens are registered in tailwind.config.js", () => {
   assert.equal(colors.tangerine.DEFAULT, "#f27212");
 });
 
+test("unused legacy palettes and tangerine sub-tokens stay removed from tailwind.config.js", () => {
+  const colors = tailwindConfig.theme.extend.colors;
+  for (const legacyKey of ["cocoa", "sand", "sage", "ink", "haze", "iris", "mint", "amber"]) {
+    assert.equal(colors[legacyKey], undefined, `expected legacy palette "${legacyKey}" to be removed`);
+  }
+  assert.deepEqual(Object.keys(colors.tangerine), ["DEFAULT"]);
+  assert.equal(colors.tangerine.DEFAULT, "#f27212");
+  assert.ok(colors.rose && typeof colors.rose === "object", "expected rose palette to remain defined");
+  assert.equal(colors.rose.DEFAULT, "#f43f5e");
+  assert.equal(colors.rose[500], "#f43f5e");
+  assert.equal(colors.rose[300], "#fda4af");
+});
+
 test("InteractiveGuideViewer.tsx DeviceFramePlaceholder uses warm semantic tokens and localized aria-label", () => {
   const guidesSrc = fs.readFileSync(path.join(frontendDir, "src/pages/guides/InteractiveGuideViewer.tsx"), "utf8");
   assert.doesNotMatch(guidesSrc, /#0D0F12|#181A1C/);

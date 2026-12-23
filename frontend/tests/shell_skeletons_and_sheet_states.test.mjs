@@ -263,13 +263,18 @@ test("Chat.tsx statically imports ChatThreadSkeleton and uses framed Suspense fa
   );
   assert.match(
     chatSrc,
-    /<Suspense[\s\S]*?fallback=\{\s*<ChatHistorySheetFallback open=\{showHistory\} onClose=\{closeHistory\} \/>\s*\}/,
-    "ChatHistorySheet Suspense boundary must use framed ChatHistorySheetFallback",
+    /<Drawer[\s\S]*?title=\{t\("chat\.history"\)\}[\s\S]*?<Suspense fallback=\{<ChatHistoryBodySkeleton \/>\}>[\s\S]*?<ChatHistoryContent\b/,
+    "Chat.tsx must mount eager Drawer with ChatHistoryBodySkeleton Suspense fallback around ChatHistoryContent",
+  );
+  assert.doesNotMatch(
+    chatSrc,
+    /function ChatHistorySheetFallback/,
+    "Chat.tsx must remove ChatHistorySheetFallback once Drawer owns the lifecycle",
   );
   assert.match(
     chatSrc,
-    /function ChatHistorySheetFallback[\s\S]*?t\("chat\.history"\)[\s\S]*?<RowsSkeleton\b/,
-    "ChatHistorySheetFallback must render chat.history title and RowsSkeleton",
+    /function ChatHistoryBodySkeleton[\s\S]*?<RowsSkeleton\b/,
+    "ChatHistoryBodySkeleton must render RowsSkeleton",
   );
   assert.match(
     chatSrc,

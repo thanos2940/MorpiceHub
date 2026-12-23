@@ -36,8 +36,17 @@ const i18n = i18nMod.default;
 const { formatServiceNames, formatDegradedServices } = await server.ssrLoadModule(
   "./src/utils/statusMappers.ts",
 );
+const { InlineErrorBanner } = await server.ssrLoadModule(
+  "./src/components/InlineErrorBanner.tsx",
+);
 const { ServiceStatusNotice, resolveEmptyStatePrecedence } = await server.ssrLoadModule(
   "./src/components/ServiceStatusNotice.tsx",
+);
+const { default: DiscoverSearchSection } = await server.ssrLoadModule(
+  "./src/pages/requests/DiscoverSearchSection.tsx",
+);
+const { default: DownloadsTab } = await server.ssrLoadModule(
+  "./src/pages/admin/DownloadsTab.tsx",
 );
 const { fetchRequestsWindow } = await server.ssrLoadModule("./src/pages/Requests.tsx");
 
@@ -233,6 +242,75 @@ test("ServiceStatusNotice renders distinct maintenance and degraded banners and 
   }
 });
 
+test("InlineErrorBanner and ServiceStatusNotice banners stack vertically on mobile in EN and EL", async () => {
+  for (const lang of ["en", "el"]) {
+    const tFixed = i18n.getFixedT(lang);
+
+    // InlineErrorBanner stacks vertically on phones and aligns horizontally on sm+
+    const inlineBanner = await renderInLang(
+      lang,
+      React.createElement(InlineErrorBanner, {
+        message: tFixed("requests.degradedWarning", { services: "Radarr" }),
+        onRetry: () => {},
+      }),
+    );
+    assert.match(inlineBanner, /role="alert"/);
+    assert.match(inlineBanner, /flex-col items-stretch gap-3/);
+    assert.match(inlineBanner, /sm:flex-row sm:items-center sm:justify-between/);
+    assert.match(inlineBanner, /items-start gap-2\.5[^"]*sm:items-center/);
+    assert.match(inlineBanner, /mt-0\.5[^"]*sm:mt-0/);
+    assert.match(inlineBanner, /btn btn-sm btn-gray shrink-0 w-full sm:w-auto/);
+    assert.match(inlineBanner, new RegExp(tFixed("common.retry")));
+
+    // InlineErrorBanner with a longer custom retry label preserves full-width wrapping pill
+    const customLabel =
+      lang === "el" ? "Επανάληψη φόρτωσης λίστας" : "Retry loading requests";
+    const customRetryBanner = await renderInLang(
+      lang,
+      React.createElement(InlineErrorBanner, {
+        message: tFixed("chat.historyLoadFailed"),
+        onRetry: () => {},
+        retryLabel: customLabel,
+      }),
+    );
+    assert.match(customRetryBanner, /btn btn-sm btn-gray shrink-0 w-full sm:w-auto/);
+    assert.match(customRetryBanner, new RegExp(customLabel));
+
+    // ServiceStatusNotice (maintenance banner with retry) stacks identically
+    const maintWithRetry = await renderInLang(
+      lang,
+      React.createElement(ServiceStatusNotice, {
+        kind: "maintenance",
+        variant: "banner",
+        message: tFixed("requests.maintenanceWarning", { services: "Radarr" }),
+        onRetry: () => {},
+      }),
+    );
+    assert.match(maintWithRetry, /role="status"/);
+    assert.match(maintWithRetry, /flex-col items-stretch gap-3/);
+    assert.match(maintWithRetry, /sm:flex-row sm:items-center sm:justify-between/);
+    assert.match(maintWithRetry, /items-start gap-2\.5[^"]*sm:items-center/);
+    assert.match(maintWithRetry, /mt-0\.5[^"]*sm:mt-0/);
+    assert.match(maintWithRetry, /btn btn-sm btn-gray shrink-0 w-full sm:w-auto/);
+
+    // ServiceStatusNotice (degraded banner without retry) stacks cleanly with no button
+    const degradedNoRetry = await renderInLang(
+      lang,
+      React.createElement(ServiceStatusNotice, {
+        kind: "degraded",
+        variant: "banner",
+        message: tFixed("requests.degradedWarning", { services: "Sonarr" }),
+      }),
+    );
+    assert.match(degradedNoRetry, /role="alert"/);
+    assert.match(degradedNoRetry, /flex-col items-stretch gap-3/);
+    assert.match(degradedNoRetry, /sm:flex-row sm:items-center sm:justify-between/);
+    assert.match(degradedNoRetry, /items-start gap-2\.5[^"]*sm:items-center/);
+    assert.match(degradedNoRetry, /mt-0\.5[^"]*sm:mt-0/);
+    assert.doesNotMatch(degradedNoRetry, /<button/);
+  }
+});
+
 test("fetchRequestsWindow merges and deduplicates maintenance arrays across multi-page windows", async () => {
   const pages = [
     {
@@ -322,4 +400,100 @@ test("api.ts, Subtitles.tsx, Requests.tsx, and Chat.tsx wire shared service stat
   assert.match(chatSrc, /const inMaintenance = Boolean\(mineRes\.value\.maintenance\)/);
   assert.match(chatSrc, /return \{ activeSession, activeDownloads, streamMaintenance, checkTelemetry \}/);
   assert.match(chatSrc, /home\.streamTelemetryMaintenance/);
+});
+
+test("DiscoverSearchSection renders framed ServiceStatusNotice with Retry and Clear search during maintenance in EN and EL", async () => {
+  for (const lang of ["en", "el"]) {
+    const tFixed = i18n.getFixedT(lang);
+    const html = await renderInLang(
+      lang,
+      React.createElement(DiscoverSearchSection, {
+        searchType: "all",
+        onSearchTypeChange: () => {},
+        searching: false,
+        hasSearched: true,
+        searchError: false,
+        searchMaintenance: true,
+        committedQuery: "Dune",
+        candidates: [],
+        visibleRequests: [],
+        requestingKeys: {},
+        requestedKeys: {},
+        hiddenWatchlistKeys: new Set(),
+        onRetrySearch: () => {},
+        onClearSearch: () => {},
+        onRequest: () => {},
+      }),
+    );
+
+    assert.match(html, /role="status"/);
+    assert.doesNotMatch(html, /role="alert"/);
+    assert.match(html, /card px-6 py-10/);
+    assert.match(html, new RegExp(tFixed("requests.searchMaintenanceTitle")));
+    assert.match(html, new RegExp(tFixed("requests.searchMaintenanceBlurb")));
+    assert.match(html, new RegExp(`>${tFixed("common.retry")}<`));
+    assert.match(html, new RegExp(`>${tFixed("requests.clearSearch")}<`));
+  }
+});
+
+test("DownloadsTab renders framed ServiceStatusNotice with Retry for maintenance and unavailable states in EN and EL", async () => {
+  for (const lang of ["en", "el"]) {
+    const tFixed = i18n.getFixedT(lang);
+
+    const maintHtml = await renderInLang(
+      lang,
+      React.createElement(DownloadsTab, {
+        downloads: { available: false, maintenance: true, downloads: [] },
+        lang,
+        onRequestConfirm: () => {},
+        onToast: () => {},
+        onRefreshDownloads: async () => {},
+      }),
+    );
+    assert.match(maintHtml, /role="status"/);
+    assert.doesNotMatch(maintHtml, /role="alert"/);
+    assert.match(maintHtml, /card px-6 py-10/);
+    assert.match(maintHtml, new RegExp(tFixed("status.downloadsMaintenanceTitle")));
+    assert.match(maintHtml, new RegExp(tFixed("status.downloadsMaintenance")));
+    assert.match(maintHtml, new RegExp(`>${tFixed("common.retry")}<`));
+
+    const unavailHtml = await renderInLang(
+      lang,
+      React.createElement(DownloadsTab, {
+        downloads: {
+          available: false,
+          maintenance: false,
+          downloads: [],
+          degraded: { qbittorrent: "timeout" },
+        },
+        lang,
+        onRequestConfirm: () => {},
+        onToast: () => {},
+        onRefreshDownloads: async () => {},
+      }),
+    );
+    assert.match(unavailHtml, /role="alert"/);
+    assert.match(unavailHtml, /card px-6 py-10/);
+    assert.match(unavailHtml, new RegExp(tFixed("status.downloadsUnavailableTitle")));
+    assert.match(unavailHtml, /qBittorrent/);
+    assert.match(unavailHtml, new RegExp(`>${tFixed("common.retry")}<`));
+  }
+
+  // DownloadsTab wires local retrying state and onRefreshDownloads
+  const downloadsSrc = fs.readFileSync(path.join(SRC_DIR, "pages/admin/DownloadsTab.tsx"), "utf8");
+  assert.match(downloadsSrc, /const \[retrying, setRetrying\] = useState\(false\);/);
+  assert.match(downloadsSrc, /await onRefreshDownloads\(\);/);
+  assert.match(downloadsSrc, /retrying=\{retrying\}/);
+
+  // All new title keys exist in EN and EL
+  for (const lang of ["en", "el"]) {
+    const tFixed = i18n.getFixedT(lang);
+    for (const key of [
+      "requests.degradedTitle",
+      "status.downloadsMaintenanceTitle",
+      "status.downloadsUnavailableTitle",
+    ]) {
+      assert.ok(tFixed(key) && tFixed(key) !== key, `Missing ${lang} translation for ${key}`);
+    }
+  }
 });

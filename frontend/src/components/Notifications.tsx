@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import { api } from "../api";
 import { useAppConfig } from "../appConfig";
 import { findNextFocusableSibling, useTransitionFocus } from "../hooks/useTransitionFocus";
-import { isIOS, isTouchDevice } from "../utils/platform";
+import { isIOS, isStandalone } from "../utils/platform";
 import { disablePush, enablePush, getPushState, syncPush, type PushState } from "../utils/push";
 import { AlertIcon, BellIcon, ChevronRight, PhoneIcon, SendIcon, Spinner } from "./Icons";
 import { useLiveAnnouncer } from "./LiveAnnouncer";
@@ -13,7 +13,7 @@ import { Switch } from "./Switch";
 const PROMPT_DISMISSED_KEY = "morpice_push_prompt_dismissed";
 
 export function getDeniedCopyKey(): "push.denied" | "push.deniedDesktop" {
-  return isIOS() || isTouchDevice() ? "push.denied" : "push.deniedDesktop";
+  return isIOS() && isStandalone() ? "push.denied" : "push.deniedDesktop";
 }
 
 /** Profile → Notifications: the switch, what it gets you, and a test. */

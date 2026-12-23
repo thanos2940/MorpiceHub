@@ -475,3 +475,52 @@ test("DiscoverSearchSection renders framed ServiceStatusNotice maintenance recov
     assert.ok(!decodeHtml(bothHtml).includes(tFixed("requests.searchMaintenanceTitle")));
   }
 });
+
+test("DiscoverCandidateRow stacks action pill below metadata on mobile and aligns title/metadata hierarchy with RequestCard", () => {
+  const discoverSrc = fs.readFileSync("./src/pages/requests/DiscoverSearchSection.tsx", "utf-8");
+  const i18nSrc = fs.readFileSync("./src/i18n.ts", "utf-8");
+
+  const rowStart = discoverSrc.indexOf("const DiscoverCandidateRow = memo(");
+  const rowEnd = discoverSrc.indexOf("export default function DiscoverSearchSection");
+  assert.ok(rowStart !== -1 && rowEnd > rowStart, "DiscoverCandidateRow definition must exist");
+  const rowSrc = discoverSrc.slice(rowStart, rowEnd);
+
+  // Top-align poster on mobile, center on sm:+
+  assert.match(rowSrc, /<li className="row items-start gap-3\.5 py-3 sm:items-center">/);
+  // Responsive content-and-action wrapper stacks below sm: and aligns horizontally on sm:+
+  assert.match(
+    rowSrc,
+    /className="flex min-w-0 flex-1 flex-col gap-2\.5 sm:flex-row sm:items-center sm:gap-3\.5"/,
+  );
+  // Full-width two-line title instead of single-line truncate
+  assert.ok(
+    rowSrc.includes('className="line-clamp-2 text-body font-semibold text-label"'),
+    "DiscoverCandidateRow title must use line-clamp-2",
+  );
+  assert.ok(
+    !rowSrc.includes("truncate text-body font-semibold"),
+    "DiscoverCandidateRow title must not use single-line truncate",
+  );
+  // Dedicated dot-separated metadata line omitting empty segments cleanly
+  assert.match(
+    rowSrc,
+    /\[candidate\.year,\s*mediaTypeLabel\]\.filter\(Boolean\)\.join\(" · "\)/,
+  );
+  assert.ok(
+    rowSrc.includes('className="mt-0.5 text-subhead tabular-nums text-label-2"'),
+    "Metadata line must use subhead tabular-nums text-label-2 styling",
+  );
+  // Two-line summary on mobile, one-line on sm:+
+  assert.ok(
+    rowSrc.includes('className="mt-1 line-clamp-2 text-footnote text-label-3 sm:line-clamp-1"'),
+    "Summary must clamp to 2 lines on mobile and 1 line on sm:+",
+  );
+  // Left-aligned single-line action button below metadata on mobile, centered on sm:+, keeping btn-sm 44px touch target
+  assert.ok(rowSrc.includes("btn btn-sm shrink-0 disabled:opacity-100"));
+  assert.ok(rowSrc.includes("self-start whitespace-nowrap sm:self-center"));
+  // Existing EN/EL status keys remain intact in i18n
+  assert.ok(i18nSrc.includes('downloading: "Downloading"'));
+  assert.ok(i18nSrc.includes('importing: "Importing"'));
+  assert.ok(i18nSrc.includes('downloading: "Σε λήψη"'));
+  assert.ok(i18nSrc.includes('importing: "Εισαγωγή"'));
+});

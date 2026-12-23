@@ -1,9 +1,11 @@
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { DownloadTelemetry } from "../../api";
 import { EmptyState } from "../../components/EmptyState";
-import { AlertIcon, DownloadIcon, InfoIcon, Spinner } from "../../components/Icons";
+import { DownloadIcon, Spinner } from "../../components/Icons";
 import { ProgressBar } from "../../components/Motion";
+import { ServiceStatusNotice } from "../../components/ServiceStatusNotice";
 import { useStuckCopy } from "../../components/StuckNotice";
 import type { ToastData } from "../../components/Toast";
 import {
@@ -44,6 +46,18 @@ export default function DownloadsTab({
     onRefresh: onRefreshDownloads,
   });
 
+  const [retrying, setRetrying] = useState(false);
+
+  const handleRetryDownloads = async () => {
+    if (retrying) return;
+    setRetrying(true);
+    try {
+      await onRefreshDownloads();
+    } finally {
+      setRetrying(false);
+    }
+  };
+
   const downloadsDegradedServices = Object.keys(downloads?.degraded ?? {})
     .map(formatIntegrationName)
     .join(", ");
@@ -51,25 +65,29 @@ export default function DownloadsTab({
   return (
     <div className="space-y-3">
       {downloads?.maintenance ? (
-        <div
-          role="status"
-          className="flex items-start gap-3 rounded-card border border-warning/25 bg-warning/[0.08] px-4 py-4 text-subhead text-label"
-        >
-          <InfoIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
-          <p className="min-w-0 flex-1">{t("status.downloadsMaintenance")}</p>
-        </div>
+        <ServiceStatusNotice
+          kind="maintenance"
+          variant="empty"
+          framed
+          title={t("status.downloadsMaintenanceTitle")}
+          message={t("status.downloadsMaintenance")}
+          onRetry={() => void handleRetryDownloads()}
+          retrying={retrying}
+        />
       ) : downloads && !downloads.available ? (
-        <div
-          role="alert"
-          className="flex items-start gap-3 rounded-card border border-warning/25 bg-warning/[0.1] px-4 py-4 text-subhead text-label"
-        >
-          <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
-          <p className="min-w-0 flex-1">
-            {downloadsDegradedServices
+        <ServiceStatusNotice
+          kind="degraded"
+          variant="empty"
+          framed
+          title={t("status.downloadsUnavailableTitle")}
+          message={
+            downloadsDegradedServices
               ? t("status.downloadsUnavailableServices", { services: downloadsDegradedServices })
-              : t("status.downloadsUnavailable")}
-          </p>
-        </div>
+              : t("status.downloadsUnavailable")
+          }
+          onRetry={() => void handleRetryDownloads()}
+          retrying={retrying}
+        />
       ) : !downloads || downloads.downloads.length === 0 ? (
         <EmptyState
           framed

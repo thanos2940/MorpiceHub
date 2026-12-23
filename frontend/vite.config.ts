@@ -28,7 +28,6 @@ const VENDOR_PACKAGES = new Set([
 
 const UI_SHEET_MODULES = new Set([
   "src/components/Sheet.tsx",
-  "src/hooks/useModalDialog.ts",
 ]);
 
 const UI_NOTIFICATIONS_MODULES = new Set([
@@ -60,6 +59,7 @@ const MEDIA_SHARED_MODULES = new Set([
 // lazy routes. Grouped so they ship as one preloaded chunk instead of several,
 // which keeps each route's static import closure within the verify-chunks budget.
 const CORE_SHARED_MODULES = new Set([
+  "src/hooks/useModalDialog.ts",
   "src/hooks/useTransitionFocus.ts",
   "src/utils/focusable.ts",
   "src/utils/haptics.ts",
