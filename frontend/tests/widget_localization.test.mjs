@@ -605,3 +605,135 @@ test("MediaStatusWidget and DownloadsWidget render tag-blue Importing badge with
   const elDownloads = await renderInLang("el", React.createElement(ChatWidgets, { widgets: [downloadsWidget] }));
   assert.match(elDownloads, /Dune: Part Two[\s\S]*?tag shrink-0 tag-blue[^>]*>Εισαγωγή</);
 });
+
+test("all five admin chat widgets localize titles live in EN and EL even with legacy widget.title", async () => {
+  const cases = [
+    {
+      widget: {
+        kind: "admin_sessions",
+        title: "Ζωντανές προβολές",
+        sessions: [],
+      },
+      enTitle: "Live server streams",
+      elTitle: "Ενεργές προβολές διακομιστή",
+      staleTitle: "Ζωντανές προβολές",
+    },
+    {
+      widget: {
+        kind: "admin_health",
+        title: "Server health",
+        services: { plex: { configured: true, reachable: true, maintenance: false } },
+      },
+      enTitle: "Server health",
+      elTitle: "Υγεία διακομιστή",
+      staleTitle: null,
+    },
+    {
+      widget: {
+        kind: "admin_approvals",
+        title: "Pulsarr approvals",
+        configured: true,
+        items: [],
+      },
+      enTitle: "Pending approvals",
+      elTitle: "Αιτήματα προς έγκριση",
+      staleTitle: "Pulsarr approvals",
+    },
+    {
+      widget: {
+        kind: "admin_escalations",
+        title: "Αναφορές χρηστών",
+        items: [],
+      },
+      enTitle: "User escalations",
+      elTitle: "Αναφορές χρηστών",
+      staleTitle: null,
+    },
+    {
+      widget: {
+        kind: "admin_quotas",
+        title: "Όρια αιτημάτων χρηστών",
+        configured: true,
+        users: [],
+      },
+      enTitle: "User request quotas",
+      elTitle: "Όρια αιτημάτων χρηστών",
+      staleTitle: null,
+    },
+  ];
+
+  for (const { widget, enTitle, elTitle, staleTitle } of cases) {
+    const enHtml = await renderInLang("en", React.createElement(AdminChatWidget, { widget }));
+    assert.ok(enHtml.includes(`>${enTitle}</h2>`), `Expected EN title "${enTitle}" for ${widget.kind}`);
+    if (staleTitle) {
+      assert.ok(!enHtml.includes(`>${staleTitle}</h2>`), `Stale title "${staleTitle}" leaked in EN for ${widget.kind}`);
+    }
+
+    const elHtml = await renderInLang("el", React.createElement(AdminChatWidget, { widget }));
+    assert.ok(elHtml.includes(`>${elTitle}</h2>`), `Expected EL title "${elTitle}" for ${widget.kind}`);
+    if (staleTitle) {
+      assert.ok(!elHtml.includes(`>${staleTitle}</h2>`), `Stale title "${staleTitle}" leaked in EL for ${widget.kind}`);
+    }
+  }
+});
+
+test("AdminApprovalsWidget distinguishes unconfigured Pulsarr from empty queue and legacy payloads", async () => {
+  const unconfigured = {
+    kind: "admin_approvals",
+    configured: false,
+    items: [],
+  };
+  const emptyConfigured = {
+    kind: "admin_approvals",
+    configured: true,
+    items: [],
+  };
+  const legacyOmitted = {
+    kind: "admin_approvals",
+    items: [],
+  };
+
+  const enUnconfigured = await renderInLang(
+    "en",
+    React.createElement(AdminChatWidget, { widget: unconfigured }),
+  );
+  assert.match(enUnconfigured, /Pulsarr is not configured on this server\./);
+  assert.doesNotMatch(enUnconfigured, /No pending approvals right now\./);
+
+  const elUnconfigured = await renderInLang(
+    "el",
+    React.createElement(AdminChatWidget, { widget: unconfigured }),
+  );
+  assert.match(elUnconfigured, /Το Pulsarr δεν είναι ρυθμισμένο σε αυτόν τον διακομιστή\./);
+  assert.doesNotMatch(elUnconfigured, /Δεν υπάρχουν αιτήματα προς έγκριση αυτή τη στιγμή\./);
+
+  for (const widget of [emptyConfigured, legacyOmitted]) {
+    const enEmpty = await renderInLang("en", React.createElement(AdminChatWidget, { widget }));
+    assert.match(enEmpty, /No pending approvals right now\./);
+    assert.doesNotMatch(enEmpty, /Pulsarr is not configured on this server\./);
+
+    const elEmpty = await renderInLang("el", React.createElement(AdminChatWidget, { widget }));
+    assert.match(elEmpty, /Δεν υπάρχουν αιτήματα προς έγκριση αυτή τη στιγμή\./);
+    assert.doesNotMatch(elEmpty, /Το Pulsarr δεν είναι ρυθμισμένο σε αυτόν τον διακομιστή\./);
+  }
+});
+
+test("AdminHealthWidget renders canonical qBittorrent and OmniSub brand names without CSS capitalize", async () => {
+  const widget = {
+    kind: "admin_health",
+    services: {
+      qbittorrent: { configured: true, reachable: true, maintenance: false },
+      omnisub: { configured: true, reachable: false, maintenance: false },
+      plex: { configured: true, reachable: true, maintenance: false },
+      customsvc: { configured: true, reachable: true, maintenance: false },
+    },
+  };
+
+  const enHtml = await renderInLang("en", React.createElement(AdminChatWidget, { widget }));
+  assert.match(enHtml, /<span>qBittorrent<\/span>/);
+  assert.match(enHtml, /<span>OmniSub<\/span>/);
+  assert.match(enHtml, /<span>Plex<\/span>/);
+  assert.match(enHtml, /<span>Customsvc<\/span>/);
+  assert.doesNotMatch(enHtml, /class="capitalize"/);
+  assert.doesNotMatch(enHtml, />qbittorrent<|>omnisub</);
+});

@@ -95,11 +95,11 @@ async def test_admin_get_server_health_happy_path_and_locale(owner, viewer, db, 
     }
     assert res_en["disks"] == [{"label": "Media"}]
     assert res_en["_widgets"][0]["kind"] == "admin_health"
-    assert res_en["_widgets"][0]["title"] == "Server health"
+    assert "title" not in res_en["_widgets"][0]
 
     owner.locale = "el"
     res_el = await admin_get_server_health(ToolContext(user=owner, session=db))
-    assert res_el["_widgets"][0]["title"] == "Υγεία διακομιστή"
+    assert "title" not in res_el["_widgets"][0]
 
 
 @pytest.mark.asyncio
@@ -254,7 +254,9 @@ async def test_admin_get_pulsarr_approvals_non_admin_and_unconfigured(
     res = await admin_get_pulsarr_approvals(ToolContext(user=owner, session=db))
     assert res["configured"] is False
     assert res["count"] == 0
-    assert res["_widgets"][0]["title"] == "Αιτήματα έγκρισης"
+    assert res["_widgets"][0]["kind"] == "admin_approvals"
+    assert res["_widgets"][0]["configured"] is False
+    assert "title" not in res["_widgets"][0]
 
 
 @pytest.mark.asyncio
@@ -297,6 +299,8 @@ async def test_admin_get_pulsarr_approvals_pending_filtered_and_error(
     assert res_pending["count"] == 1
     assert res_pending["items"][0]["id"] == "req-1"
     assert res_pending["_widgets"][0]["kind"] == "admin_approvals"
+    assert res_pending["_widgets"][0]["configured"] is True
+    assert "title" not in res_pending["_widgets"][0]
 
     res_approved = await admin_get_pulsarr_approvals(
         ToolContext(user=owner, session=db), status="approved"

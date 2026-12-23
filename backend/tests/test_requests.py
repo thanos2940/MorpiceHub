@@ -4345,6 +4345,424 @@ def test_cancel_synthetic_multi_record_reports_partial_failure_or_maintenance(
     assert bool(warnings) is expect_warning_log
 
 
+@pytest.mark.parametrize(
+    ("exc_factory", "expect_partial_failure", "expect_warning_log"),
+    [
+        (lambda: ServiceMaintenanceError("plex-discover"), False, False),
+        (lambda: CircuitBreakerOpenError("plex-discover", retry_after=45), True, False),
+        (
+            lambda: IntegrationError(
+                "plex-discover",
+                "HTTP 502: http://plex-internal:32400 token=secret123",
+                status_code=502,
+            ),
+            True,
+            True,
+        ),
+    ],
+)
+def test_cancel_audit_tears_down_active_downloads_when_plex_watchlist_unavailable(
+    client: TestClient,
+    linked_viewer: User,
+    db: Session,
+    monkeypatch,
+    caplog,
+    exc_factory,
+    expect_partial_failure: bool,
+    expect_warning_log: bool,
+):
+    """Audit cancel still tears down Radarr and qBittorrent downloads when Plex Discover fails."""
+    radarr_deleted: list[int] = []
+    qb_deleted: list[tuple[list[str], bool]] = []
+
+    async def fake_user_tags(username: str):
+        return {42} if username == linked_viewer.username else set()
+
+    async def fake_radarr_queue():
+        return [
+            {
+                "id": 701,
+                "downloadId": "hash-arr-701",
+                "title": "Dune.Part.Two.2024.1080p",
+                "movie": {"title": "Dune: Part Two", "tags": [42]},
+            }
+        ]
+
+    async def fake_radarr_delete(
+        queue_id: int, remove_from_client: bool = True, blocklist: bool = False
+    ):
+        radarr_deleted.append(queue_id)
+        return True
+
+    async def fake_telemetry(_user):
+        return {
+            "available": True,
+            "downloads": [
+                {
+                    "hash": "hash-lingering-702",
+                    "clean_title": "Dune: Part Two",
+                    "title": "Dune: Part Two",
+                    "name": "Dune.Part.Two.2024.REMUX",
+                }
+            ],
+        }
+
+    async def fake_qb_delete(hashes: list[str], delete_files: bool = True):
+        qb_deleted.append((list(hashes), delete_files))
+        return True
+
+    async def fail_remove(_rk: str, _token: str):
+        raise exc_factory()
+
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "test-key")
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_user_tags)
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "delete_queue_item", fake_radarr_delete)
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb-test:8080")
+    monkeypatch.setattr("app.routers.requests.get_filtered_download_telemetry", fake_telemetry)
+    monkeypatch.setattr(qbittorrent, "delete_torrents", fake_qb_delete)
+    monkeypatch.setattr(plex_discover, "remove_from_watchlist", fail_remove)
+
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Dune: Part Two",
+        external_id="rk-dune-2",
+        backend="pulsarr",
+        result="submitted",
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="app.routers.requests"):
+        resp = client.post(f"/api/requests/{audit.id}/cancel")
+
+    assert resp.status_code == 200
+    assert radarr_deleted == [701]
+    assert qb_deleted == [(["hash-lingering-702"], True)]
+
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["id"] == str(audit.id)
+    assert body["status"] == "cancelled"
+    assert "plex-internal" not in str(body)
+    assert "secret123" not in str(body)
+    assert "Removed from Watchlist" not in (body.get("warning") or "")
+    assert "Removed from your Watchlist" not in (body.get("message") or "")
+    if expect_partial_failure:
+        assert body["partial_failure"] is True
+        assert body["failed_services"] == ["plex_watchlist"]
+        assert body["message_key"] == "requests.cancelPartialWarning"
+    else:
+        assert body["partial_failure"] is False
+        assert body["warning"] is None
+        assert body["maintenance_services"] == ["plex_watchlist"]
+        assert "failed_services" not in body
+        assert body["message_key"] == "requests.cancelMaintenanceNote"
+
+    warnings = [
+        r for r in caplog.records if r.name == "app.routers.requests" and r.levelno >= logging.WARNING
+    ]
+    assert bool(warnings) is expect_warning_log
+
+    db.refresh(audit)
+    assert audit.result == "cancelled"
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expect_partial_failure"),
+    [
+        (lambda: ServiceMaintenanceError("plex-discover"), False),
+        (lambda: CircuitBreakerOpenError("plex-discover", retry_after=30), True),
+    ],
+)
+def test_cancel_cancelled_audit_defers_watchlist_lookup_error_when_active_queue_exists(
+    client: TestClient,
+    linked_viewer: User,
+    db: Session,
+    monkeypatch,
+    caplog,
+    exc_factory,
+    expect_partial_failure: bool,
+):
+    """A previously cancelled audit with an active Sonarr queue still tears down the queue when
+    plex_discover.get_watchlist and remove_from_watchlist raise maintenance/circuit-breaker errors."""
+    sonarr_deleted: list[int] = []
+
+    async def fail_watchlist(_token: str, *, limit: int = 50):
+        raise exc_factory()
+
+    async def fail_remove(_rk: str, _token: str):
+        raise exc_factory()
+
+    async def fake_user_tags(username: str):
+        return {9} if username == linked_viewer.username else set()
+
+    async def fake_sonarr_queue():
+        return [
+            {
+                "id": 815,
+                "downloadId": "hash-sonarr-815",
+                "title": "Severance.S02E01.1080p",
+                "series": {"title": "Severance", "tags": [9]},
+            }
+        ]
+
+    async def fake_sonarr_delete(
+        queue_id: int, remove_from_client: bool = True, blocklist: bool = False
+    ):
+        sonarr_deleted.append(queue_id)
+        return True
+
+    monkeypatch.setattr(plex_discover, "get_watchlist", fail_watchlist)
+    monkeypatch.setattr(plex_discover, "remove_from_watchlist", fail_remove)
+    monkeypatch.setattr(radarr, "base_url", None)
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr-test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "test-key")
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_user_tags)
+    monkeypatch.setattr(sonarr, "get_queue", fake_sonarr_queue)
+    monkeypatch.setattr(sonarr, "delete_queue_item", fake_sonarr_delete)
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="show",
+        title="Severance",
+        external_id="rk-severance",
+        backend="pulsarr",
+        result="cancelled",
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="app.routers.requests"):
+        resp = client.post(f"/api/requests/{audit.id}/cancel")
+
+    assert resp.status_code == 200
+    assert sonarr_deleted == [815]
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["status"] == "cancelled"
+    if expect_partial_failure:
+        assert body["partial_failure"] is True
+        assert body["failed_services"] == ["plex_watchlist"]
+    else:
+        assert body["partial_failure"] is False
+        assert body["maintenance_services"] == ["plex_watchlist"]
+    assert not [
+        r for r in caplog.records if r.name == "app.routers.requests" and r.levelno >= logging.WARNING
+    ]
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_code", "expect_retry_after"),
+    [
+        (lambda: ServiceMaintenanceError("plex-discover"), "service_in_maintenance", False),
+        (
+            lambda: CircuitBreakerOpenError("plex-discover", retry_after=40),
+            "service_temporarily_unavailable",
+            True,
+        ),
+    ],
+)
+def test_cancel_cancelled_audit_without_active_queue_propagates_watchlist_lookup_error(
+    client: TestClient,
+    linked_viewer: User,
+    db: Session,
+    monkeypatch,
+    exc_factory,
+    expected_code: str,
+    expect_retry_after: bool,
+):
+    """A previously cancelled audit with no active queue still returns HTTP 503 when
+    plex_discover.get_watchlist fails with maintenance or an open circuit breaker."""
+
+    async def fail_watchlist(_token: str, *, limit: int = 50):
+        raise exc_factory()
+
+    monkeypatch.setattr(plex_discover, "get_watchlist", fail_watchlist)
+    monkeypatch.setattr(radarr, "base_url", None)
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="No Queue Movie",
+        external_id="rk-no-queue",
+        backend="pulsarr",
+        result="cancelled",
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post(f"/api/requests/{audit.id}/cancel")
+
+    assert resp.status_code == 503
+    assert resp.json()["error_code"] == expected_code
+    if expect_retry_after:
+        assert resp.headers.get("retry-after") == "40"
+    else:
+        assert "retry-after" not in resp.headers
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expect_partial_failure", "expect_warning_log"),
+    [
+        (lambda: ServiceMaintenanceError("plex-discover"), False, False),
+        (lambda: CircuitBreakerOpenError("plex-discover", retry_after=50), True, False),
+        (
+            lambda: IntegrationError("plex-discover", "HTTP 502: bad gateway", status_code=502),
+            True,
+            True,
+        ),
+    ],
+)
+def test_cancel_wl_tears_down_active_downloads_when_plex_watchlist_unavailable(
+    client: TestClient,
+    linked_viewer: User,
+    db: Session,
+    monkeypatch,
+    caplog,
+    exc_factory,
+    expect_partial_failure: bool,
+    expect_warning_log: bool,
+):
+    """wl-* cancel tears down active downloads via RequestAudit fallback when Plex Discover fails."""
+    radarr_deleted: list[int] = []
+
+    async def fail_watchlist(_token: str, *, limit: int = 50):
+        raise exc_factory()
+
+    async def fail_remove(_rk: str, _token: str):
+        raise exc_factory()
+
+    async def fake_user_tags(username: str):
+        return {42} if username == linked_viewer.username else set()
+
+    async def fake_radarr_queue():
+        return [
+            {
+                "id": 905,
+                "downloadId": "hash-wl-905",
+                "title": "Oppenheimer.2023.2160p",
+                "movie": {"title": "Oppenheimer", "tags": [42]},
+            }
+        ]
+
+    async def fake_radarr_delete(
+        queue_id: int, remove_from_client: bool = True, blocklist: bool = False
+    ):
+        radarr_deleted.append(queue_id)
+        return True
+
+    monkeypatch.setattr(plex_discover, "get_watchlist", fail_watchlist)
+    monkeypatch.setattr(plex_discover, "remove_from_watchlist", fail_remove)
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "test-key")
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_user_tags)
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "delete_queue_item", fake_radarr_delete)
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Oppenheimer",
+        external_id="rk-oppenheimer",
+        backend="pulsarr",
+        result="submitted",
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="app.routers.requests"):
+        resp = client.post("/api/requests/wl-rk-oppenheimer/cancel")
+
+    assert resp.status_code == 200
+    assert radarr_deleted == [905]
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["id"] == "wl-rk-oppenheimer"
+    assert body["status"] == "cancelled"
+    assert "Removed from Watchlist" not in (body.get("warning") or "")
+    assert "Removed from your Watchlist" not in (body.get("message") or "")
+    if expect_partial_failure:
+        assert body["partial_failure"] is True
+        assert body["failed_services"] == ["plex_watchlist"]
+        assert body["message_key"] == "requests.cancelPartialWarning"
+    else:
+        assert body["partial_failure"] is False
+        assert body["warning"] is None
+        assert body["maintenance_services"] == ["plex_watchlist"]
+        assert "failed_services" not in body
+        assert body["message_key"] == "requests.cancelMaintenanceNote"
+
+    warnings = [
+        r for r in caplog.records if r.name == "app.routers.requests" and r.levelno >= logging.WARNING
+    ]
+    assert bool(warnings) is expect_warning_log
+
+    db.refresh(audit)
+    assert audit.result == "cancelled"
+
+
+def test_cancel_wl_with_audit_fallback_but_no_downloads_preserves_error_and_audit(
+    client: TestClient,
+    linked_viewer: User,
+    db: Session,
+    monkeypatch,
+):
+    """When a wl-* cancel has a matching audit but removes zero downloads, Plex removal failure
+    still returns HTTP 503 and leaves the RequestAudit row untouched."""
+
+    async def fail_watchlist(_token: str, *, limit: int = 50):
+        raise ServiceMaintenanceError("plex-discover")
+
+    async def fail_remove(_rk: str, _token: str):
+        raise ServiceMaintenanceError("plex-discover")
+
+    monkeypatch.setattr(plex_discover, "get_watchlist", fail_watchlist)
+    monkeypatch.setattr(plex_discover, "remove_from_watchlist", fail_remove)
+    monkeypatch.setattr(radarr, "base_url", None)
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Watchlist Only Movie",
+        external_id="rk-wl-only",
+        backend="pulsarr",
+        result="submitted",
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post("/api/requests/wl-rk-wl-only/cancel")
+
+    assert resp.status_code == 503
+    assert resp.json()["error_code"] == "service_in_maintenance"
+    db.refresh(audit)
+    assert audit.result == "submitted"
+
+
 def test_get_my_requests_preserves_queued_paused_status_and_arr_eta(
     client: TestClient, linked_viewer: User, db: Session, monkeypatch
 ):

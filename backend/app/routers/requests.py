@@ -34,6 +34,7 @@ from app.integrations.base import (
     call_integration,
     ensure_maintenance_state_loaded,
     is_service_in_maintenance,
+    log_integration_failure,
     record_maintenance,
     sanitize_error_message,
 )
@@ -1271,24 +1272,38 @@ async def get_my_requests(
             record_maintenance(maintenance, source)
             continue
         if isinstance(res, Exception):
-            sanitized = sanitize_error_message(res)
             if key == "downloads":
-                log.warning("Download telemetry unavailable for %s: %s", user.username, sanitized)
                 source = (
                     res.service
                     if isinstance(res, IntegrationError) and res.service
                     else "downloads"
                 )
+                sanitized = log_integration_failure(
+                    log,
+                    f"Download telemetry unavailable for {user.username}",
+                    res,
+                    service=source,
+                )
             elif key == "availability":
-                log.warning("Failed to fetch availability for %s: %s", user.username, sanitized)
                 source = (
                     res.service
                     if isinstance(res, IntegrationError) and res.service
                     else "availability"
                 )
+                sanitized = log_integration_failure(
+                    log,
+                    f"Failed to fetch availability for {user.username}",
+                    res,
+                    service=source,
+                )
             else:
-                log.warning("Failed to fetch %s for %s: %s", key, user.username, sanitized)
                 source = _task_source_map.get(key, key)
+                sanitized = log_integration_failure(
+                    log,
+                    f"Failed to fetch {key} for {user.username}",
+                    res,
+                    service=source,
+                )
             degraded.setdefault(source, sanitized)
             continue
         if isinstance(res, IntegrationCallResult):
@@ -2645,19 +2660,14 @@ async def cancel_request(
         is_completed_audit = audit_result_norm == "completed"
         wl_match: dict[str, Any] | None = None
         watchlist_checked = False
+        watchlist_lookup_error: ServiceMaintenanceError | CircuitBreakerOpenError | None = None
         if (is_cancelled_audit or is_completed_audit) and plex_token:
             try:
                 wl_items = await plex_discover.get_watchlist(plex_token)
                 watchlist_checked = True
                 wl_match = _WatchlistIndex(wl_items).find(audit_external_id, audit_title)
             except (ServiceMaintenanceError, CircuitBreakerOpenError) as exc:
-                raise map_integration_error(
-                    exc,
-                    fallback_error_code="watchlist_remove_failed",
-                    fallback_detail="Failed to inspect watchlist.",
-                    logger=log,
-                    log_context=f"Could not inspect Plex watchlist during cancel for audit {audit_id}",
-                ) from exc
+                watchlist_lookup_error = exc
             except Exception as exc:
                 log.warning(
                     "Could not inspect Plex watchlist during cancel: %s",
@@ -2697,6 +2707,14 @@ async def cancel_request(
         has_active_queue = bool(matching_radarr_queue or matching_sonarr_queue)
 
         if is_cancelled_audit and not wl_match and not has_active_queue:
+            if watchlist_lookup_error is not None:
+                raise map_integration_error(
+                    watchlist_lookup_error,
+                    fallback_error_code="watchlist_remove_failed",
+                    fallback_detail="Failed to inspect watchlist.",
+                    logger=log,
+                    log_context=f"Could not inspect Plex watchlist during cancel for audit {audit_id}",
+                ) from watchlist_lookup_error
             return {
                 "ok": True,
                 "status": "cancelled",
@@ -2726,7 +2744,7 @@ async def cancel_request(
                 tmdb_id=parsed_tmdb_id,
                 tvdb_id=parsed_tvdb_id,
             )
-            if is_complete or (is_completed_audit and not wl_match):
+            if is_complete:
                 if audit_result_norm != "completed":
                     with open_session() as session:
                         db_audit = session.get(RequestAudit, audit_id)
@@ -2739,8 +2757,40 @@ async def cancel_request(
                     error_code="request_already_completed",
                     detail="Cannot cancel an already completed request.",
                 )
+            if is_completed_audit and not wl_match:
+                if watchlist_lookup_error is not None:
+                    raise map_integration_error(
+                        watchlist_lookup_error,
+                        fallback_error_code="watchlist_remove_failed",
+                        fallback_detail="Failed to inspect watchlist.",
+                        logger=log,
+                        log_context=(
+                            f"Could not inspect Plex watchlist during cancel for audit {audit_id}"
+                        ),
+                    ) from watchlist_lookup_error
+                raise StructuredHTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    error_code="request_already_completed",
+                    detail="Cannot cancel an already completed request.",
+                )
 
-        # 1. Remove from Plex Watchlist if rating_key/external_id is available
+        # 1. Tear down matching Radarr/Sonarr queue items and any lingering qBittorrent torrents
+        teardown = await _teardown_user_downloads(
+            user=user,
+            title=audit_title,
+            media_type=audit_media_type,
+            prematched_radarr=matching_radarr_queue,
+            prematched_sonarr=matching_sonarr_queue,
+            prematched_failures=arr_lookup_failures,
+            prematched_maintenance=arr_lookup_maintenance,
+        )
+        removed_downloads = (
+            teardown["removed_arr"] > 0 or teardown["removed_torrents"] > 0
+        )
+        failed_services = list(teardown["failed_services"])
+        maintenance_services = list(teardown["maintenance_services"])
+
+        # 2. Remove from Plex Watchlist if rating_key/external_id is available
         watchlist_rk = (
             str(wl_match.get("rating_key")).strip()
             if wl_match and wl_match.get("rating_key")
@@ -2752,41 +2802,67 @@ async def cancel_request(
             or not watchlist_checked
         )
         if should_remove_watchlist:
+            remove_context = (
+                f"Could not remove {watchlist_rk} from watchlist "
+                f"during cancel for audit {audit_id}"
+            )
             try:
                 await plex_discover.remove_from_watchlist(watchlist_rk, plex_token)
+            except ServiceMaintenanceError as exc:
+                if not removed_downloads:
+                    raise map_integration_error(
+                        exc,
+                        fallback_error_code="watchlist_remove_failed",
+                        fallback_detail="Failed to remove from watchlist.",
+                        logger=log,
+                        log_context=remove_context,
+                    ) from exc
+                _log_cancel_integration_error(remove_context, exc)
+                record_maintenance(maintenance_services, "plex_watchlist")
             except IntegrationError as exc:
-                raise map_integration_error(
-                    exc,
-                    fallback_error_code="watchlist_remove_failed",
-                    fallback_detail="Failed to remove from watchlist.",
-                    logger=log,
-                    log_context=(
-                        f"Could not remove {watchlist_rk} from watchlist "
-                        f"during cancel for audit {audit_id}"
-                    ),
-                ) from exc
+                if not removed_downloads:
+                    raise map_integration_error(
+                        exc,
+                        fallback_error_code="watchlist_remove_failed",
+                        fallback_detail="Failed to remove from watchlist.",
+                        logger=log,
+                        log_context=remove_context,
+                    ) from exc
+                _log_cancel_integration_error(remove_context, exc)
+                failed_services.append("plex_watchlist")
             except Exception as exc:
+                if not removed_downloads:
+                    log.warning(
+                        "Could not remove %s from watchlist: %s",
+                        watchlist_rk,
+                        redact_secrets(str(exc)),
+                    )
+                    raise StructuredHTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        error_code="watchlist_remove_failed",
+                        detail="Failed to remove from watchlist.",
+                    ) from exc
                 log.warning(
                     "Could not remove %s from watchlist: %s",
                     watchlist_rk,
                     redact_secrets(str(exc)),
                 )
-                raise StructuredHTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    error_code="watchlist_remove_failed",
-                    detail="Failed to remove from watchlist.",
-                ) from exc
-
-        # 2. Tear down matching Radarr/Sonarr queue items and any lingering qBittorrent torrents
-        teardown = await _teardown_user_downloads(
-            user=user,
-            title=audit_title,
-            media_type=audit_media_type,
-            prematched_radarr=matching_radarr_queue,
-            prematched_sonarr=matching_sonarr_queue,
-            prematched_failures=arr_lookup_failures,
-            prematched_maintenance=arr_lookup_maintenance,
-        )
+                failed_services.append("plex_watchlist")
+            else:
+                if watchlist_lookup_error is not None:
+                    _log_cancel_integration_error(
+                        f"Could not inspect Plex watchlist during cancel for audit {audit_id}",
+                        watchlist_lookup_error,
+                    )
+        elif watchlist_lookup_error is not None:
+            _log_cancel_integration_error(
+                f"Could not inspect Plex watchlist during cancel for audit {audit_id}",
+                watchlist_lookup_error,
+            )
+            if isinstance(watchlist_lookup_error, ServiceMaintenanceError):
+                record_maintenance(maintenance_services, "plex_watchlist")
+            else:
+                failed_services.append("plex_watchlist")
 
         with open_session() as session:
             db_audit = session.get(RequestAudit, audit_id)
@@ -2797,8 +2873,8 @@ async def cancel_request(
 
         return _build_cancel_response(
             request_id=str(audit_id),
-            failed_services=teardown["failed_services"],
-            maintenance_services=teardown["maintenance_services"],
+            failed_services=failed_services,
+            maintenance_services=maintenance_services,
         )
 
     # If the request was a synthetic hashless download item (dl-synth-<digest>)
@@ -3234,54 +3310,92 @@ async def cancel_request(
             wl_title = fallback_title
             wl_media_type = wl_media_type or fallback_media_type
 
+        teardown = await _teardown_user_downloads(
+            user=user,
+            title=wl_title,
+            media_type=wl_media_type,
+        )
+        removed_downloads = (
+            teardown["removed_arr"] > 0 or teardown["removed_torrents"] > 0
+        )
+        failed_services = list(teardown["failed_services"])
+        maintenance_services = list(teardown["maintenance_services"])
+
+        remove_context = (
+            f"Failed to remove rating_key={rating_key} from Plex watchlist "
+            f"during cancel for user {user.username}"
+        )
         try:
             await plex_discover.remove_from_watchlist(rating_key, plex_token)
+        except ServiceMaintenanceError as exc:
+            if not removed_downloads:
+                raise map_integration_error(
+                    exc,
+                    fallback_error_code="watchlist_remove_failed",
+                    fallback_detail="Failed to remove from watchlist.",
+                    logger=log,
+                    log_context=remove_context,
+                    fallback_log_level=logging.ERROR,
+                ) from exc
+            _log_cancel_integration_error(remove_context, exc)
+            record_maintenance(maintenance_services, "plex_watchlist")
         except IntegrationError as exc:
-            raise map_integration_error(
-                exc,
-                fallback_error_code="watchlist_remove_failed",
-                fallback_detail="Failed to remove from watchlist.",
-                logger=log,
-                log_context=(
-                    f"Failed to remove rating_key={rating_key} from Plex watchlist "
-                    f"during cancel for user {user.username}"
-                ),
-                fallback_log_level=logging.ERROR,
-            ) from exc
+            if not removed_downloads:
+                raise map_integration_error(
+                    exc,
+                    fallback_error_code="watchlist_remove_failed",
+                    fallback_detail="Failed to remove from watchlist.",
+                    logger=log,
+                    log_context=remove_context,
+                    fallback_log_level=logging.ERROR,
+                ) from exc
+            _log_cancel_integration_error(remove_context, exc)
+            failed_services.append("plex_watchlist")
         except Exception as exc:
+            if not removed_downloads:
+                log.error(
+                    "Failed to remove rating_key=%s from Plex watchlist during cancel for user %s: %s",
+                    rating_key,
+                    user.username,
+                    redact_secrets(str(exc)),
+                )
+                raise StructuredHTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    error_code="watchlist_remove_failed",
+                    detail="Failed to remove from watchlist.",
+                ) from exc
             log.error(
                 "Failed to remove rating_key=%s from Plex watchlist during cancel for user %s: %s",
                 rating_key,
                 user.username,
                 redact_secrets(str(exc)),
             )
-            raise StructuredHTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                error_code="watchlist_remove_failed",
-                detail="Failed to remove from watchlist.",
-            ) from exc
+            failed_services.append("plex_watchlist")
 
         if watchlist_lookup_error is not None:
-            log.warning(
-                "Could not inspect Plex watchlist before cancelling rating_key=%s for user %s: %s",
-                rating_key,
-                user.username,
-                redact_secrets(str(watchlist_lookup_error)),
+            lookup_context = (
+                f"Could not inspect Plex watchlist before cancelling "
+                f"rating_key={rating_key} for user {user.username}"
             )
+            if isinstance(watchlist_lookup_error, IntegrationError):
+                _log_cancel_integration_error(lookup_context, watchlist_lookup_error)
+            else:
+                log.warning(
+                    "%s: %s",
+                    lookup_context,
+                    redact_secrets(str(watchlist_lookup_error)),
+                )
 
-        teardown = await _teardown_user_downloads(
-            user=user,
-            title=wl_title,
-            media_type=wl_media_type,
-        )
-        failed_services = list(teardown["failed_services"])
         if (
             watchlist_lookup_error is not None
             and not wl_title
             and (radarr.configured or sonarr.configured or qbittorrent.configured)
             and "plex_watchlist" not in failed_services
         ):
-            failed_services.append("plex_watchlist")
+            if isinstance(watchlist_lookup_error, ServiceMaintenanceError):
+                record_maintenance(maintenance_services, "plex_watchlist")
+            else:
+                failed_services.append("plex_watchlist")
 
         # Mark matching user audits cancelled by both external_id and title match
         with open_session() as session:
@@ -3297,7 +3411,7 @@ async def cancel_request(
         return _build_cancel_response(
             request_id=request_id,
             failed_services=failed_services,
-            maintenance_services=teardown["maintenance_services"],
+            maintenance_services=maintenance_services,
         )
 
     raise StructuredHTTPException(
@@ -3555,26 +3669,66 @@ def _build_cancel_response(
     ]
     if deduped_failures:
         services_label = ", ".join(deduped_failures)
+        watchlist_failed = "plex_watchlist" in deduped_failures
+        other_failures = [svc for svc in deduped_failures if svc != "plex_watchlist"]
+        watchlist_in_maintenance = "plex_watchlist" in deduped_maintenance
+        if watchlist_failed and not other_failures:
+            warning_text = (
+                f"Active downloads were stopped, but Plex Watchlist cleanup could not be completed "
+                f"({services_label})."
+            )
+            message_text = (
+                "Active downloads were stopped, but the item could not be removed from your "
+                "Plex Watchlist automatically. Please retry or remove it manually."
+            )
+        elif watchlist_failed or watchlist_in_maintenance:
+            warning_text = (
+                f"Cancellation was only partially completed; cleanup could not be completed "
+                f"({services_label})."
+            )
+            message_text = (
+                "Cancellation was only partially completed; some cleanup steps could not be "
+                "finished automatically. Please retry or check them manually."
+            )
+        else:
+            warning_text = (
+                f"Removed from Watchlist, but download cleanup could not be completed "
+                f"({services_label})."
+            )
+            message_text = (
+                "Removed from your Watchlist, but the active download could not be stopped "
+                "automatically. Please retry or check it manually."
+            )
         response: dict[str, Any] = {
             "ok": True,
             "id": request_id,
             "status": "cancelled",
             "partial_failure": True,
-            "warning": (
-                f"Removed from Watchlist, but download cleanup could not be completed "
-                f"({services_label})."
-            ),
+            "warning": warning_text,
             "failed_services": deduped_failures,
             "message_key": "requests.cancelPartialWarning",
-            "message": (
-                "Removed from your Watchlist, but the active download could not be stopped "
-                "automatically. Please retry or check it manually."
-            ),
+            "message": message_text,
         }
         if deduped_maintenance:
             response["maintenance_services"] = deduped_maintenance
         return response
     if deduped_maintenance:
+        watchlist_in_maintenance = "plex_watchlist" in deduped_maintenance
+        other_maintenance = [svc for svc in deduped_maintenance if svc != "plex_watchlist"]
+        if watchlist_in_maintenance and not other_maintenance:
+            maintenance_message = (
+                "Active downloads were stopped. Plex Watchlist cleanup was skipped while "
+                "Plex Discover is in maintenance mode."
+            )
+        elif watchlist_in_maintenance:
+            maintenance_message = (
+                "Request cancelled. Plex Watchlist and download cleanup were skipped for "
+                "services in maintenance mode."
+            )
+        else:
+            maintenance_message = (
+                "Request cancelled. Download cleanup was skipped for services in maintenance mode."
+            )
         return {
             "ok": True,
             "id": request_id,
@@ -3583,9 +3737,7 @@ def _build_cancel_response(
             "warning": None,
             "maintenance_services": deduped_maintenance,
             "message_key": "requests.cancelMaintenanceNote",
-            "message": (
-                "Request cancelled. Download cleanup was skipped for services in maintenance mode."
-            ),
+            "message": maintenance_message,
         }
     return {
         "ok": True,
