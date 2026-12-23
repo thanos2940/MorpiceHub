@@ -34,7 +34,7 @@ const ConfirmSheet = lazy(() =>
  */
 export default function AccountPage() {
   const { t, i18n } = useTranslation();
-  const { user, signOut, setLocale } = useAuth();
+  const { user, offline, signOut, setLocale } = useAuth();
   const { isStandalone } = usePWAInstall();
   const [showInstall, setShowInstall] = useState(false);
   const [hasOpenedInstall, setHasOpenedInstall] = useState(false);
@@ -96,9 +96,9 @@ export default function AccountPage() {
               { value: "en", label: "English" },
             ]}
           />
-          {localeSyncFailed && (
+          {(offline || localeSyncFailed) && (
             <p className="group-footer" aria-live="polite">
-              {t("account.languageSyncFailed")}
+              {offline ? t("account.languageOffline") : t("account.languageSyncFailed")}
             </p>
           )}
         </section>

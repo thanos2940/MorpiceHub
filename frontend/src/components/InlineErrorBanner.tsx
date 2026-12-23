@@ -22,19 +22,19 @@ export function InlineErrorBanner({
   return (
     <div
       role="alert"
-      className={`flex items-center justify-between gap-3 rounded-card bg-warning/[0.1] px-4 py-3 ring-1 ring-inset ring-warning/25${
+      className={`flex flex-col items-stretch gap-3 rounded-card bg-warning/[0.1] px-4 py-3 ring-1 ring-inset ring-warning/25 sm:flex-row sm:items-center sm:justify-between${
         className ? ` ${className}` : ""
       }`}
     >
-      <div className="flex min-w-0 items-center gap-2.5 text-subhead text-label">
-        <AlertIcon className="h-5 w-5 shrink-0 text-warning" />
+      <div className="flex min-w-0 items-start gap-2.5 text-subhead text-label sm:items-center">
+        <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning sm:mt-0" />
         <span className="min-w-0 break-words">{message}</span>
       </div>
       <button
         type="button"
         disabled={retrying}
         onClick={onRetry}
-        className="btn btn-sm btn-gray shrink-0"
+        className="btn btn-sm btn-gray shrink-0 w-full sm:w-auto"
       >
         {retryLabel ?? t("common.retry")}
       </button>

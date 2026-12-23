@@ -189,7 +189,7 @@ async def test_admin_get_escalations_emits_admin_escalations_widget(db):
     assert len(res_en["_widgets"]) == 1
     w_en = res_en["_widgets"][0]
     assert w_en["kind"] == "admin_escalations"
-    assert w_en["title"] == "User escalations"
+    assert "title" not in w_en
     assert w_en["status_filter"] == "open"
     assert len(w_en["items"]) == 1
     assert w_en["items"][0]["user"] == "nikos"
@@ -199,7 +199,7 @@ async def test_admin_get_escalations_emits_admin_escalations_widget(db):
     res_el = await handlers.admin_get_escalations(
         ToolContext(user=admin, session=db),
     )
-    assert res_el["_widgets"][0]["title"] == "Αναφορές χρηστών"
+    assert "title" not in res_el["_widgets"][0]
 
 
 @pytest.mark.asyncio
@@ -255,7 +255,7 @@ async def test_admin_get_all_quotas_emits_admin_quotas_widget(db, monkeypatch):
     assert len(res_en["_widgets"]) == 1
     w = res_en["_widgets"][0]
     assert w["kind"] == "admin_quotas"
-    assert w["title"] == "User request quotas"
+    assert "title" not in w
     assert w["configured"] is True
     assert len(w["users"]) == 1
     assert w["users"][0]["username"] == "eleni"
@@ -266,7 +266,7 @@ async def test_admin_get_all_quotas_emits_admin_quotas_widget(db, monkeypatch):
     res_el = await handlers.admin_get_all_quotas(
         ToolContext(user=admin, session=db)
     )
-    assert res_el["_widgets"][0]["title"] == "Όρια αιτημάτων χρηστών"
+    assert "title" not in res_el["_widgets"][0]
 
 
 @pytest.mark.asyncio
@@ -618,5 +618,57 @@ async def test_get_my_playback_history_preserves_error_isolation(db, viewer, mon
     assert res["history"][0]["title"] == "Arrival"
     assert res["checkup"] is None
     assert status_router._compute_playback_checkup.cache_has("1001") is False
+
+
+@pytest.mark.asyncio
+async def test_get_my_playback_history_stream_data_errors_do_not_poison_checkup_cache(
+    db, viewer, monkeypatch
+):
+    from app.integrations.base import IntegrationError, ServiceMaintenanceError
+    from app.routers import status as status_router
+
+    monkeypatch.setattr(type(handlers.tautulli), "configured", property(lambda self: True))
+
+    async def ok_history(tautulli_user_id, length=10, *, grouping=None):
+        return [
+            {
+                "row_id": 401,
+                "title": "Dune",
+                "media_type": "movie",
+                "player": "Samsung TV",
+                "platform": "Tizen",
+                "transcode_decision": "transcode",
+            },
+            {
+                "row_id": 402,
+                "title": "Arrival",
+                "media_type": "movie",
+                "player": "Samsung TV",
+                "platform": "Tizen",
+                "transcode_decision": "transcode",
+            },
+        ]
+
+    async def fail_stream_integration(row_id):
+        raise IntegrationError("tautulli", "HTTP 503: down", status_code=503)
+
+    monkeypatch.setattr(handlers.tautulli, "get_user_history", ok_history)
+    monkeypatch.setattr(handlers.tautulli, "get_stream_data", fail_stream_integration)
+
+    ctx = ToolContext(user=viewer, session=db)
+    res_err = await handlers.get_my_playback_history(ctx, limit=5)
+    assert res_err["count"] == 2
+    assert res_err["checkup"] is None
+    assert status_router._compute_playback_checkup.cache_has("1001") is False
+
+    async def fail_stream_maint(row_id):
+        raise ServiceMaintenanceError("tautulli")
+
+    monkeypatch.setattr(handlers.tautulli, "get_stream_data", fail_stream_maint)
+    res_maint = await handlers.get_my_playback_history(ctx, limit=5)
+    assert res_maint["count"] == 2
+    assert res_maint["checkup"] is None
+    assert status_router._compute_playback_checkup.cache_has("1001") is False
+
 
 

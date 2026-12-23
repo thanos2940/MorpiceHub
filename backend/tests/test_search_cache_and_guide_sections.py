@@ -322,6 +322,136 @@ async def test_gemini_non_stale_400_with_interaction_or_not_found_returns_assist
     assert breaker.failures == 1
 
 
+@pytest.mark.asyncio
+@respx.mock
+async def test_gemini_unclassified_400_on_both_attempts_does_not_poison_search_cache():
+    breaker.reset()
+    model = "gemini-3.5-flash-lite"
+    client = GeminiClient(google_search_incompat_ttl=3600)
+    client.api_key = "test-key"
+    client.models = [model]
+
+    route = respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(400, json={"error": {"message": "Unable to process input image"}}),
+            httpx.Response(400, json={"error": {"message": "Unable to process input image"}}),
+            _ok_sse("int_next_turn", "Next turn ok"),
+        ]
+    )
+
+    events = [ev async for ev in client.stream(user_input="bad image", tools=SAMPLE_TOOLS)]
+    assert route.call_count == 2
+    assert len(events) == 1
+    assert events[0].kind == "error"
+    assert events[0].text == "assistant_error"
+    assert breaker.failures == 1
+    assert client.is_google_search_enabled(model) is True
+    assert not client._is_google_search_incompatible(model)
+
+    body0 = json.loads(route.calls[0].request.content)
+    body1 = json.loads(route.calls[1].request.content)
+    assert any(t.get("type") == "google_search" for t in body0.get("tools", []))
+    assert not any(t.get("type") == "google_search" for t in body1.get("tools", []))
+
+    # A subsequent turn on the same model must still include google_search.
+    next_events = [ev async for ev in client.stream(user_input="normal turn", tools=SAMPLE_TOOLS)]
+    assert next_events[-1].kind == "complete"
+    assert next_events[-1].result.text == "Next turn ok"
+    assert route.call_count == 3
+    body2 = json.loads(route.calls[2].request.content)
+    assert any(t.get("type") == "google_search" for t in body2.get("tools", []))
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_gemini_unclassified_400_caches_incompatibility_when_retry_succeeds():
+    breaker.reset()
+    model = "gemini-3.5-flash-lite"
+    client = GeminiClient(google_search_incompat_ttl=3600)
+    client.api_key = "test-key"
+    client.models = [model]
+
+    route = respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(400, json={"error": {"message": "Request contains an invalid argument"}}),
+            _ok_sse("int_turn_1", "Fallback succeeded"),
+            _ok_sse("int_turn_2", "Cached skip succeeded"),
+        ]
+    )
+
+    events1 = [ev async for ev in client.stream(user_input="turn 1", tools=SAMPLE_TOOLS)]
+    assert events1[-1].kind == "complete"
+    assert events1[-1].result.text == "Fallback succeeded"
+    assert route.call_count == 2
+    assert breaker.failures == 0
+    assert client.is_google_search_enabled(model) is False
+    assert client._is_google_search_incompatible(model)
+
+    # Subsequent turn skips the google_search probe and succeeds in 1 HTTP call.
+    events2 = [ev async for ev in client.stream(user_input="turn 2", tools=SAMPLE_TOOLS)]
+    assert events2[-1].kind == "complete"
+    assert events2[-1].result.text == "Cached skip succeeded"
+    assert route.call_count == 3
+    body2 = json.loads(route.calls[2].request.content)
+    assert not any(t.get("type") == "google_search" for t in body2.get("tools", []))
+    assert "tool_choice" not in body2.get("generation_config", {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "retry_response",
+    [
+        httpx.Response(503, json={"error": {"message": "Service temporarily overloaded"}}),
+        httpx.Response(
+            200,
+            content=_sse(
+                {"event_type": "interaction.created", "id": "int_fail_1"},
+                {
+                    "event_type": "interaction.failed",
+                    "interaction": {"id": "int_fail_1", "status": "failed"},
+                },
+            ),
+            headers={"content-type": "text/event-stream"},
+        ),
+        httpx.Response(
+            200,
+            content=_sse(
+                {
+                    "event_type": "error",
+                    "error": {"code": "INVALID_ARGUMENT", "message": "Unable to process input"},
+                }
+            ),
+            headers={"content-type": "text/event-stream"},
+        ),
+    ],
+    ids=["http_503", "sse_interaction_failed", "sse_error_event"],
+)
+@respx.mock
+async def test_gemini_unclassified_400_followed_by_retry_failure_keeps_search_cache_clean(
+    retry_response: httpx.Response,
+):
+    breaker.reset()
+    model = "gemini-3.5-flash-lite"
+    client = GeminiClient(google_search_incompat_ttl=3600)
+    client.api_key = "test-key"
+    client.models = [model]
+
+    route = respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(400, json={"error": {"message": "Unable to process input image"}}),
+            retry_response,
+        ]
+    )
+
+    events = [ev async for ev in client.stream(user_input="hello", tools=SAMPLE_TOOLS)]
+    assert route.call_count == 2
+    assert len(events) == 1
+    assert events[0].kind == "error"
+    assert events[0].text == "assistant_error"
+    assert client.is_google_search_enabled(model) is True
+    assert not client._is_google_search_incompatible(model)
+
+
 def test_all_guides_parse_into_expected_h2_sections_without_dropping_text():
     guides = load_guides(force=True)
     assert len(guides) == 10

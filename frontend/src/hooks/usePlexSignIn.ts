@@ -3,6 +3,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, ApiError, PIN_PENDING } from "../api";
 import {
   classifyLoginError,
+  getLoginRetryAfterSeconds,
+  isImmediateStopLoginError,
   isServerErrorStatus,
   isUnavailableLoginError,
   MAX_CONSECUTIVE_SERVER_ERRORS,
@@ -11,6 +13,8 @@ import { isStandalone } from "../utils/platform";
 
 export {
   classifyLoginError,
+  getLoginRetryAfterSeconds,
+  isImmediateStopLoginError,
   isServerErrorStatus,
   isUnavailableLoginError,
   MAX_CONSECUTIVE_SERVER_ERRORS,
@@ -19,7 +23,14 @@ export {
 // "handoff": Plex approved the sign-in in a browser that did not start it —
 // typically Safari, when the sign-in began in the home-screen app. The app
 // itself completes the login; this window only needs to say so.
-export type PlexSignInPhase = "idle" | "waiting" | "denied" | "failed" | "unavailable" | "handoff";
+export type PlexSignInPhase =
+  | "idle"
+  | "waiting"
+  | "denied"
+  | "failed"
+  | "unavailable"
+  | "maintenance"
+  | "handoff";
 
 export const POLL_INTERVAL = 2000;
 export const POLL_TIMEOUT = 5 * 60 * 1000;
@@ -36,6 +47,7 @@ export interface UsePlexSignInOptions {
 export interface UsePlexSignInResult {
   phase: PlexSignInPhase;
   authUrl: string | null;
+  retryAfterSeconds: number | null;
   signIn: () => Promise<void>;
   stopPolling: () => void;
   reset: () => void;
@@ -48,6 +60,7 @@ export function usePlexSignIn({
 }: UsePlexSignInOptions): UsePlexSignInResult {
   const [phase, setPhase] = useState<PlexSignInPhase>("idle");
   const [authUrl, setAuthUrl] = useState<string | null>(null);
+  const [retryAfterSeconds, setRetryAfterSeconds] = useState<number | null>(null);
   const timer = useRef<number | null>(null);
   const cancelled = useRef(false);
   const inFlight = useRef(false);
@@ -71,6 +84,7 @@ export function usePlexSignIn({
     stopPolling();
     setPhase("idle");
     setAuthUrl(null);
+    setRetryAfterSeconds(null);
   }, [stopPolling]);
 
   /**
@@ -93,6 +107,7 @@ export function usePlexSignIn({
 
         if (Date.now() - startedAt > POLL_TIMEOUT) {
           stopPolling();
+          setRetryAfterSeconds(null);
           setPhase("failed");
           return;
         }
@@ -105,6 +120,7 @@ export function usePlexSignIn({
           consecutiveServerErrors = 0;
           if (result !== PIN_PENDING) {
             stopPolling();
+            setRetryAfterSeconds(null);
             await refreshRef.current();
             return;
           }
@@ -115,6 +131,7 @@ export function usePlexSignIn({
           if (error instanceof ApiError) {
             if (error.status === 403) {
               stopPolling();
+              setRetryAfterSeconds(null);
               setPhase("denied");
               return;
             }
@@ -122,14 +139,22 @@ export function usePlexSignIn({
               // No sign-in in progress *here*. Landing on the callback like
               // that means another window (the installed app) started it.
               stopPolling();
+              setRetryAfterSeconds(null);
               setPhase(classifyBadRequestPhase(allowHandoff));
               return;
             }
+          }
+          if (isImmediateStopLoginError(error)) {
+            stopPolling();
+            setRetryAfterSeconds(getLoginRetryAfterSeconds(error));
+            setPhase(classifyLoginError(error));
+            return;
           }
           if (isUnavailableLoginError(error)) {
             consecutiveServerErrors += 1;
             if (consecutiveServerErrors >= MAX_CONSECUTIVE_SERVER_ERRORS) {
               stopPolling();
+              setRetryAfterSeconds(null);
               setPhase("unavailable");
               return;
             }
@@ -170,6 +195,7 @@ export function usePlexSignIn({
   // A same-tab return from Plex lands on /auth/callback: claim immediately.
   useEffect(() => {
     if (onCallback) {
+      setRetryAfterSeconds(null);
       setPhase("waiting");
       startPolling(true);
     }
@@ -178,6 +204,7 @@ export function usePlexSignIn({
   const signIn = useCallback(async () => {
     stopPolling();
     setAuthUrl(null);
+    setRetryAfterSeconds(null);
     setPhase("waiting");
     try {
       const { auth_url } = await api.startLogin();
@@ -204,9 +231,10 @@ export function usePlexSignIn({
       opened.opener = null;
       startPolling(false);
     } catch (error) {
+      setRetryAfterSeconds(getLoginRetryAfterSeconds(error));
       setPhase(classifyLoginError(error));
     }
   }, [startPolling, stopPolling]);
 
-  return { phase, authUrl, signIn, stopPolling, reset };
+  return { phase, authUrl, retryAfterSeconds, signIn, stopPolling, reset };
 }

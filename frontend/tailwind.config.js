@@ -81,103 +81,11 @@ export default {
         },
         "focus-ring": "#eba676", // keyboard & pointer focus ring (>= 5:1 on dark controls)
 
-        // Warm Roasted Espresso Palette
-        cocoa: {
-          950: "#120e0b",
-          900: "#17120e",
-          850: "#1e1712",
-          800: "#261e17",
-          750: "#2d231b",
-          700: "#372b21",
-          650: "#44352a",
-          600: "#544234",
-          500: "#705947",
-          400: "#917761",
-        },
         tangerine: {
           DEFAULT: "#f27212", // Plex Radiant Tangerine
-          950: "#431407",
-          900: "#7c2d12",
-          800: "#9a3412",
-          700: "#c2410c",
-          600: "#ea580c",
-          500: "#f27212", // Plex Radiant Tangerine
-          450: "#ff781f",
-          400: "#fb923c",
-          300: "#fdba74",
-          200: "#fed7aa",
-          100: "#ffedd5",
-          50: "#fff7ed",
-          soft: "rgba(242, 114, 18, 0.15)",
         },
-        sand: {
-          950: "#1a1614",
-          900: "#2c2622",
-          800: "#453d36",
-          700: "#5e544c",
-          600: "#7d7166",
-          500: "#9e9184",
-          400: "#b8ada2",
-          300: "#d3cbc2",
-          200: "#e8e3dc",
-          100: "#f4f1ec",
-          50: "#fdfbf7",
-        },
-        sage: {
-          950: "#022c22",
-          900: "#064e3b",
-          800: "#065f46",
-          600: "#059669",
-          500: "#10b981",
-          400: "#34d399",
-          300: "#6ee7b7",
-          soft: "rgba(16, 185, 129, 0.15)",
-        },
-
-        // Legacy compatibility mappings to seamlessly shift existing views to the warm espresso palette
-        ink: {
-          950: "#120e0b",
-          900: "#17120e",
-          850: "#1e1712",
-          800: "#261e17",
-          700: "#332820",
-          600: "#44362b",
-          500: "#5c493b",
-          400: "#7a6351",
-        },
-        haze: {
-          400: "#9e9184",
-          300: "#c2b6a9",
-          200: "#e4ded6",
-          100: "#fdfbf7",
-        },
-        iris: {
-          600: "#c2410c",
-          500: "#f27212",
-          400: "#fb923c",
-          soft: "rgba(242, 114, 18, 0.15)",
-        },
-        // These were single hex strings, which REPLACED Tailwind's built-in
-        // amber/rose scales — so every `bg-amber-500/15`, `text-amber-400`,
-        // `border-rose-500/30` in the app silently compiled to nothing and the
-        // whole warning/error colour language rendered unstyled. Defined as
-        // full scales here; `DEFAULT` keeps the bare `bg-rose` / `text-rose`
-        // usages working.
-        mint: "#10b981",
-        amber: {
-          DEFAULT: "#f59e0b",
-          950: "#451a03",
-          900: "#78350f",
-          800: "#92400e",
-          700: "#b45309",
-          600: "#d97706",
-          500: "#f59e0b",
-          400: "#fbbf24",
-          300: "#fcd34d",
-          200: "#fde68a",
-          100: "#fef3c7",
-          50: "#fffbeb",
-        },
+        // Kept as a full scale for mockup-exempt Plex views (`bg-rose-500/15`,
+        // `text-rose-300`); `DEFAULT` keeps bare `bg-rose` / `text-rose` working.
         rose: {
           DEFAULT: "#f43f5e",
           950: "#4c0519",

@@ -64,10 +64,6 @@ const LAZY_SCENE_GROUPS: Record<GuideId, ComponentType<SceneRendererProps>> = {
   "request-content": lazy(SCENE_LOADERS["request-content"]),
 };
 
-export function getSceneGroup(scene: PlexSceneId): GuideId {
-  return SCENE_GROUP_MAP[scene];
-}
-
 export function MockupFallback() {
   const { t } = useTranslation();
 
