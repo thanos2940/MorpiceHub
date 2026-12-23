@@ -1120,5 +1120,172 @@ def test_conversation_detail_exposes_live_status_for_pending_confirmations(
         pending.consume(token_live)
 
 
+@pytest.mark.parametrize(
+    "failure_mode",
+    [
+        "missing_selection",
+        "service_maintenance",
+        "circuit_breaker_open",
+        "unexpected_exception",
+        "retryable_dict_explicit",
+        "retryable_dict_implicit",
+    ],
+)
+def test_confirm_endpoint_retryable_failures_do_not_persist_messages(
+    as_viewer, viewer, db, monkeypatch, failure_mode
+):
+    """Retryable confirmation failures must not persist messages, mutate card state, or leak internal keys."""
+    from datetime import UTC, datetime
+
+    from app.integrations.base import CircuitBreakerOpenError, ServiceMaintenanceError
+    from app.models import Conversation, Message, MessageRole
+    from app.routers import chat as chat_router
+
+    viewer.locale = "en"
+    db.add(viewer)
+    db.commit()
+
+    conv = Conversation(
+        user_id=viewer.id or 0,
+        title=f"Retryable confirm ({failure_mode})",
+        updated_at=datetime(2025, 1, 1, 0, 0, 0, tzinfo=UTC),
+    )
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+    original_updated_at = conv.updated_at
+
+    if failure_mode == "missing_selection":
+        kind = "request_media"
+        payload = {"kind": kind, "candidates": CANDIDATES}
+        retry_body_fail = {}
+        retry_body_ok = {"rating_key": CANDIDATES[0]["rating_key"]}
+    else:
+        kind = "request_subtitles"
+        payload = {"kind": kind, "title": "Andor"}
+        retry_body_fail = {}
+        retry_body_ok = {}
+
+    fail_remaining = 2
+    handler_calls = 0
+
+    async def fake_handler(_ctx, _arg):
+        nonlocal fail_remaining, handler_calls
+        handler_calls += 1
+        if failure_mode != "missing_selection" and fail_remaining > 0:
+            fail_remaining -= 1
+            if failure_mode == "service_maintenance":
+                raise ServiceMaintenanceError("bazarr")
+            if failure_mode == "circuit_breaker_open":
+                raise CircuitBreakerOpenError("bazarr", retry_after=30)
+            if failure_mode == "unexpected_exception":
+                raise RuntimeError("transient boom")
+            if failure_mode == "retryable_dict_explicit":
+                return {
+                    "ok": False,
+                    "retryable": True,
+                    "message": "Temporary hiccup, try again.",
+                }
+            if failure_mode == "retryable_dict_implicit":
+                return {
+                    "ok": False,
+                    "message": "Temporary hiccup without retryable flag.",
+                }
+        return {"ok": True, "message": "Confirmed successfully."}
+
+    monkeypatch.setitem(loop_module.EXECUTE_HANDLERS, kind, fake_handler)
+
+    real_open_session = chat_router.open_session
+    open_session_calls = 0
+
+    def counting_open_session():
+        nonlocal open_session_calls
+        open_session_calls += 1
+        return real_open_session()
+
+    monkeypatch.setattr(chat_router, "open_session", counting_open_session)
+
+    token = pending.add(viewer.id or 0, conv.id or 0, payload)
+    msg = Message(
+        conversation_id=conv.id or 0,
+        role=MessageRole.ASSISTANT,
+        content="Please confirm below.",
+        confirmations_json=json.dumps(
+            [{"token": token, "kind": kind, "payload": payload, "state": "pending"}]
+        ),
+    )
+    db.add(msg)
+    db.commit()
+
+    try:
+        # Two consecutive retryable failures must not touch the DB or leak internal keys
+        for _ in range(2):
+            res = as_viewer.post(
+                "/api/chat/confirm",
+                json={"token": token, **retry_body_fail},
+            )
+            assert res.status_code == 200
+            body = res.json()
+            assert body["ok"] is False
+            assert body["retryable"] is True
+            assert body.get("message")
+            assert "conversation_id" not in body
+            assert "_confirmation_kind" not in body
+
+            assert open_session_calls == 0
+
+            db.expire_all()
+            msgs = db.exec(
+                select(Message)
+                .where(Message.conversation_id == conv.id)
+                .order_by(Message.id)
+            ).all()
+            assert len(msgs) == 1
+            persisted = json.loads(msgs[0].confirmations_json or "[]")
+            assert persisted[0]["state"] == "pending"
+
+            refreshed_conv = db.get(Conversation, conv.id)
+            assert refreshed_conv is not None
+            assert refreshed_conv.pending_deltas_json is None
+            assert refreshed_conv.updated_at == original_updated_at
+
+        # A subsequent successful retry resolves the card and persists exactly one outcome message
+        res_ok = as_viewer.post(
+            "/api/chat/confirm",
+            json={"token": token, **retry_body_ok},
+        )
+        assert res_ok.status_code == 200
+        ok_body = res_ok.json()
+        assert ok_body["ok"] is True
+        assert ok_body["message"] == "Confirmed successfully."
+        assert "conversation_id" not in ok_body
+        assert "_confirmation_kind" not in ok_body
+
+        assert open_session_calls == 1
+
+        db.expire_all()
+        msgs = db.exec(
+            select(Message)
+            .where(Message.conversation_id == conv.id)
+            .order_by(Message.id)
+        ).all()
+        assert len(msgs) == 2
+        assert msgs[1].role == MessageRole.ASSISTANT
+        assert msgs[1].content == "Confirmed successfully."
+        persisted = json.loads(msgs[0].confirmations_json or "[]")
+        assert persisted[0]["state"] == "resolved"
+        assert persisted[0]["outcome"] == "Confirmed successfully."
+
+        refreshed_conv = db.get(Conversation, conv.id)
+        assert refreshed_conv is not None
+        deltas = json.loads(refreshed_conv.pending_deltas_json or "[]")
+        assert len(deltas) == 1
+        assert deltas[0]["status"] == "confirmed"
+        assert refreshed_conv.updated_at != original_updated_at
+    finally:
+        pending.consume(token)
+
+
+
 
 

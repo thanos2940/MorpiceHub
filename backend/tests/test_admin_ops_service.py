@@ -794,3 +794,282 @@ def test_download_remediation_qbit_maintenance_and_breaker_return_503_with_retry
     ]
 
 
+# ---------------------------------------------------------------------------
+# 7. Admin downloads telemetry reuse (single Arr fetch, maintenance, degradation)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_get_downloads_fetches_arr_queues_once_and_derives_remediation_ids(
+    owner: User,
+    as_owner: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(type(qbittorrent), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+
+    calls = {"radarr_queue": 0, "sonarr_queue": 0}
+
+    async def fake_radarr_queue():
+        calls["radarr_queue"] += 1
+        return [
+            {
+                "id": 301,
+                "title": "Dune.Part.Two.2024.2160p",
+                "status": "downloading",
+                "trackedDownloadStatus": "ok",
+                "downloadId": "MOVIEHASH",
+                "movie": {"id": 77, "title": "Dune: Part Two", "year": 2024},
+            }
+        ]
+
+    async def fake_sonarr_queue():
+        calls["sonarr_queue"] += 1
+        return [
+            {
+                "id": 101,
+                "title": "Severance.S02.1080p",
+                "status": "downloading",
+                "trackedDownloadStatus": "ok",
+                "downloadId": "PACKHASH",
+                "seriesId": 55,
+                "episodeId": 201,
+                "series": {"id": 55, "title": "Severance", "year": 2022},
+                "episode": {"id": 201, "seasonNumber": 2, "episodeNumber": 1},
+            },
+            {
+                "id": 102,
+                "title": "Severance.S02.1080p",
+                "status": "downloading",
+                "trackedDownloadStatus": "ok",
+                "downloadId": "PACKHASH",
+                "series": {"id": 55, "title": "Severance", "year": 2022},
+                "episode": {"id": 202, "seasonNumber": 2, "episodeNumber": 2},
+            },
+        ]
+
+    async def fake_tags(_username: str):
+        return set()
+
+    async def fake_transfer():
+        return {"connection_status": "connected"}
+
+    async def fake_torrents(*_args, **_kwargs):
+        return [
+            {
+                "hash": "moviehash",
+                "name": "Dune.Part.Two.2024.2160p",
+                "state": "downloading",
+                "progress": 0.5,
+                "dlspeed": 1024,
+            },
+            {
+                "hash": "packhash",
+                "name": "Severance.S02.1080p",
+                "state": "downloading",
+                "progress": 0.4,
+                "dlspeed": 2048,
+            },
+        ]
+
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_tags)
+    monkeypatch.setattr(sonarr, "get_queue", fake_sonarr_queue)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_tags)
+    monkeypatch.setattr(qbittorrent, "get_transfer_info", fake_transfer)
+    monkeypatch.setattr(qbittorrent, "get_torrents_summary", fake_torrents)
+    monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", fake_torrents)
+
+    telemetry = await admin_ops.get_downloads(owner)
+    assert calls == {"radarr_queue": 1, "sonarr_queue": 1}
+    assert "_integration_errors" not in telemetry
+
+    by_type = {dl["media_type"]: dl for dl in telemetry["downloads"]}
+    assert set(by_type) == {"movie", "show"}
+
+    movie = by_type["movie"]
+    assert "_arr_records" not in movie
+    assert movie["queue_ids"] == [301]
+    assert movie["queue_id"] == 301
+    assert movie["item_id"] == 77
+    assert "episode_ids" not in movie
+
+    show = by_type["show"]
+    assert "_arr_records" not in show
+    assert show["queue_ids"] == [101, 102]
+    assert show["queue_id"] == 101
+    assert show["item_id"] == 55
+    assert show["episode_ids"] == [201, 202]
+
+    # REST endpoint also returns a single fetch per Arr service with no leaked internal keys.
+    calls["radarr_queue"] = 0
+    calls["sonarr_queue"] = 0
+    resp = as_owner.get("/api/admin/downloads")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert calls == {"radarr_queue": 1, "sonarr_queue": 1}
+    assert "_integration_errors" not in body
+    assert all("_arr_records" not in dl for dl in body["downloads"])
+
+
+@pytest.mark.asyncio
+async def test_get_downloads_skips_services_in_maintenance_and_strips_internal_keys(
+    owner: User,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from app.integrations import downloads as downloads_mod
+
+    monkeypatch.setattr(type(qbittorrent), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(
+        downloads_mod,
+        "is_service_in_maintenance",
+        lambda service: service == "radarr",
+    )
+
+    calls = {"radarr_queue": 0, "sonarr_queue": 0}
+
+    async def fail_if_radarr_called():
+        calls["radarr_queue"] += 1
+        raise AssertionError("radarr.get_queue must not be called while in maintenance mode")
+
+    async def fake_sonarr_queue():
+        calls["sonarr_queue"] += 1
+        return [
+            {
+                "id": 210,
+                "title": "Severance.S02E01.1080p",
+                "status": "downloading",
+                "trackedDownloadStatus": "ok",
+                "downloadId": "SONARRHASH",
+                "seriesId": 55,
+                "episodeId": 201,
+                "series": {"id": 55, "title": "Severance", "year": 2022},
+                "episode": {"id": 201, "seasonNumber": 2, "episodeNumber": 1},
+            }
+        ]
+
+    async def fake_tags(_username: str):
+        return set()
+
+    async def fake_transfer():
+        return {"connection_status": "connected"}
+
+    async def fake_torrents(*_args, **_kwargs):
+        return [
+            {
+                "hash": "sonarrhash",
+                "name": "Severance.S02E01.1080p",
+                "state": "downloading",
+                "progress": 0.25,
+                "dlspeed": 1024,
+            }
+        ]
+
+    monkeypatch.setattr(radarr, "get_queue", fail_if_radarr_called)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_tags)
+    monkeypatch.setattr(sonarr, "get_queue", fake_sonarr_queue)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_tags)
+    monkeypatch.setattr(qbittorrent, "get_transfer_info", fake_transfer)
+    monkeypatch.setattr(qbittorrent, "get_torrents_summary", fake_torrents)
+    monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", fake_torrents)
+
+    telemetry = await admin_ops.get_downloads(owner)
+    assert calls == {"radarr_queue": 0, "sonarr_queue": 1}
+    assert telemetry["available"] is True
+    assert "Radarr" in (telemetry.get("reason") or "")
+    assert "_integration_errors" not in telemetry
+    assert len(telemetry["downloads"]) == 1
+    dl = telemetry["downloads"][0]
+    assert "_arr_records" not in dl
+    assert dl["queue_ids"] == [210]
+    assert dl["queue_id"] == 210
+    assert dl["item_id"] == 55
+    assert dl["episode_ids"] == [201]
+
+
+@pytest.mark.asyncio
+async def test_get_downloads_preserves_degraded_and_remediation_ids_on_partial_arr_failure(
+    owner: User,
+    as_owner: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(type(qbittorrent), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+
+    calls = {"radarr_queue": 0, "sonarr_queue": 0}
+
+    async def fail_radarr_queue():
+        calls["radarr_queue"] += 1
+        raise IntegrationError("radarr", "connection refused")
+
+    async def fake_sonarr_queue():
+        calls["sonarr_queue"] += 1
+        return [
+            {
+                "id": 310,
+                "title": "Severance.S02E01.1080p",
+                "status": "downloading",
+                "trackedDownloadStatus": "ok",
+                "downloadId": "SONARRHASH",
+                "seriesId": 55,
+                "episodeId": 201,
+                "series": {"id": 55, "title": "Severance", "year": 2022},
+                "episode": {"id": 201, "seasonNumber": 2, "episodeNumber": 1},
+            }
+        ]
+
+    async def fake_tags(_username: str):
+        return set()
+
+    async def fake_transfer():
+        return {"connection_status": "connected"}
+
+    async def fake_torrents(*_args, **_kwargs):
+        return [
+            {
+                "hash": "sonarrhash",
+                "name": "Severance.S02E01.1080p",
+                "state": "downloading",
+                "progress": 0.6,
+                "dlspeed": 1024,
+            }
+        ]
+
+    monkeypatch.setattr(radarr, "get_queue", fail_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_tags)
+    monkeypatch.setattr(sonarr, "get_queue", fake_sonarr_queue)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_tags)
+    monkeypatch.setattr(qbittorrent, "get_transfer_info", fake_transfer)
+    monkeypatch.setattr(qbittorrent, "get_torrents_summary", fake_torrents)
+    monkeypatch.setattr(qbittorrent, "get_all_torrents_summary", fake_torrents)
+
+    telemetry = await admin_ops.get_downloads(owner)
+    assert calls == {"radarr_queue": 1, "sonarr_queue": 1}
+    assert telemetry["available"] is True
+    assert "radarr" in telemetry.get("degraded", {})
+    assert "_integration_errors" not in telemetry
+    assert len(telemetry["downloads"]) == 1
+    dl = telemetry["downloads"][0]
+    assert "_arr_records" not in dl
+    assert dl["queue_ids"] == [310]
+    assert dl["queue_id"] == 310
+    assert dl["item_id"] == 55
+    assert dl["episode_ids"] == [201]
+
+    # Verify REST JSON serialization succeeds (would fail if IntegrationError leaked in _integration_errors).
+    calls["radarr_queue"] = 0
+    calls["sonarr_queue"] = 0
+    resp = as_owner.get("/api/admin/downloads")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert calls == {"radarr_queue": 1, "sonarr_queue": 1}
+    assert "radarr" in body.get("degraded", {})
+    assert "_integration_errors" not in body
+    assert body["downloads"][0]["queue_id"] == 310
+    assert "_arr_records" not in body["downloads"][0]
+
+

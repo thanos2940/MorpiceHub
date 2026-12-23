@@ -109,6 +109,15 @@ test("sw.js uses build-hash placeholder, fetches index.html once with reload, an
       if (entry.url === "/hub/index.html") {
         return makeHtmlResponse(indexHtmlBody);
       }
+      if (entry.url === "/hub/precache-manifest.json") {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { assets: [] };
+          },
+        };
+      }
       throw new Error(`Unexpected fetch during install: ${entry.url}`);
     },
     caches: {
@@ -150,7 +159,7 @@ test("sw.js uses build-hash placeholder, fetches index.html once with reload, an
 
   // index.html must be fetched exactly once with cache: "reload" and /hub/ must NOT be fetched over the network.
   assert.deepStrictEqual(
-    fetchedRequests,
+    fetchedRequests.filter((r) => r.url !== "/hub/precache-manifest.json"),
     [{ url: "/hub/index.html", cache: "reload" }],
     "install must fetch /hub/index.html exactly once with cache: reload",
   );
