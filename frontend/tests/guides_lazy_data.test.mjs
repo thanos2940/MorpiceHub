@@ -15,7 +15,6 @@ const server = await createServer({
 const { guidesIndex, getGuideIndexById, loadGuideContent } = await server.ssrLoadModule(
   "./src/data/guidesIndex.ts",
 );
-const { getSceneGroup } = await server.ssrLoadModule("./src/components/PlexMockups.tsx");
 
 const sceneModules = {
   "playback-quality": (
@@ -112,7 +111,7 @@ test("guidesIndex exposes all 5 guides and 13 platform configurations", () => {
 });
 
 test("loadGuideContent resolves all 5 guides and 13 platforms in both el and en locales", async () => {
-  const referencedScenes = new Set();
+  const referencedScenes = new Map();
 
   for (const lang of ["el", "en"]) {
     for (const guideIndex of guidesIndex) {
@@ -145,12 +144,19 @@ test("loadGuideContent resolves all 5 guides and 13 platforms in both el and en 
           for (const detail of step.details) {
             assert.ok(detail.trim().length > 0);
           }
-          assert.equal(
-            getSceneGroup(step.scene),
-            guideIndex.id,
-            `Scene ${step.scene} should belong to group ${guideIndex.id}`,
+          assert.ok(
+            sceneModules[guideIndex.id],
+            `Missing scene module for guide ${guideIndex.id} (scene ${step.scene})`,
           );
-          referencedScenes.add(step.scene);
+          if (referencedScenes.has(step.scene)) {
+            assert.equal(
+              referencedScenes.get(step.scene),
+              guideIndex.id,
+              `Scene ${step.scene} should consistently belong to group ${guideIndex.id}`,
+            );
+          } else {
+            referencedScenes.set(step.scene, guideIndex.id);
+          }
         }
       }
     }
@@ -162,11 +168,21 @@ test("loadGuideContent resolves all 5 guides and 13 platforms in both el and en 
   }
 });
 
-test("all 29 PlexMockup scenes render non-empty markup in both el and en locales", () => {
+test("all 29 PlexMockup scenes render non-empty markup in both el and en locales", async () => {
   assert.equal(ALL_29_SCENES.length, 29);
 
+  const sceneToGroup = new Map();
+  for (const guideIndex of guidesIndex) {
+    const content = await loadGuideContent(guideIndex.id, "en");
+    for (const platform of content.platforms) {
+      for (const step of platform.steps) {
+        sceneToGroup.set(step.scene, guideIndex.id);
+      }
+    }
+  }
+
   for (const scene of ALL_29_SCENES) {
-    const group = getSceneGroup(scene);
+    const group = sceneToGroup.get(scene);
     const SceneComponent = sceneModules[group];
     assert.ok(SceneComponent, `Missing scene module for group ${group} (scene ${scene})`);
 

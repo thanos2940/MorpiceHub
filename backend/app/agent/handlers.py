@@ -3798,10 +3798,16 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
                 ),
             }
         if blocked == "not_configured":
+            service_label = service.title()
             return _download_failure(
                 service,
                 title,
-                f"{service.title()} is not configured on this server.",
+                f"{service_label} is not configured on this server.",
+                message=(
+                    f"Το {service_label} δεν έχει ρυθμιστεί σε αυτόν τον διακομιστή."
+                    if el
+                    else f"{service_label} is not configured on this server."
+                ),
             )
 
         res = outcome["res"]
@@ -3877,17 +3883,18 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
     except IntegrationError as exc:
         log.warning("download_media failed for %s: %s", title, sanitize_error_message(exc))
         err_msg = exc.public_message
+        service_label = service.title()
         return {
             "ok": False,
             "title": title,
             "media_type": resolved_type,
             "service": service,
             "error": err_msg,
-            "error_diagnosis": f"Service error ({service.title()}): {err_msg}",
+            "error_diagnosis": f"Service error ({service_label}): {err_msg}",
             "message": (
-                f"Δεν μπόρεσα να ξεκινήσω αναζήτηση για το «{title}»: {err_msg}"
+                f"Δεν μπόρεσα να ξεκινήσω αναζήτηση για το «{title}» γιατί το {service_label} επέστρεψε σφάλμα. Δοκίμασε ξανά σε λίγο."
                 if el
-                else f"Failed to process search for {title}: {err_msg}"
+                else f"Could not start a search for {title} because {service_label} returned an error. Please try again shortly."
             ),
             "created_new": False,
             "already_present": False,
@@ -3897,24 +3904,36 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
         }
     except Exception as exc:
         log.warning("download_media failed for %s: %s", title, sanitize_error_message(exc))
+        service_label = service.title()
         if isinstance(exc, httpx.TimeoutException):
             err_msg = f"[{service}] timed out"
+            user_msg = (
+                f"Δεν μπόρεσα να ξεκινήσω αναζήτηση για το «{title}» γιατί το {service_label} δεν απάντησε εγκαίρως. Δοκίμασε ξανά σε λίγο."
+                if el
+                else f"Could not start a search for {title} because {service_label} timed out. Please try again shortly."
+            )
         elif isinstance(exc, httpx.TransportError):
             err_msg = f"[{service}] unreachable"
+            user_msg = (
+                f"Δεν μπόρεσα να ξεκινήσω αναζήτηση για το «{title}» γιατί το {service_label} δεν είναι προσβάσιμο αυτή τη στιγμή. Δοκίμασε ξανά σε λίγο."
+                if el
+                else f"Could not start a search for {title} because {service_label} is currently unreachable. Please try again shortly."
+            )
         else:
             err_msg = f"[{service}] request failed"
+            user_msg = (
+                f"Δεν μπόρεσα να ξεκινήσω αναζήτηση για το «{title}» λόγω απρόσμενου σφάλματος στο {service_label}. Δοκίμασε ξανά σε λίγο."
+                if el
+                else f"Could not start a search for {title} due to an unexpected {service_label} error. Please try again shortly."
+            )
         return {
             "ok": False,
             "title": title,
             "media_type": resolved_type,
             "service": service,
             "error": err_msg,
-            "error_diagnosis": f"Service error ({service.title()}): {err_msg}",
-            "message": (
-                f"Δεν μπόρεσα να ξεκινήσω αναζήτηση για το «{title}»: {err_msg}"
-                if el
-                else f"Failed to process search for {title}: {err_msg}"
-            ),
+            "error_diagnosis": f"Service error ({service_label}): {err_msg}",
+            "message": user_msg,
             "created_new": False,
             "already_present": False,
             "search_fired": False,
@@ -3927,20 +3946,29 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
 # Write tools — phase 1: prepare a confirmation card (no side effects)
 # --------------------------------------------------------------------------
 
-def _download_failure(service: str, title: str, message: str) -> dict:
+def _download_failure(
+    service: str,
+    title: str,
+    error: str,
+    *,
+    message: str | None = None,
+) -> dict:
     """The structured failure shape the chat and the UI both read."""
-    return {
+    out: dict[str, Any] = {
         "ok": False,
         "service": service,
         "title": title,
-        "error": message,
-        "error_diagnosis": message,
+        "error": error,
+        "error_diagnosis": error,
         "created_new": False,
         "already_present": False,
         "search_fired": False,
         "command_name": None,
         "monitored": False,
     }
+    if message is not None:
+        out["message"] = message
+    return out
 
 
 def _download_breaker_failure(
@@ -5433,7 +5461,6 @@ async def admin_get_live_sessions(ctx: ToolContext) -> dict:
     transcoding_count = sum(
         1 for s in sessions if (s.get("diagnosis") or {}).get("is_transcoding")
     )
-    widget_title = "Ζωντανές προβολές" if ctx.locale == "el" else "Live streams"
     _max_admin_sessions = 20
     ordered_for_llm = sorted(
         sessions,
@@ -5455,7 +5482,6 @@ async def admin_get_live_sessions(ctx: ToolContext) -> dict:
         "_widgets": [
             {
                 "kind": "admin_sessions",
-                "title": widget_title,
                 "sessions": sessions,
                 "server_load": load,
             }
@@ -5544,7 +5570,6 @@ async def admin_get_server_health(ctx: ToolContext) -> dict:
     if isinstance(arr_health.get("status"), dict):
         compact_arr_health["status"] = arr_health["status"]
 
-    widget_title = "Υγεία διακομιστή" if ctx.locale == "el" else "Server health"
     return {
         "services": compact_services,
         "healthy_services_count": healthy_services_count,
@@ -5556,7 +5581,6 @@ async def admin_get_server_health(ctx: ToolContext) -> dict:
         "_widgets": [
             {
                 "kind": "admin_health",
-                "title": widget_title,
                 "services": services,
                 "disks": disks,
                 "arr_health": arr_health,
@@ -5574,7 +5598,6 @@ async def admin_get_pulsarr_approvals(
     """List Pulsarr approval requests (pending by default, or filtered by status)."""
     if ctx.user.role != Role.ADMIN:
         return {"error": "Admin access required."}
-    widget_title = "Αιτήματα έγκρισης" if ctx.locale == "el" else "Pulsarr approvals"
     try:
         res = await admin_ops.get_pulsarr_approvals(status=status, include_stats=False)
     except AdminOpsError as exc:
@@ -5589,7 +5612,7 @@ async def admin_get_pulsarr_approvals(
             "configured": False,
             "count": 0,
             "items": [],
-            "_widgets": [{"kind": "admin_approvals", "title": widget_title, "items": []}],
+            "_widgets": [{"kind": "admin_approvals", "configured": False, "items": []}],
         }
 
     if res.get("maintenance"):
@@ -5621,7 +5644,7 @@ async def admin_get_pulsarr_approvals(
         "_widgets": [
             {
                 "kind": "admin_approvals",
-                "title": widget_title,
+                "configured": True,
                 "items": items,
             }
         ],
@@ -5854,7 +5877,6 @@ async def admin_get_all_quotas(ctx: ToolContext) -> dict:
     out_quotas["_widgets"] = [
         {
             "kind": "admin_quotas",
-            "title": "Όρια αιτημάτων χρηστών" if ctx.locale == "el" else "User request quotas",
             "configured": configured,
             "users": [
                 {k: entry.get(k) for k in widget_keys if k in entry}
@@ -6106,6 +6128,27 @@ async def prepare_admin_fix_stuck_download(
     }
 
 
+def _format_qbit_action_receipt(action: str, title: str, *, el: bool) -> str:
+    norm = str(action or "").strip().lower()
+    if norm == "resume_torrent":
+        return (
+            f"✓ Στάλθηκε εντολή συνέχισης στο qBittorrent για το «{title}»."
+            if el
+            else f"✓ Resumed torrent in qBittorrent for {title}."
+        )
+    if norm == "reannounce_torrent":
+        return (
+            f"✓ Στάλθηκε εντολή επανασύνδεσης tracker στο qBittorrent για το «{title}»."
+            if el
+            else f"✓ Reannounced torrent to trackers in qBittorrent for {title}."
+        )
+    return (
+        f"✓ Στάλθηκε εντολή στο qBittorrent για το «{title}»."
+        if el
+        else f"✓ Sent command to qBittorrent for {title}."
+    )
+
+
 async def execute_admin_fix_stuck_download(
     ctx: ToolContext,
     payload: dict,
@@ -6134,11 +6177,7 @@ async def execute_admin_fix_stuck_download(
             "ok": True,
             "action": res["action"],
             "hash": res["hash"],
-            "message": (
-                f"✓ Στάλθηκε εντολή στο qBittorrent για το «{title}»."
-                if el
-                else f"✓ Sent {action} to qBittorrent for {title}."
-            ),
+            "message": _format_qbit_action_receipt(res.get("action") or action, title, el=el),
         }
 
     # blocklist_and_research
@@ -6155,16 +6194,26 @@ async def execute_admin_fix_stuck_download(
     except AdminOpsError as exc:
         return _admin_ops_exec_error(ctx.locale, exc)
 
+    searched = res["result"].get("searched")
+    if searched is False:
+        message = (
+            f"⚠ Μπλοκαρίστηκε η προβληματική λήψη για το «{title}», αλλά δεν ξεκίνησε νέα αναζήτηση. Κάνε χειροκίνητη αναζήτηση αν χρειάζεται."
+            if el
+            else f"⚠ Blocklisted the stuck release for {title}, but a fresh search could not start. Trigger a manual search if needed."
+        )
+    else:
+        message = (
+            f"✓ Μπλοκαρίστηκε η προβληματική λήψη και ξεκίνησε νέα αναζήτηση για το «{title}»."
+            if el
+            else f"✓ Blocklisted the stuck release and triggered a fresh search for {title}."
+        )
+
     return {
         "ok": True,
         "action": "blocklist_and_research",
         "service": res["service"],
         "result": res["result"],
-        "message": (
-            f"✓ Μπλοκαρίστηκε η προβληματική λήψη και ξεκίνησε νέα αναζήτηση για το «{title}»."
-            if el
-            else f"✓ Blocklisted the stuck release and triggered a fresh search for {title}."
-        ),
+        "message": message,
     }
 
 
@@ -6238,7 +6287,6 @@ async def admin_get_escalations(
         "_widgets": [
             {
                 "kind": "admin_escalations",
-                "title": "Αναφορές χρηστών" if ctx.locale == "el" else "User escalations",
                 "status_filter": status.strip().lower() if status else None,
                 "items": widget_items,
             }
@@ -6294,6 +6342,21 @@ async def prepare_admin_reply_escalation(
     }
 
 
+_ESCALATION_STATUS_LABELS: dict[str, tuple[str, str]] = {
+    "open": ("Open", "Ανοιχτή"),
+    "acknowledged": ("Acknowledged", "Σε εξέλιξη"),
+    "resolved": ("Resolved", "Επιλύθηκε"),
+}
+
+
+def _localize_escalation_status(status: Any, *, el: bool) -> str:
+    raw = str(getattr(status, "value", status) or "").strip()
+    labels = _ESCALATION_STATUS_LABELS.get(raw.lower())
+    if labels is None:
+        return raw
+    return labels[1] if el else labels[0]
+
+
 async def execute_admin_reply_escalation(
     ctx: ToolContext,
     payload: dict,
@@ -6318,14 +6381,15 @@ async def execute_admin_reply_escalation(
         return _admin_ops_exec_error(ctx.locale, exc)
 
     status_val = res["status"]
+    status_label = _localize_escalation_status(status_val, el=el)
     return {
         "ok": True,
         "escalation_id": res["escalation_id"],
         "status": status_val,
         "message": (
-            f"✓ Η αναφορά #{res['escalation_id']} ενημερώθηκε ({status_val}) και ειδοποιήθηκε ο χρήστης."
+            f"✓ Η αναφορά #{res['escalation_id']} ενημερώθηκε ({status_label}) και ειδοποιήθηκε ο χρήστης."
             if el
-            else f"✓ Escalation #{res['escalation_id']} updated ({status_val}) and user notified."
+            else f"✓ Escalation #{res['escalation_id']} updated ({status_label}) and user notified."
         ),
     }
 

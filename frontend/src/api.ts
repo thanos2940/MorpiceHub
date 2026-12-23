@@ -782,7 +782,7 @@ const EXACT_CACHE_POLICIES: Record<string, CachePolicy> = {
   "/status": LIVE,
   "/status/me": LIVE,
   "/status/downloads": LIVE,
-  "/status/integrations": SLOW,
+  "/status/integrations": LIVE,
   "/status/escalations/mine": SLOW,
   "/status/playback-checkup": { ttlMs: 60_000, staleMs: 300_000 },
   "/admin/sessions": LIVE,
@@ -937,6 +937,24 @@ function isDegradedErrorPayload(path: string, data: unknown): boolean {
   const pathname = queryIndex === -1 ? path : path.slice(0, queryIndex);
   if (pathname === "/admin/plex/libraries" && Boolean(record.libraries_error)) {
     return true;
+  }
+  if (pathname === "/status/integrations") {
+    for (const value of Object.values(record)) {
+      if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+      const entry = value as Record<string, unknown>;
+      if (entry.configured !== true || entry.maintenance === true) continue;
+      if (entry.reachable === false) return true;
+      const breaker = entry.circuit_breaker;
+      if (
+        breaker &&
+        typeof breaker === "object" &&
+        !Array.isArray(breaker) &&
+        typeof (breaker as Record<string, unknown>).state === "string" &&
+        (breaker as Record<string, unknown>).state !== "closed"
+      ) {
+        return true;
+      }
+    }
   }
   if (hasNonEmptyRecord(record.degraded)) {
     return true;
@@ -1189,7 +1207,7 @@ function invalidationTargetsForMutation(path: string, method: string): string[] 
   if (path === "/chat/confirm/cancel") {
     return ["/chat/conversations", "/chat/conversations/"];
   }
-  if (path === "/chat/prepare-escalation" || path === "/chat/escalate") {
+  if (path === "/chat/escalate") {
     return [
       "/status/escalations/mine",
       "/admin/escalations",
@@ -1631,8 +1649,6 @@ export const api = {
   logout: () => request<{ status: string }>("/auth/logout", { method: "POST" }),
 
   // --- status -------------------------------------------------------------
-  serverStatus: (options?: GetRequestOptions) =>
-    request<ServerLoad>("/status", undefined, DEFAULT_TIMEOUT_MS, options),
   myStatus: (options?: GetRequestOptions) =>
     request<{ available: boolean; sessions: PlaybackSession[]; maintenance?: boolean }>(
       "/status/me",
@@ -1776,30 +1792,6 @@ export const api = {
     request<{ ok: boolean; cancelled?: boolean; message: string }>("/chat/confirm/cancel", {
       method: "POST",
       body: JSON.stringify({ token }),
-    }),
-  prepareEscalation: (
-    summary?: string,
-    conversationId?: number | null,
-    signal?: AbortSignal,
-  ) =>
-    request<{
-      token: string;
-      kind: "contact_owner";
-      payload: {
-        summary?: string;
-        severity?: string;
-        session_count?: number;
-        active_stream?: {
-          title?: string;
-          player?: string;
-          is_transcoding?: boolean;
-        };
-      };
-      conversation_id: number;
-    }>("/chat/prepare-escalation", {
-      method: "POST",
-      body: JSON.stringify({ summary: summary ?? null, conversation_id: conversationId ?? null }),
-      signal,
     }),
   escalationPreview: (signal?: AbortSignal) =>
     request<{
@@ -2204,6 +2196,7 @@ export interface AdminQuotasResponse {
 export interface DownloadRemediatePayload {
   action: "blocklist_and_research" | "resume_torrent" | "reannounce_torrent";
   queue_id?: number | null;
+  queue_ids?: number[] | null;
   item_id?: number | null;
   episode_ids?: number[] | null;
   torrent_hash?: string | null;
@@ -2628,6 +2621,7 @@ export type ChatWidget =
   | {
       kind: "admin_approvals";
       title?: string;
+      configured?: boolean;
       items: AdminApprovalItem[];
     }
   | {

@@ -417,7 +417,7 @@ describe("api.ts AbortSignal composition and error classification", () => {
 
     // 1. Sole caller abort cancels underlying fetch
     const soleController = new AbortController();
-    const solePromise = apiMod.api.serverStatus({ signal: soleController.signal });
+    const solePromise = apiMod.api.myStatus({ signal: soleController.signal });
     assert.equal(harness.calls.length, 1);
     assert.equal(harness.active.size, 1);
 
@@ -540,7 +540,7 @@ describe("usePolling per-tick AbortController lifecycle", () => {
     const poll = async (signal) => {
       observedSignals.push(signal);
       await Promise.allSettled([
-        apiMod.api.serverStatus({ signal }),
+        apiMod.api.myStatus({ signal }),
         apiMod.api.adminOverview({ signal }),
         apiMod.api.adminDownloads({ signal }),
       ]);
