@@ -877,6 +877,10 @@ class ServiceClient:
         """Return True when configured, not in maintenance, and circuit breaker is not open."""
         return self.unavailable_reason() is None
 
+    def reset_recovery_state(self) -> None:
+        """Reset transient failure/backoff state before an operator-triggered recovery probe."""
+        self.breaker.reset()
+
     def _headers(self) -> dict[str, str]:
         return {"Accept": "application/json"}
 

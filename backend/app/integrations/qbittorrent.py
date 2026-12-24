@@ -328,6 +328,11 @@ class QBittorrentClient(ServiceClient):
         self._failed_relogin_error = None
         self._auth_credential_fingerprint = self._credential_fingerprint()
 
+    def reset_recovery_state(self) -> None:
+        """Reset both circuit breaker and auth-failure cooldown before recovery probing."""
+        super().reset_recovery_state()
+        self.reset_auth_backoff()
+
     def _check_auth_cooldown(self) -> None:
         """Fail fast with HTTP 403 while login attempts are paused after auth failures."""
         self._sync_auth_credentials()
