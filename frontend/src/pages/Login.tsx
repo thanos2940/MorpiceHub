@@ -13,6 +13,7 @@ import { useTransitionFocus } from "../hooks/useTransitionFocus";
 export {
   MAX_CONSECUTIVE_SERVER_ERRORS,
   isServerErrorStatus,
+  isOfflineLoginError,
   isUnavailableLoginError,
   isImmediateStopLoginError,
   getLoginRetryAfterSeconds,
@@ -33,7 +34,8 @@ export function getWaitingMessageKey(
 
 export default function LoginPage() {
   const { t, i18n } = useTranslation();
-  const { refresh, sessionExpired } = useAuth();
+  const { refresh, sessionExpired, offline } = useAuth();
+  const [retrying, setRetrying] = useState(false);
   const { announce } = useLiveAnnouncer();
   const location = useLocation();
   const navigate = useNavigate();
@@ -65,11 +67,28 @@ export default function LoginPage() {
     resetCallbackState();
   }, [captureTrigger, reset, resetCallbackState]);
 
+  const handleRetry = useCallback(async () => {
+    if (retrying) return;
+    setRetrying(true);
+    try {
+      await refresh();
+    } finally {
+      setRetrying(false);
+    }
+  }, [refresh, retrying]);
+
   const signIn = useCallback(async () => {
+    if (offline) return;
     captureTrigger();
     resetCallbackState();
     await startSignIn();
-  }, [captureTrigger, resetCallbackState, startSignIn]);
+  }, [offline, captureTrigger, resetCallbackState, startSignIn]);
+
+  useEffect(() => {
+    if (!offline && phase === "offline") {
+      reset();
+    }
+  }, [offline, phase, reset]);
 
   useEffect(() => {
     const prevPhase = prevPhaseRef.current;
@@ -112,7 +131,7 @@ export default function LoginPage() {
       announce(t("login.maintenance"), "assertive");
       return;
     }
-    if (phase === "unavailable") {
+    if (phase === "unavailable" && !offline) {
       announce(unavailableMessage, "assertive");
       return;
     }
@@ -123,7 +142,7 @@ export default function LoginPage() {
     if (sessionExpired && phase === "idle") {
       announce(t("login.sessionExpired"), "assertive");
     }
-  }, [phase, sessionExpired, unavailableMessage, t, announce]);
+  }, [phase, offline, sessionExpired, unavailableMessage, t, announce]);
 
   return (
     <div className="mx-auto flex min-h-full w-full max-w-md flex-col px-6 pb-[calc(var(--safe-bottom)+24px)] pt-[calc(var(--nav-safe-top,var(--safe-top))+40px)] sm:justify-center sm:py-12">
@@ -167,7 +186,7 @@ export default function LoginPage() {
           </div>
         )}
 
-        {phase === "unavailable" && (
+        {phase === "unavailable" && !offline && (
           <div className="mb-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4 text-left animate-fade-down">
             <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
             <p className="text-subhead text-label">{unavailableMessage}</p>
@@ -185,6 +204,7 @@ export default function LoginPage() {
               ref={handoffButtonRef}
               type="button"
               onClick={() => void signIn()}
+              disabled={offline}
               className="btn btn-lg btn-gray mt-6 w-full"
             >
               {t("login.signInHere")}
@@ -220,17 +240,29 @@ export default function LoginPage() {
           </div>
         ) : (
           <>
-            <button
-              ref={signInButtonRef}
-              type="button"
-              onClick={() => void signIn()}
-              className="btn btn-lg btn-filled w-full"
-            >
-              <svg viewBox="0 0 24 24" className="h-4 w-4 fill-current" aria-hidden="true">
-                <path d="M8 5l11 7-11 7z" />
-              </svg>
-              <span>{t("login.signIn")}</span>
-            </button>
+            {offline ? (
+              <button
+                ref={signInButtonRef}
+                type="button"
+                onClick={() => void handleRetry()}
+                disabled={retrying}
+                className="btn btn-lg btn-gray w-full"
+              >
+                <span>{t("common.retry")}</span>
+              </button>
+            ) : (
+              <button
+                ref={signInButtonRef}
+                type="button"
+                onClick={() => void signIn()}
+                className="btn btn-lg btn-filled w-full"
+              >
+                <svg viewBox="0 0 24 24" className="h-4 w-4 fill-current" aria-hidden="true">
+                  <path d="M8 5l11 7-11 7z" />
+                </svg>
+                <span>{t("login.signIn")}</span>
+              </button>
+            )}
             <p className="mt-3 px-4 text-center text-footnote text-label-2">
               {t("login.freeAccountNote")}
             </p>

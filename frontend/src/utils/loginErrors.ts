@@ -2,7 +2,7 @@ import { ApiError, NetworkError, RequestTimeoutError } from "../api";
 
 export const MAX_CONSECUTIVE_SERVER_ERRORS = 3;
 
-export type LoginErrorPhase = "maintenance" | "unavailable" | "failed";
+export type LoginErrorPhase = "maintenance" | "offline" | "unavailable" | "failed";
 
 export function isServerErrorStatus(status: number): boolean {
   return status >= 500 && status < 600;
@@ -37,9 +37,12 @@ export function getLoginRetryAfterSeconds(error: unknown): number | null {
   return null;
 }
 
+export function isOfflineLoginError(error: unknown): boolean {
+  return error instanceof NetworkError;
+}
+
 export function isUnavailableLoginError(error: unknown): boolean {
   return (
-    error instanceof NetworkError ||
     error instanceof RequestTimeoutError ||
     (error instanceof ApiError && isServerErrorStatus(error.status))
   );
@@ -47,5 +50,6 @@ export function isUnavailableLoginError(error: unknown): boolean {
 
 export function classifyLoginError(error: unknown): LoginErrorPhase {
   if (isMaintenanceLoginError(error)) return "maintenance";
+  if (isOfflineLoginError(error)) return "offline";
   return isUnavailableLoginError(error) ? "unavailable" : "failed";
 }

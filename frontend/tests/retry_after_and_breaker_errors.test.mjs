@@ -167,6 +167,7 @@ let server;
 let i18n;
 let api;
 let ApiError;
+let NetworkError;
 let clearApiCache;
 let parseRetryAfterHeader;
 let resolveAdminError;
@@ -195,6 +196,7 @@ before(async () => {
   i18n = i18nMod.default;
   api = apiMod.api;
   ApiError = apiMod.ApiError;
+  NetworkError = apiMod.NetworkError;
   clearApiCache = apiMod.clearApiCache;
   parseRetryAfterHeader = apiMod.parseRetryAfterHeader;
   resolveAdminError = adminLocMod.resolveAdminError;
@@ -719,6 +721,50 @@ describe("usePlexSignIn maintenance and Retry-After handling", () => {
       await flushMicrotasks();
       assert.equal(claimCalls, 3);
       assert.equal(hook.current.phase, "unavailable");
+      assert.equal(hook.current.retryAfterSeconds, null);
+      assert.equal(env.scheduledTimers.length, 2);
+    } finally {
+      hook.unmount();
+      env.restore();
+    }
+  });
+
+  it("transitions to offline phase on NetworkError in startLogin and after 3 consecutive NetworkErrors during claim polling", async () => {
+    const env = stubWindowForSignIn();
+    let claimCalls = 0;
+    const hook = renderHook(() => usePlexSignIn({ refresh: async () => {} }));
+    try {
+      // 1. startLogin() NetworkError transitions directly to "offline".
+      api.startLogin = async () => {
+        throw new NetworkError();
+      };
+      await hook.current.signIn();
+      await flushMicrotasks();
+      assert.equal(hook.current.phase, "offline");
+      assert.equal(hook.current.retryAfterSeconds, null);
+
+      // 2. claimLogin() tolerates transient NetworkErrors up to 3 attempts, then stops in "offline".
+      api.startLogin = async () => ({ auth_url: "https://app.plex.tv/auth#pin" });
+      api.claimLogin = async () => {
+        claimCalls += 1;
+        throw new NetworkError();
+      };
+      await hook.current.signIn();
+      await flushMicrotasks();
+      assert.equal(claimCalls, 1);
+      assert.equal(hook.current.phase, "waiting");
+      assert.equal(env.scheduledTimers.length, 1);
+
+      env.scheduledTimers[0].fn();
+      await flushMicrotasks();
+      assert.equal(claimCalls, 2);
+      assert.equal(hook.current.phase, "waiting");
+      assert.equal(env.scheduledTimers.length, 2);
+
+      env.scheduledTimers[1].fn();
+      await flushMicrotasks();
+      assert.equal(claimCalls, 3);
+      assert.equal(hook.current.phase, "offline");
       assert.equal(hook.current.retryAfterSeconds, null);
       assert.equal(env.scheduledTimers.length, 2);
     } finally {

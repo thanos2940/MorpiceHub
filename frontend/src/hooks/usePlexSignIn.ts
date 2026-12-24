@@ -5,6 +5,7 @@ import {
   classifyLoginError,
   getLoginRetryAfterSeconds,
   isImmediateStopLoginError,
+  isOfflineLoginError,
   isServerErrorStatus,
   isUnavailableLoginError,
   MAX_CONSECUTIVE_SERVER_ERRORS,
@@ -15,6 +16,7 @@ export {
   classifyLoginError,
   getLoginRetryAfterSeconds,
   isImmediateStopLoginError,
+  isOfflineLoginError,
   isServerErrorStatus,
   isUnavailableLoginError,
   MAX_CONSECUTIVE_SERVER_ERRORS,
@@ -29,6 +31,7 @@ export type PlexSignInPhase =
   | "denied"
   | "failed"
   | "unavailable"
+  | "offline"
   | "maintenance"
   | "handoff";
 
@@ -150,12 +153,12 @@ export function usePlexSignIn({
             setPhase(classifyLoginError(error));
             return;
           }
-          if (isUnavailableLoginError(error)) {
+          if (isOfflineLoginError(error) || isUnavailableLoginError(error)) {
             consecutiveServerErrors += 1;
             if (consecutiveServerErrors >= MAX_CONSECUTIVE_SERVER_ERRORS) {
               stopPolling();
               setRetryAfterSeconds(null);
-              setPhase("unavailable");
+              setPhase(classifyLoginError(error));
               return;
             }
           }

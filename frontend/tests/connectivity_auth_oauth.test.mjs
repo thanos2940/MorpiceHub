@@ -174,7 +174,7 @@ test("Login.tsx exports 5xx classifier and enforces inFlight + 3-consecutive-5xx
   assert.match(hookSrc, /const\s+inFlight\s*=\s*useRef\(false\)/);
   assert.match(hookSrc, /if\s*\(cancelled\.current\s*\|\|\s*inFlight\.current\)\s*return;/);
   assert.match(hookSrc, /consecutiveServerErrors\s*>=\s*MAX_CONSECUTIVE_SERVER_ERRORS/);
-  assert.match(hookSrc, /setPhase\("unavailable"\)/);
+  assert.match(hookSrc, /setPhase\(classifyLoginError\(error\)\)/);
 
   // Behavioral simulation of Login.tsx polling loop with inFlight guard and 502 breaker.
   let activeRequests = 0;
@@ -351,42 +351,49 @@ test("claimLogin emits offline on fetch rejection or 503 offline JSON and online
   }
 });
 
-test("Login.tsx counts NetworkError toward MAX_CONSECUTIVE_SERVER_ERRORS and classifies signIn errors", () => {
+test("Login.tsx counts NetworkError toward MAX_CONSECUTIVE_SERVER_ERRORS and separates offline from unavailable", () => {
   const {
     MAX_CONSECUTIVE_SERVER_ERRORS,
+    isOfflineLoginError,
     isUnavailableLoginError,
     classifyLoginError,
   } = loginMod;
-  const { ApiError, NetworkError } = apiMod;
+  const { ApiError, NetworkError, RequestTimeoutError } = apiMod;
 
-  // signIn error classification: NetworkError & 5xx -> unavailable; 4xx & others -> failed.
-  assert.equal(isUnavailableLoginError(new NetworkError()), true);
+  // signIn error classification: NetworkError -> offline; RequestTimeoutError & 5xx -> unavailable; 4xx & others -> failed.
+  assert.equal(isOfflineLoginError(new NetworkError()), true);
+  assert.equal(isOfflineLoginError(new RequestTimeoutError()), false);
+  assert.equal(isOfflineLoginError(new ApiError(503, "Unavailable")), false);
+
+  assert.equal(isUnavailableLoginError(new NetworkError()), false);
+  assert.equal(isUnavailableLoginError(new RequestTimeoutError()), true);
   assert.equal(isUnavailableLoginError(new ApiError(500, "Internal")), true);
   assert.equal(isUnavailableLoginError(new ApiError(503, "Unavailable")), true);
   assert.equal(isUnavailableLoginError(new ApiError(400, "Bad Request")), false);
   assert.equal(isUnavailableLoginError(new ApiError(403, "Forbidden")), false);
   assert.equal(isUnavailableLoginError(new Error("boom")), false);
 
-  assert.equal(classifyLoginError(new NetworkError()), "unavailable");
+  assert.equal(classifyLoginError(new NetworkError()), "offline");
+  assert.equal(classifyLoginError(new RequestTimeoutError()), "unavailable");
   assert.equal(classifyLoginError(new ApiError(502, "Bad Gateway")), "unavailable");
   assert.equal(classifyLoginError(new ApiError(400, "Bad Request")), "failed");
   assert.equal(classifyLoginError(new ApiError(429, "Too Many Requests")), "failed");
   assert.equal(classifyLoginError(new Error("unexpected")), "failed");
 
   const hookSrc = fs.readFileSync("./src/hooks/usePlexSignIn.ts", "utf-8");
-  assert.match(hookSrc, /if\s*\(isUnavailableLoginError\(error\)\)/);
+  assert.match(hookSrc, /if\s*\(isOfflineLoginError\(error\)\s*\|\|\s*isUnavailableLoginError\(error\)\)/);
   assert.match(hookSrc, /setPhase\(classifyLoginError\(error\)\)/);
 
-  // Three consecutive NetworkErrors stop polling and transition to "unavailable".
+  // Three consecutive NetworkErrors stop polling and transition to "offline".
   let phase = "waiting";
   let cancelled = false;
   let consecutive = 0;
   function handlePollError(err) {
-    if (isUnavailableLoginError(err)) {
+    if (isOfflineLoginError(err) || isUnavailableLoginError(err)) {
       consecutive += 1;
       if (consecutive >= MAX_CONSECUTIVE_SERVER_ERRORS) {
         cancelled = true;
-        phase = "unavailable";
+        phase = classifyLoginError(err);
       }
     }
   }
@@ -396,7 +403,7 @@ test("Login.tsx counts NetworkError toward MAX_CONSECUTIVE_SERVER_ERRORS and cla
   assert.equal(phase, "waiting");
   assert.equal(cancelled, false);
   handlePollError(new NetworkError());
-  assert.equal(phase, "unavailable");
+  assert.equal(phase, "offline");
   assert.equal(cancelled, true);
 });
 
@@ -623,10 +630,11 @@ test("AuthProvider and localized error resolvers classify RequestTimeoutError as
     diagnostic: { detail: tEl("common.requestTimeout") },
   });
 
-  // 4. Login classifies RequestTimeoutError as temporary unavailability (same as 5xx/NetworkError).
+  // 4. Login classifies RequestTimeoutError as temporary unavailability while NetworkError maps to offline.
   assert.equal(isUnavailableLoginError(new RequestTimeoutError()), true);
   assert.equal(classifyLoginError(new RequestTimeoutError()), "unavailable");
-  assert.equal(isUnavailableLoginError(new NetworkError()), true);
+  assert.equal(isUnavailableLoginError(new NetworkError()), false);
+  assert.equal(classifyLoginError(new NetworkError()), "offline");
 
   // 5. ChatWidgets maps RequestTimeoutError to common.requestTimeout before NetworkError.
   const chatWidgetsSrc = fs.readFileSync("./src/components/ChatWidgets.tsx", "utf-8");
@@ -716,7 +724,7 @@ test("Login.tsx classifies structured 503 maintenance and Retry-After errors and
   assert.equal(classifyLoginError(generic503), "unavailable");
   assert.equal(classifyLoginError(generic500), "unavailable");
   assert.equal(classifyLoginError(generic502), "unavailable");
-  assert.equal(classifyLoginError(new NetworkError()), "unavailable");
+  assert.equal(classifyLoginError(new NetworkError()), "offline");
   assert.equal(classifyLoginError(new RequestTimeoutError()), "unavailable");
 
   // Only structured 503 maintenance and open-breaker responses trigger immediate stop.
@@ -749,4 +757,31 @@ test("Login.tsx classifies structured 503 maintenance and Retry-After errors and
   assert.match(loginSrc, /t\("login\.serverUnavailableRetry",\s*\{\s*seconds:\s*retryAfterSeconds\s*\}\)/);
   assert.match(bannerSrc, /t\("login\.maintenance"\)/);
   assert.match(bannerSrc, /t\("login\.serverUnavailableRetry",\s*\{\s*seconds:\s*retryAfterSeconds\s*\}\)/);
+});
+
+test("LoginPage is offline-aware, gates sign-in controls, wires retry refresh, and clears stale offline state on reconnect", () => {
+  const loginSrc = fs.readFileSync("./src/pages/Login.tsx", "utf-8");
+  const bannerSrc = fs.readFileSync("./src/components/SessionExpiredBanner.tsx", "utf-8");
+
+  // Reads offline from useAuth() and guards signIn() while offline.
+  assert.match(loginSrc, /const\s*\{\s*refresh,\s*sessionExpired,\s*offline\s*\}\s*=\s*useAuth\(\)/);
+  assert.match(loginSrc, /const\s+signIn\s*=\s*useCallback\(async\s*\(\)\s*=>\s*\{\s*if\s*\(offline\)\s*return;/);
+
+  // Wires guarded handleRetry calling refresh() and renders common.retry primary button when offline.
+  assert.match(loginSrc, /const\s+handleRetry\s*=\s*useCallback\(async\s*\(\)\s*=>\s*\{[\s\S]*?await\s+refresh\(\);[\s\S]*?\},\s*\[refresh,\s*retrying\]\)/);
+  assert.match(loginSrc, /onClick=\{\(\)\s*=>\s*void\s+handleRetry\(\)\}/);
+  assert.match(loginSrc, /t\("common\.retry"\)/);
+
+  // Disables handoff sign-in button while offline.
+  assert.match(loginSrc, /ref=\{handoffButtonRef\}[\s\S]*?disabled=\{offline\}/);
+
+  // Suppresses serverUnavailable card and announcement while offline.
+  assert.match(loginSrc, /if\s*\(phase\s*===\s*"unavailable"\s*&&\s*!offline\)/);
+  assert.match(loginSrc, /\{phase\s*===\s*"unavailable"\s*&&\s*!offline\s*&&\s*\(/);
+
+  // Resets stale "offline" phase back to "idle" when connectivity returns.
+  assert.match(loginSrc, /if\s*\(!offline\s*&&\s*phase\s*===\s*"offline"\)\s*\{\s*reset\(\);\s*\}/);
+
+  // SessionExpiredBanner also handles phase === "offline" with common.offlineBanner.
+  assert.match(bannerSrc, /offline\s*\|\|\s*phase\s*===\s*"offline"\s*\?\s*t\("common\.offlineBanner"\)/);
 });

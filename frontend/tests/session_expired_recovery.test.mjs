@@ -449,8 +449,9 @@ describe("Session-expired recovery & badge polling pause", () => {
     assert.match(hookSrc, /isUnavailableLoginError\(error\)/);
     assert.match(hookSrc, /setPhase\(classifyLoginError\(error\)\)/);
     assert.match(hookSrc, /from "\.\.\/utils\/loginErrors"/);
-    assert.equal(loginErrorsMod.isUnavailableLoginError(new apiMod.NetworkError()), true);
-    assert.equal(loginErrorsMod.classifyLoginError(new apiMod.NetworkError()), "unavailable");
+    assert.equal(loginErrorsMod.isOfflineLoginError(new apiMod.NetworkError()), true);
+    assert.equal(loginErrorsMod.isUnavailableLoginError(new apiMod.NetworkError()), false);
+    assert.equal(loginErrorsMod.classifyLoginError(new apiMod.NetworkError()), "offline");
     assert.equal(loginErrorsMod.classifyLoginError(new apiMod.ApiError(503, "Unavailable")), "unavailable");
     assert.equal(loginErrorsMod.classifyLoginError(new apiMod.ApiError(400, "Bad Request")), "failed");
 
@@ -1160,7 +1161,7 @@ describe("usePlexSignIn behavioral tests", () => {
       assert.equal(hook.current.phase, "waiting"); // error #2
       timers.runAll();
       await flushMicrotasks();
-      assert.equal(hook.current.phase, "unavailable"); // error #3 trips breaker
+      assert.equal(hook.current.phase, "offline"); // error #3 trips breaker
       assert.equal(timers.count(), 0);
 
       // 2. 5xx ApiError breaker: 3 consecutive 502s trip breaker.
@@ -1176,11 +1177,11 @@ describe("usePlexSignIn behavioral tests", () => {
       assert.equal(hook.current.phase, "unavailable"); // 502 #3 trips breaker
       assert.equal(timers.count(), 0);
 
-      // 3. startLogin error classification: NetworkError & 5xx -> unavailable, 4xx -> failed.
+      // 3. startLogin error classification: NetworkError -> offline, 5xx -> unavailable, 4xx -> failed.
       startMode = "network";
       await hook.current.signIn();
       await flushMicrotasks();
-      assert.equal(hook.current.phase, "unavailable");
+      assert.equal(hook.current.phase, "offline");
 
       startMode = "503";
       await hook.current.signIn();

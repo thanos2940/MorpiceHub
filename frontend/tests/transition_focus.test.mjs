@@ -624,7 +624,7 @@ test("Login wires phase transitions between Sign in, Cancel, handoff, and error 
   assert.match(src, /const cancelButtonRef = useRef<HTMLButtonElement>\(null\)/);
   assert.match(src, /const handoffButtonRef = useRef<HTMLButtonElement>\(null\)/);
   assert.match(src, /const cancelSignIn = useCallback\(\(\) => \{\s*captureTrigger\(\);/);
-  assert.match(src, /const signIn = useCallback\(async \(\) => \{\s*captureTrigger\(\);/);
+  assert.match(src, /const signIn = useCallback\(async \(\) => \{\s*(?:if \(offline\) return;\s*)?captureTrigger\(\);/);
   assert.match(
     src,
     /useEffect\(\(\) => \{[\s\S]*?if \(prevPhase === phase\) return;[\s\S]*?phase === "waiting"\s*\?\s*cancelButtonRef\s*:\s*phase === "handoff"\s*\?\s*handoffButtonRef\s*:\s*signInButtonRef;[\s\S]*?scheduleFocus\(target,\s*\{\s*[\s\S]*?allowFocusLost:\s*prevPhase === "waiting"/,
