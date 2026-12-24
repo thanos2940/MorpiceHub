@@ -1159,7 +1159,7 @@ export default function RequestsPage() {
       configured: boolean;
       language: string;
       requests: SubtitleRequestItem[];
-    }>("/subtitles/me"),
+    }>("/subtitles/me?read_only=true"),
   }));
 
   const [requests, setRequests] = useState<UserRequestItem[]>(
@@ -1425,7 +1425,7 @@ export default function RequestsPage() {
       configured: boolean;
       language: string;
       requests: SubtitleRequestItem[];
-    }>("/subtitles/me", (data) => {
+    }>("/subtitles/me?read_only=true", (data) => {
       if (!data) return;
       setSubtitlesConfigured(data.configured);
       setMySubtitles(data.requests ?? []);
@@ -1447,7 +1447,9 @@ export default function RequestsPage() {
     const force = forceOrSignal === true;
     const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
     try {
-      const res = await api.mySubtitles(force || signal ? { force, signal } : undefined);
+      const res = await api.mySubtitles(
+        force || signal ? { force, signal, readOnly: true } : { readOnly: true },
+      );
       if (signal?.aborted) return;
       setSubtitlesConfigured(res.configured);
       setMySubtitles(res.requests ?? []);

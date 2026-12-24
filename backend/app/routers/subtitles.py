@@ -118,6 +118,8 @@ def _refuse(
 
 @router.get("/me")
 async def my_subtitle_requests(
+    include_details: bool = False,
+    read_only: bool = False,
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """The caller's requests (a whole-show batch is one item). Opening the page
@@ -131,7 +133,7 @@ async def my_subtitle_requests(
             .limit(_PAGE_SIZE)
         ).all())
 
-    if omnisub.configured:
+    if not read_only and omnisub.configured:
         cutoff = utcnow() - _INLINE_REFRESH_AGE
         stale = [
             r for r in rows
@@ -143,20 +145,35 @@ async def my_subtitle_requests(
             rows = [refreshed_by_id.get(r.id, r) for r in rows]
 
     groups = subtitles.group_rows(rows)
-    items = [
-        subtitles.public_group(
-            g, admin,
-            unseen=any(
-                r.status not in subtitles.ACTIVE_REQUEST_STATUSES
-                and r.status != "cancelled"
-                and r.seen_at is None
-                for r in g
-            ),
-        )
-        for g in groups
-    ]
-    with Session(engine, expire_on_commit=False) as session:
-        subtitles.mark_seen(session, user)
+    if read_only:
+        items = [
+            subtitles.public_group_shallow(
+                g,
+                unseen=any(
+                    r.status not in subtitles.ACTIVE_REQUEST_STATUSES
+                    and r.status != "cancelled"
+                    and r.seen_at is None
+                    for r in g
+                ),
+            )
+            for g in groups
+        ]
+    else:
+        items = [
+            subtitles.public_group(
+                g, admin,
+                unseen=any(
+                    r.status not in subtitles.ACTIVE_REQUEST_STATUSES
+                    and r.status != "cancelled"
+                    and r.seen_at is None
+                    for r in g
+                ),
+                include_details=include_details,
+            )
+            for g in groups
+        ]
+        with Session(engine, expire_on_commit=False) as session:
+            subtitles.mark_seen(session, user)
     return {
         "configured": omnisub.configured,
         "language": omnisub.language,
