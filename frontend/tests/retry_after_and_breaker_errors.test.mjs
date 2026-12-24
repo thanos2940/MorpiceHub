@@ -179,7 +179,6 @@ let useDownloadRemediation;
 let resolveRequestMutationError;
 let resolveSubtitleError;
 let resolveConfirmationErrorText;
-let resolveConfirmationCatchError;
 let usePlexSignIn;
 
 const originalFetch = globalThis.fetch;
@@ -212,7 +211,6 @@ before(async () => {
   resolveRequestMutationError = requestsMod.resolveRequestMutationError;
   resolveSubtitleError = subtitlesMod.resolveSubtitleError;
   resolveConfirmationErrorText = chatMod.resolveConfirmationErrorText;
-  resolveConfirmationCatchError = chatMod.resolveConfirmationCatchError;
   usePlexSignIn = plexSignInMod.usePlexSignIn;
 });
 
@@ -909,57 +907,6 @@ describe("Chat maintenance messages, confirmation catch Retry-After, and streamC
         ),
         t("common.error"),
       );
-    }
-  });
-
-  it("resolveConfirmationCatchError formats ApiError.retryAfterSeconds and resolves across error namespaces", async () => {
-    for (const lng of ["en", "el"]) {
-      await i18n.changeLanguage(lng);
-      const t = i18n.t.bind(i18n);
-
-      // Breaker errorCode with positive Retry-After -> localized cooldown text
-      const breakerRes = resolveConfirmationCatchError(
-        new ApiError(503, "Radarr circuit breaker open", "service_temporarily_unavailable", 35),
-        "assistant_error",
-        t,
-      );
-      assert.deepEqual(breakerRes, {
-        error: undefined,
-        errorText: t("admin.errors.service_temporarily_unavailable_retry", { seconds: 35 }),
-      });
-
-      // Non-admin error namespace (requests.errors)
-      const reqRes = resolveConfirmationCatchError(
-        new ApiError(403, "Requests disabled", "requests_disabled"),
-        "assistant_error",
-        t,
-      );
-      assert.deepEqual(reqRes, {
-        error: undefined,
-        errorText: t("requests.errors.requests_disabled"),
-      });
-
-      // Positive Retry-After with no/unknown errorCode -> assistant_unavailable:<seconds>
-      const cooldownRes = resolveConfirmationCatchError(
-        new ApiError(503, "Overloaded", undefined, 19),
-        "assistant_error",
-        t,
-      );
-      assert.deepEqual(cooldownRes, {
-        error: "assistant_unavailable:19",
-        errorText: undefined,
-      });
-
-      // Non-assistant_error classifications (e.g. 401) are preserved untouched
-      const unauthRes = resolveConfirmationCatchError(
-        new ApiError(401, "Session expired"),
-        "unauthorized",
-        t,
-      );
-      assert.deepEqual(unauthRes, {
-        error: "unauthorized",
-        errorText: undefined,
-      });
     }
   });
 

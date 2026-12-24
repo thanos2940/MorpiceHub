@@ -214,6 +214,7 @@ let apiMod;
 let authMod;
 let chatErrorsMod;
 let chatMod;
+let confirmCardsMod;
 let i18nMod;
 
 describe("chat action error classifier and localized recovery", () => {
@@ -227,6 +228,7 @@ describe("chat action error classifier and localized recovery", () => {
     authMod = await server.ssrLoadModule("./src/auth.tsx");
     chatErrorsMod = await server.ssrLoadModule("./src/utils/chatErrors.ts");
     chatMod = await server.ssrLoadModule("./src/pages/Chat.tsx");
+    confirmCardsMod = await server.ssrLoadModule("./src/components/ChatConfirmationCards.tsx");
     i18nMod = await server.ssrLoadModule("./src/i18n.ts");
   });
 
@@ -283,6 +285,33 @@ describe("chat action error classifier and localized recovery", () => {
       "assistant_error",
     );
 
+    // HTTP 429 -> rate_limited (with Retry-After seconds when present)
+    assert.equal(classifyChatActionError(new ApiError(429, "Too many requests")), "rate_limited");
+    assert.equal(
+      classifyChatActionError(new ApiError(429, "Too many requests", undefined, 30)),
+      "rate_limited:30",
+    );
+    assert.equal(
+      classifyChatActionError(new ApiError(429, "Too many requests", undefined, 12.2)),
+      "rate_limited:12",
+    );
+
+    // HTTP 503 with positive Retry-After -> assistant_unavailable:<seconds>; without -> fallbackCode
+    assert.equal(
+      classifyChatActionError(
+        new ApiError(503, "Circuit breaker open", "service_temporarily_unavailable", 45),
+      ),
+      "assistant_unavailable:45",
+    );
+    assert.equal(
+      classifyChatActionError(new ApiError(503, "Service unavailable")),
+      "assistant_error",
+    );
+    assert.equal(
+      classifyChatActionError(new ApiError(503, "Service unavailable", undefined, 0)),
+      "assistant_error",
+    );
+
     // Other HTTP errors and unknown values -> fallbackCode
     assert.equal(classifyChatActionError(new ApiError(500, "Server error")), "assistant_error");
     assert.equal(
@@ -298,7 +327,55 @@ describe("chat action error classifier and localized recovery", () => {
     );
   });
 
-  it("Chat.tsx resolveConfirmation uses classifyChatActionError and never leaks raw ApiError detail", () => {
+  it("resolveConfirmationApiErrorMessage resolves admin, requests, and subtitles error codes with Retry-After in EN and EL", () => {
+    const { ApiError } = apiMod;
+    const { resolveConfirmationApiErrorMessage } = chatErrorsMod;
+    const i18n = i18nMod.default;
+
+    for (const lng of ["en", "el"]) {
+      const t = i18n.getFixedT(lng);
+
+      // requests.errors primary + cross-namespace
+      const reqErr = new ApiError(400, "Raw watchlist detail", "watchlist_add_failed");
+      assert.equal(
+        resolveConfirmationApiErrorMessage(reqErr, t, "request_media"),
+        t("requests.errors.watchlist_add_failed"),
+      );
+
+      // subtitles.errors prioritized for subtitle confirmations with Retry-After
+      const subErr = new ApiError(503, "Raw bazarr detail", "service_temporarily_unavailable", 45);
+      assert.equal(
+        resolveConfirmationApiErrorMessage(subErr, t, "request_subtitles"),
+        t("subtitles.errors.service_temporarily_unavailable_retry", { seconds: 45 }),
+      );
+
+      // admin.errors prioritized for admin confirmations
+      const adminErr = new ApiError(403, "Raw admin detail", "admin_required");
+      assert.equal(
+        resolveConfirmationApiErrorMessage(adminErr, t, "admin_fix_stuck_download"),
+        t("admin.errors.admin_required"),
+      );
+
+      // Cross-namespace fallback works when kind namespace does not contain the code
+      assert.equal(
+        resolveConfirmationApiErrorMessage(reqErr, t, "admin_fix_stuck_download"),
+        t("requests.errors.watchlist_add_failed"),
+      );
+
+      // Unknown error codes return undefined and never leak raw detail
+      const unknownErr = new ApiError(500, "Sensitive traceback detail", "unknown_code_xyz");
+      assert.equal(resolveConfirmationApiErrorMessage(unknownErr, t, "request_media"), undefined);
+
+      if (lng === "el") {
+        assert.match(
+          resolveConfirmationApiErrorMessage(subErr, t, "request_subtitles"),
+          /[\u0370-\u03FF]/,
+        );
+      }
+    }
+  });
+
+  it("Chat.tsx resolveConfirmation uses classifyChatActionError, scopes errors to confirmations, and never leaks raw ApiError detail", () => {
     const chatSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Chat.tsx"), "utf8");
     const confirmStart = chatSrc.indexOf("const resolveConfirmation = useCallback(");
     const confirmEnd = chatSrc.indexOf("const checkConfirmationStatus = useCallback(", confirmStart);
@@ -306,22 +383,23 @@ describe("chat action error classifier and localized recovery", () => {
     const block = chatSrc.slice(confirmStart, confirmEnd);
 
     assert.match(block, /classifyChatActionError\(err,\s*\{[\s\S]*?fallbackCode:\s*"assistant_error"/);
+    assert.match(block, /resolveConfirmationApiErrorMessage\(err,\s*t,\s*targetConfirm\.kind\)/);
+    assert.match(block, /errorCode:\s*classifiedCode/);
+    assert.doesNotMatch(
+      block,
+      /\berror:\s*(?:classifiedCode|localizedAdminError)/,
+      "resolveConfirmation must not write confirmation errors onto ChatMessage.error",
+    );
     assert.doesNotMatch(block, /err\.detail/, "resolveConfirmation catch block must not pass raw err.detail");
     assert.match(
       block,
       /resolveConfirmationErrorText\(result, t\)/,
       "HTTP 200 ok: false resolveConfirmationErrorText handling must be preserved",
     );
-    assert.match(
-      block,
-      /resolveConfirmationCatchError\(err,\s*classifiedCode,\s*t\)/,
-      "resolveConfirmation catch block should delegate to resolveConfirmationCatchError",
-    );
   });
 
-  it("resolveConfirmationErrorText and resolveConfirmationCatchError preserve maintenance copy and Retry-After cooldowns without leaking err.detail", async () => {
-    const { ApiError } = apiMod;
-    const { resolveConfirmationErrorText, resolveConfirmationCatchError } = chatMod;
+  it("resolveConfirmationErrorText preserves the localized maintenance copy", async () => {
+    const { resolveConfirmationErrorText } = chatMod;
     const i18n = i18nMod.default;
 
     for (const lng of ["en", "el"]) {
@@ -343,28 +421,6 @@ describe("chat action error classifier and localized recovery", () => {
         ),
         localizedMaintenance,
       );
-
-      const catchBreaker = resolveConfirmationCatchError(
-        new ApiError(503, "Raw internal breaker detail", "service_temporarily_unavailable", 18),
-        "assistant_error",
-        t,
-      );
-      assert.equal(catchBreaker.error, undefined);
-      assert.equal(
-        catchBreaker.errorText,
-        t("admin.errors.service_temporarily_unavailable_retry", { seconds: 18 }),
-      );
-      assert.ok(!catchBreaker.errorText.includes("Raw internal breaker detail"));
-
-      const catchCooldown = resolveConfirmationCatchError(
-        new ApiError(503, "Raw 503 detail", undefined, 25),
-        "assistant_error",
-        t,
-      );
-      assert.deepEqual(catchCooldown, {
-        error: "assistant_unavailable:25",
-        errorText: undefined,
-      });
     }
     await i18n.changeLanguage("en");
   });
@@ -527,6 +583,246 @@ describe("chat action error classifier and localized recovery", () => {
       globalThis.HTMLIFrameElement = prev.HTMLIFrameElement;
       globalThis.IS_REACT_ACT_ENVIRONMENT = prev.IS_REACT_ACT_ENVIRONMENT;
       globalThis.fetch = prev.fetch;
+    }
+  });
+
+  it("ConfirmationCard renders card-scoped 401/429/503/500 notices, disables buttons during cooldown, and retries with selected candidate in EN and EL", async () => {
+    const { stubDoc, StubHTMLElement } = createStubDom();
+    const prev = {
+      document: globalThis.document,
+      HTMLElement: globalThis.HTMLElement,
+      HTMLIFrameElement: globalThis.HTMLIFrameElement,
+      IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+      fetch: globalThis.fetch,
+      setInterval: globalThis.window.setInterval,
+      clearInterval: globalThis.window.clearInterval,
+    };
+
+    const activeTimers = new Map();
+    let nextTimerId = 1;
+    globalThis.window.setInterval = (fn) => {
+      const id = nextTimerId++;
+      activeTimers.set(id, fn);
+      return id;
+    };
+    globalThis.window.clearInterval = (id) => {
+      activeTimers.delete(id);
+    };
+
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    globalThis.document = stubDoc;
+    globalThis.HTMLElement = StubHTMLElement;
+    globalThis.HTMLIFrameElement = class extends StubHTMLElement {};
+    globalThis.window.HTMLElement = StubHTMLElement;
+    globalThis.window.HTMLIFrameElement = globalThis.HTMLIFrameElement;
+
+    const { createRoot } = await import("react-dom/client");
+    const { act } = React;
+    const i18n = i18nMod.default;
+    const { ConfirmationCard } = confirmCardsMod;
+    const { resolveConfirmationApiErrorMessage } = chatErrorsMod;
+    const container = stubDoc.createElement("div");
+    stubDoc.body.appendChild(container);
+    const root = createRoot(container);
+
+    const candidates = [
+      { rating_key: "rk-1", title: "Dune", year: 2021, media_type: "movie" },
+      { rating_key: "rk-2", title: "Dune: Part Two", year: 2024, media_type: "movie" },
+    ];
+
+    try {
+      for (const lng of ["en", "el"]) {
+        apiMod.clearApiCache();
+        const confirmCalls = [];
+        globalThis.fetch = async (url) => {
+          if (url.endsWith("/auth/me")) {
+            return jsonResponse({ id: 1, username: "alex", role: "viewer", locale: lng }, 200);
+          }
+          if (url.endsWith("/chat/confirm")) {
+            return jsonResponse({ detail: "Session expired raw detail" }, 401);
+          }
+          return jsonResponse({}, 200);
+        };
+
+        await i18n.changeLanguage(lng);
+        const t = i18n.getFixedT(lng);
+
+        const renderCard = async (confirmation) => {
+          await act(async () => {
+            root.render(
+              React.createElement(
+                I18nextProvider,
+                { i18n },
+                React.createElement(
+                  MemoryRouter,
+                  { initialEntries: ["/"] },
+                  React.createElement(
+                    authMod.AuthProvider,
+                    { key: lng },
+                    React.createElement(ConfirmationCard, {
+                      confirmation,
+                      username: "alex",
+                      onConfirm: (rk) => confirmCalls.push(rk),
+                      onCancel: () => {},
+                    }),
+                  ),
+                ),
+              ),
+            );
+            await flushMicrotasks();
+          });
+        };
+
+        // 1. 429 rate_limited:30 disables Confirm & Retry and shows localized countdown
+        await renderCard({
+          token: "tok-429",
+          kind: "request_media",
+          candidates,
+          state: "pending",
+          errorCode: "rate_limited:30",
+        });
+
+        // Select second candidate
+        const radios = findAll(container, (n) => n.getAttribute?.("role") === "radio");
+        assert.equal(radios.length, 2);
+        await act(async () => {
+          radios[1].dispatchEvent({ type: "click", bubbles: true });
+          await flushMicrotasks();
+        });
+
+        const alert429 = findAll(container, (n) => n.getAttribute?.("role") === "alert")[0];
+        assert.ok(alert429, "Should render card-scoped alert for 429");
+        assert.ok(
+          alert429.textContent.includes(
+            t("chat.errors.rate_limited_countdown", {
+              time: chatErrorsMod.formatCooldownDuration(30, lng),
+            }),
+          ),
+          `Expected localized 429 countdown in ${lng}`,
+        );
+        const buttons429 = findAll(container, (n) => n.tagName === "BUTTON");
+        const retryBtn429 = buttons429.find((b) =>
+          b.textContent.includes(
+            t("chat.errors.retryIn", { time: chatErrorsMod.formatCooldownDuration(30, lng) }),
+          ),
+        );
+        const confirmBtn429 = buttons429.find((b) =>
+          b.textContent.includes(t("chat.confirm.requestConfirm")),
+        );
+        assert.ok(retryBtn429, "Retry button should display cooldown countdown");
+        assert.notEqual(
+          retryBtn429.getAttribute("disabled"),
+          null,
+          "Retry button must be disabled during 429 cooldown",
+        );
+        assert.notEqual(
+          confirmBtn429.getAttribute("disabled"),
+          null,
+          "Confirm button must be disabled during 429 cooldown",
+        );
+
+        // 2. 503 service_temporarily_unavailable with Retry-After shows localized cooldown & disables retry
+        const err503 = new apiMod.ApiError(
+          503,
+          "Circuit breaker open",
+          "service_temporarily_unavailable",
+          25,
+        );
+        const text503 = resolveConfirmationApiErrorMessage(err503, t, "request_media");
+        await renderCard({
+          token: "tok-503",
+          kind: "request_media",
+          candidates,
+          state: "pending",
+          errorCode: "assistant_unavailable:25",
+          errorText: text503,
+        });
+
+        const alert503 = findAll(container, (n) => n.getAttribute?.("role") === "alert")[0];
+        assert.ok(alert503.textContent.includes(text503), `Expected 503 cooldown message in ${lng}`);
+        const retryBtn503 = findAll(container, (n) => n.tagName === "BUTTON").find((b) =>
+          b.textContent.includes(
+            t("chat.errors.retryIn", { time: chatErrorsMod.formatCooldownDuration(25, lng) }),
+          ),
+        );
+        assert.ok(
+          retryBtn503 && retryBtn503.getAttribute("disabled") !== null,
+          "503 retry must be disabled while cooling down",
+        );
+
+        // 3. 500 error allows clicking Retry and passes the preserved selected candidate ("rk-2")
+        await renderCard({
+          token: "tok-500",
+          kind: "request_media",
+          candidates,
+          state: "pending",
+          errorCode: "assistant_error",
+        });
+
+        const retryBtn500 = findAll(container, (n) => n.tagName === "BUTTON").find((b) =>
+          b.textContent.includes(t("chat.errors.retryConfirmation")),
+        );
+        assert.ok(retryBtn500, `Expected confirmation retry button in ${lng}`);
+        assert.equal(retryBtn500.getAttribute("disabled"), null);
+        await act(async () => {
+          retryBtn500.dispatchEvent({ type: "click", bubbles: true });
+          await flushMicrotasks();
+        });
+        assert.deepEqual(confirmCalls, ["rk-2"], "Retry must invoke onConfirm with current candidate selection");
+
+        // 4. 401 shows Sign in while sessionExpired, then post-sign-in confirmation recovery copy
+        await renderCard({
+          token: "tok-401",
+          kind: "request_media",
+          candidates,
+          state: "pending",
+          errorCode: "unauthorized",
+        });
+
+        // Before 401 event, sessionExpired is false -> shows confirm_unauthorized_restored + Retry action
+        const alertRestored = findAll(container, (n) => n.getAttribute?.("role") === "alert")[0];
+        assert.ok(
+          alertRestored.textContent.includes(t("chat.errors.confirm_unauthorized_restored")),
+          `Expected confirmation post-sign-in copy in ${lng}`,
+        );
+        assert.ok(
+          !alertRestored.textContent.includes(t("chat.errors.unauthorized_restored")),
+          "Confirmation card must not tell user to resend a message",
+        );
+
+        // Trigger real 401 so AuthProvider sets sessionExpired = true
+        await act(async () => {
+          await assert.rejects(
+            () => apiMod.api.confirm("tok-401", "rk-2", "request_media"),
+            (err) => err instanceof apiMod.ApiError && err.status === 401,
+          );
+          await flushMicrotasks();
+        });
+
+        const alert401 = findAll(container, (n) => n.getAttribute?.("role") === "alert")[0];
+        assert.ok(alert401.textContent.includes(t("chat.errors.unauthorized")));
+        assert.ok(!alert401.textContent.includes("Session expired raw detail"));
+        const signInBtn = findAll(container, (n) => n.tagName === "BUTTON").find((b) =>
+          b.textContent.includes(t("chat.errors.signIn")),
+        );
+        assert.ok(signInBtn, `Expected inline Sign in button on ConfirmationCard in ${lng}`);
+
+        if (lng === "el") {
+          assert.match(alert401.textContent, /[\u0370-\u03FF]/);
+        }
+      }
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      await i18n.changeLanguage("en");
+      globalThis.document = prev.document;
+      globalThis.HTMLElement = prev.HTMLElement;
+      globalThis.HTMLIFrameElement = prev.HTMLIFrameElement;
+      globalThis.IS_REACT_ACT_ENVIRONMENT = prev.IS_REACT_ACT_ENVIRONMENT;
+      globalThis.fetch = prev.fetch;
+      globalThis.window.setInterval = prev.setInterval;
+      globalThis.window.clearInterval = prev.clearInterval;
     }
   });
 });

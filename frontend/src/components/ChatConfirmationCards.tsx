@@ -1,4 +1,4 @@
-import { useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import type {
@@ -16,6 +16,12 @@ import type {
   SubtitleConfirmation,
   TimingConfirmation,
 } from "../api";
+import { useOptionalAuth } from "../auth";
+import {
+  formatCooldownDuration,
+  isCooldownErrorCode,
+  parseCooldownSeconds,
+} from "../utils/chatErrors";
 import { formatShortDate } from "../utils/dateFormat";
 import { localizeEscalationStatus } from "../utils/widgetI18n";
 import {
@@ -23,6 +29,7 @@ import {
   CheckIcon,
   ClockIcon,
   FilmIcon,
+  RefreshIcon,
   SendIcon,
   ShieldIcon,
   Spinner,
@@ -35,6 +42,7 @@ import {
 } from "./Icons";
 import { formatDaysLeft } from "../utils/statusMappers";
 import { NotifyPrompt } from "./Notifications";
+import { triggerInPlaceSignIn } from "./SessionExpiredBanner";
 import { FadeImage } from "./Skeleton";
 import { isKnownStuckReason, useStuckCopy } from "./StuckNotice";
 
@@ -65,6 +73,8 @@ export interface Confirmation {
   state: "pending" | "sending" | "reconciling" | "resolved" | "cancelled";
   outcome?: string;
   reconcileExhausted?: boolean;
+  errorCode?: string;
+  errorText?: string;
 }
 
 /** Shared frame for the three action cards the assistant can raise. */
@@ -95,12 +105,109 @@ function ActionCard({
   );
 }
 
+function ConfirmationErrorNotice({
+  code,
+  rawMessage,
+  remainingSeconds,
+  initialCooldownSeconds,
+  sessionExpired,
+  disabled = false,
+  onRetry,
+}: {
+  code?: string;
+  rawMessage?: string;
+  remainingSeconds: number;
+  initialCooldownSeconds: number;
+  sessionExpired: boolean;
+  disabled?: boolean;
+  onRetry?: () => void;
+}) {
+  const { t, i18n } = useTranslation();
+  const base = code ? code.split(":")[0] : "";
+  const isCooldown = isCooldownErrorCode(code);
+  const isCoolingDown = isCooldown && remainingSeconds > 0;
+  const countdownLabel = formatCooldownDuration(remainingSeconds, i18n.language || "en");
+
+  let text: string;
+  if (isCooldown && remainingSeconds === 0 && initialCooldownSeconds > 0) {
+    text = t("chat.errors.cooldown_ready");
+  } else if (rawMessage) {
+    text = rawMessage;
+  } else if (base === "rate_limited") {
+    text =
+      remainingSeconds > 0
+        ? t("chat.errors.rate_limited_countdown", { time: countdownLabel })
+        : t("chat.errors.confirm_rate_limited");
+  } else if (base === "assistant_unavailable") {
+    text =
+      remainingSeconds > 0
+        ? t("chat.errors.assistant_unavailable", { seconds: remainingSeconds })
+        : t("chat.errors.cooldown_ready");
+  } else if (base === "unauthorized") {
+    text = sessionExpired
+      ? t("chat.errors.unauthorized")
+      : t("chat.errors.confirm_unauthorized_restored");
+  } else if (base === "request_timeout") {
+    text = t("common.requestTimeout");
+  } else if (base === "offline") {
+    text = t("common.offlineBanner");
+  } else {
+    text = t(`chat.errors.${base}`, { defaultValue: t("chat.errors.assistant_error") });
+  }
+
+  const showSignIn = base === "unauthorized" && sessionExpired;
+  const showRetry = Boolean(onRetry) && !showSignIn;
+  const retryLabel = isCoolingDown
+    ? t("chat.errors.retryIn", { time: countdownLabel })
+    : t("chat.errors.retryConfirmation");
+
+  return (
+    <div
+      role="alert"
+      className="mt-3 flex flex-col gap-3 rounded-[14px] border border-warning/25 bg-warning/[0.1] p-3.5"
+    >
+      <div className="flex min-w-0 items-start gap-2.5">
+        <AlertIcon className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
+        <p className="text-subhead text-label">{text}</p>
+      </div>
+      {(showRetry || showSignIn) && (
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          {showRetry && (
+            <button
+              type="button"
+              onClick={onRetry}
+              disabled={disabled || isCoolingDown}
+              className="btn btn-sm btn-tinted shrink-0 gap-1.5"
+            >
+              <RefreshIcon className="h-3.5 w-3.5" />
+              <span>{retryLabel}</span>
+            </button>
+          )}
+          {showSignIn && (
+            <button
+              type="button"
+              onClick={() => {
+                triggerInPlaceSignIn();
+              }}
+              className="btn btn-sm btn-filled shrink-0"
+            >
+              {t("chat.errors.signIn")}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ActionButtons({
   confirmLabel,
   sendingLabel,
   sending,
   disabled,
+  cooldownDisabled,
   isBusy,
+  errorNotice,
   onConfirm,
   onCancel,
   confirmClass = "btn-filled",
@@ -110,7 +217,9 @@ function ActionButtons({
   sendingLabel: string;
   sending: boolean;
   disabled?: boolean;
+  cooldownDisabled?: boolean;
   isBusy?: boolean;
+  errorNotice?: ReactNode;
   onConfirm: () => void;
   onCancel: () => void;
   confirmClass?: string;
@@ -120,9 +229,11 @@ function ActionButtons({
   const blockedByStream = Boolean(isBusy) && !sending;
   const waitingLabel = blockedByStream ? t("chat.confirm.waitingForReply") : undefined;
   const cancelDisabled = sending || Boolean(isBusy);
-  const confirmDisabled = sending || Boolean(disabled) || Boolean(isBusy);
+  const confirmDisabled =
+    sending || Boolean(disabled) || Boolean(isBusy) || Boolean(cooldownDisabled);
   return (
     <>
+      {errorNotice}
       {waitingLabel && (
         <p
           role="status"
@@ -173,11 +284,35 @@ export function ConfirmationCard({
   onCheckStatus?: () => void;
 }) {
   const { t, i18n } = useTranslation();
+  const auth = useOptionalAuth();
+  const sessionExpired = Boolean(auth?.sessionExpired);
   const stuckCopy = useStuckCopy();
   const candidates = confirmation.candidates ?? [];
   const [selected, setSelected] = useState<string | undefined>(
     candidates.length === 1 ? candidates[0].rating_key : undefined,
   );
+  const isCooldown = isCooldownErrorCode(confirmation.errorCode);
+  const initialCooldownSeconds = useMemo(
+    () => (isCooldown ? parseCooldownSeconds(confirmation.errorCode) : 0),
+    [confirmation.errorCode, isCooldown],
+  );
+  const [remainingSeconds, setRemainingSeconds] = useState(initialCooldownSeconds);
+
+  useEffect(() => {
+    setRemainingSeconds(initialCooldownSeconds);
+    if (initialCooldownSeconds <= 0) return;
+    const deadline = Date.now() + initialCooldownSeconds * 1000;
+    const timer = window.setInterval(() => {
+      const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      setRemainingSeconds(left);
+      if (left <= 0) {
+        window.clearInterval(timer);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [confirmation.errorCode, initialCooldownSeconds]);
+
+  const isCoolingDown = isCooldown && remainingSeconds > 0;
   const radioRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const activeCandidateIndex = Math.max(
     0,
@@ -210,8 +345,19 @@ export function ConfirmationCard({
 
   if (confirmation.state === "cancelled") {
     return (
-      <div className="rounded-[18px] bg-fill px-4 py-3 text-subhead text-label-2">
-        {confirmation.outcome || t("chat.confirm.cancelled")}
+      <div className="space-y-2">
+        {confirmation.errorText && (
+          <div
+            role="alert"
+            className="flex items-start gap-2.5 rounded-[14px] border border-warning/25 bg-warning/[0.1] p-3.5"
+          >
+            <AlertIcon className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
+            <p className="text-subhead text-label">{confirmation.errorText}</p>
+          </div>
+        )}
+        <div className="rounded-[18px] bg-fill px-4 py-3 text-subhead text-label-2">
+          {confirmation.outcome || t("chat.confirm.cancelled")}
+        </div>
       </div>
     );
   }
@@ -307,6 +453,19 @@ export function ConfirmationCard({
   }
 
   const sending = confirmation.state === "sending";
+  const hasCardError = Boolean(confirmation.errorCode || confirmation.errorText);
+  const requiresSelection = candidates.length > 0;
+  const cardErrorNotice = hasCardError ? (
+    <ConfirmationErrorNotice
+      code={confirmation.errorCode}
+      rawMessage={confirmation.errorText}
+      remainingSeconds={remainingSeconds}
+      initialCooldownSeconds={initialCooldownSeconds}
+      sessionExpired={sessionExpired}
+      disabled={sending || Boolean(isBusy) || (requiresSelection && !selected)}
+      onRetry={() => onConfirm(requiresSelection ? selected : undefined)}
+    />
+  ) : null;
 
   if (confirmation.kind === "contact_owner") {
     const detailRow = (labelText: string, value: ReactNode) => (
@@ -350,7 +509,9 @@ export function ConfirmationCard({
           confirmLabel={t("triage.reportSendBtn")}
           sendingLabel={t("triage.reportSendingBtn")}
           sending={sending}
+          cooldownDisabled={isCoolingDown}
           isBusy={isBusy}
+          errorNotice={cardErrorNotice}
           onConfirm={() => onConfirm()}
           onCancel={onCancel}
           confirmClass="btn-filled"
@@ -367,7 +528,9 @@ export function ConfirmationCard({
       <DownloadConfirmationCard
         download={confirmation.download}
         sending={sending}
+        cooldownDisabled={isCoolingDown}
         isBusy={isBusy}
+        errorNotice={cardErrorNotice}
         onConfirm={() => onConfirm()}
         onCancel={onCancel}
       />
@@ -379,7 +542,9 @@ export function ConfirmationCard({
       <SubtitleConfirmationCard
         subtitle={confirmation.subtitle}
         sending={sending}
+        cooldownDisabled={isCoolingDown}
         isBusy={isBusy}
+        errorNotice={cardErrorNotice}
         onConfirm={() => onConfirm()}
         onCancel={onCancel}
       />
@@ -391,7 +556,9 @@ export function ConfirmationCard({
       <TimingConfirmationCard
         timing={confirmation.timing}
         sending={sending}
+        cooldownDisabled={isCoolingDown}
         isBusy={isBusy}
+        errorNotice={cardErrorNotice}
         onConfirm={() => onConfirm()}
         onCancel={onCancel}
       />
@@ -417,7 +584,9 @@ export function ConfirmationCard({
           confirmLabel={t("chat.confirm.removeWatchlistConfirm")}
           sendingLabel={t("chat.confirm.sending")}
           sending={sending}
+          cooldownDisabled={isCoolingDown}
           isBusy={isBusy}
+          errorNotice={cardErrorNotice}
           confirmClass="btn-destructive"
           confirmIcon={<TrashIcon className="h-[18px] w-[18px]" />}
           onConfirm={() => onConfirm()}
@@ -451,7 +620,9 @@ export function ConfirmationCard({
           confirmLabel={t("chat.confirm.rescueConfirm")}
           sendingLabel={t("chat.confirm.sending")}
           sending={sending}
+          cooldownDisabled={isCoolingDown}
           isBusy={isBusy}
+          errorNotice={cardErrorNotice}
           confirmClass="btn-filled"
           confirmIcon={<CheckIcon className="h-[18px] w-[18px] [stroke-width:2.5]" />}
           onConfirm={() => onConfirm()}
@@ -509,7 +680,9 @@ export function ConfirmationCard({
           }
           sendingLabel={t("chat.confirm.sending")}
           sending={sending}
+          cooldownDisabled={isCoolingDown}
           isBusy={isBusy}
+          errorNotice={cardErrorNotice}
           confirmClass={isApprove ? "btn-filled" : "btn-destructive"}
           confirmIcon={
             isApprove ? (
@@ -572,7 +745,9 @@ export function ConfirmationCard({
           confirmLabel={t("chat.confirm.adminFixDownloadConfirm", { defaultValue: "Apply fix" })}
           sendingLabel={t("chat.confirm.sending")}
           sending={sending}
+          cooldownDisabled={isCoolingDown}
           isBusy={isBusy}
+          errorNotice={cardErrorNotice}
           confirmIcon={<WrenchIcon className="h-[18px] w-[18px]" />}
           onConfirm={() => onConfirm()}
           onCancel={onCancel}
@@ -613,7 +788,9 @@ export function ConfirmationCard({
           confirmLabel={t("chat.confirm.adminReplyEscalationConfirm", { defaultValue: "Send reply" })}
           sendingLabel={t("chat.confirm.sending")}
           sending={sending}
+          cooldownDisabled={isCoolingDown}
           isBusy={isBusy}
+          errorNotice={cardErrorNotice}
           confirmIcon={<SendIcon className="h-[18px] w-[18px]" />}
           onConfirm={() => onConfirm()}
           onCancel={onCancel}
@@ -657,7 +834,9 @@ export function ConfirmationCard({
           confirmLabel={t("chat.confirm.adminInviteConfirm", { defaultValue: "Send invite" })}
           sendingLabel={t("chat.confirm.sending")}
           sending={sending}
+          cooldownDisabled={isCoolingDown}
           isBusy={isBusy}
+          errorNotice={cardErrorNotice}
           confirmIcon={<SendIcon className="h-[18px] w-[18px]" />}
           onConfirm={() => onConfirm()}
           onCancel={onCancel}
@@ -707,7 +886,9 @@ export function ConfirmationCard({
           })}
           sendingLabel={t("chat.confirm.sending")}
           sending={sending}
+          cooldownDisabled={isCoolingDown}
           isBusy={isBusy}
+          errorNotice={cardErrorNotice}
           confirmIcon={<ClockIcon className="h-[18px] w-[18px]" />}
           onConfirm={() => onConfirm()}
           onCancel={onCancel}
@@ -827,7 +1008,9 @@ export function ConfirmationCard({
         sendingLabel={t("chat.confirm.sending")}
         sending={sending}
         disabled={!selected}
+        cooldownDisabled={isCoolingDown}
         isBusy={isBusy}
+        errorNotice={cardErrorNotice}
         onConfirm={() => onConfirm(selected)}
         onCancel={onCancel}
       />
@@ -838,13 +1021,17 @@ export function ConfirmationCard({
 function DownloadConfirmationCard({
   download,
   sending,
+  cooldownDisabled,
   isBusy,
+  errorNotice,
   onConfirm,
   onCancel,
 }: {
   download: DownloadConfirmation;
   sending: boolean;
+  cooldownDisabled?: boolean;
   isBusy?: boolean;
+  errorNotice?: ReactNode;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
@@ -878,7 +1065,9 @@ function DownloadConfirmationCard({
         confirmLabel={again ? t("chat.confirm.downloadConfirmAgain") : t("chat.confirm.downloadConfirmNew")}
         sendingLabel={t("chat.confirm.sending")}
         sending={sending}
+        cooldownDisabled={cooldownDisabled}
         isBusy={isBusy}
+        errorNotice={errorNotice}
         onConfirm={onConfirm}
         onCancel={onCancel}
       />
@@ -889,13 +1078,17 @@ function DownloadConfirmationCard({
 function SubtitleConfirmationCard({
   subtitle,
   sending,
+  cooldownDisabled,
   isBusy,
+  errorNotice,
   onConfirm,
   onCancel,
 }: {
   subtitle: SubtitleConfirmation;
   sending: boolean;
+  cooldownDisabled?: boolean;
   isBusy?: boolean;
+  errorNotice?: ReactNode;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
@@ -957,7 +1150,9 @@ function SubtitleConfirmationCard({
         confirmLabel={redo ? t("chat.confirm.subtitleRedoConfirm") : t("chat.confirm.subtitleConfirm")}
         sendingLabel={t("chat.confirm.sending")}
         sending={sending}
+        cooldownDisabled={cooldownDisabled}
         isBusy={isBusy}
+        errorNotice={errorNotice}
         onConfirm={onConfirm}
         onCancel={onCancel}
       />
@@ -1009,13 +1204,17 @@ function formatSeconds(ms: number, language: string): string {
 function TimingConfirmationCard({
   timing,
   sending,
+  cooldownDisabled,
   isBusy,
+  errorNotice,
   onConfirm,
   onCancel,
 }: {
   timing: TimingConfirmation;
   sending: boolean;
+  cooldownDisabled?: boolean;
   isBusy?: boolean;
+  errorNotice?: ReactNode;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
@@ -1049,7 +1248,9 @@ function TimingConfirmationCard({
         confirmLabel={t("chat.confirm.timingConfirm")}
         sendingLabel={t("chat.confirm.sending")}
         sending={sending}
+        cooldownDisabled={cooldownDisabled}
         isBusy={isBusy}
+        errorNotice={errorNotice}
         onConfirm={onConfirm}
         onCancel={onCancel}
       />

@@ -238,6 +238,8 @@ export function reconcileConfirmationMessages<
                   state: "pending" as const,
                   outcome: undefined,
                   reconcileExhausted: false,
+                  errorCode: undefined,
+                  errorText: undefined,
                 }
               : c,
           ),
@@ -254,6 +256,8 @@ export function reconcileConfirmationMessages<
                 state: "cancelled" as const,
                 outcome: notices?.expiredNotice ?? persisted.outcome ?? c.outcome,
                 reconcileExhausted: false,
+                errorCode: undefined,
+                errorText: undefined,
               }
             : c,
         ),
@@ -285,6 +289,8 @@ export function reconcileConfirmationMessages<
               state: persisted.state,
               outcome: persisted.outcome ?? c.outcome,
               reconcileExhausted: false,
+              errorCode: undefined,
+              errorText: undefined,
             }
           : c,
       ),
