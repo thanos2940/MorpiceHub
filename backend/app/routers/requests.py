@@ -13,11 +13,13 @@ import asyncio
 import hashlib
 import json
 import logging
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
+from sqlalchemy import func, union_all
 from sqlmodel import Session, and_, col, desc, or_, select
 
 from app.auth.deps import get_current_user
@@ -74,7 +76,14 @@ from app.media_requests import (
     track_plex_availability_degraded,
     warm_plex_lookups,
 )
-from app.models import RequestAudit, Role, SharedMutationAudit, User, ensure_utc
+from app.models import (
+    ACTIVE_AUDIT_RESULTS,
+    RequestAudit,
+    Role,
+    SharedMutationAudit,
+    User,
+    ensure_utc,
+)
 from app.redaction import redact_secrets
 from app.resilience import run_bounded_batch
 from app.security import decrypt_token
@@ -830,23 +839,21 @@ def _fetch_paginated_audit_records(
 ) -> tuple[list[RequestAudit], bool, set[str], set[str]]:
     """Paginate lightweight RequestAudit projections and hydrate only the final page.
 
-    Queries only ``(id, title, external_id, result, created_at)`` in bounded
-    ``LIMIT`` batches ordered by ``(created_at DESC, id DESC)`` with a strict
-    ``(created_at, id)`` keyset cursor so SQLite uses
+    Queries only ``(id, title, external_id, result, created_at, media_type)`` in
+    bounded ``LIMIT`` batches ordered by ``(created_at DESC, id DESC)`` with a
+    strict ``(created_at, id)`` keyset cursor so SQLite uses
     ``ix_request_audit_user_id_created_at`` without reading ``detail`` payloads
     or hydrating full ORM objects for non-page rows.
 
-    - When ``effective_offset > 0``, stops scanning as soon as
-      ``effective_offset + effective_limit + 1`` unique audit IDs are found.
-    - When ``effective_offset == 0``, streams all lightweight projection batches
-      to build ``all_audit_titles`` and ``all_audit_external_ids`` for page-1
-      synthetic item suppression while keeping at most ``effective_limit + 1``
-      unique page IDs.
+    - Always exits early once ``effective_offset + effective_limit + 1`` unique
+      audit IDs are collected (both on page 1 and on later pages).
+    - When ``effective_offset == 0`` and older rows may exist past the page-1
+      cutoff, runs a single separate indexed query against
+      ``ix_request_audit_user_id_result_created_at`` to load older non-terminal
+      projections for ``all_audit_titles``, ``all_audit_external_ids``, and
+      ``older_non_terminal`` while respecting keys already seen on page 1.
     - Hydrates full ``RequestAudit`` ORM rows via a single ``WHERE id IN (...)``
       query only for the final ``page_ids`` slice (skipped if empty).
-    - On page 1, appends unique non-terminal rows beyond the page to
-      ``older_non_terminal`` (when given) as projections, so callers can pin the
-      ones with live activity and hydrate only those.
     """
     if user_id is None:
         return [], False, set(), set()
@@ -862,17 +869,16 @@ def _fetch_paginated_audit_records(
 
     unique_seen = 0
     cursor: tuple[datetime, int] | None = None
+    cutoff_cursor: tuple[datetime, int] | None = None
+    has_older_rows = False
     done = False
 
     while not done:
-        if collect_all_keys:
-            batch_limit = _AUDIT_PROJECTION_MAX_BATCH
-        else:
-            remaining = max_unique - len(deduped_ids)
-            batch_limit = min(
-                max(remaining, _AUDIT_PROJECTION_MIN_BATCH),
-                _AUDIT_PROJECTION_MAX_BATCH,
-            )
+        remaining = max_unique - len(deduped_ids)
+        batch_limit = min(
+            max(remaining, _AUDIT_PROJECTION_MIN_BATCH),
+            _AUDIT_PROJECTION_MAX_BATCH,
+        )
 
         proj_stmt = select(
             col(RequestAudit.id),
@@ -904,7 +910,9 @@ def _fetch_paginated_audit_records(
         if not batch:
             break
 
-        for audit_id, title, external_id, result, _created_at, media_type in batch:
+        for idx, (audit_id, title, external_id, result, row_created_at, media_type) in enumerate(
+            batch
+        ):
             if audit_id is None:
                 continue
             norm_title = _normalize_title(title)
@@ -939,12 +947,10 @@ def _fetch_paginated_audit_records(
                     older_non_terminal.append(projection)
             unique_seen += 1
 
-            if len(deduped_ids) < max_unique:
-                deduped_ids.append(audit_id)
-                if not collect_all_keys and len(deduped_ids) >= max_unique:
-                    done = True
-                    break
-            elif not collect_all_keys:
+            deduped_ids.append(audit_id)
+            if len(deduped_ids) >= max_unique:
+                cutoff_cursor = (row_created_at, audit_id)
+                has_older_rows = len(batch) == batch_limit or idx < len(batch) - 1
                 done = True
                 break
 
@@ -956,6 +962,82 @@ def _fetch_paginated_audit_records(
         if last_id is None:
             break
         cursor = (last_created_at, last_id)
+
+    if collect_all_keys and has_older_rows and cutoff_cursor is not None:
+        cutoff_created_at, cutoff_id = cutoff_cursor
+        active_stmt = (
+            select(
+                col(RequestAudit.id),
+                col(RequestAudit.title),
+                col(RequestAudit.external_id),
+                col(RequestAudit.result),
+                col(RequestAudit.created_at),
+                col(RequestAudit.media_type),
+            )
+            .where(RequestAudit.user_id == user_id)
+            .where(col(RequestAudit.result).in_(ACTIVE_AUDIT_RESULTS))
+            .where(col(RequestAudit.created_at) <= cutoff_created_at)
+        )
+        if older_non_terminal is not None:
+            completed_shows_stmt = (
+                select(
+                    col(RequestAudit.id),
+                    col(RequestAudit.title),
+                    col(RequestAudit.external_id),
+                    col(RequestAudit.result),
+                    col(RequestAudit.created_at),
+                    col(RequestAudit.media_type),
+                )
+                .where(RequestAudit.user_id == user_id)
+                .where(RequestAudit.result == "completed")
+                .where(func.lower(col(RequestAudit.media_type)).in_(("show", "series")))
+                .where(col(RequestAudit.created_at) <= cutoff_created_at)
+            )
+            non_terminal_rows = list(
+                db_session.exec(union_all(active_stmt, completed_shows_stmt)).all()
+            )
+        else:
+            non_terminal_rows = list(db_session.exec(active_stmt).all())
+
+        non_terminal_rows.sort(
+            key=lambda row: (ensure_utc(row[4]), row[0] if row[0] is not None else -1),
+            reverse=True,
+        )
+        cutoff_created_utc = ensure_utc(cutoff_created_at)
+        for audit_id, title, external_id, result, row_created_at, media_type in non_terminal_rows:
+            if audit_id is None:
+                continue
+            row_created_utc = ensure_utc(row_created_at)
+            if row_created_utc > cutoff_created_utc or (
+                row_created_utc == cutoff_created_utc and audit_id >= cutoff_id
+            ):
+                continue
+
+            norm_title = _normalize_title(title)
+            ext_id = str(external_id).strip() if external_id else ""
+            dedup_key = ext_id or norm_title
+
+            if (dedup_key and dedup_key in seen_audit_keys) or (
+                norm_title and norm_title in seen_norm_titles
+            ):
+                continue
+
+            if dedup_key:
+                seen_audit_keys.add(dedup_key)
+            if norm_title:
+                seen_norm_titles.add(norm_title)
+
+            norm_result = (result or "").strip().lower()
+            if norm_result not in {"cancelled", "rejected", "completed"}:
+                if norm_title:
+                    all_audit_titles.add(norm_title)
+                if ext_id:
+                    all_audit_external_ids.add(ext_id)
+
+            if older_non_terminal is not None:
+                projection = _AuditProjection(audit_id, title, media_type, result)
+                if not _is_terminal_audit(projection):
+                    older_non_terminal.append(projection)
 
     sliced_ids = deduped_ids[effective_offset : effective_offset + effective_limit + 1]
     has_more = len(sliced_ids) > effective_limit
@@ -1386,19 +1468,20 @@ async def get_my_requests(
                 continue
             if dl_lookup_title:
                 dl_lookup_titles.append(dl_lookup_title)
-        for older_audit in older_non_terminal_audits:
-            if download_index.has_match(older_audit.title) or _is_active_queue_record(
-                _match_queue_record(
-                    older_audit.title,
-                    older_audit.media_type,
-                    user_radarr_queue,
-                    user_sonarr_queue,
-                    queue_index=queue_index,
-                ),
-                media_type=older_audit.media_type,
-            ):
-                pinned_older_warm_titles.append(older_audit.title)
-                pinned_older_ids.append(older_audit.id)
+        if active_downloads or user_radarr_queue or user_sonarr_queue:
+            for older_audit in older_non_terminal_audits:
+                if download_index.has_match(older_audit.title) or _is_active_queue_record(
+                    _match_queue_record(
+                        older_audit.title,
+                        older_audit.media_type,
+                        user_radarr_queue,
+                        user_sonarr_queue,
+                        queue_index=queue_index,
+                    ),
+                    media_type=older_audit.media_type,
+                ):
+                    pinned_older_warm_titles.append(older_audit.title)
+                    pinned_older_ids.append(older_audit.id)
 
     warm_candidates = [a.title for a in audit_records]
     if effective_offset == 0:
@@ -3023,8 +3106,7 @@ async def cancel_request(
         if cancelled_something:
             if titles_to_cancel and user.id is not None:
                 with open_session() as session:
-                    for title_to_cancel in titles_to_cancel:
-                        _cancel_matching_audits(session, user.id, title_to_cancel)
+                    _cancel_matching_audits(session, user.id, titles_to_cancel)
                     session.commit()
             return _build_cancel_response(
                 request_id=request_id,
@@ -3244,8 +3326,7 @@ async def cancel_request(
         if cancelled_something:
             if titles_to_cancel and user.id is not None:
                 with open_session() as session:
-                    for title_to_cancel in titles_to_cancel:
-                        _cancel_matching_audits(session, user.id, title_to_cancel)
+                    _cancel_matching_audits(session, user.id, titles_to_cancel)
                     session.commit()
             return _build_cancel_response(request_id=request_id)
 
@@ -3751,12 +3832,25 @@ def _build_cancel_response(
     }
 
 
-def _cancel_matching_audits(session: Session, user_id: int, title: str) -> None:
-    if not title:
+def _cancel_matching_audits(
+    session: Session,
+    user_id: int,
+    titles: str | Iterable[str],
+) -> None:
+    if isinstance(titles, str):
+        target_titles = [titles] if titles else []
+    else:
+        target_titles = [t for t in titles if t]
+    if not target_titles:
         return
-    audits = session.exec(select(RequestAudit).where(RequestAudit.user_id == user_id)).all()
+    audits = session.exec(
+        select(RequestAudit).where(
+            RequestAudit.user_id == user_id,
+            col(RequestAudit.result).notin_(("cancelled", "rejected")),
+        )
+    ).all()
     for a in audits:
-        if a.result not in {"cancelled", "rejected"} and _matches_title(a.title, title):
+        if any(_matches_title(a.title, target) for target in target_titles):
             a.result = "cancelled"
             session.add(a)
 

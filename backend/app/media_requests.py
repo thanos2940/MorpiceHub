@@ -20,7 +20,7 @@ from contextvars import ContextVar
 from functools import lru_cache
 from typing import Any
 
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from app.config import settings
 from app.db import open_session
@@ -42,7 +42,7 @@ from app.integrations.base import (
 from app.integrations.plex import plex
 from app.integrations.plex_discover import plex_discover
 from app.integrations.pulsarr import ensure_pulsarr_user_id, is_limited_for, pulsarr
-from app.models import RequestAudit, Role, User
+from app.models import ACTIVE_AUDIT_RESULTS, RequestAudit, Role, User
 from app.resilience import OutageTracker
 
 log = logging.getLogger(__name__)
@@ -994,7 +994,7 @@ async def is_library_item_research_allowed(
     lib_id_str = str(library_item.get("id")) if library_item.get("id") is not None else None
     if user.id is not None:
         if session is not None:
-            audits = session.exec(select(RequestAudit).where(RequestAudit.user_id == user.id)).all()
+            ctx_mgr = nullcontext(session)
         else:
             from app.db import engine
 
@@ -1003,21 +1003,40 @@ async def is_library_item_research_allowed(
                 if session_factory is not None
                 else Session(engine, expire_on_commit=False)
             )
-            with ctx_mgr as short_session:
-                audits = short_session.exec(
-                    select(RequestAudit).where(RequestAudit.user_id == user.id)
+        excluded_results = ("cancelled", "rejected")
+        with ctx_mgr as db_session:
+            if request_id:
+                req_match = db_session.exec(
+                    select(col(RequestAudit.id))
+                    .where(RequestAudit.id == request_id)
+                    .where(RequestAudit.user_id == user.id)
+                    .where(col(RequestAudit.result).notin_(excluded_results))
+                    .limit(1)
+                ).first()
+                if req_match is not None:
+                    return True
+
+            ext_ids = [eid for eid in dict.fromkeys((lib_id_str, rating_key)) if eid]
+            if ext_ids:
+                ext_match = db_session.exec(
+                    select(col(RequestAudit.id))
+                    .where(RequestAudit.user_id == user.id)
+                    .where(col(RequestAudit.external_id).in_(ext_ids))
+                    .where(col(RequestAudit.result).notin_(excluded_results))
+                    .limit(1)
+                ).first()
+                if ext_match is not None:
+                    return True
+
+            if item_title:
+                titles = db_session.exec(
+                    select(col(RequestAudit.title))
+                    .where(RequestAudit.user_id == user.id)
+                    .where(col(RequestAudit.result).notin_(excluded_results))
                 ).all()
-        for audit in audits:
-            if audit.result in {"cancelled", "rejected"}:
-                continue
-            if request_id and audit.id == request_id:
-                return True
-            if lib_id_str and audit.external_id == lib_id_str:
-                return True
-            if rating_key and audit.external_id == rating_key:
-                return True
-            if item_title and _matches_title(audit.title, item_title):
-                return True
+                for audit_title in titles:
+                    if _matches_title(audit_title, item_title):
+                        return True
 
     # 4. Owned by caller via Plex Watchlist
     if plex_token:
@@ -1483,7 +1502,9 @@ async def remove_watchlist_request(
         matched_by_external_id = bool(audits)
         if not audits and title:
             for candidate in db_session.exec(
-                select(RequestAudit).where(RequestAudit.user_id == user.id)
+                select(RequestAudit)
+                .where(RequestAudit.user_id == user.id)
+                .where(col(RequestAudit.result).in_(ACTIVE_AUDIT_RESULTS))
             ).all():
                 if _matches_title(candidate.title, title):
                     audits.append(candidate)
