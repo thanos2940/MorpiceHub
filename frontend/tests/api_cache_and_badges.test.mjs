@@ -966,8 +966,8 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     );
     assert.match(
       adminSource,
-      /const handleReloadOverview = useCallback\(\s*\(force = false\) => \{\s*void loadOverview\(force\);/,
-      "Admin.tsx handleReloadOverview must forward force flag to loadOverview(force)",
+      /const handleReloadOverview = useCallback\(\s*\(force = false\) => \{\s*void loadSummary\(force\);/,
+      "Admin.tsx handleReloadOverview must forward force flag to loadSummary(force)",
     );
   });
 
@@ -1545,6 +1545,96 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     assert.equal(apiMod.peekApiCache("/admin/overview"), undefined);
   });
 
+  it("caches /admin/summary, syncs counts into /admin/attention, invalidates on mutations, and isolates it from /admin/overview arr_health failures", async () => {
+    globalThis.fetch = async (url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      fetchCalls.push({ url, method });
+      if (url.endsWith("/admin/summary")) {
+        return jsonResponse({
+          open_escalations: 2,
+          pending_approvals: 3,
+          stuck_downloads: 1,
+          active_streams: 4,
+          degraded: {},
+          maintenance: { radarr: true, sonarr: false },
+        });
+      }
+      if (url.endsWith("/admin/overview")) {
+        return jsonResponse({
+          open_escalations: 2,
+          unresolved_escalations: 2,
+          pending_approvals: 3,
+          stuck_downloads: 1,
+          active_streams: 4,
+          services: {},
+          disks: [],
+          degraded: {},
+          arr_health: {
+            radarr: [],
+            sonarr: [],
+            degraded: { sonarr: "upstream 500" },
+            status: { radarr: "healthy", sonarr: "error" },
+          },
+        });
+      }
+      return jsonResponse({ ok: true });
+    };
+
+    const summary = await apiMod.api.adminSummary();
+    assert.equal(summary.open_escalations, 2);
+    assert.equal(summary.pending_approvals, 3);
+    assert.ok(apiMod.peekApiCache("/admin/summary"), "/admin/summary must be cached");
+    assert.deepEqual(apiMod.peekApiCache("/admin/attention"), {
+      open_escalations: 2,
+      pending_approvals: 3,
+    });
+
+    // An arr_health.degraded failure on /admin/overview must NOT evict or block /admin/summary
+    await apiMod.api.adminOverview();
+    assert.equal(apiMod.peekApiCache("/admin/overview"), undefined);
+    assert.ok(
+      apiMod.peekApiCache("/admin/summary"),
+      "arr_health failure in /admin/overview must not evict /admin/summary cache",
+    );
+
+    // Maintenance toggle invalidates /admin/summary
+    await apiMod.api.setIntegrationMaintenance("radarr", false);
+    assert.equal(
+      apiMod.peekApiCache("/admin/summary"),
+      undefined,
+      "setIntegrationMaintenance must invalidate /admin/summary",
+    );
+
+    // Re-seed /admin/summary and verify approval + escalation mutations invalidate it
+    await apiMod.api.adminSummary();
+    assert.ok(apiMod.peekApiCache("/admin/summary"));
+    await apiMod.api.approvePulsarrRequest("req-1");
+    assert.equal(
+      apiMod.peekApiCache("/admin/summary"),
+      undefined,
+      "approvePulsarrRequest must invalidate /admin/summary",
+    );
+
+    await apiMod.api.adminSummary();
+    assert.ok(apiMod.peekApiCache("/admin/summary"));
+    await apiMod.api.updateEscalation(7, "resolved");
+    assert.equal(
+      apiMod.peekApiCache("/admin/summary"),
+      undefined,
+      "updateEscalation must invalidate /admin/summary",
+    );
+
+    // Forced integration re-probe invalidates /admin/summary as well
+    await apiMod.api.adminSummary();
+    assert.ok(apiMod.peekApiCache("/admin/summary"));
+    await apiMod.api.integrations(true);
+    assert.equal(
+      apiMod.peekApiCache("/admin/summary"),
+      undefined,
+      "api.integrations(true) must invalidate /admin/summary",
+    );
+  });
+
   it("bypasses cache for transient available: false but retains cache for maintenance: true and telemetry_state: unconfigured", async () => {
     let myStatusMode = "error";
     let downloadsMode = "error";
@@ -1760,8 +1850,8 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     );
     assert.match(
       adminSource,
-      /const onIntegrationActionComplete = useCallback\([\s\S]*?setLibrariesError\(null\)[\s\S]*?loadOverview\(true\)/,
-      "onIntegrationActionComplete must clear stale librariesError for Plex and call loadOverview(true)",
+      /const onIntegrationActionComplete = useCallback\([\s\S]*?setLibrariesError\(null\)[\s\S]*?loadSummary\(true\)/,
+      "onIntegrationActionComplete must clear stale librariesError for Plex and call loadSummary(true)",
     );
     // The handlers live in the lazily loaded IntegrationsTab, which routes every
     // action through the page's onIntegrationActionComplete callback.

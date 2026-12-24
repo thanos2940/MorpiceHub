@@ -777,6 +777,7 @@ const STATIC: CachePolicy = { ttlMs: 300_000, staleMs: 600_000 };
  */
 const EXACT_CACHE_POLICIES: Record<string, CachePolicy> = {
   "/admin/attention": LIVE,
+  "/admin/summary": LIVE,
   "/admin/overview": LIVE,
   "/chat/conversations": SLOW,
   "/status": LIVE,
@@ -887,8 +888,12 @@ function writeCacheEntry<T>(path: string, data: T, policy: CachePolicy): T {
   if (!isUnchanged) {
     notifyCacheListeners(path, storedData);
   }
-  if (path === "/admin/overview" && storedData && typeof storedData === "object") {
-    const ov = storedData as Partial<AdminOverview>;
+  if (
+    (path === "/admin/overview" || path === "/admin/summary") &&
+    storedData &&
+    typeof storedData === "object"
+  ) {
+    const ov = storedData as Partial<AdminSummary>;
     if (
       typeof ov.open_escalations === "number" ||
       typeof ov.pending_approvals === "number"
@@ -1087,6 +1092,7 @@ export function clearApiCache(): void {
 
 const INTEGRATION_SHARED_INVALIDATION_TARGETS: readonly string[] = [
   "/status/integrations",
+  "/admin/summary",
   "/admin/overview",
   "/admin/shared-mutations",
   "/status",
@@ -1212,6 +1218,7 @@ function invalidationTargetsForMutation(path: string, method: string): string[] 
       "/status/escalations/mine",
       "/admin/escalations",
       "/admin/attention",
+      "/admin/summary",
       "/admin/overview",
       "/chat/conversations",
       "/chat/conversations/",
@@ -1219,7 +1226,7 @@ function invalidationTargetsForMutation(path: string, method: string): string[] 
   }
 
   if (path === "/requests/watchlist/remove") {
-    return ["/requests/me", "/admin/quotas", "/admin/overview"];
+    return ["/requests/me", "/admin/quotas", "/admin/summary", "/admin/overview"];
   }
   if (path === "/requests/leaving-soon/rescue") {
     return ["/requests/leaving-soon", "/requests/me"];
@@ -1232,11 +1239,18 @@ function invalidationTargetsForMutation(path: string, method: string): string[] 
       "/admin/approvals",
       "/admin/quotas",
       "/admin/attention",
+      "/admin/summary",
       "/admin/overview",
     ];
   }
   if (path === "/requests/auto-search") {
-    return ["/requests/me", "/status/downloads", "/admin/downloads", "/admin/overview"];
+    return [
+      "/requests/me",
+      "/status/downloads",
+      "/admin/downloads",
+      "/admin/summary",
+      "/admin/overview",
+    ];
   }
   if (path.startsWith("/requests/") && path.endsWith("/cancel")) {
     return [
@@ -1244,6 +1258,7 @@ function invalidationTargetsForMutation(path: string, method: string): string[] 
       "/status/downloads",
       "/admin/downloads",
       "/admin/requests",
+      "/admin/summary",
       "/admin/overview",
     ];
   }
@@ -1260,6 +1275,7 @@ function invalidationTargetsForMutation(path: string, method: string): string[] 
       "/status/escalations/mine",
       "/admin/escalations",
       "/admin/attention",
+      "/admin/summary",
       "/admin/overview",
     ];
   }
@@ -1268,21 +1284,29 @@ function invalidationTargetsForMutation(path: string, method: string): string[] 
     return [
       "/admin/approvals",
       "/admin/attention",
+      "/admin/summary",
       "/admin/overview",
       "/admin/quotas",
       "/requests/me",
     ];
   }
   if (path === "/admin/downloads/remediate") {
-    return ["/admin/downloads", "/status/downloads", "/admin/overview", "/requests/me"];
+    return [
+      "/admin/downloads",
+      "/status/downloads",
+      "/admin/summary",
+      "/admin/overview",
+      "/requests/me",
+    ];
   }
   if (path.startsWith("/admin/shared-mutations/")) {
-    return ["/admin/shared-mutations", "/admin/overview"];
+    return ["/admin/shared-mutations", "/admin/summary", "/admin/overview"];
   }
   if (path.startsWith("/admin/escalations/")) {
     return [
       "/admin/escalations",
       "/admin/attention",
+      "/admin/summary",
       "/admin/overview",
       "/status/escalations/mine",
     ];
@@ -1679,7 +1703,7 @@ export const api = {
   ) => {
     // A forced re-probe answers on its own URL; drop the plain entry and the
     // overview summary too so subsequent reads cannot hand back pre-probe health.
-    if (force) invalidateApiCache(["/status/integrations", "/admin/overview"]);
+    if (force) invalidateApiCache(["/status/integrations", "/admin/summary", "/admin/overview"]);
     const signal =
       signalOrOptions instanceof AbortSignal ? signalOrOptions : signalOrOptions?.signal;
     const revalidate =
@@ -1997,6 +2021,8 @@ export const api = {
   // --- admin --------------------------------------------------------------
   adminAttention: (options?: GetRequestOptions) =>
     request<AdminAttention>("/admin/attention", undefined, DEFAULT_TIMEOUT_MS, options),
+  adminSummary: (options?: GetRequestOptions) =>
+    request<AdminSummary>("/admin/summary", undefined, DEFAULT_TIMEOUT_MS, options),
   adminOverview: (options?: GetRequestOptions) =>
     request<AdminOverview>("/admin/overview", undefined, DEFAULT_TIMEOUT_MS, options),
   testIntegration: (service: string) =>
@@ -2125,6 +2151,15 @@ export const api = {
 export interface AdminAttention {
   open_escalations: number;
   pending_approvals: number;
+}
+
+export interface AdminSummary {
+  open_escalations: number;
+  pending_approvals: number;
+  stuck_downloads: number;
+  active_streams: number;
+  degraded?: Record<string, string>;
+  maintenance?: Record<string, boolean>;
 }
 
 export interface AdminOverview {

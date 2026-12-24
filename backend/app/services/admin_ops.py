@@ -197,6 +197,158 @@ async def get_attention_counts(session: Session | None) -> dict[str, int]:
     }
 
 
+def _collect_activity_counts_and_degraded(
+    *,
+    approvals_res: Any,
+    downloads_res: Any,
+    activity_res: Any,
+    include_activity: bool,
+    log_prefix: str,
+) -> tuple[int, int, int, int, dict[str, str]]:
+    """Normalize approvals, stuck downloads, and stream activity results plus degraded map."""
+    degraded: dict[str, str] = {}
+
+    if isinstance(approvals_res, ServiceMaintenanceError):
+        log.debug("%s skipped Pulsarr approvals (maintenance mode)", log_prefix)
+    elif isinstance(approvals_res, Exception):
+        sanitized = log_integration_failure(
+            log,
+            f"{log_prefix} failed to load Pulsarr approvals",
+            approvals_res,
+        )
+        degraded["pulsarr"] = sanitized
+
+    if isinstance(downloads_res, ServiceMaintenanceError):
+        log.debug("%s skipped downloads (maintenance mode)", log_prefix)
+    elif isinstance(downloads_res, Exception):
+        source = (
+            downloads_res.service
+            if isinstance(downloads_res, IntegrationError) and downloads_res.service
+            else "downloads"
+        )
+        sanitized = log_integration_failure(
+            log,
+            f"{log_prefix} failed to load downloads",
+            downloads_res,
+            service=source,
+        )
+        degraded[source] = sanitized
+    elif isinstance(downloads_res, dict):
+        if isinstance(downloads_res.get("degraded"), dict):
+            for src, err_msg in downloads_res["degraded"].items():
+                degraded.setdefault(str(src), sanitize_error_message(err_msg))
+        elif (
+            downloads_res.get("available") is False
+            and not downloads_res.get("maintenance")
+            and (qbittorrent.configured or radarr.configured or sonarr.configured)
+        ):
+            degraded.setdefault(
+                "downloads",
+                sanitize_error_message(
+                    downloads_res.get("reason") or "Download telemetry unavailable"
+                ),
+            )
+
+    if isinstance(activity_res, ServiceMaintenanceError):
+        log.debug("%s skipped Tautulli activity (maintenance mode)", log_prefix)
+    elif include_activity and isinstance(activity_res, Exception):
+        sanitized = log_integration_failure(
+            log,
+            f"{log_prefix} failed to load Tautulli activity",
+            activity_res,
+        )
+        degraded["tautulli"] = sanitized
+
+    pending_approvals = (
+        approvals_res
+        if isinstance(approvals_res, int) and not isinstance(approvals_res, bool)
+        else 0
+    )
+    stuck_downloads = (
+        int(downloads_res.get("stuck_count") or 0)
+        if isinstance(downloads_res, dict)
+        else 0
+    )
+    needs_owner_downloads = (
+        int(downloads_res.get("needs_owner_count") or 0)
+        if isinstance(downloads_res, dict)
+        else 0
+    )
+    sessions_list = (
+        (activity_res.get("sessions") or [])
+        if isinstance(activity_res, dict)
+        else []
+    )
+    return (
+        pending_approvals,
+        stuck_downloads,
+        needs_owner_downloads,
+        len(sessions_list),
+        degraded,
+    )
+
+
+async def get_admin_summary(session: Session | None) -> dict[str, Any]:
+    """Return lightweight Admin shell counts, degraded keys, and local maintenance flags.
+
+    Skips integration health probes, Arr health checks, disk metrics, and the
+    ``unresolved_escalations`` SQL count. With ``session`` None, opens a
+    short-lived SQLite session and closes it before awaiting upstream I/O.
+    """
+    if session is None:
+        with Session(engine) as db:
+            open_escalations = _count_open_escalations(db)
+            ensure_maintenance_state_loaded(session=db)
+    else:
+        open_escalations = _count_open_escalations(session)
+        ensure_maintenance_state_loaded(session=session)
+
+    maintenance: dict[str, bool] = {
+        name: is_service_in_maintenance(name)
+        for name in status_router.INTEGRATION_CLIENTS
+    }
+
+    downloads_active = (
+        (qbittorrent.configured and not maintenance.get("qbittorrent", False))
+        or (radarr.configured and not maintenance.get("radarr", False))
+        or (sonarr.configured and not maintenance.get("sonarr", False))
+    )
+
+    approvals_res, downloads_res, activity_res = await asyncio.gather(
+        _fetch_pending_approvals_count()
+        if (pulsarr.configured and not maintenance.get("pulsarr", False))
+        else _zero(),
+        downloads_mod.get_admin_stuck_downloads_summary() if downloads_active else empty_dict(),
+        tautulli.get_activity()
+        if (tautulli.configured and not maintenance.get("tautulli", False))
+        else empty_dict(),
+        return_exceptions=True,
+    )
+
+    (
+        pending_approvals,
+        stuck_downloads,
+        _needs_owner_downloads,
+        active_streams,
+        degraded,
+    ) = _collect_activity_counts_and_degraded(
+        approvals_res=approvals_res,
+        downloads_res=downloads_res,
+        activity_res=activity_res,
+        include_activity=True,
+        log_prefix="Admin summary",
+    )
+
+    return {
+        "open_escalations": open_escalations,
+        "pending_approvals": pending_approvals,
+        "stuck_downloads": stuck_downloads,
+        "active_streams": active_streams,
+        "degraded": degraded,
+        "maintenance": maintenance,
+    }
+
+
 async def get_server_health(
     session: Session | None,
     *,
@@ -242,56 +394,19 @@ async def get_server_health(
         return_exceptions=True,
     )
 
-    degraded: dict[str, str] = {}
-
-    if isinstance(approvals_res, ServiceMaintenanceError):
-        log.debug("Admin overview skipped Pulsarr approvals (maintenance mode)")
-    elif isinstance(approvals_res, Exception):
-        sanitized = log_integration_failure(
-            log,
-            "Admin overview failed to load Pulsarr approvals",
-            approvals_res,
-        )
-        degraded["pulsarr"] = sanitized
-
-    if isinstance(downloads_res, ServiceMaintenanceError):
-        log.debug("Admin overview skipped downloads (maintenance mode)")
-    elif isinstance(downloads_res, Exception):
-        source = (
-            downloads_res.service
-            if isinstance(downloads_res, IntegrationError) and downloads_res.service
-            else "downloads"
-        )
-        sanitized = log_integration_failure(
-            log,
-            "Admin overview failed to load downloads",
-            downloads_res,
-            service=source,
-        )
-        degraded[source] = sanitized
-    elif isinstance(downloads_res, dict):
-        if isinstance(downloads_res.get("degraded"), dict):
-            for src, err_msg in downloads_res["degraded"].items():
-                degraded.setdefault(str(src), sanitize_error_message(err_msg))
-        elif (
-            downloads_res.get("available") is False
-            and not downloads_res.get("maintenance")
-            and (qbittorrent.configured or radarr.configured or sonarr.configured)
-        ):
-            degraded.setdefault(
-                "downloads",
-                sanitize_error_message(downloads_res.get("reason") or "Download telemetry unavailable"),
-            )
-
-    if isinstance(activity_res, ServiceMaintenanceError):
-        log.debug("Admin overview skipped Tautulli activity (maintenance mode)")
-    elif include_activity and isinstance(activity_res, Exception):
-        sanitized = log_integration_failure(
-            log,
-            "Admin overview failed to load Tautulli activity",
-            activity_res,
-        )
-        degraded["tautulli"] = sanitized
+    (
+        pending_approvals,
+        stuck_downloads,
+        needs_owner_downloads,
+        active_streams,
+        degraded,
+    ) = _collect_activity_counts_and_degraded(
+        approvals_res=approvals_res,
+        downloads_res=downloads_res,
+        activity_res=activity_res,
+        include_activity=include_activity,
+        log_prefix="Admin overview",
+    )
 
     if isinstance(services_res, ServiceMaintenanceError):
         log.debug("Admin overview skipped integration probe (maintenance mode)")
@@ -316,26 +431,6 @@ async def get_server_health(
         for src, err_msg in arr_health_res["degraded"].items():
             degraded.setdefault(str(src), sanitize_error_message(err_msg))
 
-    pending_approvals = (
-        approvals_res
-        if isinstance(approvals_res, int) and not isinstance(approvals_res, bool)
-        else 0
-    )
-    stuck_downloads = (
-        int(downloads_res.get("stuck_count") or 0)
-        if isinstance(downloads_res, dict)
-        else 0
-    )
-    needs_owner_downloads = (
-        int(downloads_res.get("needs_owner_count") or 0)
-        if isinstance(downloads_res, dict)
-        else 0
-    )
-    sessions_list = (
-        (activity_res.get("sessions") or [])
-        if isinstance(activity_res, dict)
-        else []
-    )
     services = services_res if isinstance(services_res, dict) else {}
     arr_health = (
         arr_health_res
@@ -355,7 +450,7 @@ async def get_server_health(
         "pending_approvals": pending_approvals,
         "stuck_downloads": stuck_downloads,
         "needs_owner_downloads": needs_owner_downloads,
-        "active_streams": len(sessions_list),
+        "active_streams": active_streams,
         "services": services,
         "disks": disks,
         "arr_health": arr_health,

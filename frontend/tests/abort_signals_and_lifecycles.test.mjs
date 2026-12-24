@@ -1007,6 +1007,11 @@ describe("Search, subtitle lookup, closeSelection, and page polling abort lifecy
     );
     assert.match(
       adminSrc,
+      /await loadSummary\(false,\s*signal,\s*"await"\)/,
+      "Admin.tsx pollSummary must pass revalidate: 'await' with force=false",
+    );
+    assert.match(
+      adminSrc,
       /await loadOverview\(false,\s*signal,\s*"await"\)/,
       "Admin.tsx pollOverview must pass revalidate: 'await' with force=false",
     );
@@ -1027,8 +1032,8 @@ describe("Search, subtitle lookup, closeSelection, and page polling abort lifecy
     );
     assert.match(
       adminSrc,
-      /const refreshActiveTab = useCallback\(async \(\) => \{[\s\S]*?await Promise\.all\(\[loadOverview\(true\), loadTab\(tab, true\)\]\);/,
-      "Admin.tsx must share refreshActiveTab to refresh overview and active tab",
+      /const refreshActiveTab = useCallback\(async \(\) => \{[\s\S]*?const tasks: Promise<unknown>\[\] = \[loadSummary\(true\), loadTab\(tab, true\)\];[\s\S]*?if \(tab === "streams"\) \{[\s\S]*?tasks\.push\(loadOverview\(true\)\);[\s\S]*?await Promise\.all\(tasks\);/,
+      "Admin.tsx must share refreshActiveTab to refresh summary and active tab, plus overview on StreamsTab",
     );
     assert.match(
       adminSrc,

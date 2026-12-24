@@ -363,13 +363,13 @@ describe("AdminPage smart approval routing", () => {
     );
     assert.match(
       adminSource,
-      /shouldAutoRouteToApprovals\(initialCache\.overview \?\? initialCache\.attention\)/,
-      "AdminPage must fall back to cached /admin/attention counts on mount when /admin/overview is not cached",
+      /shouldAutoRouteToApprovals\(\s*initialCache\.summary \?\? initialCache\.overview \?\? initialCache\.attention,?\s*\)/,
+      "AdminPage must fall back to cached /admin/attention counts on mount when /admin/summary and /admin/overview are not cached",
     );
     assert.match(
       adminSource,
-      /if \(!overview \|\| autoRoutedRef\.current \|\| userPickedTabRef\.current\) return;[\s\S]*?if \(shouldAutoRouteToApprovals\(overview\)\)[\s\S]*?setTab\("approvals"\)[\s\S]*?next\.set\("tab", "approvals"\)/,
-      "AdminPage must switch untargeted visits to approvals and sync the query param once overview shows only pending approvals",
+      /if \(!shellSummary \|\| autoRoutedRef\.current \|\| userPickedTabRef\.current\) return;[\s\S]*?if \(shouldAutoRouteToApprovals\(shellSummary\)\)[\s\S]*?setTab\("approvals"\)[\s\S]*?next\.set\("tab", "approvals"\)/,
+      "AdminPage must switch untargeted visits to approvals and sync the query param once summary shows only pending approvals",
     );
   });
 

@@ -64,6 +64,16 @@ function mockPayloadForPath(url) {
   if (url.endsWith("/api/requests/me")) return { requests: [], has_more: false };
   if (url.endsWith("/api/subtitles/me")) return { configured: true, language: "el", requests: [] };
   if (url.endsWith("/api/requests/leaving-soon")) return { configured: true, items: [] };
+  if (url.endsWith("/api/admin/summary")) {
+    return {
+      open_escalations: 1,
+      pending_approvals: 2,
+      stuck_downloads: 0,
+      active_streams: 0,
+      degraded: {},
+      maintenance: {},
+    };
+  }
   if (url.endsWith("/api/admin/overview")) {
     return { open_escalations: 1, pending_approvals: 2, active_streams: 0 };
   }
@@ -237,20 +247,20 @@ test(
       },
       {
         pathname: "/admin",
-        expected: ["/api/config", "/api/subtitles/unseen", "/api/admin/overview"],
+        expected: ["/api/config", "/api/subtitles/unseen", "/api/admin/summary"],
         mountConsumers: async () => {
           await appConfigMod.prefetchAppConfig();
           await apiMod.api.unseenSubtitles({ revalidate: "await" });
-          await apiMod.api.adminOverview({ revalidate: "await" });
+          await apiMod.api.adminSummary({ revalidate: "await" });
         },
       },
       {
         pathname: "/status",
-        expected: ["/api/config", "/api/subtitles/unseen", "/api/admin/overview"],
+        expected: ["/api/config", "/api/subtitles/unseen", "/api/admin/summary"],
         mountConsumers: async () => {
           await appConfigMod.prefetchAppConfig();
           await apiMod.api.unseenSubtitles({ revalidate: "await" });
-          await apiMod.api.adminOverview({ revalidate: "await" });
+          await apiMod.api.adminSummary({ revalidate: "await" });
         },
       },
     ];
@@ -272,13 +282,11 @@ test(
         `Unexpected prefetch set for ${tc.pathname}`,
       );
 
-      if (tc.pathname !== "/admin" && tc.pathname !== "/status") {
-        assert.equal(
-          fetches.includes("/api/admin/overview"),
-          false,
-          `${tc.pathname} must never prefetch /api/admin/overview`,
-        );
-      }
+      assert.equal(
+        fetches.includes("/api/admin/overview"),
+        false,
+        `${tc.pathname} must never prefetch /api/admin/overview`,
+      );
 
       const countBeforeMount = fetches.length;
       await tc.mountConsumers();

@@ -364,6 +364,14 @@ async def admin_attention(
     return await admin_ops.get_attention_counts(None)
 
 
+@router.get("/summary")
+async def admin_summary(
+    _: User = Depends(require_admin),
+) -> dict[str, Any]:
+    """Lightweight Owner Ops summary: badge counts, degraded keys, and local maintenance flags."""
+    return await admin_ops.get_admin_summary(None)
+
+
 @router.get("/overview")
 async def admin_overview(
     _: User = Depends(require_admin),
