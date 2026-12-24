@@ -113,45 +113,60 @@ class MaintainerrClient(ServiceClient):
                 )
                 raise exc
 
-            async def _fetch_metadata(entry: dict[str, Any]) -> dict | None:
-                return await plex.get_metadata(entry["media_server_id"])
-
-            outcome = await run_bounded_batch(
-                pending,
-                _fetch_metadata,
-                concurrency=8,
-            )
-            if outcome.aborted and outcome.aborted_by is not None:
-                log.debug(
-                    "Maintainerr Plex metadata lookup aborted after %d/%d item(s): %s",
-                    len(outcome.succeeded),
-                    len(pending),
-                    outcome.aborted_by,
+            get_metadata_batch = getattr(plex, "get_metadata_batch", None)
+            if callable(get_metadata_batch):
+                metadata_by_key = await get_metadata_batch(
+                    [entry["media_server_id"] for entry in pending]
                 )
-                raise outcome.aborted_by
+                for entry in pending:
+                    meta = metadata_by_key.get(entry["media_server_id"])
+                    if isinstance(meta, dict):
+                        entry["title"] = meta.get("title") or f"Plex #{entry['media_server_id']}"
+                        entry["year"] = meta.get("year")
+                        entry["media_type"] = meta.get("media_type") or entry["media_type"]
+                    else:
+                        entry["title"] = f"Plex #{entry['media_server_id']}"
+                        entry["year"] = None
+            else:
+                async def _fetch_metadata(entry: dict[str, Any]) -> dict | None:
+                    return await plex.get_metadata(entry["media_server_id"])
 
-            if not outcome.succeeded:
-                first_integration_error = next(
-                    (
-                        item_outcome.error
-                        for item_outcome in outcome.errors
-                        if isinstance(item_outcome.error, IntegrationError)
-                    ),
-                    None,
+                outcome = await run_bounded_batch(
+                    pending,
+                    _fetch_metadata,
+                    concurrency=8,
                 )
-                if first_integration_error is not None:
-                    raise first_integration_error
+                if outcome.aborted and outcome.aborted_by is not None:
+                    log.debug(
+                        "Maintainerr Plex metadata lookup aborted after %d/%d item(s): %s",
+                        len(outcome.succeeded),
+                        len(pending),
+                        outcome.aborted_by,
+                    )
+                    raise outcome.aborted_by
 
-            for item_outcome in outcome.items:
-                entry = item_outcome.item
-                meta = item_outcome.value if item_outcome.ok else None
-                if isinstance(meta, dict):
-                    entry["title"] = meta.get("title") or f"Plex #{entry['media_server_id']}"
-                    entry["year"] = meta.get("year")
-                    entry["media_type"] = meta.get("media_type") or entry["media_type"]
-                else:
-                    entry["title"] = f"Plex #{entry['media_server_id']}"
-                    entry["year"] = None
+                if not outcome.succeeded:
+                    first_integration_error = next(
+                        (
+                            item_outcome.error
+                            for item_outcome in outcome.errors
+                            if isinstance(item_outcome.error, IntegrationError)
+                        ),
+                        None,
+                    )
+                    if first_integration_error is not None:
+                        raise first_integration_error
+
+                for item_outcome in outcome.items:
+                    entry = item_outcome.item
+                    meta = item_outcome.value if item_outcome.ok else None
+                    if isinstance(meta, dict):
+                        entry["title"] = meta.get("title") or f"Plex #{entry['media_server_id']}"
+                        entry["year"] = meta.get("year")
+                        entry["media_type"] = meta.get("media_type") or entry["media_type"]
+                    else:
+                        entry["title"] = f"Plex #{entry['media_server_id']}"
+                        entry["year"] = None
         else:
             for entry in pending:
                 entry["title"] = f"Plex #{entry['media_server_id']}"

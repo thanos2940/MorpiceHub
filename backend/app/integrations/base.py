@@ -20,6 +20,7 @@ import logging
 import re
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -724,9 +725,17 @@ def async_ttl_cache(
     normalized_service = (service or "").strip().lower() or None
 
     def decorator(func: Callable[..., Awaitable[T]]) -> Callable[..., Awaitable[T]]:
-        entries: dict[str, tuple[float, Any]] = {}
+        entries: OrderedDict[str, tuple[float, Any]] = OrderedDict()
         inflight: dict[str, _InflightEntry] = {}
         generation = 0
+
+        def _put(key: str, value: Any) -> None:
+            if maxsize <= 0:
+                return
+            entries[key] = (time.monotonic(), value)
+            entries.move_to_end(key)
+            while len(entries) > maxsize:
+                entries.popitem(last=False)
 
         def _paused_service_name(args: tuple) -> str | None:
             if args and isinstance(args[0], ServiceClient):
@@ -759,6 +768,7 @@ def async_ttl_cache(
 
             hit = entries.get(key)
             if hit is not None and now - hit[0] < ttl:
+                entries.move_to_end(key)
                 return hit[1]
 
             entry = inflight.get(key)
@@ -774,10 +784,7 @@ def async_ttl_cache(
                             and fetch_generation == generation
                             and _paused_service_name(args) is None
                         ):
-                            entries[key] = (time.monotonic(), result)
-                            if len(entries) > maxsize:
-                                oldest = min(entries, key=lambda k: entries[k][0])
-                                entries.pop(oldest, None)
+                            _put(key, result)
                         return result
                     finally:
                         if new_entry is not None and inflight.get(key) is new_entry:
@@ -813,6 +820,7 @@ def async_ttl_cache(
             key = make_key(args, kwargs)
             hit = entries.get(key)
             if hit is not None and time.monotonic() - hit[0] < ttl:
+                entries.move_to_end(key)
                 return hit[1]
             return None
 
@@ -826,8 +834,10 @@ def async_ttl_cache(
         def cache_set(value: Any, *args, **kwargs) -> None:
             if _paused_service_name(args) is not None:
                 return
+            if not cache_none and value is None:
+                return
             key = make_key(args, kwargs)
-            entries[key] = (time.monotonic(), value)
+            _put(key, value)
 
         wrapper.cache_clear = cache_clear  # type: ignore[attr-defined]
         wrapper.cache_get = cache_get  # type: ignore[attr-defined]

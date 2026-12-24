@@ -1030,3 +1030,325 @@ async def test_pulsarr_fetch_openapi_reraises_circuit_breaker_open(monkeypatch):
     assert client.breaker.failures == initial_failures
 
 
+# ---------------------------------------------------------------------------
+# async_ttl_cache LRU & PlexClient.get_metadata_batch / Maintainerr batching
+# ---------------------------------------------------------------------------
+
+
+async def test_async_ttl_cache_lru_eviction_and_cache_set_maxsize():
+    calls: list[str] = []
+
+    @async_ttl_cache(ttl=60, maxsize=3, cache_none=False)
+    async def fetch(key: str) -> dict[str, str] | None:
+        calls.append(key)
+        return {"key": key}
+
+    await fetch("a")
+    await fetch("b")
+    await fetch("c")
+    assert calls == ["a", "b", "c"]
+
+    # Touch "a" via wrapper hit so "b" becomes the least-recently-used entry.
+    assert await fetch("a") == {"key": "a"}
+    assert calls == ["a", "b", "c"]
+
+    # Inserting "d" must evict "b", keeping "a", "c", and "d".
+    await fetch("d")
+    assert fetch.cache_has("a") is True
+    assert fetch.cache_has("b") is False
+    assert fetch.cache_has("c") is True
+    assert fetch.cache_has("d") is True
+
+    # Touch "c" via cache_get so "a" becomes the least-recently-used entry.
+    assert fetch.cache_get("c") == {"key": "c"}
+
+    # cache_set must enforce maxsize and evict "a", while ignoring None when cache_none=False.
+    fetch.cache_set(None, "ignored")
+    assert fetch.cache_has("ignored") is False
+    fetch.cache_set({"key": "e"}, "e")
+    assert fetch.cache_has("a") is False
+    assert fetch.cache_has("c") is True
+    assert fetch.cache_has("d") is True
+    assert fetch.cache_has("e") is True
+
+
+async def test_plex_get_metadata_batch_chunks_deduplicates_and_reuses_cache(monkeypatch):
+    client = PlexClient()
+    client.base_url = "http://plex:32400"
+    client.token = "secret-token"
+    client.get_metadata.cache_clear()
+
+    requested_paths: list[str] = []
+
+    async def fake_get(path: str, **kwargs: Any) -> Any:
+        requested_paths.append(path)
+        keys = path.rsplit("/", 1)[-1].split(",")
+        return {
+            "MediaContainer": {
+                "Metadata": [
+                    {
+                        "ratingKey": rk,
+                        "title": f"Movie {rk}",
+                        "year": 2024,
+                        "type": "movie",
+                        "thumb": f"/thumb/{rk}",
+                        "guid": f"plex://movie/{rk}",
+                        "summary": f"Summary {rk}",
+                    }
+                    for rk in keys
+                ]
+            }
+        }
+
+    monkeypatch.setattr(client, "get", fake_get)
+
+    keys = [str(1000 + i) for i in range(120)]
+    # Include duplicates and blanks to verify deduplication.
+    with_dupes = keys + ["1000", "1050", "", "  "]
+    result = await client.get_metadata_batch(with_dupes, chunk_size=50)
+
+    assert len(requested_paths) == 3
+    assert len(result) == 120
+    assert result["1000"]["title"] == "Movie 1000"
+    assert result["1000"]["year"] == 2024
+    assert result["1000"]["media_type"] == "movie"
+    assert result["1119"]["title"] == "Movie 1119"
+
+    # Subsequent batch and single-key lookups hit the warm per-key cache with zero HTTP calls.
+    second = await client.get_metadata_batch(keys)
+    assert second == result
+    single = await client.get_metadata("1042")
+    assert single == result["1042"]
+    assert len(requested_paths) == 3
+
+
+async def test_plex_get_metadata_batch_retains_over_256_items_without_eviction(monkeypatch):
+    client = PlexClient()
+    client.base_url = "http://plex:32400"
+    client.token = "secret-token"
+    client.get_metadata.cache_clear()
+
+    requested_paths: list[str] = []
+
+    async def fake_get(path: str, **kwargs: Any) -> Any:
+        requested_paths.append(path)
+        keys = path.rsplit("/", 1)[-1].split(",")
+        return {
+            "MediaContainer": {
+                "Metadata": [
+                    {"ratingKey": rk, "title": f"Item {rk}", "year": 2025, "type": "show"}
+                    for rk in keys
+                ]
+            }
+        }
+
+    monkeypatch.setattr(client, "get", fake_get)
+
+    keys = [str(2000 + i) for i in range(300)]
+    first = await client.get_metadata_batch(keys)
+    assert len(first) == 300
+    assert len(requested_paths) == 6  # ceil(300 / 50)
+
+    # Every item including the earliest keys must still be warm in cache.
+    assert client.get_metadata.cache_has(client, "2000") is True
+    assert client.get_metadata.cache_has(client, "2299") is True
+
+    second = await client.get_metadata_batch(keys)
+    assert second == first
+    assert len(requested_paths) == 6
+
+
+@pytest.mark.parametrize("status_code", [404, 414])
+async def test_plex_get_metadata_batch_falls_back_on_chunk_error(monkeypatch, status_code: int):
+    client = PlexClient()
+    client.base_url = "http://plex:32400"
+    client.token = "secret-token"
+    client.get_metadata.cache_clear()
+
+    requested_paths: list[str] = []
+
+    async def fake_get(path: str, **kwargs: Any) -> Any:
+        requested_paths.append(path)
+        tail = path.rsplit("/", 1)[-1]
+        if "," in tail:
+            raise IntegrationError("plex", f"HTTP {status_code}", status_code=status_code)
+        if tail == "101":
+            raise IntegrationError("plex", "HTTP 404: Not Found", status_code=404)
+        return {
+            "MediaContainer": {
+                "Metadata": [
+                    {"ratingKey": tail, "title": f"Healthy {tail}", "year": 2022, "type": "movie"}
+                ]
+            }
+        }
+
+    monkeypatch.setattr(client, "get", fake_get)
+
+    result = await client.get_metadata_batch(["100", "101", "102"])
+    assert set(result.keys()) == {"100", "102"}
+    assert result["100"]["title"] == "Healthy 100"
+    assert result["100"]["year"] == 2022
+    assert result["102"]["title"] == "Healthy 102"
+    assert "/library/metadata/100,101,102" in requested_paths
+
+
+async def test_plex_get_metadata_batch_propagates_first_integration_error_when_all_fail(monkeypatch):
+    client = PlexClient()
+    client.base_url = "http://plex:32400"
+    client.token = "secret-token"
+    client.get_metadata.cache_clear()
+
+    async def fake_get(path: str, **kwargs: Any) -> Any:
+        raise IntegrationError("plex", "HTTP 503: Service Unavailable", status_code=503)
+
+    monkeypatch.setattr(client, "get", fake_get)
+
+    with pytest.raises(IntegrationError) as exc_info:
+        await client.get_metadata_batch(["100", "101", "102"])
+    assert exc_info.value.service == "plex"
+    assert exc_info.value.status_code == 503
+
+
+@pytest.mark.parametrize(
+    "exc_factory,exc_type",
+    [
+        (lambda: ServiceMaintenanceError("plex"), ServiceMaintenanceError),
+        (lambda: CircuitBreakerOpenError("plex", 30.0), CircuitBreakerOpenError),
+    ],
+)
+async def test_plex_get_metadata_batch_aborts_immediately_without_fallback(
+    monkeypatch,
+    exc_factory,
+    exc_type,
+):
+    client = PlexClient()
+    client.base_url = "http://plex:32400"
+    client.token = "secret-token"
+    client.get_metadata.cache_clear()
+
+    requested_paths: list[str] = []
+    single_fallback_called = False
+
+    async def fake_get(path: str, **kwargs: Any) -> Any:
+        requested_paths.append(path)
+        raise exc_factory()
+
+    orig_get_metadata = client.get_metadata
+
+    async def spy_get_metadata(rating_key: str) -> dict | None:
+        nonlocal single_fallback_called
+        single_fallback_called = True
+        return await orig_get_metadata(rating_key)
+
+    monkeypatch.setattr(client, "get", fake_get)
+    monkeypatch.setattr(client, "get_metadata", spy_get_metadata)
+
+    keys = [str(3000 + i) for i in range(250)]  # 5 chunks of 50
+    with pytest.raises(exc_type):
+        await client.get_metadata_batch(keys, chunk_size=50)
+
+    assert single_fallback_called is False
+    # All calls were chunked (never per-item), and remaining chunks were aborted.
+    assert all("," in path for path in requested_paths)
+    assert len(requested_paths) < 5
+
+
+async def test_maintainerr_get_leaving_soon_batches_plex_metadata_and_reuses_cache_after_rescue(
+    monkeypatch,
+):
+    from app.integrations import maintainerr as maintainerr_mod
+
+    plex_client = PlexClient()
+    plex_client.base_url = "http://plex:32400"
+    plex_client.token = "secret-token"
+    plex_client.get_metadata.cache_clear()
+
+    maint = MaintainerrClient()
+    maint.base_url = "http://maintainerr:6246"
+    maint.get_leaving_soon.cache_clear()
+
+    media_items = [
+        {
+            "mediaServerId": str(5000 + i),
+            "tmdbId": 9000 + i,
+            "addDate": "2026-12-10T00:00:00Z",
+            "image_path": f"/poster{i}.jpg",
+        }
+        for i in range(120)
+    ]
+
+    async def fake_maint_get(path: str, **kwargs: Any) -> Any:
+        assert path == "/api/collections"
+        return [
+            {
+                "id": 7,
+                "title": "Leaving Soon",
+                "isActive": True,
+                "deleteAfterDays": 30,
+                "type": 1,
+                "media": media_items,
+            }
+        ]
+
+    async def fake_maint_post(path: str, **kwargs: Any) -> Any:
+        return {"ok": True}
+
+    async def fake_maint_request(method: str, path: str, **kwargs: Any) -> Any:
+        return {"ok": True}
+
+    plex_paths: list[str] = []
+
+    async def fake_plex_get(path: str, **kwargs: Any) -> Any:
+        plex_paths.append(path)
+        keys = path.rsplit("/", 1)[-1].split(",")
+        return {
+            "MediaContainer": {
+                "Metadata": [
+                    {
+                        "ratingKey": rk,
+                        "title": f"Film {rk}",
+                        "year": 2023,
+                        "type": "movie",
+                    }
+                    for rk in keys
+                    if rk != "5042"
+                ]
+            }
+        }
+
+    monkeypatch.setattr(maint, "get", fake_maint_get)
+    monkeypatch.setattr(maint, "post", fake_maint_post)
+    monkeypatch.setattr(maint, "request", fake_maint_request)
+    monkeypatch.setattr(plex_client, "get", fake_plex_get)
+    monkeypatch.setattr(maintainerr_mod, "plex", plex_client)
+
+    # Cold pass: 120 unique items -> exactly 3 batched Plex HTTP calls (chunk_size=50).
+    items = await maint.get_leaving_soon()
+    assert len(items) == 120
+    assert len(plex_paths) == 3
+
+    by_id = {item["media_server_id"]: item for item in items}
+    assert by_id["5000"]["title"] == "Film 5000"
+    assert by_id["5000"]["year"] == 2023
+    assert by_id["5042"]["title"] == "Plex #5042"
+    assert by_id["5042"]["year"] is None
+
+    # Populate 5042 too for warm-cache verification after rescue_item clears query cache.
+    plex_client.get_metadata.cache_set(
+        {"rating_key": "5042", "title": "Film 5042", "year": 2023, "media_type": "movie"},
+        plex_client,
+        "5042",
+    )
+    await maint.rescue_item("5000", 7)
+
+    # Second pass after query cache clear serves all 120 items with zero Plex HTTP calls.
+    plex_paths.clear()
+    warm_items = await maint.get_leaving_soon()
+    assert len(warm_items) == 120
+    assert plex_paths == []
+    warm_by_id = {item["media_server_id"]: item for item in warm_items}
+    assert warm_by_id["5000"]["title"] == "Film 5000"
+    assert warm_by_id["5042"]["title"] == "Film 5042"
+
+
+
