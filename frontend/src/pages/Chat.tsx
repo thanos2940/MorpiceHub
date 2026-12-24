@@ -574,7 +574,7 @@ function dismissReplyStorage(esc: UserEscalation): void {
 
 type MediaHelpers = Pick<
   typeof import("../utils/media"),
-  "getCleanMediaTitle" | "humanTimeLeft" | "parseOptions"
+  "getCleanMediaTitle" | "humanTimeLeft" | "parseOptions" | "resolveDownloadPresentation"
 >;
 let cachedMediaHelpers: MediaHelpers | null = null;
 let mediaHelpersPromise: Promise<MediaHelpers> | null = null;
@@ -4561,6 +4561,15 @@ function isImportingDownloadItem(item: Pick<DownloadItem, "state" | "stuck">): b
   );
 }
 
+function isIdleDownloadSpeedFallback(speed: string | number | null | undefined): boolean {
+  if (speed == null) return true;
+  if (typeof speed === "number") return !Number.isFinite(speed) || speed <= 0;
+  const trimmed = speed.trim();
+  if (!trimmed) return true;
+  const match = trimmed.match(/^([+-]?\d+(?:\.\d+)?)/);
+  return match ? Number(match[1]) <= 0 : false;
+}
+
 export function resolveStatusCardDownloadPromptKey(
   downloads: Pick<DownloadItem, "state" | "stuck">[],
 ): "chat.downloadsStuckPrompt" | "chat.downloadsImportingPrompt" | "chat.downloadsEtaPrompt" {
@@ -4617,10 +4626,45 @@ export function StatusCard({
   // Stuck items sort first server-side, so the lead decides what this says.
   const stuckCount = downloads.filter((d) => d.stuck).length;
   const lead = downloads[0];
-  const leadImporting = Boolean(lead && stuckCount === 0 && isImportingDownloadItem(lead));
+  const leadStuck = Boolean(lead && (lead.stuck || stuckCount > 0));
+  const leadSpeed = lead
+    ? lead.download_speed > 0
+      ? lead.download_speed
+      : lead.download_speed_human
+    : null;
+  const leadPresentation = lead
+    ? mediaHelpers
+      ? mediaHelpers.resolveDownloadPresentation(
+          {
+            progress: lead.progress,
+            speed: leadSpeed,
+            state: lead.state,
+            stuck: leadStuck,
+          },
+          t,
+          { minActiveProgress: 2 },
+        )
+      : (() => {
+          const isImporting = !leadStuck && isImportingDownloadItem(lead);
+          const rawPct = Number(lead.progress ?? 0);
+          const pct = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, rawPct)) : 0;
+          const isIdle = !leadStuck && !isImporting && pct <= 0 && isIdleDownloadSpeedFallback(leadSpeed);
+          const isActive = !leadStuck && !isImporting && !isIdle;
+          return {
+            isImporting,
+            isIdle,
+            badgeLabel: isIdle ? t("requests.waitingToStart") : "",
+            progress: isIdle ? 0 : isActive ? Math.max(2, pct) : pct,
+            hasActiveGlow: isActive,
+          };
+        })()
+    : null;
+  const leadImporting = Boolean(leadPresentation?.isImporting);
+  const leadIdle = Boolean(leadPresentation?.isIdle);
+  const leadHasActiveGlow = Boolean(leadPresentation?.hasActiveGlow);
   const downloadPromptKey = resolveStatusCardDownloadPromptKey(downloads);
   const leadTime =
-    lead && !lead.stuck && !leadImporting && mediaHelpers
+    lead && !leadStuck && !leadImporting && !leadIdle && mediaHelpers
       ? mediaHelpers.humanTimeLeft(lead.eta, lang)
       : null;
   const leadTitle = lead
@@ -4628,7 +4672,7 @@ export function StatusCard({
       ? mediaHelpers.getCleanMediaTitle(lead)
       : lead.clean_title || lead.title || lead.name
     : "";
-  const progress = lead ? Math.max(2, Math.min(100, lead.progress)) : 0;
+  const progress = leadPresentation ? leadPresentation.progress : 0;
 
   return (
     <div className="overflow-hidden rounded-card bg-surface">
@@ -4748,7 +4792,9 @@ export function StatusCard({
                   : t("now.stuckMany", { count: stuckCount })
                 : leadImporting
                   ? t("requests.importingToLibrary")
-                  : (leadTime ?? `${lead.progress}%`)}
+                  : leadIdle
+                    ? (leadTime ?? leadPresentation?.badgeLabel ?? t("requests.waitingToStart"))
+                    : (leadTime ?? `${lead.progress}%`)}
             </span>
           </span>
           <span
@@ -4771,7 +4817,9 @@ export function StatusCard({
                   ? "bg-warning/70"
                   : leadImporting
                     ? "bg-info"
-                    : "bg-gradient-to-r from-accent to-accent-glow shadow-[0_0_8px_rgb(240_180_130/0.6)]"
+                    : leadHasActiveGlow
+                      ? "bg-gradient-to-r from-accent to-accent-glow shadow-[0_0_8px_rgb(240_180_130/0.6)]"
+                      : "bg-fill-2"
               }`}
               style={{ transform: `scaleX(${Math.max(0, Math.min(100, progress)) / 100})` }}
             />
