@@ -1053,13 +1053,17 @@ export default function AdminPage() {
     await Promise.all([loadTab("downloads", true), loadSummary()]);
   }, [loadTab, loadSummary]);
 
+  const handleRetryApprovals = useCallback(() => {
+    void Promise.all([loadTab("approvals", true), loadSummary(true)]);
+  }, [loadTab, loadSummary]);
+
   const handleRetryStreams = useCallback(() => {
-    void loadTab("streams", true);
-  }, [loadTab]);
+    void Promise.all([loadTab("streams", true), loadSummary(true), loadOverview(true)]);
+  }, [loadTab, loadSummary, loadOverview]);
 
   const handleRetryQuotas = useCallback(() => {
-    void loadTab("quotas", true);
-  }, [loadTab]);
+    void Promise.all([loadTab("quotas", true), loadSummary(true)]);
+  }, [loadTab, loadSummary]);
 
   const handleReloadMutations = useCallback(async () => {
     await loadTab("mutations", true);
@@ -1634,6 +1638,8 @@ export default function AdminPage() {
                       approvals={approvals}
                       approvalsConfigured={approvalsConfigured}
                       approvalsMaintenance={approvalsMaintenance}
+                      retrying={refreshing || tabLoading}
+                      onRetry={handleRetryApprovals}
                       lang={lang}
                       onRemoveApproval={handleRemoveApproval}
                       onRequestConfirm={handleRequestConfirm}
@@ -1667,6 +1673,8 @@ export default function AdminPage() {
                       quotas={quotas}
                       quotasConfigured={quotasConfigured}
                       quotasMaintenance={quotasMaintenance}
+                      retrying={refreshing || tabLoading}
+                      onRetry={handleRetryQuotas}
                     />
                   )}
 

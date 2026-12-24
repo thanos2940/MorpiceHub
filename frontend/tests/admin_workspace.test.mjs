@@ -858,7 +858,7 @@ test("non-Streams Admin tabs and handlers never invoke api.adminOverview or load
     ["onIntegrationActionComplete", /const onIntegrationActionComplete = useCallback\(([\s\S]*?)\n  \);/],
     ["updateEscalation", /const updateEscalation = useCallback\(([\s\S]*?)\n  \);/],
     ["handleReloadOverview", /const handleReloadOverview = useCallback\(([\s\S]*?)\n  \);/],
-    ["handleRefreshDownloads", /const handleRefreshDownloads = useCallback\(([\s\S]*?)\n  \);/],
+    ["handleRefreshDownloads", /const handleRefreshDownloads = useCallback\(([\s\S]*?)\n  \}, \[/],
   ];
   for (const [name, pattern] of nonStreamsHandlers) {
     const match = admin.match(pattern);

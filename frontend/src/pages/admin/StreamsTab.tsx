@@ -12,6 +12,7 @@ import {
   PlayIcon,
 } from "../../components/Icons";
 import { ProgressBar } from "../../components/Motion";
+import { ServiceStatusNotice } from "../../components/ServiceStatusNotice";
 import {
   formatIntegrationName,
   resolveArrServiceState,
@@ -172,7 +173,7 @@ export default function StreamsTab({
 
         <p className="mt-3 text-subhead text-label-2">{heroSubtext}</p>
 
-        {telemetryState === "unreachable" && (
+        {(heroIsAlert || isMaintenance) && (
           <div className="mt-4">
             <button
               type="button"
@@ -408,20 +409,24 @@ export default function StreamsTab({
         </div>
 
         {sessionsData?.maintenance ? (
-          <EmptyState
+          <ServiceStatusNotice
+            kind="maintenance"
+            variant="empty"
             framed
-            tone="amber"
-            icon={<InfoIcon className="h-7 w-7" />}
             title={t("admin.ops.streamsMaintenanceTitle")}
-            blurb={t("admin.ops.streamsMaintenanceBlurb")}
+            message={t("admin.ops.streamsMaintenanceBlurb")}
+            onRetry={onRetry}
+            retrying={retrying}
           />
         ) : !sessionsData?.available ? (
-          <EmptyState
+          <ServiceStatusNotice
+            kind="degraded"
+            variant="empty"
             framed
-            tone="amber"
-            icon={<AlertIcon className="h-7 w-7" />}
             title={t("status.unavailable")}
-            blurb={t("admin.ops.streamsUnavailableBlurb")}
+            message={t("admin.ops.streamsUnavailableBlurb")}
+            onRetry={onRetry}
+            retrying={retrying}
           />
         ) : sessionsData.sessions.length === 0 ? (
           <EmptyState

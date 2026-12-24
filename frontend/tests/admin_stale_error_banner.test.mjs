@@ -44,8 +44,8 @@ test("Admin.tsx exempts streams from the generic initial-load error card and add
   );
   assert.match(
     admin,
-    /const handleRetryStreams = useCallback\(\(\) => \{\s*void loadTab\("streams", true\);\s*\}, \[loadTab\]\);/,
-    "Admin.tsx must wire handleRetryStreams to loadTab('streams', true)",
+    /const handleRetryStreams = useCallback\(\(\) => \{\s*void Promise\.all\(\[loadTab\("streams", true\), loadSummary\(true\), loadOverview\(true\)\]\);\s*\}, \[loadTab, loadSummary, loadOverview\]\);/,
+    "Admin.tsx must wire handleRetryStreams to loadTab('streams', true) and loadOverview(true)",
   );
   assert.match(
     streamsTab,
@@ -55,8 +55,8 @@ test("Admin.tsx exempts streams from the generic initial-load error card and add
 
   assert.match(
     streamsTab,
-    /\{telemetryState === "unreachable" && \([\s\S]*?<button[\s\S]*?disabled=\{retrying\}[\s\S]*?onClick=\{onRetry\}[\s\S]*?\{t\("common\.retry"\)\}[\s\S]*?<\/button>[\s\S]*?\)\}/,
-    "StreamsTab.tsx unreachable hero must include a Try again button wired to onRetry",
+    /\{\(heroIsAlert \|\| isMaintenance\) && \([\s\S]*?<button[\s\S]*?disabled=\{retrying\}[\s\S]*?onClick=\{onRetry\}[\s\S]*?\{t\("common\.retry"\)\}[\s\S]*?<\/button>[\s\S]*?\)\}/,
+    "StreamsTab.tsx alert and maintenance hero must include a Try again button wired to onRetry",
   );
 });
 

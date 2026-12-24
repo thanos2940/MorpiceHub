@@ -5,9 +5,9 @@ import { api, type AdminApprovalItem } from "../../api";
 import { EmptyState } from "../../components/EmptyState";
 import { AlertIcon, CheckIcon, Spinner, XIcon } from "../../components/Icons";
 import { Poster } from "../../components/Poster";
+import { ServiceStatusNotice } from "../../components/ServiceStatusNotice";
 import type { ToastData } from "../../components/Toast";
 import { resolveAdminError } from "../../utils/adminLocalization";
-import { AdminMaintenanceState } from "./AdminMaintenanceState";
 import { formatDateTime } from "./adminFormatters";
 import type { PendingAdminConfirm } from "./types";
 
@@ -15,6 +15,8 @@ export interface ApprovalsTabProps {
   approvals: AdminApprovalItem[];
   approvalsConfigured: boolean;
   approvalsMaintenance?: boolean;
+  retrying?: boolean;
+  onRetry?: () => void;
   lang: "el" | "en";
   onRemoveApproval: (id: string) => void;
   onRequestConfirm: (confirm: PendingAdminConfirm) => void;
@@ -26,6 +28,8 @@ export default function ApprovalsTab({
   approvals,
   approvalsConfigured,
   approvalsMaintenance = false,
+  retrying = false,
+  onRetry,
   lang,
   onRemoveApproval,
   onRequestConfirm,
@@ -114,9 +118,14 @@ export default function ApprovalsTab({
           blurb={t("admin.ops.pulsarrNotConfiguredBlurb")}
         />
       ) : approvalsMaintenance ? (
-        <AdminMaintenanceState
+        <ServiceStatusNotice
+          kind="maintenance"
+          variant="empty"
+          framed
           title={t("admin.ops.approvalsMaintenanceTitle")}
-          blurb={t("admin.ops.approvalsMaintenanceBlurb")}
+          message={t("admin.ops.approvalsMaintenanceBlurb")}
+          onRetry={onRetry}
+          retrying={retrying}
         />
       ) : approvals.length === 0 ? (
         <EmptyState

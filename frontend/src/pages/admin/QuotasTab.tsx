@@ -4,18 +4,22 @@ import type { AdminQuotaUser, QuotaMeter } from "../../api";
 import { EmptyState } from "../../components/EmptyState";
 import { AlertIcon, SlidersIcon } from "../../components/Icons";
 import { QuotaMeterRow } from "../../components/QuotaMeterRow";
-import { AdminMaintenanceState } from "./AdminMaintenanceState";
+import { ServiceStatusNotice } from "../../components/ServiceStatusNotice";
 
 export interface QuotasTabProps {
   quotas: AdminQuotaUser[];
   quotasConfigured: boolean;
   quotasMaintenance?: boolean;
+  retrying?: boolean;
+  onRetry?: () => void;
 }
 
 export default function QuotasTab({
   quotas,
   quotasConfigured,
   quotasMaintenance = false,
+  retrying = false,
+  onRetry,
 }: QuotasTabProps) {
   const { t } = useTranslation();
 
@@ -30,9 +34,14 @@ export default function QuotasTab({
           blurb={t("admin.ops.pulsarrNotConfiguredBlurb")}
         />
       ) : quotasMaintenance ? (
-        <AdminMaintenanceState
+        <ServiceStatusNotice
+          kind="maintenance"
+          variant="empty"
+          framed
           title={t("admin.ops.quotasMaintenanceTitle")}
-          blurb={t("admin.ops.quotasMaintenanceBlurb")}
+          message={t("admin.ops.quotasMaintenanceBlurb")}
+          onRetry={onRetry}
+          retrying={retrying}
         />
       ) : quotas.length === 0 ? (
         <EmptyState
