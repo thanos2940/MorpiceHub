@@ -394,6 +394,28 @@ test("Admin.tsx useIsDesktop registers MediaQueryList change listeners directly 
   );
 });
 
+test("Admin.tsx escalations tab distinguishes global empty state from filtered-empty state with a Show all reset action", () => {
+  const admin = readSrc("pages/Admin.tsx");
+  const i18n = readSrc("i18n.ts");
+
+  assert.match(
+    admin,
+    /\{escalations\.length === 0 \? \(\s*<EmptyState\s+framed\s+icon=\{<ChatIcon className="h-7 w-7" \/>\}\s+title=\{t\("admin\.noEscalations"\)\}\s+blurb=\{t\("admin\.noEscalationsBlurb"\)\}\s*\/>\s*\) : filteredEscalations\.length === 0 && escalationFilter !== "all" \? \(\s*<EmptyState\s+framed\s+icon=\{<ChatIcon className="h-7 w-7" \/>\}\s+title=\{t\("admin\.noEscalationsForFilter"\)\}\s+blurb=\{t\("admin\.noEscalationsForFilterBlurb"\)\}\s+action=\{\s*<button\s+type="button"\s+onClick=\{\(\) => setEscalationFilter\("all"\)\}\s+className="btn btn-sm btn-gray"\s*>\s*\{t\("admin\.showAllEscalations"\)\}\s*<\/button>\s*\}\s*\/>/,
+    "Admin.tsx must check escalations.length === 0 before rendering the filtered-empty state with a Show all reset action",
+  );
+
+  for (const token of [
+    'noEscalationsForFilter: "Nothing under this filter"',
+    'noEscalationsForFilterBlurb: "No escalations match this filter."',
+    'showAllEscalations: "Show all"',
+    'noEscalationsForFilter: "Τίποτα σε αυτό το φίλτρο"',
+    'noEscalationsForFilterBlurb: "Καμία αναφορά δεν ταιριάζει με αυτό το φίλτρο."',
+    'showAllEscalations: "Εμφάνιση όλων"',
+  ]) {
+    assert.ok(i18n.includes(token), `i18n.ts must contain ${token}`);
+  }
+});
+
 test("Admin.tsx enables active 10s polling on Integrations tab when any configured non-maintenance service is unreachable or tripped", async () => {
   const { createServer } = await import("vite");
   const frontendRoot = path.resolve(__dirname, "..");
@@ -816,4 +838,3 @@ test("non-Streams Admin tabs and handlers never invoke api.adminOverview or load
     );
   }
 });
-
