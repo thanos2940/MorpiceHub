@@ -34,6 +34,7 @@ from app.redaction import redact_secrets
 log = logging.getLogger(__name__)
 
 ROOT_DISCOVERY_NEGATIVE_TTL = 300.0
+COMMAND_DEADLINE_SECONDS = 12.0
 _MAX_FAILED_ROOT_LOOKUPS = 32
 _DISALLOWED_ROOT_SEGMENTS = frozenset(
     {"auth", "login", "logout", "home", "welcome", "settings", "wizard"}
@@ -319,7 +320,12 @@ class TautulliClient(ServiceClient):
                 oldest = min(self._failed_root_lookups, key=self._failed_root_lookups.__getitem__)
                 self._failed_root_lookups.pop(oldest, None)
 
-    async def _discover_http_root_locked(self, failed_base_url: str | None = None) -> str | None:
+    async def _discover_http_root_locked(
+        self,
+        failed_base_url: str | None = None,
+        *,
+        deadline: float | None = None,
+    ) -> str | None:
         try:
             base = self._require().rstrip("/")
         except (NotConfigured, ServiceMaintenanceError):
@@ -332,8 +338,18 @@ class TautulliClient(ServiceClient):
         if self._is_root_discovery_negatively_cached(base):
             return None
 
+        if deadline is not None and deadline - time.monotonic() <= 0:
+            log.debug("HTTP root discovery for Tautulli skipped: command deadline exceeded")
+            return None
+
         try:
-            resp = await self._send("GET", base, follow_redirects=False)
+            resp = await self._send(
+                "GET",
+                base,
+                follow_redirects=False,
+                deadline=deadline,
+                max_attempts=1,
+            )
         except (CircuitBreakerOpenError, ServiceMaintenanceError) as exc:
             log.debug(
                 "HTTP root discovery for Tautulli skipped: %s",
@@ -363,22 +379,47 @@ class TautulliClient(ServiceClient):
         self._record_failed_root_discovery(base)
         return None
 
-    async def _try_discover_http_root(self, failed_base_url: str | None = None) -> str | None:
+    async def _try_discover_http_root(
+        self,
+        failed_base_url: str | None = None,
+        *,
+        deadline: float | None = None,
+    ) -> str | None:
         """Probe the configured base URL for a same-origin HTTP root redirect.
 
         Returns a validated candidate base URL without mutating ``self.base_url``
         so callers can verify ``/api/v2`` before committing the new root.
         """
         async with self._root_lock:
-            return await self._discover_http_root_locked(failed_base_url)
+            return await self._discover_http_root_locked(
+                failed_base_url,
+                deadline=deadline,
+            )
 
     async def _retry_command_after_root_discovery(
         self,
         failed_base_url: str | None,
         query_params: dict[str, Any],
         original_exc: IntegrationError,
+        *,
+        deadline: float | None = None,
     ) -> Any:
-        async with self._root_lock:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise original_exc
+            try:
+                async with asyncio.timeout(remaining):
+                    await self._root_lock.acquire()
+            except TimeoutError as timeout_exc:
+                raise original_exc from timeout_exc
+        else:
+            await self._root_lock.acquire()
+
+        try:
+            if deadline is not None and deadline - time.monotonic() <= 0:
+                raise original_exc
+
             current_base = self.base_url.rstrip("/") if self.base_url else None
             if not current_base:
                 raise original_exc
@@ -389,16 +430,23 @@ class TautulliClient(ServiceClient):
                 candidate = current_base
             else:
                 already_updated = False
-                candidate = await self._discover_http_root_locked(normalized_failed)
+                candidate = await self._discover_http_root_locked(
+                    normalized_failed,
+                    deadline=deadline,
+                )
                 if not candidate:
                     raise original_exc
 
             if not already_updated:
+                if deadline is not None and deadline - time.monotonic() <= 0:
+                    raise original_exc
                 try:
                     payload = await self.get(
                         "/api/v2",
                         params=query_params,
                         base_url=candidate,
+                        deadline=deadline,
+                        max_attempts=1,
                     )
                 except (ServiceMaintenanceError, CircuitBreakerOpenError):
                     raise
@@ -427,19 +475,32 @@ class TautulliClient(ServiceClient):
                 self.base_url = candidate
                 self._failed_root_lookups.pop(candidate, None)
                 return payload
+        finally:
+            self._root_lock.release()
 
-        return await self.get("/api/v2", params=query_params)
+        if deadline is not None and deadline - time.monotonic() <= 0:
+            raise original_exc
+        return await self.get(
+            "/api/v2",
+            params=query_params,
+            deadline=deadline,
+            max_attempts=1,
+        )
 
     async def command(self, cmd: str, **params: Any) -> Any:
         """Call a Tautulli API v2 command and unwrap its envelope."""
         query_params = {"apikey": self.api_key, "cmd": cmd, **params}
         failed_base_url = self.base_url
+        deadline = time.monotonic() + COMMAND_DEADLINE_SECONDS
         try:
-            payload = await self.get("/api/v2", params=query_params)
+            payload = await self.get("/api/v2", params=query_params, deadline=deadline)
         except IntegrationError as exc:
             if exc.status_code == 404:
                 payload = await self._retry_command_after_root_discovery(
-                    failed_base_url, query_params, exc
+                    failed_base_url,
+                    query_params,
+                    exc,
+                    deadline=deadline,
                 )
             else:
                 raise

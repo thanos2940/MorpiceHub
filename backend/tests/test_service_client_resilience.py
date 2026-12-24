@@ -1136,3 +1136,278 @@ async def test_invite_plex_user_propagates_shared_55s_deadline_across_all_steps(
     finally:
         plex_oauth_module.plex_tv.breaker.reset()
 
+
+
+async def test_service_client_request_forwards_timeout_deadline_and_max_attempts(monkeypatch):
+    now = [1000.0]
+    sleeps: list[float] = []
+
+    monkeypatch.setattr(base_module.time, "monotonic", lambda: now[0])
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(base_module.asyncio, "sleep", fake_sleep)
+
+    def handler(req: httpx.Request, _n: int) -> httpx.Response:
+        if req.method == "GET" and str(req.url).endswith("/timeout"):
+            raise httpx.ReadTimeout("read timed out", request=req)
+        if req.method == "POST" and str(req.url).endswith("/connect"):
+            raise httpx.ConnectError("connection refused", request=req)
+        return httpx.Response(200, json={"ok": True})
+
+    stub = _RecordingClient(handler)
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    svc = ServiceClient("http://upstream.local")
+
+    # 1. GET forwards timeout, deadline, and max_attempts=1 (no retry on ReadTimeout).
+    with pytest.raises(IntegrationError):
+        await svc.get("/timeout", timeout=4.0, deadline=now[0] + 1.5, max_attempts=1)
+
+    assert len(stub.calls) == 1
+    assert sleeps == []
+    assert isinstance(stub.calls[0]["timeout"], httpx.Timeout)
+    assert stub.calls[0]["timeout"].read == pytest.approx(1.5)
+    assert stub.calls[0]["timeout"].connect == pytest.approx(1.5)
+
+    # 2. POST forwards custom httpx.Timeout, deadline, and max_attempts=1 (no connect retry).
+    stub.calls.clear()
+    svc.breaker.reset()
+    with pytest.raises(IntegrationError):
+        await svc.post(
+            "/connect",
+            json={"a": 1},
+            timeout=httpx.Timeout(5.0, connect=1.2),
+            deadline=now[0] + 3.0,
+            max_attempts=1,
+        )
+
+    assert len(stub.calls) == 1
+    assert sleeps == []
+    assert stub.calls[0]["timeout"].read == pytest.approx(3.0)
+    assert stub.calls[0]["timeout"].connect == pytest.approx(1.2)
+
+    # 3. Already-expired deadline fails immediately without issuing an HTTP call or tripping breaker.
+    stub.calls.clear()
+    svc.breaker.reset()
+    with pytest.raises(IntegrationError):
+        await svc.request("GET", "/ok", deadline=now[0] - 0.1)
+
+    assert stub.calls == []
+    assert svc.breaker.snapshot()["failures"] == 0
+
+
+async def test_tautulli_command_slow_404_caps_discovery_deadline_and_disables_retries(monkeypatch):
+    now = [1000.0]
+    sleeps: list[float] = []
+
+    monkeypatch.setattr(tautulli_module.time, "monotonic", lambda: now[0])
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(base_module.asyncio, "sleep", fake_sleep)
+
+    def handler(req: httpx.Request, _n: int) -> httpx.Response:
+        url = str(req.url).split("?")[0]
+        if url == "http://tautulli.local:8181/api/v2":
+            now[0] += 8.5
+            return httpx.Response(404, text="Not Found")
+        if url == "http://tautulli.local:8181":
+            now[0] += 3.5
+            raise httpx.ReadTimeout("discovery timed out", request=req)
+        raise AssertionError(f"Unexpected request URL: {req.url}")
+
+    stub = _RecordingClient(handler)
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    client = TautulliClient()
+    client.base_url = "http://tautulli.local:8181"
+    client.api_key = "TAUTULLI_TEST_KEY"
+
+    with pytest.raises(IntegrationError) as exc_info:
+        await client.command("get_activity")
+
+    assert exc_info.value.status_code == 404
+    assert sleeps == []
+    assert [c["url"] for c in stub.calls] == [
+        "http://tautulli.local:8181/api/v2",
+        "http://tautulli.local:8181",
+    ]
+    # Remaining budget after 8.5s initial 404 is 3.5s (12.0s - 8.5s).
+    discovery_timeout = stub.calls[1]["timeout"]
+    assert isinstance(discovery_timeout, httpx.Timeout)
+    assert discovery_timeout.read == pytest.approx(3.5)
+    assert discovery_timeout.connect == pytest.approx(DEFAULT_CONNECT_TIMEOUT)
+    assert now[0] - 1000.0 <= tautulli_module.COMMAND_DEADLINE_SECONDS
+    assert client._is_root_discovery_negatively_cached("http://tautulli.local:8181")
+
+
+async def test_tautulli_command_slow_discovery_caps_verification_deadline_and_disables_retries(
+    monkeypatch,
+):
+    now = [2000.0]
+    sleeps: list[float] = []
+
+    monkeypatch.setattr(tautulli_module.time, "monotonic", lambda: now[0])
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(base_module.asyncio, "sleep", fake_sleep)
+
+    def handler(req: httpx.Request, _n: int) -> httpx.Response:
+        url = str(req.url).split("?")[0]
+        if url == "http://tautulli.local:8181/api/v2":
+            now[0] += 5.5
+            return httpx.Response(404, text="Not Found")
+        if url == "http://tautulli.local:8181":
+            now[0] += 4.5
+            return httpx.Response(302, headers={"location": "/tautulli"})
+        if url == "http://tautulli.local:8181/tautulli/api/v2":
+            now[0] += 2.0
+            raise httpx.ReadTimeout("verification timed out", request=req)
+        raise AssertionError(f"Unexpected request URL: {req.url}")
+
+    stub = _RecordingClient(handler)
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    client = TautulliClient()
+    client.base_url = "http://tautulli.local:8181"
+    client.api_key = "TAUTULLI_TEST_KEY"
+
+    with pytest.raises(IntegrationError) as exc_info:
+        await client.command("get_activity")
+
+    assert exc_info.value.status_code == 404
+    assert sleeps == []
+    assert client.base_url == "http://tautulli.local:8181"
+    assert [c["url"] for c in stub.calls] == [
+        "http://tautulli.local:8181/api/v2",
+        "http://tautulli.local:8181",
+        "http://tautulli.local:8181/tautulli/api/v2",
+    ]
+    # Remaining budget after 5.5s + 4.5s = 10.0s is 2.0s.
+    verify_timeout = stub.calls[2]["timeout"]
+    assert isinstance(verify_timeout, httpx.Timeout)
+    assert verify_timeout.read == pytest.approx(2.0)
+    assert verify_timeout.connect == pytest.approx(2.0)
+    assert now[0] - 2000.0 <= tautulli_module.COMMAND_DEADLINE_SECONDS
+    assert client._is_root_discovery_negatively_cached("http://tautulli.local:8181")
+
+
+async def test_tautulli_command_skips_discovery_and_verification_when_deadline_exhausted(
+    monkeypatch,
+):
+    now = [3000.0]
+    monkeypatch.setattr(tautulli_module.time, "monotonic", lambda: now[0])
+
+    # 1. Initial 404 consumes the full 12.0s deadline -> discovery is skipped without poisoning cache.
+    def slow_initial_handler(req: httpx.Request, _n: int) -> httpx.Response:
+        url = str(req.url).split("?")[0]
+        if url == "http://tautulli.local:8181/api/v2":
+            now[0] += tautulli_module.COMMAND_DEADLINE_SECONDS
+            return httpx.Response(404, text="Not Found")
+        raise AssertionError(f"Discovery should not run when deadline is exhausted: {req.url}")
+
+    stub = _RecordingClient(slow_initial_handler)
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    client = TautulliClient()
+    client.base_url = "http://tautulli.local:8181"
+    client.api_key = "TAUTULLI_TEST_KEY"
+
+    with pytest.raises(IntegrationError) as exc1:
+        await client.command("get_activity")
+
+    assert exc1.value.status_code == 404
+    assert [c["url"] for c in stub.calls] == ["http://tautulli.local:8181/api/v2"]
+    assert not client._is_root_discovery_negatively_cached("http://tautulli.local:8181")
+
+    # 2. Discovery consumes the remaining deadline -> verification is skipped without poisoning cache.
+    now[0] = 4000.0
+    stub.calls.clear()
+
+    def slow_discovery_handler(req: httpx.Request, _n: int) -> httpx.Response:
+        url = str(req.url).split("?")[0]
+        if url == "http://tautulli.local:8181/api/v2":
+            now[0] += 7.0
+            return httpx.Response(404, text="Not Found")
+        if url == "http://tautulli.local:8181":
+            now[0] += 5.0
+            return httpx.Response(302, headers={"location": "/tautulli"})
+        raise AssertionError(f"Verification should not run when deadline is exhausted: {req.url}")
+
+    stub.handler = slow_discovery_handler
+
+    with pytest.raises(IntegrationError) as exc2:
+        await client.command("get_activity")
+
+    assert exc2.value.status_code == 404
+    assert client.base_url == "http://tautulli.local:8181"
+    assert [c["url"] for c in stub.calls] == [
+        "http://tautulli.local:8181/api/v2",
+        "http://tautulli.local:8181",
+    ]
+    assert not client._is_root_discovery_negatively_cached("http://tautulli.local:8181")
+
+
+async def test_tautulli_post_discovery_retry_forwards_deadline_and_max_attempts(monkeypatch):
+    now = [5000.0]
+    sleeps: list[float] = []
+
+    monkeypatch.setattr(tautulli_module.time, "monotonic", lambda: now[0])
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(base_module.asyncio, "sleep", fake_sleep)
+
+    stub = _RecordingClient(
+        lambda req, _n: (_ for _ in ()).throw(httpx.ReadTimeout("retry timed out", request=req))
+    )
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    client = TautulliClient()
+    client.base_url = "http://tautulli.local:8181/tautulli"
+    client.api_key = "TAUTULLI_TEST_KEY"
+
+    original_exc = IntegrationError("tautulli", "HTTP 404", status_code=404)
+    deadline = now[0] + 2.5
+
+    # Simulate another caller having already updated self.base_url from the old root.
+    with pytest.raises(IntegrationError):
+        await client._retry_command_after_root_discovery(
+            "http://tautulli.local:8181",
+            {"apikey": "TAUTULLI_TEST_KEY", "cmd": "get_activity"},
+            original_exc,
+            deadline=deadline,
+        )
+
+    assert len(stub.calls) == 1
+    assert sleeps == []
+    assert stub.calls[0]["url"] == "http://tautulli.local:8181/tautulli/api/v2"
+    assert stub.calls[0]["timeout"].read == pytest.approx(2.5)
+    assert stub.calls[0]["timeout"].connect == pytest.approx(2.5)
+

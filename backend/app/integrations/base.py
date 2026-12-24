@@ -995,6 +995,9 @@ class ServiceClient:
         json: Any = None,
         headers: dict[str, str] | None = None,
         base_url: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+        deadline: float | None = None,
+        max_attempts: int | None = None,
     ) -> Any:
         base = self._require()
         target_base = base_url.rstrip("/") if base_url is not None else base
@@ -1004,7 +1007,14 @@ class ServiceClient:
 
         try:
             response = await self._send(
-                method, url, params=params, json=body, headers=merged
+                method,
+                url,
+                params=params,
+                json=body,
+                headers=merged,
+                timeout=timeout,
+                deadline=deadline,
+                max_attempts=max_attempts,
             )
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             raise IntegrationError(self.name, format_transport_error(exc)) from exc
