@@ -93,7 +93,10 @@ describe("mutation timeout budgets, RequestTimeoutError, and confirmation reconc
     await apiMod.api.confirm("tok-fix", undefined, "fix_subtitle_timing");
     await apiMod.api.confirm("tok-rev", undefined, "admin_revert_subtitle_timing");
     await apiMod.api.confirm("tok-inv", undefined, "admin_invite_plex_user");
-    await apiMod.api.confirm("tok-def", undefined, "request_media");
+    await apiMod.api.confirm("tok-req", undefined, "request_media");
+    await apiMod.api.confirm("tok-dl", undefined, "download_media");
+    await apiMod.api.confirm("tok-stuck", undefined, "admin_fix_stuck_download");
+    await apiMod.api.confirm("tok-def", undefined, "contact_owner");
     await apiMod.api.confirm("tok-none");
 
     // Admin onboarding wrappers
@@ -109,6 +112,9 @@ describe("mutation timeout budgets, RequestTimeoutError, and confirmation reconc
       70_000, // fix_subtitle_timing
       70_000, // admin_revert_subtitle_timing
       75_000, // admin_invite_plex_user
+      45_000, // request_media (MULTI_HOP_MUTATION_TIMEOUT_MS)
+      45_000, // download_media (MULTI_HOP_MUTATION_TIMEOUT_MS)
+      45_000, // admin_fix_stuck_download (MULTI_HOP_MUTATION_TIMEOUT_MS)
       30_000, // default confirmation kind
       30_000, // omitted confirmation kind
       25_000, // plexLibraries
