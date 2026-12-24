@@ -343,10 +343,10 @@ test("api.ts, Subtitles.tsx, Requests.tsx, and Chat.tsx wire shared service stat
   const leavingSrc = fs.readFileSync(path.join(SRC_DIR, "pages/requests/LeavingSoonTab.tsx"), "utf8");
   const chatSrc = fs.readFileSync(path.join(SRC_DIR, "pages/Chat.tsx"), "utf8");
 
-  // api.ts exports ServiceHealthMeta and attaches it to all five endpoints
+  // api.ts exports ServiceHealthMeta and attaches it to the service-health endpoints
   assert.match(
     apiSrc,
-    /export interface ServiceHealthMeta \{\s*degraded\?: Record<string, string>;\s*maintenance\?: string\[\];\s*\}/,
+    /export interface ServiceHealthMeta \{\s*degraded\?: Record<string, string>;\s*maintenance\?: string\[\];\s*retry_after\?: number \| null;\s*\}/,
   );
   assert.match(
     apiSrc,
@@ -354,6 +354,7 @@ test("api.ts, Subtitles.tsx, Requests.tsx, and Chat.tsx wire shared service stat
   );
   assert.match(apiSrc, /myRequests:[\s\S]*?\} & ServiceHealthMeta/);
   assert.match(apiSrc, /leavingSoon:[\s\S]*?\} & ServiceHealthMeta/);
+  assert.match(apiSrc, /mySubtitles:[\s\S]*?\} & ServiceHealthMeta/);
   assert.match(
     apiSrc,
     /recentSubtitles:[\s\S]*?request<\{ items: SubtitleCandidate\[\] \} & ServiceHealthMeta>/,

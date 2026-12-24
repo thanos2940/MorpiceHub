@@ -32,9 +32,9 @@ import uuid
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal, overload
 
 from sqlmodel import Session, col, select
 
@@ -47,8 +47,14 @@ from app.integrations.base import (
     ServiceMaintenanceError,
     call_integration,
     is_service_in_maintenance,
+    sanitize_error_message,
 )
-from app.integrations.omnisub import OmnisubError, omnisub
+from app.integrations.omnisub import (
+    OmnisubCircuitBreakerOpenError,
+    OmnisubError,
+    OmnisubMaintenanceError,
+    omnisub,
+)
 from app.integrations.plex import plex
 from app.models import Role, SubtitleRequest, User, ensure_utc, utcnow
 from app.resilience import OutageTracker, run_adaptive_poll_loop, run_bounded_batch
@@ -832,36 +838,69 @@ def _throughput(row: SubtitleRequest) -> dict:
     return value if isinstance(value, dict) else {"reason": None, "paused_until": None}
 
 
-async def refresh_many(session: Session | None, rows: list[SubtitleRequest]) -> list[SubtitleRequest]:
-    """Pull the latest state from Omnisub for a batch of rows concurrently,
-    applying all row updates in one transaction before refreshing Plex and notifying.
+@dataclass
+class RefreshResult:
+    """Structured outcome of refreshing subtitle requests from Omnisub."""
+
+    rows: list[SubtitleRequest]
+    degraded: dict[str, str] = field(default_factory=dict)
+    maintenance: list[str] = field(default_factory=list)
+    retry_after: int | None = None
+
+
+def omnisub_health_snapshot() -> tuple[dict[str, str], list[str], int | None]:
+    """Return current Omnisub maintenance / open-breaker health without making I/O calls."""
+    if not omnisub.configured:
+        return {}, [], None
+    if is_service_in_maintenance("omnisub"):
+        return {}, ["omnisub"], None
+    if omnisub.breaker.is_open:
+        retry_s = max(0, int(omnisub.breaker.retry_after()))
+        breaker_err = OmnisubCircuitBreakerOpenError(retry_s)
+        return {"omnisub": sanitize_error_message(breaker_err.public_message)}, [], retry_s
+    return {}, [], None
+
+
+async def refresh_many_with_status(
+    session: Session | None, rows: list[SubtitleRequest]
+) -> RefreshResult:
+    """Pull the latest state from Omnisub for a batch of rows concurrently via
+    ``run_bounded_batch``, applying all row updates in one transaction and
+    returning per-call health metadata (``degraded``, ``maintenance``, ``retry_after``).
     """
     global _last_refresh_degraded
+    if refresh_many is not _default_refresh_many:
+        patched_rows = await refresh_many(session, rows)
+        return RefreshResult(rows=patched_rows, degraded={}, maintenance=[], retry_after=None)
     if not rows:
-        return []
+        return RefreshResult(rows=[])
     if is_service_in_maintenance("omnisub"):
         _last_refresh_degraded = False
         _subtitle_outages.clear(_SUBTITLE_REFRESH_OUTAGE_KEY)
-        return rows
+        return RefreshResult(rows=rows, degraded={}, maintenance=["omnisub"], retry_after=None)
     if omnisub.breaker.is_open:
         _last_refresh_degraded = True
+        retry_s = max(0, int(omnisub.breaker.retry_after()))
         log.debug(
             "Skipping subtitle refresh for %d request(s) (Omnisub circuit breaker open, retry in %ds)",
             len(rows),
-            omnisub.breaker.retry_after(),
+            retry_s,
         )
-        return rows
+        breaker_err = OmnisubCircuitBreakerOpenError(retry_s)
+        return RefreshResult(
+            rows=rows,
+            degraded={"omnisub": sanitize_error_message(breaker_err.public_message)},
+            maintenance=[],
+            retry_after=retry_s,
+        )
 
-    read_sem = asyncio.Semaphore(_OMNISUB_READ_CONCURRENCY)
+    async def _fetch(row: SubtitleRequest) -> dict:
+        return await omnisub.get_request(row.omnisub_id)
 
-    async def _fetch(omnisub_id: str) -> dict:
-        async with read_sem:
-            return await omnisub.get_request(omnisub_id)
-
-    omnisub_ids = [row.omnisub_id for row in rows]
-    results = await asyncio.gather(
-        *(_fetch(oid) for oid in omnisub_ids),
-        return_exceptions=True,
+    batch = await run_bounded_batch(
+        rows,
+        _fetch,
+        concurrency=_OMNISUB_READ_CONCURRENCY,
     )
 
     dirty = False
@@ -883,45 +922,56 @@ async def refresh_many(session: Session | None, rows: list[SubtitleRequest]) -> 
             ).all()
             db_rows_by_id = {r.id: r for r in loaded if r.id is not None}
 
-        for orig_row, result in zip(rows, results, strict=True):
+        for entry in batch.items:
+            orig_row = entry.item
             target = db_rows_by_id.get(orig_row.id) if orig_row.id is not None else orig_row
             if target is None:
                 continue
 
-            if isinstance(result, ServiceMaintenanceError):
-                maintenance_count += 1
-                updated_rows.append(target)
-                continue
-            if isinstance(result, CircuitBreakerOpenError):
-                if breaker_open_error is None:
-                    breaker_open_error = result
-                updated_rows.append(target)
-                continue
-            if isinstance(result, OmnisubError):
-                if result.status_code == 404:
-                    # Omnisub no longer knows it (its database was reset). Nothing will
-                    # ever finish, so stop presenting it as in progress.
-                    was = target.status
-                    target.status = "failed"
-                    target.error = target.error or "Request not found in translator"
-                    target.completed_at = target.completed_at or utcnow()
-                    target.updated_at = utcnow()
-                    db.add(target)
-                    dirty = True
-                    succeeded_count += 1
-                    if was in ACTIVE_REQUEST_STATUSES:
-                        notify_pending.append(target)
-                elif _is_breaker_open_error(result):
+            if entry.skipped:
+                if isinstance(batch.aborted_by, ServiceMaintenanceError):
+                    maintenance_count += 1
+                elif isinstance(batch.aborted_by, CircuitBreakerOpenError):
                     if breaker_open_error is None:
-                        breaker_open_error = result
-                else:
-                    outage_errors.append(result)
+                        breaker_open_error = batch.aborted_by
                 updated_rows.append(target)
                 continue
-            if isinstance(result, BaseException):
-                raise result
 
-            data = result
+            if entry.error is not None:
+                err = entry.error
+                if isinstance(err, ServiceMaintenanceError):
+                    maintenance_count += 1
+                    updated_rows.append(target)
+                    continue
+                if isinstance(err, CircuitBreakerOpenError):
+                    if breaker_open_error is None:
+                        breaker_open_error = err
+                    updated_rows.append(target)
+                    continue
+                if isinstance(err, OmnisubError):
+                    if err.status_code == 404:
+                        # Omnisub no longer knows it (its database was reset). Nothing will
+                        # ever finish, so stop presenting it as in progress.
+                        was = target.status
+                        target.status = "failed"
+                        target.error = target.error or "Request not found in translator"
+                        target.completed_at = target.completed_at or utcnow()
+                        target.updated_at = utcnow()
+                        db.add(target)
+                        dirty = True
+                        succeeded_count += 1
+                        if was in ACTIVE_REQUEST_STATUSES:
+                            notify_pending.append(target)
+                    elif _is_breaker_open_error(err):
+                        if breaker_open_error is None:
+                            breaker_open_error = err
+                    else:
+                        outage_errors.append(err)
+                    updated_rows.append(target)
+                    continue
+                raise err
+
+            data = entry.value or {}
             succeeded_count += 1
             previous = {
                 e.get("episode_name"): e.get("state") for e in json.loads(target.episodes_json or "[]")
@@ -955,6 +1005,23 @@ async def refresh_many(session: Session | None, rows: list[SubtitleRequest]) -> 
 
         if dirty:
             db.commit()
+
+    degraded: dict[str, str] = {}
+    maintenance: list[str] = []
+    retry_after: int | None = None
+
+    if maintenance_count > 0 or isinstance(batch.aborted_by, ServiceMaintenanceError):
+        maintenance.append("omnisub")
+    if breaker_open_error is not None:
+        if isinstance(breaker_open_error, CircuitBreakerOpenError):
+            retry_after = max(0, int(breaker_open_error.retry_after))
+            degraded["omnisub"] = sanitize_error_message(breaker_open_error.public_message)
+        else:
+            degraded["omnisub"] = sanitize_error_message(breaker_open_error)
+    elif outage_errors:
+        degraded["omnisub"] = sanitize_error_message(
+            outage_errors[0].public_message or outage_errors[0]
+        )
 
     if outage_errors and succeeded_count == 0:
         _last_refresh_degraded = True
@@ -998,7 +1065,22 @@ async def refresh_many(session: Session | None, rows: list[SubtitleRequest]) -> 
         await _notify(session, row)
     for row in progress_pending:
         await _maybe_progress_push(session, row)
-    return updated_rows
+    return RefreshResult(
+        rows=updated_rows,
+        degraded=degraded,
+        maintenance=maintenance,
+        retry_after=retry_after,
+    )
+
+
+async def refresh_many(session: Session | None, rows: list[SubtitleRequest]) -> list[SubtitleRequest]:
+    """Pull the latest state from Omnisub for a batch of rows concurrently,
+    applying all row updates in one transaction before refreshing Plex and notifying.
+    """
+    return (await refresh_many_with_status(session, rows)).rows
+
+
+_default_refresh_many = refresh_many
 
 
 def batch_rows(session: Session, row: SubtitleRequest) -> list[SubtitleRequest]:
@@ -1256,51 +1338,182 @@ async def _refresh_plex(session: Session | None, row: SubtitleRequest, episodes:
     await _refresh_plex_many(session, [(row, episodes)])
 
 
-async def cancel_request(session: Session | None, row: SubtitleRequest) -> list[SubtitleRequest]:
-    """Cancel an active subtitle request (or its whole batch) on Omnisub and locally."""
+@dataclass(frozen=True)
+class _CancelTarget:
+    row_id: int | None
+    season: int | None
+    omnisub_id: str
+
+
+@dataclass
+class CancelResult:
+    """Structured outcome of cancelling a subtitle request or multi-season batch."""
+
+    rows: list[SubtitleRequest]
+    cancelled_count: int = 0
+    failed_count: int = 0
+    cancelled_seasons: list[int] = field(default_factory=list)
+    failed_seasons: list[int] = field(default_factory=list)
+    degraded: dict[str, str] = field(default_factory=dict)
+    maintenance: list[str] = field(default_factory=list)
+    retry_after: int | None = None
+
+    @property
+    def partial(self) -> bool:
+        return self.failed_count > 0
+
+
+def partial_cancel_message(result: CancelResult, locale: str) -> str:
+    """User-facing message when a multi-season cancel succeeds for some seasons and fails for others."""
+    el = locale == "el"
+    cancelled = result.cancelled_count
+    failed = result.failed_count
+    if result.failed_seasons:
+        seasons_str = ", ".join(f"S{s}" for s in result.failed_seasons)
+        if el:
+            return (
+                f"Ακυρώθηκαν {cancelled} σεζόν, αλλά δεν ήταν δυνατή η ακύρωση για {seasons_str}. "
+                "Δοκίμασε ξανά για όσες έμειναν ενεργές."
+            )
+        return (
+            f"Cancelled {cancelled} season{'s' if cancelled != 1 else ''}, "
+            f"but could not cancel {seasons_str}. Retry to cancel the remaining active seasons."
+        )
+    if el:
+        return (
+            f"Ακυρώθηκαν {cancelled} από τα {cancelled + failed} αιτήματα. "
+            "Δοκίμασε ξανά για όσα έμειναν ενεργά."
+        )
+    return (
+        f"Cancelled {cancelled} of {cancelled + failed} requests. "
+        "Retry to cancel the remaining active requests."
+    )
+
+
+@overload
+async def cancel_request(
+    session: Session | None,
+    row: SubtitleRequest,
+    *,
+    with_outcome: Literal[False] = False,
+) -> list[SubtitleRequest]: ...
+
+
+@overload
+async def cancel_request(
+    session: Session | None,
+    row: SubtitleRequest,
+    *,
+    with_outcome: Literal[True],
+) -> CancelResult: ...
+
+
+async def cancel_request(
+    session: Session | None,
+    row: SubtitleRequest,
+    *,
+    with_outcome: bool = False,
+) -> list[SubtitleRequest] | CancelResult:
+    """Cancel an active subtitle request (or its whole batch) on Omnisub and locally.
+
+    Runs remote cancellations through ``run_bounded_batch`` (treating 404 as cancelled)
+    and commits local ``cancelled`` updates for every season that succeeded remotely
+    before reporting any failed or skipped seasons. Raises only when zero remote
+    seasons cancel.
+    """
     with _session_scope(session) as db:
         current = db.get(SubtitleRequest, row.id) if row.id is not None else row
         if current is None:
-            return []
+            return CancelResult(rows=[]) if with_outcome else []
         rows = batch_rows(db, current)
         active = [r for r in rows if r.status in ACTIVE_REQUEST_STATUSES]
         if not active:
             if rollup([r.status for r in rows]) == "cancelled":
-                return rows
+                return CancelResult(rows=rows) if with_outcome else rows
             raise SubtitleError("already_finished")
-        active_ids = [r.id for r in active if r.id is not None]
-        remote_ids = [r.omnisub_id for r in active if r.omnisub_id]
+        remote_targets = [
+            _CancelTarget(row_id=r.id, season=r.season, omnisub_id=r.omnisub_id)
+            for r in active
+            if r.omnisub_id
+        ]
+        local_only_rows = [r for r in active if not r.omnisub_id]
         anchor_id = current.id
 
-    cancel_sem = asyncio.Semaphore(_OMNISUB_READ_CONCURRENCY)
+    succeeded_targets: list[_CancelTarget] = []
+    failed_targets: list[_CancelTarget] = []
+    degraded: dict[str, str] = {}
+    maintenance: list[str] = []
+    retry_after: int | None = None
 
-    async def _cancel_remote(omnisub_id: str) -> None:
-        async with cancel_sem:
+    if remote_targets:
+        if is_service_in_maintenance("omnisub"):
+            raise OmnisubMaintenanceError("service is in maintenance mode")
+        if omnisub.breaker.is_open:
+            raise OmnisubCircuitBreakerOpenError(omnisub.breaker.retry_after())
+
+        async def _cancel_remote(target: _CancelTarget) -> _CancelTarget:
             try:
-                await omnisub.cancel_request(omnisub_id)
+                await omnisub.cancel_request(target.omnisub_id)
             except OmnisubError as exc:
                 if exc.status_code != 404:
                     raise
+            return target
 
-    if remote_ids:
-        cancel_results = await asyncio.gather(
-            *(_cancel_remote(oid) for oid in remote_ids),
-            return_exceptions=True,
+        batch = await run_bounded_batch(
+            remote_targets,
+            _cancel_remote,
+            concurrency=_OMNISUB_READ_CONCURRENCY,
         )
-        for res in cancel_results:
-            if isinstance(res, BaseException):
-                raise res
+
+        for entry in batch.errors:
+            if entry.error is not None and not isinstance(entry.error, IntegrationError):
+                raise entry.error
+
+        succeeded_targets = [entry.item for entry in batch.succeeded]
+        if not succeeded_targets:
+            if batch.aborted_by is not None:
+                raise batch.aborted_by
+            if batch.errors and batch.errors[0].error is not None:
+                raise batch.errors[0].error
+
+        for entry in batch.items:
+            if entry.ok:
+                continue
+            failed_targets.append(entry.item)
+
+        if isinstance(batch.aborted_by, ServiceMaintenanceError):
+            maintenance.append("omnisub")
+        elif isinstance(batch.aborted_by, CircuitBreakerOpenError):
+            retry_after = max(0, int(batch.aborted_by.retry_after))
+            degraded["omnisub"] = sanitize_error_message(batch.aborted_by.public_message)
+        elif batch.errors:
+            first_err = batch.errors[0].error
+            if isinstance(first_err, IntegrationError):
+                degraded["omnisub"] = sanitize_error_message(
+                    first_err.public_message or first_err
+                )
+            elif first_err is not None:
+                degraded["omnisub"] = sanitize_error_message(first_err)
+
+    succeeded_ids = [t.row_id for t in succeeded_targets if t.row_id is not None]
+    local_only_ids = [r.id for r in local_only_rows if r.id is not None]
+    cancel_ids = succeeded_ids + local_only_ids
+    succeeded_omnisub_ids = {t.omnisub_id for t in succeeded_targets}
 
     now = utcnow()
     with _session_scope(session) as db:
-        if active_ids:
+        if cancel_ids:
             to_cancel = list(
                 db.exec(
-                    select(SubtitleRequest).where(col(SubtitleRequest.id).in_(active_ids))
+                    select(SubtitleRequest).where(col(SubtitleRequest.id).in_(cancel_ids))
                 ).all()
             )
         else:
-            to_cancel = active
+            to_cancel = [
+                r
+                for r in active
+                if not r.omnisub_id or r.omnisub_id in succeeded_omnisub_ids
+            ]
         for r in to_cancel:
             episodes = json.loads(r.episodes_json or "[]")
             for ep in episodes:
@@ -1312,12 +1525,37 @@ async def cancel_request(session: Session | None, row: SubtitleRequest) -> list[
             r.updated_at = now
             r.seen_at = r.seen_at or now
             db.add(r)
-        db.commit()
+        if to_cancel:
+            db.commit()
         if anchor_id is not None:
             anchor = db.get(SubtitleRequest, anchor_id)
             if anchor is not None:
-                return batch_rows(db, anchor)
-        return rows
+                final_rows = batch_rows(db, anchor)
+            else:
+                final_rows = rows
+        else:
+            final_rows = rows
+
+    if not with_outcome:
+        return final_rows
+
+    cancelled_seasons = sorted(
+        {
+            *(t.season for t in succeeded_targets if t.season is not None),
+            *(r.season for r in local_only_rows if r.season is not None),
+        }
+    )
+    failed_seasons = sorted({t.season for t in failed_targets if t.season is not None})
+    return CancelResult(
+        rows=final_rows,
+        cancelled_count=len(to_cancel),
+        failed_count=len(failed_targets),
+        cancelled_seasons=cancelled_seasons,
+        failed_seasons=failed_seasons,
+        degraded=degraded,
+        maintenance=maintenance,
+        retry_after=retry_after,
+    )
 
 
 async def poll_once() -> int:

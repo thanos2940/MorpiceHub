@@ -131,6 +131,9 @@ async def my_subtitle_requests(
             .limit(_PAGE_SIZE)
         ).all())
 
+    degraded: dict[str, str] = {}
+    maintenance: list[str] = []
+    retry_after: int | None = None
     if omnisub.configured:
         cutoff = utcnow() - _INLINE_REFRESH_AGE
         stale = [
@@ -138,9 +141,14 @@ async def my_subtitle_requests(
             if r.status in subtitles.ACTIVE_REQUEST_STATUSES and ensure_utc(r.updated_at) < cutoff
         ][:_INLINE_REFRESH]
         if stale:
-            refreshed = await subtitles.refresh_many(None, stale)
-            refreshed_by_id = {r.id: r for r in refreshed if r.id is not None}
+            refresh_result = await subtitles.refresh_many_with_status(None, stale)
+            refreshed_by_id = {r.id: r for r in refresh_result.rows if r.id is not None}
             rows = [refreshed_by_id.get(r.id, r) for r in rows]
+            degraded = refresh_result.degraded
+            maintenance = refresh_result.maintenance
+            retry_after = refresh_result.retry_after
+        else:
+            degraded, maintenance, retry_after = subtitles.omnisub_health_snapshot()
 
     groups = subtitles.group_rows(rows)
     items = [
@@ -157,11 +165,16 @@ async def my_subtitle_requests(
     ]
     with Session(engine, expire_on_commit=False) as session:
         subtitles.mark_seen(session, user)
-    return {
+    payload: dict[str, Any] = {
         "configured": omnisub.configured,
         "language": omnisub.language,
         "requests": items,
+        "degraded": degraded,
+        "maintenance": maintenance,
     }
+    if retry_after is not None:
+        payload["retry_after"] = retry_after
+    return payload
 
 
 @router.get("/unseen")
@@ -363,13 +376,28 @@ async def get_subtitle_request(
     with Session(engine, expire_on_commit=False) as session:
         row = _load_owned_request(session, request_id, user)
         rows = subtitles.batch_rows(session, row)
+    degraded: dict[str, str] = {}
+    maintenance: list[str] = []
+    retry_after: int | None = None
     if omnisub.configured:
         active = [r for r in rows if r.status in subtitles.ACTIVE_REQUEST_STATUSES]
         if active:
-            refreshed = await subtitles.refresh_many(None, active)
-            refreshed_by_id = {r.id: r for r in refreshed if r.id is not None}
+            refresh_result = await subtitles.refresh_many_with_status(None, active)
+            refreshed_by_id = {r.id: r for r in refresh_result.rows if r.id is not None}
             rows = [refreshed_by_id.get(r.id, r) for r in rows]
-    return {"request": subtitles.public_group(rows, subtitles.is_admin(user))}
+            degraded = refresh_result.degraded
+            maintenance = refresh_result.maintenance
+            retry_after = refresh_result.retry_after
+        else:
+            degraded, maintenance, retry_after = subtitles.omnisub_health_snapshot()
+    payload: dict[str, Any] = {
+        "request": subtitles.public_group(rows, subtitles.is_admin(user)),
+        "degraded": degraded,
+        "maintenance": maintenance,
+    }
+    if retry_after is not None:
+        payload["retry_after"] = retry_after
+    return payload
 
 
 @router.post("/{request_id}/cancel")
@@ -381,7 +409,7 @@ async def cancel_subtitle_request(
     with Session(engine, expire_on_commit=False) as session:
         row = _load_owned_request(session, request_id, user)
     try:
-        rows = await subtitles.cancel_request(None, row)
+        outcome = await subtitles.cancel_request(None, row, with_outcome=True)
     except subtitles.SubtitleError as exc:
         raise _refuse(exc.code, user, exc.extra) from exc
     except OmnisubError as exc:
@@ -392,9 +420,35 @@ async def cancel_subtitle_request(
         else:
             log.warning("Subtitle cancel by %s failed: %s", user.username, exc)
         raise _refuse(exc.code, user, exc.extra, headers=retry_after_headers(exc)) from exc
+    except ServiceMaintenanceError as exc:
+        log.info("Subtitle cancel by %s skipped: %s", user.username, exc)
+        raise _refuse("maintenance", user) from exc
+    except CircuitBreakerOpenError as exc:
+        log.info("Subtitle cancel by %s skipped: %s", user.username, exc)
+        raise _refuse("unreachable", user, headers=retry_after_headers(exc)) from exc
+
+    if isinstance(outcome, subtitles.CancelResult):
+        rows = outcome.rows
+        payload: dict[str, Any] = {
+            "ok": True,
+            "request": subtitles.public_group(rows, subtitles.is_admin(user)),
+        }
+        if outcome.partial:
+            payload["partial"] = True
+            payload["cancelled_count"] = outcome.cancelled_count
+            payload["failed_count"] = outcome.failed_count
+            payload["cancelled_seasons"] = outcome.cancelled_seasons
+            payload["failed_seasons"] = outcome.failed_seasons
+            payload["degraded"] = outcome.degraded
+            payload["maintenance"] = outcome.maintenance
+            if outcome.retry_after is not None:
+                payload["retry_after"] = outcome.retry_after
+            payload["message"] = subtitles.partial_cancel_message(outcome, user.locale)
+        return payload
+
     return {
         "ok": True,
-        "request": subtitles.public_group(rows, subtitles.is_admin(user)),
+        "request": subtitles.public_group(outcome, subtitles.is_admin(user)),
     }
 
 

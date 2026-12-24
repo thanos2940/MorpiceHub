@@ -120,9 +120,9 @@ describe("aligned frontend timeouts and SSE streamChat watchdogs", () => {
       queue_id: 99,
       action: "blocklist_and_research",
     });
-    // Standard read and fast mutation preserve DEFAULT_TIMEOUT_MS (15_000 ms).
-    await apiMod.api.me();
     await apiMod.api.cancelSubtitles(7);
+    // Standard read preserves DEFAULT_TIMEOUT_MS (15_000 ms).
+    await apiMod.api.me();
 
     assert.deepEqual(
       clock.scheduled.map((t) => t.ms),
@@ -132,7 +132,7 @@ describe("aligned frontend timeouts and SSE streamChat watchdogs", () => {
         apiMod.MULTI_HOP_MUTATION_TIMEOUT_MS,
         apiMod.MULTI_HOP_MUTATION_TIMEOUT_MS,
         apiMod.MULTI_HOP_MUTATION_TIMEOUT_MS,
-        apiMod.DEFAULT_TIMEOUT_MS,
+        apiMod.MULTI_HOP_MUTATION_TIMEOUT_MS,
         apiMod.DEFAULT_TIMEOUT_MS,
       ],
     );
