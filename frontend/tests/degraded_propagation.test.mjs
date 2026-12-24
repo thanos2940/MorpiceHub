@@ -206,10 +206,10 @@ test("Requests tracks leavingLoadFailed with error banner, amber EmptyState, and
     /subscribeApiCache<[\s\S]*?>\("\/requests\/leaving-soon",\s*\(data\)\s*=>\s*\{[\s\S]*?setLeavingLoadFailed\(false\);[\s\S]*?setLeavingLoading\(false\);/,
   );
 
-  // fetchLeavingSoon guards stale/aborted responses, clears on success, and warns + sets leavingLoadFailed on error
+  // fetchLeavingSoon guards stale/aborted responses, clears on success, and sets leavingLoadFailed on error
   assert.match(
     requestsSrc,
-    /const fetchLeavingSoon = useCallback\(async \(forceOrSignal\?: boolean \| AbortSignal\) => \{[\s\S]*?const seq = \+\+leavingSeqRef\.current;[\s\S]*?if \(signal\?\.aborted \|\| seq !== leavingSeqRef\.current\) return;[\s\S]*?setLeavingLoadFailed\(false\);[\s\S]*?catch \(err\) \{[\s\S]*?if \(isAbortError\(err\) \|\| seq !== leavingSeqRef\.current\) return;[\s\S]*?console\.warn\([\s\S]*?setLeavingLoadFailed\(true\);[\s\S]*?finally \{[\s\S]*?if \(!signal\?\.aborted && seq === leavingSeqRef\.current\) setLeavingLoading\(false\);/,
+    /const fetchLeavingSoon = useCallback\(async \(forceOrSignal\?: boolean \| AbortSignal\) => \{[\s\S]*?const seq = \+\+leavingSeqRef\.current;[\s\S]*?if \(signal\?\.aborted \|\| seq !== leavingSeqRef\.current\) return;[\s\S]*?setLeavingLoadFailed\(false\);[\s\S]*?catch \(err\) \{[\s\S]*?if \(isAbortError\(err\) \|\| seq !== leavingSeqRef\.current\) return;[\s\S]*?setLeavingLoadFailed\(true\);[\s\S]*?finally \{[\s\S]*?if \(!signal\?\.aborted && seq === leavingSeqRef\.current\) setLeavingLoading\(false\);/,
   );
 
   // The tab passes both states and one retry down to the lazy section

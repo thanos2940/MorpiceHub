@@ -1551,7 +1551,6 @@ export default function RequestsPage() {
         if (isAbortError(err) || !mountedRef.current || baseSeq !== requestsSeqRef.current) {
           return;
         }
-        console.warn("Could not refresh older user requests:", err);
       } finally {
         if (olderRefreshAbortRef.current === controller) {
           olderRefreshAbortRef.current = null;
@@ -1679,7 +1678,6 @@ export default function RequestsPage() {
       setLeavingMaintenance(res.maintenance ?? []);
     } catch (err) {
       if (isAbortError(err) || seq !== leavingSeqRef.current) return;
-      console.warn("Could not fetch leaving soon items:", err);
       setLeavingLoadFailed(true);
     } finally {
       if (!signal?.aborted && seq === leavingSeqRef.current) setLeavingLoading(false);
@@ -1806,7 +1804,6 @@ export default function RequestsPage() {
     } catch (err) {
       if (isAbortError(err) || seq !== requestsSeqRef.current) return;
       lastRequestsPayloadRef.current = null;
-      console.warn("Could not fetch user requests:", err);
       // Otherwise a failed load looks exactly like "you have no requests".
       loadFailedRef.current = true;
       setLoadFailed(true);
@@ -1845,7 +1842,6 @@ export default function RequestsPage() {
       setHasMore(Boolean(res.has_more));
     } catch (err) {
       if (isAbortError(err) || seq !== requestsSeqRef.current) return;
-      console.warn("Could not load older user requests:", err);
       setLoadMoreError(true);
     } finally {
       setLoadingMore(false);
@@ -1989,7 +1985,6 @@ export default function RequestsPage() {
       })
       .catch((err) => {
         if (isAbortError(err) || seq !== searchSeqRef.current) return;
-        console.warn("Discover search error:", err);
         setCandidates([]);
         setSearchMaintenance(false);
         setSearchError(true);
@@ -2155,7 +2150,6 @@ export default function RequestsPage() {
           });
         }
       } catch (err: unknown) {
-        console.error("Auto-search error:", err);
         const { message: error, diagnostic } = resolveRequestMutationError(
           err,
           t,
@@ -2232,7 +2226,6 @@ export default function RequestsPage() {
         }
         void fetchMyRequests();
       } catch (err: unknown) {
-        console.error("Create request failed:", err);
         const { message, diagnostic } = resolveRequestMutationError(
           err,
           t,
@@ -2331,7 +2324,6 @@ export default function RequestsPage() {
       }
       void fetchMyRequests();
     } catch (err: unknown) {
-      console.error("Cancel request failed:", err);
       const { message } = resolveRequestMutationError(err, t, t("requests.failedToCancel"));
       setCancelError(message);
       if (

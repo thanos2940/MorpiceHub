@@ -87,6 +87,21 @@ try {
   }
   console.log("✓ All request mutations refresh only fetchMyRequests()");
 
+  // 2f. Catch blocks suppress raw console noise while keeping UI error states and mutation error mapping
+  assert(
+    !/\bconsole\.(?:warn|error)\b/.test(src),
+    "Requests.tsx must not emit raw console.warn or console.error logs",
+  );
+  assert(src.includes("setLoadFailed(true)"), "Requests.tsx must preserve setLoadFailed(true)");
+  assert(src.includes("setLeavingLoadFailed(true)"), "Requests.tsx must preserve setLeavingLoadFailed(true)");
+  assert(src.includes("setLoadMoreError(true)"), "Requests.tsx must preserve setLoadMoreError(true)");
+  assert(src.includes("setSearchError(true)"), "Requests.tsx must preserve setSearchError(true)");
+  assert(
+    src.includes("resolveRequestMutationError("),
+    "Requests.tsx must preserve resolveRequestMutationError for mutation errors",
+  );
+  console.log("✓ Requests.tsx omits raw console.warn/console.error while preserving UI error handling");
+
   // 3. Behavioral concurrency, polling & failure-isolation verification
   const calls = { myRequests: 0, mySubtitles: 0, leavingSoon: 0 };
   let reqDeferred = createDeferred();
