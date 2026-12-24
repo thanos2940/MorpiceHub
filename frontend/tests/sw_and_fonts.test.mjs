@@ -39,21 +39,40 @@ test("main.tsx defers production SW registration until window load with bounded 
   assert.match(mainSrc, /navigator\.serviceWorker\.getRegistrations\(\)/);
 });
 
-test("sw.js uses build-hash placeholder, fetches index.html once with reload, and populates both root and index cache entries", async () => {
+const IMMUTABLE_ASSETS_CACHE = "morpicehub-assets-v1";
+
+test("sw.js uses build-hash placeholder, fetches index.html once with reload, populates canonical shell keys, and caches hashed bundles in IMMUTABLE_ASSETS_CACHE", async () => {
   assert.match(
     swSrc,
     /const CACHE_NAME = "morpicehub-pwa-__BUILD_HASH__";/,
     "CACHE_NAME in public/sw.js must use the build-hash placeholder token",
   );
+  assert.match(
+    swSrc,
+    /const IMMUTABLE_ASSETS_CACHE = "morpicehub-assets-v1";/,
+    "IMMUTABLE_ASSETS_CACHE must be defined as a dedicated persistent cache",
+  );
 
   // Execute sw.js in a minimal Worker-like sandbox to test install precaching behavior directly.
   const listeners = {};
-  const addedRequests = [];
+  const addedByCache = new Map();
   const fetchedRequests = [];
-  const cachedResponses = new Map();
+  const cachedResponsesByCache = new Map([
+    [SW_CACHE_PLACEHOLDER_TOKEN, new Map()],
+    [
+      IMMUTABLE_ASSETS_CACHE,
+      new Map([
+        [
+          "/hub/assets/vendor-Bpfrarll.js",
+          { ok: true, status: 200, text: async () => "/* existing vendor */" },
+        ],
+      ]),
+    ],
+  ]);
 
   const indexHtmlBody = `
     <script type="module" src="/hub/assets/index-ABC12345.js"></script>
+    <script type="module" src="/hub/assets/vendor-Bpfrarll.js"></script>
     <link rel="stylesheet" href="/hub/assets/index-DEF67890.css" />
   `;
 
@@ -77,22 +96,38 @@ test("sw.js uses build-hash placeholder, fetches index.html once with reload, an
     };
   }
 
-  const fakeCache = {
-    async add(reqOrUrl) {
-      const entry =
-        typeof reqOrUrl === "string"
-          ? { url: reqOrUrl, cache: "default" }
-          : { url: reqOrUrl.url, cache: reqOrUrl.cache };
-      addedRequests.push(entry);
-    },
-    async put(reqOrUrl, response) {
-      const key = typeof reqOrUrl === "string" ? reqOrUrl : reqOrUrl.url;
-      cachedResponses.set(key, response);
-    },
-    async match(url) {
-      return cachedResponses.get(url);
-    },
-  };
+  function getOrCreateCacheMap(cacheName) {
+    if (!cachedResponsesByCache.has(cacheName)) {
+      cachedResponsesByCache.set(cacheName, new Map());
+    }
+    return cachedResponsesByCache.get(cacheName);
+  }
+
+  function makeFakeCache(cacheName) {
+    const store = getOrCreateCacheMap(cacheName);
+    if (!addedByCache.has(cacheName)) {
+      addedByCache.set(cacheName, []);
+    }
+    const addedList = addedByCache.get(cacheName);
+    return {
+      async add(reqOrUrl) {
+        const entry =
+          typeof reqOrUrl === "string"
+            ? { url: reqOrUrl, cache: "default" }
+            : { url: reqOrUrl.url, cache: reqOrUrl.cache };
+        addedList.push(entry);
+        store.set(entry.url, { ok: true, status: 200 });
+      },
+      async put(reqOrUrl, response) {
+        const key = typeof reqOrUrl === "string" ? reqOrUrl : reqOrUrl.url;
+        store.set(key, response);
+      },
+      async match(reqOrUrl) {
+        const key = typeof reqOrUrl === "string" ? reqOrUrl : reqOrUrl.url;
+        return store.get(key);
+      },
+    };
+  }
 
   const sandbox = {
     URL,
@@ -114,15 +149,20 @@ test("sw.js uses build-hash placeholder, fetches index.html once with reload, an
           ok: true,
           status: 200,
           async json() {
-            return { assets: [] };
+            return {
+              assets: [
+                "assets/vendor-Bpfrarll.js",
+                "assets/lazy-route-11111111.js",
+              ],
+            };
           },
         };
       }
       throw new Error(`Unexpected fetch during install: ${entry.url}`);
     },
     caches: {
-      async open() {
-        return fakeCache;
+      async open(cacheName) {
+        return makeFakeCache(cacheName);
       },
     },
     self: {
@@ -144,7 +184,9 @@ test("sw.js uses build-hash placeholder, fetches index.html once with reload, an
   });
   await waitUntilPromise;
 
-  const byUrl = new Map(addedRequests.map((r) => [r.url, r.cache]));
+  const shellAdded = new Map((addedByCache.get(SW_CACHE_PLACEHOLDER_TOKEN) || []).map((r) => [r.url, r.cache]));
+  const assetsAdded = new Map((addedByCache.get(IMMUTABLE_ASSETS_CACHE) || []).map((r) => [r.url, r.cache]));
+  const shellCached = cachedResponsesByCache.get(SW_CACHE_PLACEHOLDER_TOKEN);
 
   // Removed duplicates and large install-only icons must not be precached.
   for (const excluded of [
@@ -154,7 +196,7 @@ test("sw.js uses build-hash placeholder, fetches index.html once with reload, an
     "/hub/icons/icon-maskable-192.png",
     "/hub/icons/icon-maskable-512.png",
   ]) {
-    assert.strictEqual(byUrl.has(excluded), false, `${excluded} should not be precached on install`);
+    assert.strictEqual(shellAdded.has(excluded), false, `${excluded} should not be precached on install`);
   }
 
   // index.html must be fetched exactly once with cache: "reload" and /hub/ must NOT be fetched over the network.
@@ -164,49 +206,65 @@ test("sw.js uses build-hash placeholder, fetches index.html once with reload, an
     "install must fetch /hub/index.html exactly once with cache: reload",
   );
   assert.strictEqual(
-    byUrl.has("/hub/"),
+    shellAdded.has("/hub/"),
     false,
     "/hub/ must not be fetched via cache.add during install",
   );
   assert.strictEqual(
-    byUrl.has("/hub/index.html"),
+    shellAdded.has("/hub/index.html"),
     false,
     "/hub/index.html must not be fetched a second time via cache.add",
   );
 
-  // Both /hub/index.html and /hub/ must be populated in cache via cache.put with cloned responses.
-  assert(cachedResponses.has("/hub/index.html"), "install must cache /hub/index.html via cache.put");
-  assert(cachedResponses.has("/hub/"), "install must cache /hub/ via cache.put");
-  assert.strictEqual(await cachedResponses.get("/hub/index.html").text(), indexHtmlBody);
-  assert.strictEqual(await cachedResponses.get("/hub/").text(), indexHtmlBody);
+  // Both /hub/index.html and /hub/ must be populated in CACHE_NAME via cache.put with cloned responses.
+  assert(shellCached.has("/hub/index.html"), "install must cache /hub/index.html via cache.put");
+  assert(shellCached.has("/hub/"), "install must cache /hub/ via cache.put");
+  assert.strictEqual(await shellCached.get("/hub/index.html").text(), indexHtmlBody);
+  assert.strictEqual(await shellCached.get("/hub/").text(), indexHtmlBody);
 
-  // Manifest must still use cache: "reload".
+  // Manifest must still use cache: "reload" in CACHE_NAME.
   assert.strictEqual(
-    byUrl.get("/hub/manifest.webmanifest"),
+    shellAdded.get("/hub/manifest.webmanifest"),
     "reload",
-    "/hub/manifest.webmanifest should use cache: \"reload\"",
+    '/hub/manifest.webmanifest should use cache: "reload"',
   );
 
-  // Push notification icon and remaining static icons must use default cache mode.
+  // Push notification icon and remaining static icons must stay in CACHE_NAME with default cache mode.
   for (const iconUrl of [
     "/hub/icons/icon-192.png",
     "/hub/icons/apple-touch-icon.png",
     "/hub/favicon-32x32.png",
     "/hub/favicon.ico",
   ]) {
-    assert.strictEqual(byUrl.get(iconUrl), "default", `${iconUrl} should reuse HTTP cache (default)`);
+    assert.strictEqual(shellAdded.get(iconUrl), "default", `${iconUrl} should reuse HTTP cache (default) in CACHE_NAME`);
   }
 
-  // Hashed bundles discovered from index.html must use default cache mode.
+  // Hashed /assets/ bundles must be stored in IMMUTABLE_ASSETS_CACHE, not CACHE_NAME.
   assert.strictEqual(
-    byUrl.get("/hub/assets/index-ABC12345.js"),
-    "default",
-    "Discovered JS bundle should reuse HTTP cache",
+    shellAdded.has("/hub/assets/index-ABC12345.js"),
+    false,
+    "Hashed JS bundle must not be added to CACHE_NAME",
   );
   assert.strictEqual(
-    byUrl.get("/hub/assets/index-DEF67890.css"),
+    assetsAdded.get("/hub/assets/index-ABC12345.js"),
     "default",
-    "Discovered CSS bundle should reuse HTTP cache",
+    "New discovered JS bundle should be added to IMMUTABLE_ASSETS_CACHE",
+  );
+  assert.strictEqual(
+    assetsAdded.get("/hub/assets/index-DEF67890.css"),
+    "default",
+    "New discovered CSS bundle should be added to IMMUTABLE_ASSETS_CACHE",
+  );
+  assert.strictEqual(
+    assetsAdded.get("/hub/assets/lazy-route-11111111.js"),
+    "default",
+    "New manifest /assets/ chunk should be added to IMMUTABLE_ASSETS_CACHE",
+  );
+  // Regression: already-cached immutable bundle must NOT be re-downloaded on deploy.
+  assert.strictEqual(
+    assetsAdded.has("/hub/assets/vendor-Bpfrarll.js"),
+    false,
+    "Unchanged hashed bundle already in IMMUTABLE_ASSETS_CACHE must not be re-fetched via add()",
   );
 });
 
@@ -214,33 +272,95 @@ function createSwSandbox({
   swCode = swSrc,
   scope = "https://example.test/hub/",
   origin = "https://example.test",
-  existingCaches = ["morpicehub-pwa-v12", SW_CACHE_PLACEHOLDER_TOKEN],
+  existingCaches = ["morpicehub-pwa-v12", SW_CACHE_PLACEHOLDER_TOKEN, IMMUTABLE_ASSETS_CACHE],
   navigationPreload = undefined,
   fetchImpl = async () => {
     throw new Error("unexpected fetch");
   },
   initialCacheEntries = new Map(),
+  initialCaches = null,
 } = {}) {
   const listeners = {};
   const deletedCaches = [];
+  const cacheOpenCalls = [];
   const cacheMatchCalls = [];
   const cachePutCalls = [];
+  const cacheDeleteCalls = [];
   const fetchCalls = [];
   let claimed = false;
 
-  const cacheStore = new Map(initialCacheEntries);
-
-  const fakeCache = {
-    async put(req, res) {
-      const key = typeof req === "string" ? req : req.url;
-      cachePutCalls.push({ key, res });
-      cacheStore.set(key, res);
-    },
-    async match(req) {
-      const key = typeof req === "string" ? req : req.url;
-      return cacheStore.get(key);
-    },
+  const normalizeKey = (reqOrUrl, ignoreSearch = false) => {
+    const raw = typeof reqOrUrl === "string" ? reqOrUrl : reqOrUrl.url;
+    try {
+      const parsed = new URL(raw, origin);
+      if (ignoreSearch) {
+        parsed.search = "";
+      }
+      return parsed.href;
+    } catch {
+      return raw;
+    }
   };
+
+  // Named caches map: cacheName -> Map<normalizedHref, Response>
+  const cachesMap = new Map();
+  for (const name of existingCaches) {
+    cachesMap.set(name, new Map());
+  }
+
+  if (initialCaches) {
+    for (const [cacheName, entries] of Object.entries(initialCaches)) {
+      const store = cachesMap.get(cacheName) || new Map();
+      for (const [k, v] of entries) {
+        store.set(normalizeKey(k), v);
+      }
+      cachesMap.set(cacheName, store);
+    }
+  } else if (initialCacheEntries.size > 0) {
+    const defaultStore = cachesMap.get(SW_CACHE_PLACEHOLDER_TOKEN) || new Map();
+    for (const [k, v] of initialCacheEntries) {
+      defaultStore.set(normalizeKey(k), v);
+    }
+    cachesMap.set(SW_CACHE_PLACEHOLDER_TOKEN, defaultStore);
+  }
+
+  function makeCacheHandle(cacheName) {
+    if (!cachesMap.has(cacheName)) {
+      cachesMap.set(cacheName, new Map());
+    }
+    const store = cachesMap.get(cacheName);
+    return {
+      async put(req, res) {
+        const rawKey = typeof req === "string" ? req : req.url;
+        const key = normalizeKey(rawKey);
+        cachePutCalls.push({ cacheName, key: rawKey, normalizedKey: key, res });
+        store.set(key, res);
+      },
+      async match(req, opts = {}) {
+        const rawKey = typeof req === "string" ? req : req.url;
+        const key = normalizeKey(rawKey, Boolean(opts && opts.ignoreSearch));
+        cacheMatchCalls.push({ cacheName, key: rawKey, opts });
+        if (store.has(key)) return store.get(key);
+        if (opts && opts.ignoreSearch) {
+          for (const [storedKey, val] of store.entries()) {
+            if (normalizeKey(storedKey, true) === key) {
+              return val;
+            }
+          }
+        }
+        return undefined;
+      },
+      async keys() {
+        return Array.from(store.keys()).map((url) => ({ url }));
+      },
+      async delete(req) {
+        const rawKey = typeof req === "string" ? req : req.url;
+        const key = normalizeKey(rawKey);
+        cacheDeleteCalls.push({ cacheName, key: rawKey, normalizedKey: key });
+        return store.delete(key);
+      },
+    };
+  }
 
   const sandbox = {
     URL,
@@ -255,19 +375,31 @@ function createSwSandbox({
     },
     caches: {
       async keys() {
-        return [...existingCaches];
+        return Array.from(cachesMap.keys());
       },
       async delete(key) {
         deletedCaches.push(key);
-        return true;
+        return cachesMap.delete(key);
       },
-      async open() {
-        return fakeCache;
+      async open(cacheName) {
+        cacheOpenCalls.push(cacheName);
+        return makeCacheHandle(cacheName);
       },
-      async match(req, opts) {
-        const key = typeof req === "string" ? req : req.url;
-        cacheMatchCalls.push({ key, opts });
-        return cacheStore.get(key);
+      async match(req, opts = {}) {
+        const rawKey = typeof req === "string" ? req : req.url;
+        const key = normalizeKey(rawKey, Boolean(opts && opts.ignoreSearch));
+        cacheMatchCalls.push({ cacheName: "*", key: rawKey, opts });
+        for (const store of cachesMap.values()) {
+          if (store.has(key)) return store.get(key);
+          if (opts && opts.ignoreSearch) {
+            for (const [storedKey, val] of store.entries()) {
+              if (normalizeKey(storedKey, true) === key) {
+                return val;
+              }
+            }
+          }
+        }
+        return undefined;
       },
     },
     self: {
@@ -293,15 +425,19 @@ function createSwSandbox({
   return {
     listeners,
     deletedCaches,
+    cacheOpenCalls,
     cacheMatchCalls,
     cachePutCalls,
+    cacheDeleteCalls,
     fetchCalls,
+    cachesMap,
     getClaimed: () => claimed,
   };
 }
 
-test("sw.js activate deletes prior caches, enables navigationPreload when supported, and handles missing navigationPreload", async () => {
+test("sw.js activate deletes prior shell caches, preserves IMMUTABLE_ASSETS_CACHE, bounds its size, and disables navigationPreload", async () => {
   // 1. Browser with navigationPreload support
+  let preloadDisabled = 0;
   let preloadEnabled = 0;
   const withPreload = createSwSandbox({
     existingCaches: [
@@ -309,8 +445,12 @@ test("sw.js activate deletes prior caches, enables navigationPreload when suppor
       "morpicehub-pwa-v12",
       "morpicehub-pwa-000000000000",
       SW_CACHE_PLACEHOLDER_TOKEN,
+      IMMUTABLE_ASSETS_CACHE,
     ],
     navigationPreload: {
+      async disable() {
+        preloadDisabled += 1;
+      },
       async enable() {
         preloadEnabled += 1;
       },
@@ -325,17 +465,19 @@ test("sw.js activate deletes prior caches, enables navigationPreload when suppor
   });
   await activatePromise;
 
-  assert.strictEqual(preloadEnabled, 1, "activate must call navigationPreload.enable() when supported");
+  assert.strictEqual(preloadDisabled, 1, "activate must call navigationPreload.disable() when supported");
+  assert.strictEqual(preloadEnabled, 0, "activate must not call navigationPreload.enable()");
   assert.deepStrictEqual(
     withPreload.deletedCaches,
     ["morpicehub-pwa-v10", "morpicehub-pwa-v12", "morpicehub-pwa-000000000000"],
-    "activate must delete all prior caches other than the active CACHE_NAME",
+    "activate must delete outdated shell caches while preserving CACHE_NAME and IMMUTABLE_ASSETS_CACHE",
   );
+  assert.strictEqual(withPreload.cachesMap.has(IMMUTABLE_ASSETS_CACHE), true);
   assert.strictEqual(withPreload.getClaimed(), true, "activate must call self.clients.claim()");
 
   // 2. Browser without navigationPreload (e.g. Safari)
   const withoutPreload = createSwSandbox({
-    existingCaches: ["morpicehub-pwa-v12", SW_CACHE_PLACEHOLDER_TOKEN],
+    existingCaches: ["morpicehub-pwa-v12", SW_CACHE_PLACEHOLDER_TOKEN, IMMUTABLE_ASSETS_CACHE],
     navigationPreload: undefined,
   });
 
@@ -348,15 +490,70 @@ test("sw.js activate deletes prior caches, enables navigationPreload when suppor
   await safariActivatePromise;
 
   assert.deepStrictEqual(withoutPreload.deletedCaches, ["morpicehub-pwa-v12"]);
+  assert.strictEqual(withoutPreload.cachesMap.has(IMMUTABLE_ASSETS_CACHE), true);
   assert.strictEqual(withoutPreload.getClaimed(), true);
 
-  // 3. Push notification handlers remain registered
+  // 3. Pruning IMMUTABLE_ASSETS_CACHE beyond 120 entries deletes oldest non-active entries while keeping active entry bundles
+  const immutableEntries = [];
+  // Put active entry bundles at the very front (oldest) to prove they are protected from pruning.
+  immutableEntries.push(["/hub/assets/vendor-ACTIVE01.js", new Response("vendor")]);
+  immutableEntries.push(["/hub/assets/index-ACTIVE02.css", new Response("css")]);
+  for (let i = 0; i < 123; i += 1) {
+    immutableEntries.push([`/hub/assets/chunk-${String(i).padStart(3, "0")}.js`, new Response(`c${i}`)]);
+  }
+  const activeIndexHtml = new Response(
+    `<script type="module" src="/hub/assets/vendor-ACTIVE01.js"></script><link rel="stylesheet" href="/hub/assets/index-ACTIVE02.css">`,
+    { status: 200, headers: { "Content-Type": "text/html" } },
+  );
+  const pruneEnv = createSwSandbox({
+    existingCaches: [SW_CACHE_PLACEHOLDER_TOKEN, IMMUTABLE_ASSETS_CACHE],
+    initialCaches: {
+      [SW_CACHE_PLACEHOLDER_TOKEN]: [["/hub/index.html", activeIndexHtml]],
+      [IMMUTABLE_ASSETS_CACHE]: immutableEntries,
+    },
+  });
+
+  let pruneActivatePromise;
+  pruneEnv.listeners.activate({
+    waitUntil(p) {
+      pruneActivatePromise = p;
+    },
+  });
+  await pruneActivatePromise;
+
+  const remainingAssets = pruneEnv.cachesMap.get(IMMUTABLE_ASSETS_CACHE);
+  assert.strictEqual(remainingAssets.size, 120, "IMMUTABLE_ASSETS_CACHE must be bounded to 120 entries");
+  assert.strictEqual(
+    remainingAssets.has("https://example.test/hub/assets/vendor-ACTIVE01.js"),
+    true,
+    "Active entry JS bundle must not be pruned even when oldest",
+  );
+  assert.strictEqual(
+    remainingAssets.has("https://example.test/hub/assets/index-ACTIVE02.css"),
+    true,
+    "Active entry CSS bundle must not be pruned even when oldest",
+  );
+  // The 5 oldest non-active chunks (000..004) should have been pruned; chunk-005 should remain.
+  for (let i = 0; i < 5; i += 1) {
+    assert.strictEqual(
+      remainingAssets.has(`https://example.test/hub/assets/chunk-${String(i).padStart(3, "0")}.js`),
+      false,
+      `Oldest non-active chunk-${String(i).padStart(3, "0")}.js should be pruned`,
+    );
+  }
+  assert.strictEqual(
+    remainingAssets.has("https://example.test/hub/assets/chunk-005.js"),
+    true,
+    "Newer non-active chunks within cap must be retained",
+  );
+
+  // 4. Push notification handlers remain registered
   assert.strictEqual(typeof withPreload.listeners.push, "function");
   assert.strictEqual(typeof withPreload.listeners.pushsubscriptionchange, "function");
   assert.strictEqual(typeof withPreload.listeners.notificationclick, "function");
 });
 
-test("stampServiceWorkerCacheVersion deterministically hashes fixture dist outputs, rotates on asset changes, and evicts prior caches on activate", async () => {
+test("stampServiceWorkerCacheVersion deterministically hashes fixture dist outputs, rotates on asset changes, and preserves IMMUTABLE_ASSETS_CACHE on activate", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "morpicehub-sw-stamp-"));
   const createFixture = (name, overrides = {}) => {
     const dir = path.join(tmpBase, name);
@@ -405,6 +602,7 @@ test("stampServiceWorkerCacheVersion deterministically hashes fixture dist outpu
       "stamped dist/sw.js must not retain the placeholder token",
     );
     assert.match(stampedA1, new RegExp(`const CACHE_NAME = "${resA1.cacheName}";`));
+    assert.match(stampedA1, new RegExp(`const IMMUTABLE_ASSETS_CACHE = "${IMMUTABLE_ASSETS_CACHE}";`));
 
     // Changing any tracked input (asset, index.html, manifest, or icon) must rotate the hash.
     const dirB = createFixture("build-b", {
@@ -420,11 +618,19 @@ test("stampServiceWorkerCacheVersion deterministically hashes fixture dist outpu
     const resC = stampServiceWorkerCacheVersion(dirC);
     assert.notStrictEqual(resC.hash, resA1.hash, "changed icons must produce a new build hash");
 
-    // Running activate on the newly stamped worker must evict legacy v12 and prior hashed caches.
+    // Running activate on the newly stamped worker must evict legacy v12 and prior hashed caches
+    // while keeping both the active shell cache and IMMUTABLE_ASSETS_CACHE (and its unchanged bundles).
     const stampedB = fs.readFileSync(path.join(dirB, "sw.js"), "utf8");
+    const unchangedVendor = new Response("/* unchanged vendor */", {
+      status: 200,
+      headers: { "Content-Type": "application/javascript" },
+    });
     const envB = createSwSandbox({
       swCode: stampedB,
-      existingCaches: ["morpicehub-pwa-v12", resA1.cacheName, resB.cacheName],
+      existingCaches: ["morpicehub-pwa-v12", resA1.cacheName, resB.cacheName, IMMUTABLE_ASSETS_CACHE],
+      initialCaches: {
+        [IMMUTABLE_ASSETS_CACHE]: [["/hub/assets/vendor-Bpfrarll.js", unchangedVendor]],
+      },
     });
     let activatePromise;
     envB.listeners.activate({
@@ -437,7 +643,13 @@ test("stampServiceWorkerCacheVersion deterministically hashes fixture dist outpu
     assert.deepStrictEqual(
       envB.deletedCaches,
       ["morpicehub-pwa-v12", resA1.cacheName],
-      "stamped worker activate must evict legacy v12 and prior hashed caches while keeping active cache",
+      "stamped worker activate must evict legacy v12 and prior hashed caches while keeping active cache and IMMUTABLE_ASSETS_CACHE",
+    );
+    // Regression assertion: activating a new build hash must NOT evict unchanged /assets/ bundles.
+    assert.strictEqual(
+      envB.cachesMap.get(IMMUTABLE_ASSETS_CACHE)?.get("https://example.test/hub/assets/vendor-Bpfrarll.js"),
+      unchangedVendor,
+      "activating a new build hash must preserve unchanged /assets/ bundles in IMMUTABLE_ASSETS_CACHE",
     );
     assert.strictEqual(envB.getClaimed(), true);
   } finally {
@@ -445,71 +657,114 @@ test("stampServiceWorkerCacheVersion deterministically hashes fixture dist outpu
   }
 });
 
-test("sw.js navigation handler consumes event.preloadResponse, falls back to fetch, and serves offline shell", async () => {
-  // 1. Uses event.preloadResponse without calling fetch(request)
-  const preloadedHtml = new Response("<html><body>preloaded</body></html>", {
+test("sw.js navigation handler serves cached shell cache-first with zero fetches, caches misses under canonical shell keys, and serves bilingual 503 offline", async () => {
+  // 1. Warm navigation (cache hit on INDEX_URL) returns cached shell immediately with ZERO fetch() calls.
+  const precachedShell = new Response("<html><body>precached shell</body></html>", {
     status: 200,
     headers: { "Content-Type": "text/html; charset=utf-8" },
   });
-  const preloadEnv = createSwSandbox();
-  let respondPromise;
-  preloadEnv.listeners.fetch({
-    request: { url: "https://example.test/hub/requests", method: "GET", mode: "navigate" },
-    preloadResponse: Promise.resolve(preloadedHtml),
-    respondWith(p) {
-      respondPromise = p;
+  const warmEnv = createSwSandbox({
+    initialCaches: {
+      [SW_CACHE_PLACEHOLDER_TOKEN]: [["/hub/index.html", precachedShell]],
+    },
+    fetchImpl: async () => {
+      throw new Error("Warm navigation must not call fetch()");
     },
   });
-  assert(respondPromise, "navigation must call event.respondWith()");
-  const preloadResult = await respondPromise;
-  assert.strictEqual(preloadResult, preloadedHtml, "navigation must return event.preloadResponse when present");
-  assert.strictEqual(preloadEnv.fetchCalls.length, 0, "navigation must not call fetch() when preloadResponse is available");
+  let warmRespondPromise;
+  warmEnv.listeners.fetch({
+    request: { url: "https://example.test/hub/requests?tab=pending", method: "GET", mode: "navigate" },
+    respondWith(p) {
+      warmRespondPromise = p;
+    },
+  });
+  assert(warmRespondPromise, "navigation must call event.respondWith()");
+  const warmResult = await warmRespondPromise;
+  assert.strictEqual(warmResult, precachedShell, "warm navigation must return cached INDEX_URL shell");
+  assert.strictEqual(
+    warmEnv.fetchCalls.length,
+    0,
+    "Regression: warm navigation must incur zero fetch() calls",
+  );
   await new Promise((r) => setImmediate(r));
-  assert.strictEqual(preloadEnv.cachePutCalls.length, 1, "valid HTML preload response must be cached");
+  assert.strictEqual(warmEnv.cachePutCalls.length, 0, "warm navigation must not write duplicate route entries");
 
-  // 2. Falls back to fetch(request) when event.preloadResponse is absent/undefined
-  const fetchedHtml = new Response("<html><body>fetched</body></html>", {
+  // 2. Warm navigation with only ROOT_URL cached also returns immediately with ZERO fetch() calls.
+  const rootShell = new Response("<html><body>root shell</body></html>", {
     status: 200,
     headers: { "Content-Type": "text/html; charset=utf-8" },
   });
-  const fetchFallbackEnv = createSwSandbox({
+  const rootWarmEnv = createSwSandbox({
+    initialCaches: {
+      [SW_CACHE_PLACEHOLDER_TOKEN]: [["/hub/", rootShell]],
+    },
+    fetchImpl: async () => {
+      throw new Error("Warm navigation on ROOT_URL must not call fetch()");
+    },
+  });
+  let rootRespondPromise;
+  rootWarmEnv.listeners.fetch({
+    request: { url: "https://example.test/hub/chat", method: "GET", mode: "navigate" },
+    respondWith(p) {
+      rootRespondPromise = p;
+    },
+  });
+  const rootResult = await rootRespondPromise;
+  assert.strictEqual(rootResult, rootShell, "warm navigation must fall back to cached ROOT_URL");
+  assert.strictEqual(rootWarmEnv.fetchCalls.length, 0, "warm navigation on ROOT_URL must incur zero fetch() calls");
+
+  // 3. Cache miss falls back to fetch(request) and caches clones under canonical INDEX_URL and ROOT_URL (not route URL).
+  const fetchedHtml = new Response("<html><body>fetched shell</body></html>", {
+    status: 200,
+    headers: { "Content-Type": "text/html; charset=utf-8" },
+  });
+  const missEnv = createSwSandbox({
     fetchImpl: async () => fetchedHtml,
   });
-  let fallbackRespondPromise;
-  fetchFallbackEnv.listeners.fetch({
-    request: { url: "https://example.test/hub/chat", method: "GET", mode: "navigate" },
-    preloadResponse: Promise.resolve(undefined),
+  let missRespondPromise;
+  missEnv.listeners.fetch({
+    request: { url: "https://example.test/hub/requests", method: "GET", mode: "navigate" },
     respondWith(p) {
-      fallbackRespondPromise = p;
+      missRespondPromise = p;
     },
   });
-  const fallbackResult = await fallbackRespondPromise;
-  assert.strictEqual(fallbackResult, fetchedHtml);
-  assert.strictEqual(fetchFallbackEnv.fetchCalls.length, 1, "navigation must call fetch() when preloadResponse is undefined");
+  const missResult = await missRespondPromise;
+  assert.strictEqual(missResult, fetchedHtml);
+  assert.strictEqual(missEnv.fetchCalls.length, 1, "cache-miss navigation must fall back to fetch()");
+  await new Promise((r) => setImmediate(r));
+  const putKeys = missEnv.cachePutCalls.map((c) => c.key).sort();
+  assert.deepStrictEqual(
+    putKeys,
+    ["/hub/", "/hub/index.html"],
+    "cache-miss navigation must store clones only under canonical INDEX_URL and ROOT_URL, never under the visited route URL",
+  );
+  assert.strictEqual(
+    missEnv.cachesMap.get(SW_CACHE_PLACEHOLDER_TOKEN).has("https://example.test/hub/requests"),
+    false,
+    "visited route URL must not be stored as a separate cache entry",
+  );
 
-  // 3. Offline navigation falls back to precached /hub/index.html
-  const precachedShell = new Response("<html><body>offline shell</body></html>", {
+  // 4. Cache miss + non-HTML response is returned without caching.
+  const nonHtmlResponse = new Response('{"error":"bad gateway"}', {
     status: 200,
-    headers: { "Content-Type": "text/html" },
+    headers: { "Content-Type": "application/json" },
   });
-  const offlineEnv = createSwSandbox({
-    fetchImpl: async () => {
-      throw new TypeError("Failed to fetch");
-    },
-    initialCacheEntries: new Map([["/hub/index.html", precachedShell]]),
+  const nonHtmlEnv = createSwSandbox({
+    fetchImpl: async () => nonHtmlResponse,
   });
-  let offlineRespondPromise;
-  offlineEnv.listeners.fetch({
+  let nonHtmlPromise;
+  nonHtmlEnv.listeners.fetch({
     request: { url: "https://example.test/hub/subtitles", method: "GET", mode: "navigate" },
-    preloadResponse: Promise.reject(new TypeError("Network error")),
     respondWith(p) {
-      offlineRespondPromise = p;
+      nonHtmlPromise = p;
     },
   });
-  const offlineResult = await offlineRespondPromise;
-  assert.strictEqual(offlineResult, precachedShell, "offline navigation must fall back to precached index.html");
+  const nonHtmlResult = await nonHtmlPromise;
+  assert.strictEqual(nonHtmlResult, nonHtmlResponse);
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(nonHtmlEnv.cachePutCalls.length, 0, "non-HTML navigation response must not be cached");
 
-  // 4. Offline navigation without any cached shell returns bilingual 503 text
+  // 5. Cache miss + network failure returns bilingual 503 offline text.
   const emptyOfflineEnv = createSwSandbox({
     fetchImpl: async () => {
       throw new TypeError("Failed to fetch");
@@ -526,17 +781,41 @@ test("sw.js navigation handler consumes event.preloadResponse, falls back to fet
   assert.strictEqual(emptyOfflineResult.status, 503);
   const offlineText = await emptyOfflineResult.text();
   assert.match(offlineText, /MorpiceHub is currently offline/);
+  assert.match(offlineText, /Το MorpiceHub δεν είναι διαθέσιμο εκτός σύνδεσης/);
 });
 
-test("sw.js bypasses /api/ and cross-origin requests without respondWith or caches.match", async () => {
+test("sw.js bypasses /api/ and cross-origin requests and routes /assets/ vs unhashed icons to their respective caches", async () => {
   const cachedAsset = new Response("console.log('ok');", {
     status: 200,
     headers: { "Content-Type": "application/javascript" },
   });
+  const cachedIcon = new Response("PNG", {
+    status: 200,
+    headers: { "Content-Type": "image/png" },
+  });
+  const fetchedNewAsset = new Response("console.log('new');", {
+    status: 200,
+    headers: { "Content-Type": "application/javascript" },
+  });
+  const fetchedNewIcon = new Response("ICO", {
+    status: 200,
+    headers: { "Content-Type": "image/x-icon" },
+  });
+
   const env = createSwSandbox({
-    initialCacheEntries: new Map([
-      ["https://example.test/hub/assets/index-ABC12345.js", cachedAsset],
-    ]),
+    initialCaches: {
+      [IMMUTABLE_ASSETS_CACHE]: [
+        ["https://example.test/hub/assets/index-ABC12345.js", cachedAsset],
+      ],
+      [SW_CACHE_PLACEHOLDER_TOKEN]: [
+        ["https://example.test/hub/icons/icon-192.png", cachedIcon],
+      ],
+    },
+    fetchImpl: async (req) => {
+      const url = typeof req === "string" ? req : req.url;
+      if (url.includes("/assets/")) return fetchedNewAsset;
+      return fetchedNewIcon;
+    },
   });
 
   const bypassedUrls = [
@@ -574,7 +853,7 @@ test("sw.js bypasses /api/ and cross-origin requests without respondWith or cach
     "bypassed API and cross-origin requests must incur zero caches.match() lookups",
   );
 
-  // Same-origin static assets still use cache-first via event.respondWith()
+  // Same-origin /assets/ bundle hits IMMUTABLE_ASSETS_CACHE without fetching
   let assetRespondPromise;
   env.listeners.fetch({
     request: {
@@ -586,10 +865,65 @@ test("sw.js bypasses /api/ and cross-origin requests without respondWith or cach
       assetRespondPromise = p;
     },
   });
-  assert(assetRespondPromise, "same-origin static assets must still be handled by SW");
+  assert(assetRespondPromise, "same-origin /assets/ bundle must be handled by SW");
   const assetResult = await assetRespondPromise;
   assert.strictEqual(assetResult, cachedAsset);
-  assert.strictEqual(env.cacheMatchCalls.length, 1);
+  assert.strictEqual(env.cacheMatchCalls[0].cacheName, IMMUTABLE_ASSETS_CACHE);
+
+  // Same-origin unhashed icon hits CACHE_NAME without fetching
+  let iconRespondPromise;
+  env.listeners.fetch({
+    request: {
+      url: "https://example.test/hub/icons/icon-192.png",
+      method: "GET",
+      mode: "no-cors",
+    },
+    respondWith(p) {
+      iconRespondPromise = p;
+    },
+  });
+  const iconResult = await iconRespondPromise;
+  assert.strictEqual(iconResult, cachedIcon);
+  assert.strictEqual(env.cacheMatchCalls[1].cacheName, SW_CACHE_PLACEHOLDER_TOKEN);
+
+  // Cache miss on /assets/ writes to IMMUTABLE_ASSETS_CACHE; cache miss on icon writes to CACHE_NAME
+  let newAssetPromise;
+  env.listeners.fetch({
+    request: {
+      url: "https://example.test/hub/assets/chunk-NEW999.js",
+      method: "GET",
+      mode: "cors",
+    },
+    respondWith(p) {
+      newAssetPromise = p;
+    },
+  });
+  assert.strictEqual(await newAssetPromise, fetchedNewAsset);
+
+  let newIconPromise;
+  env.listeners.fetch({
+    request: {
+      url: "https://example.test/hub/favicon.ico",
+      method: "GET",
+      mode: "no-cors",
+    },
+    respondWith(p) {
+      newIconPromise = p;
+    },
+  });
+  assert.strictEqual(await newIconPromise, fetchedNewIcon);
+
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(
+    env.cachePutCalls.find((c) => c.key.includes("chunk-NEW999.js"))?.cacheName,
+    IMMUTABLE_ASSETS_CACHE,
+    "New /assets/ bundle must be written to IMMUTABLE_ASSETS_CACHE",
+  );
+  assert.strictEqual(
+    env.cachePutCalls.find((c) => c.key.includes("favicon.ico"))?.cacheName,
+    SW_CACHE_PLACEHOLDER_TOKEN,
+    "Unhashed icon must be written to CACHE_NAME",
+  );
 });
 
 test("index.html gates Google Fonts on non-Apple user agents and keeps noscript fallback", () => {
