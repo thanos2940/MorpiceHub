@@ -12,6 +12,7 @@ immutable metadata longest.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import functools
 import hashlib
 import http.cookiejar
@@ -20,7 +21,8 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Generic, Literal, TypeVar
@@ -90,6 +92,30 @@ def _cap_timeout_to_remaining(
         write=_cap(base_timeout.write),
         pool=_cap(base_timeout.pool),
     )
+
+
+_request_deadline_var: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "_request_deadline_var", default=None
+)
+
+
+@contextmanager
+def scoped_request_deadline(seconds: float) -> Iterator[float]:
+    """Scope a shared monotonic deadline in `_request_deadline_var`.
+
+    Nested blocks keep the earlier (tighter) deadline so an inner operation can
+    never extend an outer caller's budget.
+    """
+    existing = _request_deadline_var.get()
+    candidate = time.monotonic() + float(seconds)
+    if existing is not None and existing <= candidate:
+        yield existing
+        return
+    token = _request_deadline_var.set(candidate)
+    try:
+        yield candidate
+    finally:
+        _request_deadline_var.reset(token)
 
 
 class _CookielessJar(http.cookiejar.CookieJar):
@@ -981,6 +1007,7 @@ class ServiceClient:
         json: Any = None,
         headers: dict[str, str] | None = None,
         base_url: str | None = None,
+        deadline: float | None = None,
     ) -> Any:
         base = self._require()
         target_base = base_url.rstrip("/") if base_url is not None else base
@@ -988,9 +1015,20 @@ class ServiceClient:
         merged = {**self._headers(), **(headers or {})}
         body = json if json is not None else json_body
 
+        ctx_deadline = _request_deadline_var.get()
+        if deadline is not None and ctx_deadline is not None:
+            effective_deadline: float | None = min(deadline, ctx_deadline)
+        else:
+            effective_deadline = deadline if deadline is not None else ctx_deadline
+
         try:
             response = await self._send(
-                method, url, params=params, json=body, headers=merged
+                method,
+                url,
+                params=params,
+                json=body,
+                headers=merged,
+                deadline=effective_deadline,
             )
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             raise IntegrationError(self.name, format_transport_error(exc)) from exc

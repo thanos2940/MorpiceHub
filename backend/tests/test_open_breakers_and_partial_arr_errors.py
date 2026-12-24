@@ -23,6 +23,7 @@ from app.integrations.downloads import (
     get_admin_stuck_downloads_summary,
     get_filtered_download_telemetry,
 )
+from app.integrations.plex import plex
 from app.integrations.pulsarr import pulsarr
 from app.integrations.qbittorrent import qbittorrent
 from app.integrations.tautulli import tautulli
@@ -686,3 +687,125 @@ def test_remediate_download_all_arr_succeed_zero_matches_returns_404(
 
     assert resp.status_code == 404
     assert resp.json()["error_code"] == "queue_item_not_found"
+
+
+# ---------------------------------------------------------------------------
+# 5. Summarized Arr tag-sync failure logging & Plex identity outage logging
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_ensure_library_searchable_tags_summarizes_partial_failures_and_logs_items_at_debug(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "rad-key")
+
+    items = [
+        {"id": i, "title": f"Movie {i}", "monitored": True, "hasFile": False, "genres": ["Drama"], "tags": []}
+        for i in range(1, 5)
+    ]
+
+    async def fake_put(path: str, json: dict):
+        movie_id = int(path.rsplit("/", 1)[-1])
+        if movie_id >= 2:
+            raise IntegrationError(
+                "radarr",
+                f"HTTP 500 apikey=arrsecret{movie_id}",
+                status_code=500,
+            )
+        return json
+
+    monkeypatch.setattr(radarr, "get_category_tag_ids", AsyncMock(return_value={"anime": 1, "non-anime": 2}))
+    monkeypatch.setattr(radarr, "get_library_items", AsyncMock(return_value=items))
+    monkeypatch.setattr(radarr, "put", fake_put)
+
+    with caplog.at_level(logging.DEBUG, logger="app.integrations.arr"):
+        updated = await radarr.ensure_library_searchable_tags()
+
+    assert int(updated) == 1
+    assert getattr(updated, "had_errors", False) is True
+    assert getattr(updated, "error_count", 0) == 3
+
+    arr_warnings = [
+        r for r in caplog.records
+        if r.name == "app.integrations.arr" and r.levelno >= logging.WARNING
+    ]
+    assert len(arr_warnings) == 1
+    assert "3 item(s)" in arr_warnings[0].message
+    assert "arrsecret" not in arr_warnings[0].message
+
+    arr_debug = [
+        r for r in caplog.records
+        if r.name == "app.integrations.arr"
+        and r.levelno == logging.DEBUG
+        and "Failed to ensure searchable tag for" in r.message
+    ]
+    assert len(arr_debug) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc",
+    [
+        ServiceMaintenanceError("plex"),
+        CircuitBreakerOpenError("plex", retry_after=30),
+    ],
+)
+async def test_plex_get_machine_identifier_logs_debug_during_maintenance_and_open_breaker(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    exc: Exception,
+):
+    monkeypatch.setattr(plex, "base_url", "http://plex.test:32400")
+    monkeypatch.setattr(plex, "token", "plex-token")
+    monkeypatch.setattr(plex, "get", AsyncMock(side_effect=exc))
+
+    with caplog.at_level(logging.DEBUG, logger="app.integrations.plex"):
+        machine_id = await plex.get_machine_identifier()
+
+    assert machine_id is None
+    assert not [
+        r for r in caplog.records
+        if r.name == "app.integrations.plex" and r.levelno >= logging.WARNING
+    ]
+    debug_records = [
+        r for r in caplog.records
+        if r.name == "app.integrations.plex" and r.levelno == logging.DEBUG
+    ]
+    assert len(debug_records) == 1
+    assert "Could not read Plex machine identifier" in debug_records[0].message
+
+
+@pytest.mark.asyncio
+async def test_plex_get_machine_identifier_logs_sanitized_warning_on_generic_error(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    monkeypatch.setattr(plex, "base_url", "http://plex.test:32400")
+    monkeypatch.setattr(plex, "token", "plex-token")
+    monkeypatch.setattr(
+        plex,
+        "get",
+        AsyncMock(
+            side_effect=IntegrationError(
+                "plex",
+                "HTTP 500 X-Plex-Token=topsecret999",
+                status_code=500,
+            )
+        ),
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="app.integrations.plex"):
+        machine_id = await plex.get_machine_identifier()
+
+    assert machine_id is None
+    warnings = [
+        r for r in caplog.records
+        if r.name == "app.integrations.plex" and r.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    assert "Could not read Plex machine identifier" in warnings[0].message
+    assert "topsecret999" not in warnings[0].message
+

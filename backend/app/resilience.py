@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
@@ -236,13 +237,16 @@ async def run_bounded_batch(
     concurrency: int = 5,
     abort_exceptions: tuple[type[BaseException], ...] | None = None,
     abort_event: asyncio.Event | None = None,
+    deadline: float | None = None,
 ) -> BatchOutcome[T, R]:
     """Run ``worker(item)`` concurrently with a semaphore limit and abort-on-unavailability.
 
     As soon as any item raises an exception in ``abort_exceptions`` (by default
     ``CircuitBreakerOpenError`` or ``ServiceMaintenanceError``), ``abort_event`` is set
-    so pending items are skipped without invoking ``worker``. Non-abort exceptions are
-    captured per item in ``BatchOutcome.errors`` so partial progress is preserved.
+    so pending items are skipped without invoking ``worker``. When ``deadline`` (a
+    ``time.monotonic()`` timestamp) is provided and expires, pending items are likewise
+    skipped so partial progress is preserved without exceeding the caller's budget.
+    Non-abort exceptions are captured per item in ``BatchOutcome.errors``.
     """
     item_list = list(items)
     if not item_list:
@@ -257,12 +261,15 @@ async def run_bounded_batch(
     stop = abort_event if abort_event is not None else asyncio.Event()
     aborted_by: BaseException | None = None
 
+    def _deadline_expired() -> bool:
+        return deadline is not None and time.monotonic() >= deadline
+
     async def _run_one(item: T) -> BatchItemOutcome[T, R]:
         nonlocal aborted_by
-        if stop.is_set():
+        if stop.is_set() or _deadline_expired():
             return BatchItemOutcome(item=item, skipped=True)
         async with sem:
-            if stop.is_set():
+            if stop.is_set() or _deadline_expired():
                 return BatchItemOutcome(item=item, skipped=True)
             try:
                 value = await worker(item)

@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 import logging
+import time
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 import respx
 
+from app.integrations import arr as arr_mod
+from app.integrations import base as base_mod
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
     CircuitBreakerOpenError,
     IntegrationError,
     ServiceMaintenanceError,
+    scoped_request_deadline,
 )
+from app.resilience import run_bounded_batch
+from app.services import admin_ops
 
 
 @pytest.fixture
@@ -464,3 +471,225 @@ async def test_non_transient_errors_log_sanitized_warning_and_continue(
     assert len(update_errors) == 1
     assert len(caplog.records) == 1
     assert "sonarrsecret999" not in caplog.records[0].message
+
+
+# ---------------------------------------------------------------------------
+# 5. Monotonic deadline propagation, nested inheritance, and Arr workflow caps
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_service_client_request_forwards_explicit_and_scoped_deadlines(
+    configured_radarr,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    recorded_deadlines: list[float | None] = []
+
+    async def fake_send(method: str, url: str, **kwargs):
+        recorded_deadlines.append(kwargs.get("deadline"))
+        return httpx.Response(200, json={"ok": True})
+
+    monkeypatch.setattr(configured_radarr, "_send", fake_send)
+
+    # Default: no deadline active -> None
+    await configured_radarr.get("/api/v3/tag")
+    assert recorded_deadlines[-1] is None
+
+    # Explicit deadline argument is forwarded
+    explicit = time.monotonic() + 10.0
+    await configured_radarr.get("/api/v3/tag", deadline=explicit)
+    assert recorded_deadlines[-1] == explicit
+
+    # Scoped context deadline is forwarded
+    with scoped_request_deadline(15.0) as scoped:
+        await configured_radarr.get("/api/v3/tag")
+        assert recorded_deadlines[-1] == scoped
+
+        # Tighter explicit deadline wins over wider context deadline
+        tighter = scoped - 5.0
+        await configured_radarr.get("/api/v3/tag", deadline=tighter)
+        assert recorded_deadlines[-1] == tighter
+
+        # Wider explicit deadline does not extend tighter context deadline
+        wider = scoped + 30.0
+        await configured_radarr.get("/api/v3/tag", deadline=wider)
+        assert recorded_deadlines[-1] == scoped
+
+
+def test_scoped_request_deadline_nested_inheritance(monkeypatch: pytest.MonkeyPatch):
+    now = [1000.0]
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: now[0])
+
+    with scoped_request_deadline(25.0) as outer:
+        assert outer == 1025.0
+        now[0] = 1010.0
+        # Inner 25s would be 1035.0 (> 1025.0): must keep outer 1025.0
+        with scoped_request_deadline(25.0) as inner_same:
+            assert inner_same == 1025.0
+            assert base_mod._request_deadline_var.get() == 1025.0
+        # Inner 5s is 1015.0 (< 1025.0): tightens to 1015.0, restores 1025.0 on exit
+        with scoped_request_deadline(5.0) as inner_tighter:
+            assert inner_tighter == 1015.0
+            assert base_mod._request_deadline_var.get() == 1015.0
+        assert base_mod._request_deadline_var.get() == 1025.0
+
+    assert base_mod._request_deadline_var.get() is None
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_add_or_search_respects_shared_deadline_and_stops_subsequent_calls(
+    configured_radarr,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    now = [2000.0]
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: now[0])
+
+    def slow_lookup(_request: httpx.Request) -> httpx.Response:
+        # Simulate lookup consuming the entire 35s budget.
+        now[0] += arr_mod.ARR_ADD_OR_SEARCH_DEADLINE_SECONDS + 1.0
+        return httpx.Response(
+            200,
+            json=[{"title": "Dune", "year": 2021, "tmdbId": 438631}],
+        )
+
+    lookup_route = respx.get("http://radarr.test:7878/api/v3/movie/lookup").mock(
+        side_effect=slow_lookup
+    )
+    library_route = respx.get("http://radarr.test:7878/api/v3/movie").respond(json=[])
+
+    with pytest.raises(IntegrationError) as exc_info:
+        await configured_radarr.add_or_search_movie(term="Dune", year=2021)
+
+    assert lookup_route.call_count == 1
+    # Deadline expired before get_by_external_id -> no second HTTP request made.
+    assert library_route.call_count == 0
+    assert "timed out" in str(exc_info.value).lower() or "deadline" in str(exc_info.value).lower()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_blocklist_and_research_and_admin_ops_share_nested_deadline(
+    configured_radarr,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    now = [3000.0]
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: now[0])
+
+    seen_deadlines: list[float | None] = []
+    orig_send = configured_radarr._send
+
+    async def spy_send(method: str, url: str, **kwargs):
+        seen_deadlines.append(kwargs.get("deadline"))
+        return await orig_send(method, url, **kwargs)
+
+    monkeypatch.setattr(configured_radarr, "_send", spy_send)
+
+    def slow_secondary_delete(_request: httpx.Request) -> httpx.Response:
+        # Consume 20s during the secondary queue item delete (leaving 5s of the 25s budget).
+        now[0] += 20.0
+        return httpx.Response(200, json={})
+
+    def slow_primary_delete(_request: httpx.Request) -> httpx.Response:
+        # Consume the remaining 6s during the primary delete so research cannot fire.
+        now[0] += 6.0
+        return httpx.Response(200, json={})
+
+    secondary_route = respx.delete("http://radarr.test:7878/api/v3/queue/202").mock(
+        side_effect=slow_secondary_delete
+    )
+    primary_route = respx.delete("http://radarr.test:7878/api/v3/queue/201").mock(
+        side_effect=slow_primary_delete
+    )
+    command_route = respx.post("http://radarr.test:7878/api/v3/command").respond(
+        status_code=201, json={"id": 9}
+    )
+
+    with pytest.raises(admin_ops.AdminOpsError) as exc_info:
+        await admin_ops._execute_arr_blocklist_and_research(
+            configured_radarr,
+            "blocklist_and_research",
+            [201, 202],
+            item_id=55,
+        )
+
+    assert exc_info.value.error_code == "blocklist_failed"
+    assert secondary_route.call_count == 1
+    assert primary_route.call_count == 1
+    # Research command must NOT be sent because the shared 25s deadline expired.
+    assert command_route.call_count == 0
+    # Outer deadline (3025.0) was inherited by blocklist_and_research, never extended.
+    assert len(seen_deadlines) == 3
+    assert all(d == 3000.0 + arr_mod.ARR_BLOCKLIST_DEADLINE_SECONDS for d in seen_deadlines)
+
+
+@pytest.mark.asyncio
+async def test_run_bounded_batch_deadline_cutoff_skips_pending_items(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from app import resilience as resilience_mod
+
+    now = [4000.0]
+    monkeypatch.setattr(resilience_mod.time, "monotonic", lambda: now[0])
+
+    processed: list[int] = []
+
+    async def worker(item: int) -> int:
+        processed.append(item)
+        now[0] += 3.0
+        return item * 10
+
+    outcome = await run_bounded_batch(
+        [1, 2, 3, 4, 5],
+        worker,
+        concurrency=1,
+        deadline=4005.0,
+    )
+
+    assert processed == [1, 2]
+    assert outcome.values == [10, 20]
+    assert outcome.skipped_count == 3
+    assert outcome.aborted is False
+    assert outcome.has_errors is False
+
+
+@pytest.mark.asyncio
+async def test_ensure_library_searchable_tags_deadline_cutoff_clears_cache_and_returns_partial(
+    configured_radarr,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from app import resilience as resilience_mod
+
+    now = [5000.0]
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(resilience_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(arr_mod, "ARR_TAG_SYNC_CONCURRENCY", 1)
+    monkeypatch.setattr(arr_mod, "ARR_TAG_SYNC_DEADLINE_SECONDS", 10.0)
+
+    items = [
+        {"id": i, "title": f"Movie {i}", "monitored": True, "hasFile": False, "genres": ["Drama"], "tags": []}
+        for i in range(1, 6)
+    ]
+    put_ids: list[int] = []
+    cache_clears = 0
+
+    async def fake_put(path: str, json: dict):
+        put_ids.append(int(path.rsplit("/", 1)[-1]))
+        now[0] += 6.0  # Item 1 -> 5006, Item 2 -> 5012 (>= 5010 deadline)
+        return json
+
+    def spy_clear():
+        nonlocal cache_clears
+        cache_clears += 1
+
+    monkeypatch.setattr(configured_radarr, "get_category_tag_ids", AsyncMock(return_value={"anime": 1, "non-anime": 2}))
+    monkeypatch.setattr(configured_radarr, "get_library_items", AsyncMock(return_value=items))
+    monkeypatch.setattr(configured_radarr, "put", fake_put)
+    monkeypatch.setattr(configured_radarr, "_clear_library_caches", spy_clear)
+
+    updated = await configured_radarr.ensure_library_searchable_tags()
+
+    assert updated == 2
+    assert put_ids == [1, 2]
+    assert cache_clears == 1
+

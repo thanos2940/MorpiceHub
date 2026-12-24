@@ -21,7 +21,7 @@ from app.async_utils import empty_dict
 from app.db import engine, open_session
 from app.integrations import downloads as downloads_mod
 from app.integrations import onboarding
-from app.integrations.arr import radarr, sonarr
+from app.integrations.arr import ARR_BLOCKLIST_DEADLINE_SECONDS, radarr, sonarr
 from app.integrations.base import (
     CircuitBreakerOpenError,
     IntegrationError,
@@ -30,6 +30,7 @@ from app.integrations.base import (
     is_service_in_maintenance,
     log_integration_failure,
     sanitize_error_message,
+    scoped_request_deadline,
 )
 from app.integrations.omnisub import OmnisubError, omnisub
 from app.integrations.pulsarr import pulsarr
@@ -555,16 +556,17 @@ async def _execute_arr_blocklist_and_research(
 ) -> dict[str, Any]:
     """Delete secondary season-pack queue items, then blocklist & research primary."""
     try:
-        # Delete any secondary records sharing a season pack first, then blocklist & research once.
-        for extra_qid in qids[1:]:
-            await client.delete_queue_item(
-                extra_qid, remove_from_client=True, blocklist=True
+        with scoped_request_deadline(ARR_BLOCKLIST_DEADLINE_SECONDS):
+            # Delete any secondary records sharing a season pack first, then blocklist & research once.
+            for extra_qid in qids[1:]:
+                await client.delete_queue_item(
+                    extra_qid, remove_from_client=True, blocklist=True
+                )
+            res = await client.blocklist_and_research(
+                qids[0],
+                item_id=item_id,
+                episode_ids=episode_ids or None,
             )
-        res = await client.blocklist_and_research(
-            qids[0],
-            item_id=item_id,
-            episode_ids=episode_ids or None,
-        )
     except IntegrationError as exc:
         raise AdminOpsError(
             "upstream",
