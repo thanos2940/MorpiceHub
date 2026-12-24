@@ -956,6 +956,7 @@ export default function SubtitlesPage() {
 
   const askAi = useCallback(
     (req: SubtitleRequestItem) => {
+      if (offlineRef.current) return;
       navigate("/", {
         state: {
           prompt: t("subtitles.askAiPrompt", { title: req.title }),
@@ -1623,6 +1624,7 @@ export default function SubtitlesPage() {
                 {activeSheetIsFailure && (
                   <button
                     type="button"
+                    disabled={offline}
                     onClick={() => {
                       const target = activeSheetRequest;
                       closeCardActions();
@@ -2111,6 +2113,7 @@ const RequestCard = memo(function RequestCard({
               ) : (
                 <button
                   type="button"
+                  disabled={offline}
                   onClick={() => onAskAi(request)}
                   className="btn btn-tinted btn-wrap min-w-0 flex-1 gap-1.5 px-4"
                 >

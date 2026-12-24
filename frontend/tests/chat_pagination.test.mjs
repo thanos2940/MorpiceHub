@@ -143,7 +143,7 @@ describe("Chat.tsx pagination and load-earlier wiring", () => {
     assert.match(src, /t\("chat\.loadingEarlier"\)/);
     assert.match(src, /t\("chat\.loadEarlierFailed"\)/);
     assert.match(src, /t\("chat\.retryLoadEarlier"\)/);
-    assert.match(src, /disabled=\{loadingEarlier\}/);
+    assert.match(src, /disabled=\{loadingEarlier \|\| offline\}/);
   });
 
   it("resets pagination state via resetPaginationState on resetChatLocal, openConversation, and forceNew sends", () => {

@@ -2356,6 +2356,7 @@ export default function RequestsPage() {
 
   const askAssistantForRequest = useCallback(
     (item: UserRequestItem) => {
+      if (offlineRef.current) return;
       const prompt = item.held_reason
         ? t("requests.askAssistantHeldPrompt", { title: item.title })
         : item.status === "stuck"
@@ -3489,6 +3490,7 @@ export const RequestCard = memo(function RequestCard({
             {showAskAssistant && (
               <button
                 type="button"
+                disabled={offline}
                 onClick={() => onAskAssistant(item)}
                 aria-label={`${t("requests.askAssistant")} — ${item.title}`}
                 className="btn btn-sm btn-tinted btn-wrap gap-1.5"

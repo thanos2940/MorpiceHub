@@ -2176,7 +2176,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   }, [conversationId, clearReconcilingConfirmations]);
 
   const loadEarlierMessages = useCallback(async () => {
-    if (loadingEarlierRef.current) return;
+    if (loadingEarlierRef.current || offlineRef.current) return;
     const targetConvId = conversationIdRef.current;
     const cursor = nextBeforeIdRef.current;
     if (targetConvId == null || cursor == null || !hasMoreMessagesRef.current) {
@@ -2402,28 +2402,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     [loadHistory],
   );
 
-  const handleConversationDeleteError = useCallback(
-    (pending: PendingConversationDelete) => {
-      if (!mountedRef.current) return;
-      setHistory((prev) => {
-        if (prev.some((c) => c.id === pending.item.id)) return prev;
-        const next = [...prev];
-        next.splice(Math.min(pending.index, next.length), 0, pending.item);
-        return next;
-      });
-      if (!hasPendingConversationDeleteRef.current()) {
-        setToast({
-          id: `delete-chat-${pending.item.id}-${Date.now()}`,
-          type: "error",
-          title: t("chat.deleteFailedTitle"),
-          message: t("chat.deleteFailedMessage"),
-        });
-      }
-    },
-    [t],
-  );
-
-  const handleConversationDeleteUndo = useCallback(
+  const restoreDeletedConversation = useCallback(
     (pending: PendingConversationDelete) => {
       setHistory((prev) => {
         if (prev.some((c) => c.id === pending.item.id)) return prev;
@@ -2446,9 +2425,32 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           syncChatUrl(pending.previousConversationId, { replace: true });
         }
       }
-      setToast(null);
     },
     [syncChatUrl],
+  );
+
+  const handleConversationDeleteError = useCallback(
+    (pending: PendingConversationDelete) => {
+      if (!mountedRef.current) return;
+      restoreDeletedConversation(pending);
+      if (!hasPendingConversationDeleteRef.current()) {
+        setToast({
+          id: `delete-chat-${pending.item.id}-${Date.now()}`,
+          type: "error",
+          title: t("chat.deleteFailedTitle"),
+          message: t("chat.deleteFailedMessage"),
+        });
+      }
+    },
+    [restoreDeletedConversation, t],
+  );
+
+  const handleConversationDeleteUndo = useCallback(
+    (pending: PendingConversationDelete) => {
+      restoreDeletedConversation(pending);
+      setToast(null);
+    },
+    [restoreDeletedConversation],
   );
 
   const handleConversationDeleteFlush = useCallback((toastId: string) => {
@@ -2488,6 +2490,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   const removeConversation = useCallback(
     (id: number) => {
+      if (offlineRef.current) return;
       const currentHistory = historyRef.current;
       const index = currentHistory.findIndex((c) => c.id === id);
       if (index === -1) return;
@@ -2542,6 +2545,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const resolveConfirmation = useCallback(
     async (messageId: string, token: string, ratingKey?: string) => {
       if (isBusy()) return;
+      if (offlineRef.current) return;
       const target = messagesRef.current.find((m) => m.id === messageId);
       const targetConfirm = target?.confirmations?.find((c) => c.token === token);
       if (!targetConfirm) return;
@@ -2718,6 +2722,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   const checkConfirmationStatus = useCallback(
     (messageId: string, token: string) => {
+      if (offlineRef.current) return;
       const convId = conversationIdRef.current;
       if (convId == null) {
         stopReconcilingToken(token);
@@ -2767,6 +2772,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const cancelConfirmation = useCallback(
     async (messageId: string, token: string) => {
       if (isBusy()) return;
+      if (offlineRef.current) return;
       const snapshotConversationId = conversationIdRef.current;
       const snapshotEpoch = getRequestEpoch();
       stopReconcilingToken(token);
@@ -3147,6 +3153,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           onNewChat={startNewChat}
           onOpenConversation={openConversation}
           onRemoveConversation={removeConversation}
+          offline={offline}
         />
       )}
 
@@ -3188,6 +3195,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   onNewChat={startNewChat}
                   onOpenConversation={openConversation}
                   onRemoveConversation={removeConversation}
+                  offline={offline}
                 />
               </Suspense>
             </ChunkErrorBoundary>
@@ -3262,6 +3270,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                       session={activeSession}
                       downloads={activeDownloads}
                       streamMaintenance={streamMaintenance}
+                      offline={offline}
                       lang={lang}
                       onAsk={(prompt, stream) => {
                         const streamOverride = resolveStatusCardAskStream(stream);
@@ -3503,7 +3512,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   )}
                   <button
                     type="button"
-                    disabled={loadingEarlier}
+                    disabled={loadingEarlier || offline}
                     aria-busy={loadingEarlier}
                     onClick={() => void loadEarlierMessages()}
                     className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-full bg-surface-2 px-4 py-2 text-footnote font-medium text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.12),inset_0_0_0_1px_rgb(255_255_255/0.08)] backdrop-blur-md transition-[transform,background-color,opacity] duration-300 ease-spring hover:bg-surface-3 active:scale-95 disabled:pointer-events-none disabled:opacity-60"
@@ -3563,6 +3572,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                       Boolean(message.widgets?.length) ||
                       Boolean(message.confirmations?.some((c) => c.state === "pending")))
                   }
+                  offline={offline}
                 />
               ))}
             </div>
@@ -3997,6 +4007,7 @@ export const ChatHistorySidebar = memo(function ChatHistorySidebar({
   onNewChat,
   onOpenConversation,
   onRemoveConversation,
+  offline = false,
 }: {
   history: ChatHistoryItem[];
   loading?: boolean;
@@ -4007,6 +4018,7 @@ export const ChatHistorySidebar = memo(function ChatHistorySidebar({
   onNewChat: () => void;
   onOpenConversation: (id: number) => void;
   onRemoveConversation: (id: number) => void;
+  offline?: boolean;
 }) {
   const { t } = useTranslation();
 
@@ -4090,8 +4102,9 @@ export const ChatHistorySidebar = memo(function ChatHistorySidebar({
                   </button>
                   <button
                     type="button"
+                    disabled={offline}
                     onClick={() => onRemoveConversation(conversation.id)}
-                    className="hit-44 shrink-0 rounded-lg p-2 text-label-3 opacity-0 transition-all hover:text-danger focus-visible:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100"
+                    className="hit-44 shrink-0 rounded-lg p-2 text-label-3 opacity-0 transition-all hover:text-danger focus-visible:opacity-100 group-hover:opacity-100 disabled:pointer-events-none disabled:opacity-35 disabled:group-hover:opacity-35 [@media(hover:none)]:opacity-100 [@media(hover:none)]:disabled:opacity-35"
                     aria-label={`${t("chat.delete", { defaultValue: lang === "el" ? "Διαγραφή" : "Delete" })} ${conversation.title}`}
                   >
                     <TrashIcon className="h-4 w-4" />
@@ -4100,6 +4113,11 @@ export const ChatHistorySidebar = memo(function ChatHistorySidebar({
               );
             })
           ) : null}
+          {offline && history.length > 0 && (
+            <p className="px-3 pt-2 text-footnote text-label-3">
+              {t("chat.historyDeleteOffline")}
+            </p>
+          )}
         </div>
       </div>
     </SidebarSlot>
@@ -4196,12 +4214,14 @@ export function StatusCard({
   session,
   downloads,
   streamMaintenance = false,
+  offline = false,
   lang,
   onAsk,
 }: {
   session: PlaybackSession | null;
   downloads: DownloadItem[];
   streamMaintenance?: boolean;
+  offline?: boolean;
   lang: "el" | "en";
   onAsk: (prompt: string, stream?: PlaybackSession | null) => void;
 }) {
@@ -4266,14 +4286,16 @@ export function StatusCard({
           </span>
           <button
             type="button"
-            onClick={() =>
+            disabled={offline}
+            onClick={() => {
+              if (offline) return;
               onAsk(
                 struggling
                   ? t("triage.streamFixPrompt", { title: session.title || "Plex" })
                   : t("triage.whyTranscodingPrompt"),
                 session,
-              )
-            }
+              );
+            }}
             className={`btn min-h-[44px] min-w-[44px] shrink-0 px-4 py-2 text-subhead ${struggling ? "btn-filled" : "btn-gray"}`}
           >
             {struggling && (
@@ -4302,7 +4324,9 @@ export function StatusCard({
       {lead && (
         <button
           type="button"
-          onClick={() =>
+          disabled={offline}
+          onClick={() => {
+            if (offline) return;
             onAsk(
               downloadPromptKey === "chat.downloadsStuckPrompt"
                 ? t("chat.downloadsStuckPrompt", {
@@ -4324,9 +4348,9 @@ export function StatusCard({
                           ? "Πότε θα είναι έτοιμα αυτά που κατεβαίνουν;"
                           : "When will the things being downloaded be ready?",
                     }),
-            )
-          }
-          className={`row-press flex min-h-[44px] w-full flex-col justify-center gap-1.5 px-4 py-3 text-left sm:pr-5 ${session ? "sm:pl-[68px]" : "sm:pl-5"}`}
+            );
+          }}
+          className={`row-press flex min-h-[44px] w-full flex-col justify-center gap-1.5 px-4 py-3 text-left sm:pr-5 ${session ? "sm:pl-[68px]" : "sm:pl-5"} disabled:pointer-events-none disabled:opacity-60`}
         >
           <span className="flex w-full flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 text-footnote">
             <span
@@ -4403,6 +4427,7 @@ export const MessageBubble = memo(function MessageBubble({
   resolvedEscalations,
   canRequest = false,
   isBusy,
+  offline = false,
 }: {
   message: ChatMessage;
   username: string;
@@ -4420,6 +4445,7 @@ export const MessageBubble = memo(function MessageBubble({
   resolvedEscalations?: ReadonlyMap<string, ResolvedEscalationState>;
   canRequest?: boolean;
   isBusy?: boolean;
+  offline?: boolean;
 }) {
   const { t } = useTranslation();
   const [mediaHelpers, setMediaHelpers] = useState<MediaHelpers | null>(() => cachedMediaHelpers);
@@ -4637,7 +4663,7 @@ export const MessageBubble = memo(function MessageBubble({
               resolvedApprovalIds={resolvedApprovalIds}
               resolvedEscalations={resolvedEscalations}
               canRequest={canRequest}
-              disabled={isBusy}
+              disabled={Boolean(isBusy) || Boolean(offline)}
             />
           </Suspense>
         </ChunkErrorBoundary>
@@ -4668,7 +4694,7 @@ export const MessageBubble = memo(function MessageBubble({
               <button
                 key={`${label}-${i}`}
                 type="button"
-                disabled={isBusy}
+                disabled={Boolean(isBusy) || Boolean(offline)}
                 onClick={() => onSelectOption?.(option, resolvedIntent)}
                 className={[
                   "btn h-auto min-h-[44px] whitespace-normal px-4 py-2.5 text-left shadow-[inset_0_0_0_1px_rgb(255_255_255/0.07)]",
@@ -4688,7 +4714,7 @@ export const MessageBubble = memo(function MessageBubble({
           code={message.error}
           rawMessage={message.errorText}
           onRetry={canRetry ? handleRetry : undefined}
-          disabled={Boolean(isBusy)}
+          disabled={Boolean(isBusy) || Boolean(offline)}
         />
       )}
 
@@ -4710,6 +4736,7 @@ export const MessageBubble = memo(function MessageBubble({
               confirmation={confirmation}
               username={username}
               isBusy={Boolean(isBusy)}
+              offline={Boolean(offline)}
               onConfirm={(ratingKey) => onConfirm(message.id, confirmation.token, ratingKey)}
               onCancel={() => onCancel(message.id, confirmation.token)}
               onCheckStatus={

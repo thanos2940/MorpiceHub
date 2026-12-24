@@ -35,6 +35,7 @@ export interface ChatHistoryContentProps {
   onNewChat: () => void;
   onOpenConversation: (id: number) => void;
   onRemoveConversation: (id: number) => void;
+  offline?: boolean;
 }
 
 /**
@@ -66,6 +67,7 @@ export const ChatHistorySheet = memo(
       onNewChat,
       onOpenConversation,
       onRemoveConversation,
+      offline = false,
     },
     ref,
   ) {
@@ -95,6 +97,7 @@ export const ChatHistorySheet = memo(
           onNewChat={onNewChat}
           onOpenConversation={onOpenConversation}
           onRemoveConversation={onRemoveConversation}
+          offline={offline}
         />
       </Drawer>
     );
@@ -117,6 +120,7 @@ export const ChatHistoryContent = memo(function ChatHistoryContent({
   onNewChat,
   onOpenConversation,
   onRemoveConversation,
+  offline = false,
 }: ChatHistoryContentProps) {
   const { t } = useTranslation();
 
@@ -193,8 +197,9 @@ export const ChatHistoryContent = memo(function ChatHistoryContent({
                 {/* Always visible: the only way to delete here, for touch, keyboard and screen readers alike. */}
                 <button
                   type="button"
+                  disabled={offline}
                   onClick={() => onRemoveConversation(conversation.id)}
-                  className="flex h-12 w-12 shrink-0 items-center justify-center rounded-[14px] text-label-3 transition-colors hover:text-danger active:bg-danger/[0.14] active:text-danger-text"
+                  className="flex h-12 w-12 shrink-0 items-center justify-center rounded-[14px] text-label-3 transition-colors hover:text-danger active:bg-danger/[0.14] active:text-danger-text disabled:pointer-events-none disabled:opacity-40"
                   aria-label={`${t("chat.delete", { defaultValue: lang === "el" ? "Διαγραφή" : "Delete" })} ${conversation.title}`}
                 >
                   <TrashIcon className="h-[18px] w-[18px]" />
@@ -206,13 +211,15 @@ export const ChatHistoryContent = memo(function ChatHistoryContent({
       ) : null}
       {history.length > 0 && (
         <p className="mt-3 px-3 text-footnote text-label-3">
-          {t("chat.historyDeleteHint", {
-            seconds: UNDO_DELETE_DURATION_SECONDS,
-            defaultValue:
-              lang === "el"
-                ? `Τη διέγραψες κατά λάθος; Μπορείς να την επαναφέρεις μέσα σε ${UNDO_DELETE_DURATION_SECONDS} δευτερόλεπτα.`
-                : `Deleted one by mistake? You can undo within ${UNDO_DELETE_DURATION_SECONDS} seconds.`,
-          })}
+          {offline
+            ? t("chat.historyDeleteOffline")
+            : t("chat.historyDeleteHint", {
+                seconds: UNDO_DELETE_DURATION_SECONDS,
+                defaultValue:
+                  lang === "el"
+                    ? `Τη διέγραψες κατά λάθος; Μπορείς να την επαναφέρεις μέσα σε ${UNDO_DELETE_DURATION_SECONDS} δευτερόλεπτα.`
+                    : `Deleted one by mistake? You can undo within ${UNDO_DELETE_DURATION_SECONDS} seconds.`,
+              })}
         </p>
       )}
     </>
