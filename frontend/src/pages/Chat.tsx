@@ -2674,29 +2674,7 @@ const ChatPage = memo(function ChatPage({
     [loadHistory],
   );
 
-  const handleConversationDeleteError = useCallback(
-    (pending: PendingConversationDelete) => {
-      if (mountedRef.current) {
-        setHistory((prev) => {
-          if (prev.some((c) => c.id === pending.item.id)) return prev;
-          const next = [...prev];
-          next.splice(Math.min(pending.index, next.length), 0, pending.item);
-          return next;
-        });
-      }
-      if (!hasPendingConversationDeleteRef.current()) {
-        showToast({
-          id: `delete-chat-${pending.item.id}-${Date.now()}`,
-          type: "error",
-          title: t("chat.deleteFailedTitle"),
-          message: t("chat.deleteFailedMessage"),
-        });
-      }
-    },
-    [showToast, t],
-  );
-
-  const handleConversationDeleteUndo = useCallback(
+  const restoreDeletedConversation = useCallback(
     (pending: PendingConversationDelete) => {
       if (mountedRef.current) {
         setHistory((prev) => {
@@ -2721,9 +2699,31 @@ const ChatPage = memo(function ChatPage({
           }
         }
       }
+    },
+    [syncChatUrl],
+  );
+
+  const handleConversationDeleteError = useCallback(
+    (pending: PendingConversationDelete) => {
+      restoreDeletedConversation(pending);
+      if (!hasPendingConversationDeleteRef.current()) {
+        showToast({
+          id: `delete-chat-${pending.item.id}-${Date.now()}`,
+          type: "error",
+          title: t("chat.deleteFailedTitle"),
+          message: t("chat.deleteFailedMessage"),
+        });
+      }
+    },
+    [restoreDeletedConversation, showToast, t],
+  );
+
+  const handleConversationDeleteUndo = useCallback(
+    (pending: PendingConversationDelete) => {
+      restoreDeletedConversation(pending);
       dismissToast(pending.toastId);
     },
-    [dismissToast, syncChatUrl],
+    [dismissToast, restoreDeletedConversation],
   );
 
   const handleConversationDeleteFlush = useCallback(
@@ -4480,6 +4480,11 @@ export const ChatHistorySidebar = memo(function ChatHistorySidebar({
               );
             })
           ) : null}
+          {offline && history.length > 0 && (
+            <p className="px-3 pt-2 text-footnote text-label-3">
+              {t("chat.historyDeleteOffline")}
+            </p>
+          )}
         </div>
       </div>
     </SidebarSlot>

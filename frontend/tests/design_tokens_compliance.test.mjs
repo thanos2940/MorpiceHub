@@ -168,8 +168,8 @@ test("Admin consolidated degraded banner and Toast Undo buttons enforce 44px tap
 
   assert.match(
     adminSrc,
-    /const handleRetryQuotas = useCallback\(\(\) => \{\s*void Promise\.all\(\[loadTab\("quotas", true\), loadOverview\(true\)\]\);\s*\}, \[loadTab, loadOverview\]\);/,
-    "Admin.tsx must wire handleRetryQuotas to loadTab('quotas', true) and loadOverview(true)",
+    /const handleRetryQuotas = useCallback\(\(\) => \{\s*void Promise\.all\(\[loadTab\("quotas", true\), loadSummary\(true\)\]\);\s*\}, \[loadTab, loadSummary\]\);/,
+    "Admin.tsx must wire handleRetryQuotas to loadTab('quotas', true) and loadSummary(true)",
   );
   assert.match(
     adminSrc,

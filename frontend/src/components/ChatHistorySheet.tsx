@@ -215,13 +215,9 @@ export const ChatHistoryContent = memo(function ChatHistoryContent({
       ) : null}
       {history.length > 0 && (
         <p className="mt-3 px-3 text-footnote text-label-3">
-          {t("chat.historyDeleteHint", {
-            seconds: UNDO_DELETE_DURATION_SECONDS,
-            defaultValue:
-              lang === "el"
-                ? `Τη διέγραψες κατά λάθος; Μπορείς να την επαναφέρεις μέσα σε ${UNDO_DELETE_DURATION_SECONDS} δευτερόλεπτα.`
-                : `Deleted one by mistake? You can undo within ${UNDO_DELETE_DURATION_SECONDS} seconds.`,
-          })}
+          {offline
+            ? t("chat.historyDeleteOffline")
+            : t("chat.historyDeleteHint", { seconds: UNDO_DELETE_DURATION_SECONDS })}
         </p>
       )}
     </>
