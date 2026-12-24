@@ -38,6 +38,7 @@ from app.integrations.base import (
 from app.resilience import run_bounded_batch
 
 if TYPE_CHECKING:
+    import httpx
     from sqlmodel import Session
 
     from app.models import User
@@ -173,7 +174,9 @@ class PulsarrClient(ServiceClient):
         json: Any = None,
         headers: dict[str, str] | None = None,
         base_url: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
         deadline: float | None = None,
+        max_attempts: int | None = None,
     ) -> Any:
         effective_deadline = _pulsarr_deadline_var.get() if deadline is None else deadline
         return await super().request(
@@ -184,7 +187,9 @@ class PulsarrClient(ServiceClient):
             json=json,
             headers=headers,
             base_url=base_url,
+            timeout=timeout,
             deadline=effective_deadline,
+            max_attempts=max_attempts,
         )
 
     async def healthcheck(self) -> Any:
