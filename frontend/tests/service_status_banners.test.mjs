@@ -397,7 +397,7 @@ test("api.ts, Subtitles.tsx, Requests.tsx, and Chat.tsx wire shared service stat
 
   // Chat.tsx captures and exposes streamMaintenance from api.myStatus
   assert.match(chatSrc, /const \[streamMaintenance, setStreamMaintenance\] = useState\(false\)/);
-  assert.match(chatSrc, /const inMaintenance = Boolean\(mineRes\.value\.maintenance\)/);
+  assert.match(chatSrc, /const inMaintenance = Boolean\(mineRes\.maintenance\)/);
   assert.match(chatSrc, /return \{ activeSession, activeDownloads, streamMaintenance, checkTelemetry \}/);
   assert.match(chatSrc, /home\.streamTelemetryMaintenance/);
 });

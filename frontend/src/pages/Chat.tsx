@@ -759,64 +759,72 @@ export function useChatTelemetry({
   const [activeDownloads, setActiveDownloads] = useState<DownloadItem[]>([]);
   const [streamMaintenance, setStreamMaintenance] = useState(false);
 
-  // Poll for active stream session & active torrent downloads
-  const checkTelemetry = useCallback(async (signal?: AbortSignal) => {
+  // Poll for active stream session independently of download polling
+  const checkStreamTelemetry = useCallback(async (signal?: AbortSignal) => {
     const opts = signal
       ? { signal, revalidate: "await" as const }
       : { revalidate: "await" as const };
     try {
-      const [mineRes, dlRes] = await Promise.allSettled([
-        api.myStatus(opts),
-        api.downloads(opts),
-      ]);
+      const mineRes = await api.myStatus(opts);
       if (signal?.aborted) return;
-      if (mineRes.status === "fulfilled") {
-        const inMaintenance = Boolean(mineRes.value.maintenance);
-        setStreamMaintenance(inMaintenance);
-        const sessions = mineRes.value.sessions ?? [];
-        setActiveSession(sessions[0] ?? null);
-        setAttachedStream((prev) => {
-          const { nextAttachedStream, nextUserDetached } = reconcileAttachedStream(prev, sessions, {
-            userDetached: userDetachedRef.current,
-            isExternalHandoff: externalStreamHandoffRef.current,
-          });
-          userDetachedRef.current = nextUserDetached;
-          return nextAttachedStream;
+      const inMaintenance = Boolean(mineRes.maintenance);
+      setStreamMaintenance(inMaintenance);
+      const sessions = mineRes.sessions ?? [];
+      setActiveSession(sessions[0] ?? null);
+      setAttachedStream((prev) => {
+        const { nextAttachedStream, nextUserDetached } = reconcileAttachedStream(prev, sessions, {
+          userDetached: userDetachedRef.current,
+          isExternalHandoff: externalStreamHandoffRef.current,
         });
-      } else if (
-        !(
-          mineRes.status === "rejected" &&
-          (isAbortError(mineRes.reason) || isUnauthorizedError(mineRes.reason))
-        )
-      ) {
-        setActiveSession(null);
-        setStreamMaintenance(false);
-      }
-      if (dlRes.status === "fulfilled" && dlRes.value.downloads?.length > 0) {
-        setActiveDownloads(dlRes.value.downloads);
-      } else if (
-        !(
-          dlRes.status === "rejected" &&
-          (isAbortError(dlRes.reason) || isUnauthorizedError(dlRes.reason))
-        )
-      ) {
-        setActiveDownloads((prev) => (prev.length === 0 ? prev : []));
-      }
+        userDetachedRef.current = nextUserDetached;
+        return nextAttachedStream;
+      });
     } catch (err) {
       if (isAbortError(err) || isUnauthorizedError(err) || signal?.aborted) return;
       setActiveSession(null);
       setStreamMaintenance(false);
-      setActiveDownloads((prev) => (prev.length === 0 ? prev : []));
     }
   }, [setAttachedStream, userDetachedRef, externalStreamHandoffRef]);
 
-  // Backs right off when there is nothing playing and nothing downloading —
-  // which, for most people most of the time, is the normal state of the hub.
-  // Paused entirely while another tab is in front or the session is expired.
-  usePolling(checkTelemetry, {
+  // Poll for active torrent downloads independently of stream polling
+  const checkDownloadTelemetry = useCallback(async (signal?: AbortSignal) => {
+    const opts = signal
+      ? { signal, revalidate: "await" as const }
+      : { revalidate: "await" as const };
+    try {
+      const dlRes = await api.downloads(opts);
+      if (signal?.aborted) return;
+      if (dlRes.downloads?.length > 0) {
+        setActiveDownloads(dlRes.downloads);
+      } else {
+        setActiveDownloads((prev) => (prev.length === 0 ? prev : []));
+      }
+    } catch (err) {
+      if (isAbortError(err) || isUnauthorizedError(err) || signal?.aborted) return;
+      setActiveDownloads((prev) => (prev.length === 0 ? prev : []));
+    }
+  }, []);
+
+  const checkTelemetry = useCallback(async (signal?: AbortSignal) => {
+    await Promise.allSettled([
+      checkStreamTelemetry(signal),
+      checkDownloadTelemetry(signal),
+    ]);
+  }, [checkStreamTelemetry, checkDownloadTelemetry]);
+
+  // Each domain polls at 12s only when active and backs off to 45s when idle,
+  // paused entirely while another tab is in front or the session is expired.
+  usePolling(checkStreamTelemetry, {
     activeMs: 12_000,
     idleMs: 45_000,
-    isActive: Boolean(activeSession) || activeDownloads.length > 0,
+    isActive: Boolean(activeSession),
+    enabled: active && !sessionExpired,
+  });
+
+  usePolling(checkDownloadTelemetry, {
+    activeMs: 12_000,
+    idleMs: 45_000,
+    isActive: activeDownloads.length > 0,
     enabled: active && !sessionExpired,
   });
 

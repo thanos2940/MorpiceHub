@@ -477,7 +477,8 @@ describe("Session-expired recovery & badge polling pause", () => {
       /if\s*\(recoveringFromOffline\s*\|\|\s*recoveringFromSessionExpiry\)\s*\{\s*emitConnectivityRecovery\(\);/,
     );
 
-    assert.match(chatSrc, /usePolling\(checkTelemetry,[\s\S]*?enabled:\s*active\s*&&\s*!sessionExpired/);
+    assert.match(chatSrc, /usePolling\(checkStreamTelemetry,[\s\S]*?enabled:\s*active\s*&&\s*!sessionExpired/);
+    assert.match(chatSrc, /usePolling\(checkDownloadTelemetry,[\s\S]*?enabled:\s*active\s*&&\s*!sessionExpired/);
     assert.match(requestsSrc, /usePolling\(fetchMyRequests,[\s\S]*?enabled:\s*!sessionExpired/);
     assert.match(subtitlesSrc, /usePolling\(fetchMine,[\s\S]*?enabled:\s*!sessionExpired/);
     assert.match(adminSrc, /usePolling\(pollOverview,[\s\S]*?enabled:\s*!sessionExpired/);

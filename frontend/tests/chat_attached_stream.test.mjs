@@ -239,7 +239,7 @@ describe("Chat.tsx attached stream contracts and localized composer fallbacks", 
 
   it("reconciles attachedStream in checkTelemetry while guarding AbortError and tracking external handoffs", () => {
     assert.match(chatSrc, /reconcileAttachedStream\(prev,\s*sessions,/);
-    assert.match(chatSrc, /isAbortError\(mineRes\.reason\)/);
+    assert.match(chatSrc, /const checkStreamTelemetry =[\s\S]*?isAbortError\(err\)/);
     assert.match(chatSrc, /externalStreamHandoffRef\.current\s*=\s*true/);
     assert.match(chatSrc, /externalStreamHandoffRef\.current\s*=\s*false/);
   });
