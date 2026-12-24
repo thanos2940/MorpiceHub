@@ -80,6 +80,7 @@ import {
   isCompositeDegradedKeyInMaintenance,
 } from "../utils/maintenanceDegraded";
 import { formatDateOnly, formatDateTime } from "./admin/adminFormatters";
+import type { IntegrationActionCoordinator } from "./admin/IntegrationsTab";
 import type { LazyTab, PendingAdminConfirm, Tab } from "./admin/types";
 
 export { formatDateOnly, formatDateTime };
@@ -588,6 +589,9 @@ export default function AdminPage() {
 
   const tabAbortRef = useRef<AbortController | null>(null);
   const tabReqIdRef = useRef(0);
+  const integrationGenRef = useRef(0);
+  const integrationActionsInFlightRef = useRef(0);
+  const integrationForceAbortRef = useRef<AbortController | null>(null);
 
   const loadTab = useCallback(
     async (
@@ -601,6 +605,12 @@ export default function AdminPage() {
       const controller = new AbortController();
       tabAbortRef.current = controller;
       const reqId = ++tabReqIdRef.current;
+      let integrationGen: number | null = null;
+      if (targetTab === "integrations") {
+        integrationForceAbortRef.current?.abort();
+        integrationForceAbortRef.current = null;
+        integrationGen = ++integrationGenRef.current;
+      }
 
       const onExternalAbort = () => controller.abort();
       if (signal) {
@@ -616,7 +626,10 @@ export default function AdminPage() {
         signal: controller.signal,
         ...(revalidate ? { revalidate } : {}),
       };
-      const isStale = () => reqId !== tabReqIdRef.current || controller.signal.aborted;
+      const isStale = () =>
+        reqId !== tabReqIdRef.current ||
+        controller.signal.aborted ||
+        (integrationGen !== null && integrationGen !== integrationGenRef.current);
 
       if (!silent) {
         setTabLoading(true);
@@ -768,6 +781,7 @@ export default function AdminPage() {
     async (signal: AbortSignal) => {
       const current = tabRef.current;
       if (!LIVE_TABS.has(current)) return;
+      if (current === "integrations" && integrationActionsInFlightRef.current > 0) return;
       await loadTab(current, false, signal, loadedTabsRef.current.has(current), "await");
     },
     [loadTab],
@@ -819,8 +833,52 @@ export default function AdminPage() {
     }
   };
 
+  const cancelIntegrationTabRequests = useCallback((abortForceRefresh = true) => {
+    integrationGenRef.current += 1;
+    if (tabRef.current === "integrations") {
+      tabReqIdRef.current += 1;
+      if (tabAbortRef.current) {
+        tabAbortRef.current.abort();
+        tabAbortRef.current = null;
+        setTabLoading(false);
+      }
+    }
+    if (abortForceRefresh) {
+      integrationForceAbortRef.current?.abort();
+      integrationForceAbortRef.current = null;
+    }
+    return integrationGenRef.current;
+  }, []);
+
+  const integrationCoordinator = useMemo<IntegrationActionCoordinator>(
+    () => ({
+      beginAction: ({ abortController } = {}) => {
+        integrationActionsInFlightRef.current += 1;
+        const nextGen = cancelIntegrationTabRequests(true);
+        if (abortController) {
+          integrationForceAbortRef.current = abortController;
+        }
+        return nextGen;
+      },
+      advanceGeneration: ({ abortForceRefresh = true } = {}) =>
+        cancelIntegrationTabRequests(abortForceRefresh),
+      endAction: (abortController) => {
+        if (abortController && integrationForceAbortRef.current === abortController) {
+          integrationForceAbortRef.current = null;
+        }
+        integrationActionsInFlightRef.current = Math.max(
+          0,
+          integrationActionsInFlightRef.current - 1,
+        );
+      },
+      isCurrentGeneration: (generation) => generation === integrationGenRef.current,
+    }),
+    [cancelIntegrationTabRequests],
+  );
+
   const onIntegrationActionComplete = useCallback(
     (service: string) => {
+      cancelIntegrationTabRequests(true);
       const normalized = service.trim().toLowerCase();
       const affectedTabs: Tab[] = [
         "mutations",
@@ -842,7 +900,7 @@ export default function AdminPage() {
       }
       void loadOverview(true);
     },
-    [loadOverview],
+    [cancelIntegrationTabRequests, loadOverview],
   );
 
   const updateEscalation = useCallback(
@@ -1555,6 +1613,7 @@ export default function AdminPage() {
                       onMarkLoaded={handleMarkIntegrationsLoaded}
                       onReloadOverview={handleReloadOverview}
                       onIntegrationActionComplete={onIntegrationActionComplete}
+                      integrationCoordinator={integrationCoordinator}
                       onToast={setToast}
                     />
                   )}
