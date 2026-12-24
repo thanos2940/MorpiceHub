@@ -20,6 +20,7 @@ import {
   type NavigationType,
 } from "react-router-dom";
 
+import { ChatActionButton, ChatBusyContext } from "../components/ChatBusyContext";
 import { useLiveAnnouncer } from "../components/LiveAnnouncer";
 import { MobileChatNoticeSlot } from "../components/MobileChatNoticeSlot";
 import { triggerInPlaceSignIn } from "../components/SessionExpiredBanner";
@@ -3756,16 +3757,17 @@ const ChatPage = memo(function ChatPage({
               </div>
             </>
           ) : (
-            <div
-              ref={messageLogRef}
-              role="log"
-              aria-live="off"
-              tabIndex={-1}
-              aria-label={t("chat.transcriptAria", {
-                defaultValue: lang === "el" ? "Μηνύματα συνομιλίας" : "Chat messages",
-              })}
-              className="space-y-6 pb-2 pt-3 focus:outline-none"
-            >
+            <ChatBusyContext.Provider value={busy}>
+              <div
+                ref={messageLogRef}
+                role="log"
+                aria-live="off"
+                tabIndex={-1}
+                aria-label={t("chat.transcriptAria", {
+                  defaultValue: lang === "el" ? "Μηνύματα συνομιλίας" : "Chat messages",
+                })}
+                className="space-y-6 pb-2 pt-3 focus:outline-none"
+              >
               {hasMoreMessages && (
                 <div className="flex flex-col items-center gap-2 pb-1">
                   {loadEarlierError && (
@@ -3831,13 +3833,12 @@ const ChatPage = memo(function ChatPage({
                   isBusy={
                     busy &&
                     (idx === lastAssistantIdx ||
-                      Boolean(message.error) ||
-                      Boolean(message.widgets?.length) ||
                       Boolean(message.confirmations?.some((c) => c.state === "pending")))
                   }
                 />
               ))}
-            </div>
+              </div>
+            </ChatBusyContext.Provider>
           )}
         </div>
       </div>
@@ -4893,7 +4894,6 @@ export const MessageBubble = memo(function MessageBubble({
               resolvedApprovalIds={resolvedApprovalIds}
               resolvedEscalations={resolvedEscalations}
               canRequest={canRequest}
-              disabled={isBusy}
             />
           </Suspense>
         </ChunkErrorBoundary>
@@ -4944,7 +4944,6 @@ export const MessageBubble = memo(function MessageBubble({
           code={message.error}
           rawMessage={message.errorText}
           onRetry={canRetry ? handleRetry : undefined}
-          disabled={Boolean(isBusy)}
         />
       )}
 
@@ -5256,7 +5255,7 @@ export function ErrorNotice({
             </Link>
           )}
           {showRetry && (
-            <button
+            <ChatActionButton
               type="button"
               onClick={onRetry}
               disabled={disabled || isCoolingDown}
@@ -5264,7 +5263,7 @@ export function ErrorNotice({
             >
               <RefreshIcon className="h-3.5 w-3.5" />
               <span>{retryLabel}</span>
-            </button>
+            </ChatActionButton>
           )}
           {showSignIn && (
             <button

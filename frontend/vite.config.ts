@@ -72,6 +72,7 @@ const LAZY_SHARED_MODULES = new Set([
   "src/hooks/usePresence.ts",
   "src/components/MarkdownTableScroll.tsx",
   "src/components/ChunkErrorBoundary.tsx",
+  "src/components/ChatBusyContext.tsx",
   "src/components/LayoutReportHost.tsx",
 ]);
 
