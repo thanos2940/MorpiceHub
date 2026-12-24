@@ -22,6 +22,7 @@ import {
   RequestTimeoutError,
   resolveApiErrorCodeMessage,
   subscribeApiCache,
+  subtitleLookupCacheKey,
   type ServiceHealthMeta,
   type SubtitleCandidate,
   type SubtitleEpisode,
@@ -454,35 +455,48 @@ export default function SubtitlesPage() {
     async (
       target: SubtitleCandidate,
       targetScope: Scope | null,
-      options?: { preserveExisting?: boolean },
+      options?: { preserveExisting?: boolean; force?: boolean },
     ) => {
       if (target.media_type === "show" && targetScope == null) return;
       const preserveExisting = options?.preserveExisting === true;
-      const showSkeleton = !preserveExisting || lookupRef.current === null;
+      const force = options?.force === true;
+      const lookupTarget = {
+        media_type: target.media_type,
+        title: target.title,
+        year: target.year,
+        tmdb_id: target.tmdb_id,
+        tvdb_id: target.tvdb_id,
+        season: target.media_type === "show" && targetScope !== "all" ? targetScope : null,
+      };
+      const cached = !force
+        ? peekApiCache<SubtitleLookup>(subtitleLookupCacheKey(lookupTarget))
+        : undefined;
+      const hasCached = cached !== undefined;
+      const showSkeleton = !hasCached && (!preserveExisting || lookupRef.current === null);
       lookupAbortRef.current?.abort();
       const controller = new AbortController();
       lookupAbortRef.current = controller;
       const seq = ++lookupSeqRef.current;
-      if (showSkeleton) {
-        setLookupLoading(true);
+      if (hasCached) {
+        lookupRef.current = cached;
+        setLookup(cached);
+        setLookupLoading(false);
+      } else {
+        if (showSkeleton) {
+          setLookupLoading(true);
+        }
+        if (!preserveExisting) {
+          lookupRef.current = null;
+          setLookup(null);
+        }
       }
       setLookupError(null);
-      if (!preserveExisting) {
-        lookupRef.current = null;
-        setLookup(null);
-      }
       try {
-        const res = await api.lookupSubtitles(
-          {
-            media_type: target.media_type,
-            title: target.title,
-            year: target.year,
-            tmdb_id: target.tmdb_id,
-            tvdb_id: target.tvdb_id,
-            season: target.media_type === "show" && targetScope !== "all" ? targetScope : null,
-          },
-          controller.signal,
-        );
+        const res = await api.lookupSubtitles(lookupTarget, {
+          signal: controller.signal,
+          force,
+          revalidate: "await",
+        });
         if (seq === lookupSeqRef.current && !controller.signal.aborted) {
           lookupRef.current = res;
           setLookup(res);
@@ -506,7 +520,7 @@ export default function SubtitlesPage() {
   const refreshActiveView = useCallback(async () => {
     if (selected && (selected.media_type !== "show" || scope != null)) {
       await Promise.all([
-        fetchLookup(selected, scope, { preserveExisting: true }),
+        fetchLookup(selected, scope, { preserveExisting: true, force: true }),
         fetchMine(true),
       ]);
       return;
@@ -704,9 +718,12 @@ export default function SubtitlesPage() {
 
   // Per-episode state for the chosen title: one season at a time for shows,
   // or the per-season overview for "Whole series".
+  const lastLookupNonceRef = useRef(lookupNonce);
   useEffect(() => {
+    const isForcedRetry = lookupNonce !== lastLookupNonceRef.current;
+    lastLookupNonceRef.current = lookupNonce;
     if (!selected || (selected.media_type === "show" && scope == null)) return;
-    void fetchLookup(selected, scope);
+    void fetchLookup(selected, scope, isForcedRetry ? { force: true } : undefined);
     return () => {
       lookupAbortRef.current?.abort();
       lookupAbortRef.current = null;
@@ -1288,8 +1305,11 @@ export default function SubtitlesPage() {
                 lookupLoading={lookupLoading}
                 lookupError={lookupError}
                 onRetryLookup={() => {
-                  if (selected && lookup) void fetchLookup(selected, scope, { preserveExisting: true });
-                  else setLookupNonce((n) => n + 1);
+                  if (selected && lookup) {
+                    void fetchLookup(selected, scope, { preserveExisting: true, force: true });
+                  } else {
+                    setLookupNonce((n) => n + 1);
+                  }
                 }}
                 lookup={lookup}
                 redo={redo}

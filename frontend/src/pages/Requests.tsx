@@ -28,6 +28,7 @@ import {
   peekApiCache,
   RequestTimeoutError,
   resolveApiErrorCodeMessage,
+  searchMediaCacheKey,
   subscribeApiCache,
   type GetRequestOptions,
   type LeavingSoonItem,
@@ -1942,7 +1943,10 @@ export default function RequestsPage() {
   }, []);
 
   // Discover search (debounced 350 ms in RequestsSearchInput).
+  const lastSearchNonceRef = useRef(searchNonce);
   useEffect(() => {
+    const isForcedRetry = searchNonce !== lastSearchNonceRef.current;
+    lastSearchNonceRef.current = searchNonce;
     const trimmed = committedQuery.trim();
     if (!trimmed || offline) {
       searchSeqRef.current++;
@@ -1954,17 +1958,36 @@ export default function RequestsPage() {
       return;
     }
 
+    const effectiveType = searchType === "all" ? undefined : searchType;
+    const cached = !isForcedRetry
+      ? peekApiCache<{
+          candidates: RequestSearchCandidate[];
+          degraded?: Record<string, string>;
+          maintenance?: string[];
+        }>(searchMediaCacheKey(trimmed, effectiveType))
+      : undefined;
+
     const controller = new AbortController();
     const seq = ++searchSeqRef.current;
-    setSearching(true);
-    setSearchError(false);
-    setSearchMaintenance(false);
+    if (cached) {
+      const searchDegraded = Boolean(cached.degraded && Object.keys(cached.degraded).length > 0);
+      const searchInMaintenance = Boolean(cached.maintenance && cached.maintenance.length > 0);
+      setCandidates(cached.candidates);
+      setSearchMaintenance(searchInMaintenance);
+      setSearchError(searchDegraded);
+      setHasSearched(true);
+      setSearching(false);
+    } else {
+      setSearching(true);
+      setSearchError(false);
+      setSearchMaintenance(false);
+    }
     void api
-      .searchMedia(
-        trimmed,
-        searchType === "all" ? undefined : searchType,
-        controller.signal,
-      )
+      .searchMedia(trimmed, effectiveType, {
+        signal: controller.signal,
+        force: isForcedRetry,
+        revalidate: "await",
+      })
       .then((res) => {
         if (seq !== searchSeqRef.current || controller.signal.aborted) return; // a newer search has started
         const searchDegraded = Boolean(res.degraded && Object.keys(res.degraded).length > 0);
@@ -1976,7 +1999,9 @@ export default function RequestsPage() {
       })
       .catch((err) => {
         if (isAbortError(err) || seq !== searchSeqRef.current) return;
-        setCandidates([]);
+        if (!cached) {
+          setCandidates([]);
+        }
         setSearchMaintenance(false);
         setSearchError(true);
         setHasSearched(true);
