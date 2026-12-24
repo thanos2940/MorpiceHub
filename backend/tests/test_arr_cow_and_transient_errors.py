@@ -595,7 +595,7 @@ async def test_blocklist_and_research_and_admin_ops_share_nested_deadline(
         now[0] += 6.0
         return httpx.Response(200, json={})
 
-    secondary_route = respx.delete("http://radarr.test:7878/api/v3/queue/202").mock(
+    secondary_route = respx.delete("http://radarr.test:7878/api/v3/queue/bulk").mock(
         side_effect=slow_secondary_delete
     )
     primary_route = respx.delete("http://radarr.test:7878/api/v3/queue/201").mock(
