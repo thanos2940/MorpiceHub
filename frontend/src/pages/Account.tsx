@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
@@ -16,7 +16,6 @@ import { CountBadge, useAdminAttentionCounts } from "../components/Layout";
 import { NavBar } from "../components/NavBar";
 import { NotificationSettings } from "../components/Notifications";
 import { Segmented } from "../components/Segmented";
-import { useToast } from "../components/ToastProvider";
 import { usePWAInstall } from "../utils/pwaInstall";
 
 const PWAInstallModal = lazy(() =>
@@ -35,14 +34,12 @@ const ConfirmSheet = lazy(() =>
  */
 export default function AccountPage() {
   const { t, i18n } = useTranslation();
-  const { user, offline, signOut, setLocale } = useAuth();
-  const { showToast } = useToast();
+  const { user, signOut, setLocale, pendingLocaleSync, localeSyncFailed } = useAuth();
   const { isStandalone } = usePWAInstall();
   const [showInstall, setShowInstall] = useState(false);
   const [hasOpenedInstall, setHasOpenedInstall] = useState(false);
   const [confirmSignOut, setConfirmSignOut] = useState(false);
   const [hasOpenedSignOut, setHasOpenedSignOut] = useState(false);
-  const localeReqRef = useRef(0);
 
   useEffect(() => {
     if (showInstall) setHasOpenedInstall(true);
@@ -84,26 +81,16 @@ export default function AccountPage() {
             label={t("account.language")}
             value={language}
             onChange={(code) => {
-              const reqId = ++localeReqRef.current;
-              void setLocale(code).then((saved) => {
-                if (reqId === localeReqRef.current && !saved) {
-                  showToast({
-                    id: `locale-sync-failed-${Date.now()}`,
-                    type: "error",
-                    title: t("common.error"),
-                    message: t("account.languageSyncFailed"),
-                  });
-                }
-              });
+              void setLocale(code);
             }}
             options={[
               { value: "el", label: "Ελληνικά" },
               { value: "en", label: "English" },
             ]}
           />
-          {offline && (
+          {(pendingLocaleSync || localeSyncFailed) && (
             <p className="group-footer" aria-live="polite">
-              {t("account.languageOffline")}
+              {pendingLocaleSync ? t("account.languageOffline") : t("account.languageSyncFailed")}
             </p>
           )}
         </section>

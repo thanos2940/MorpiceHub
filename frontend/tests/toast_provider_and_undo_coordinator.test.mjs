@@ -285,7 +285,7 @@ async function withFakeClock(fn) {
   }
 }
 
-test("only ToastProvider mounts a Toast portal; all six previous hosts use useToast()", () => {
+test("only ToastProvider mounts a Toast portal; every page that shows toasts uses useToast()", () => {
   const providerSrc = readSrc("components/ToastProvider.tsx");
   assert.match(providerSrc, /<ToastHost\s+toast=\{state\.active\}/);
   assert.match(readSrc("components/ToastHost.tsx"), /<LazyToastSlot\s+chunk=\{LazyToast\}\s+toast=\{toast\}>/);
@@ -299,7 +299,6 @@ test("only ToastProvider mounts a Toast portal; all six previous hosts use useTo
     "pages/Subtitles.tsx",
     "pages/Admin.tsx",
     "pages/guides/InteractiveGuideViewer.tsx",
-    "pages/Account.tsx",
   ]) {
     const src = readSrc(rel);
     assert.match(src, /useToast\(/, `${rel} must consume useToast()`);

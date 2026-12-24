@@ -10,6 +10,10 @@ const frontendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
 function createMemoryStorage() {
   const store = new Map();
   return {
+    get length() {
+      return store.size;
+    },
+    key: (i) => Array.from(store.keys())[i] ?? null,
     getItem: (k) => (store.has(k) ? store.get(k) : null),
     setItem: (k, v) => {
       store.set(String(k), String(v));
@@ -23,12 +27,17 @@ function createMemoryStorage() {
 
 const server = await createServer({
   root: frontendRoot,
-  server: { middlewareMode: true },
+  server: { middlewareMode: true, hmr: false, ws: false },
+  optimizeDeps: { noDiscovery: true },
   appType: "custom",
   logLevel: "silent",
 });
 
 const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
+const offlineStoreMod = await server.ssrLoadModule("./src/utils/offlineStore.ts");
+const authMod = await server.ssrLoadModule("./src/auth.tsx");
+const apiMod = await server.ssrLoadModule("./src/api.ts");
+const accountMod = await server.ssrLoadModule("./src/pages/Account.tsx");
 
 test.after(() => server.close());
 
@@ -107,21 +116,595 @@ test("i18n.changeLanguage persists guest locale to localStorage and initializes 
   }
 });
 
-test("auth.tsx setLocale returns persistence status and Account.tsx surfaces offline sync note", () => {
+test("auth.tsx setLocale returns persistence status and Account.tsx gates offline sync note on pendingLocaleSync", () => {
   const { en, el } = i18nMod;
   assert.ok(en.account.languageSyncFailed.length > 0);
   assert.ok(el.account.languageSyncFailed.length > 0);
+  assert.ok(en.account.languageOffline.length > 0);
+  assert.ok(el.account.languageOffline.length > 0);
 
   const authSrc = fs.readFileSync(path.join(frontendRoot, "src/auth.tsx"), "utf8");
   assert.match(authSrc, /setLocale:\s*\(locale:\s*string\)\s*=>\s*Promise<boolean>/);
+  assert.match(authSrc, /pendingLocaleSync:\s*boolean/);
+  assert.match(authSrc, /localeSyncFailed:\s*boolean/);
   assert.match(authSrc, /if\s*\(!user\)\s*return\s*true;/);
-  assert.match(authSrc, /setUser\(await api\.setLocale\(locale\)\);\s*return\s*true;/);
-  assert.match(authSrc, /catch\s*\{[\s\S]*?return\s*false;/);
+  assert.match(authSrc, /const updated = await api\.setLocale\(locale\);/);
+  assert.match(authSrc, /catch\s*\(error\)\s*\{[\s\S]*?return\s*false;/);
 
   const accountSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Account.tsx"), "utf8");
-  assert.match(accountSrc, /useToast\(\)/);
-  assert.match(accountSrc, /showToast\(\{[\s\S]*?type:\s*"error"[\s\S]*?account\.languageSyncFailed/);
-  assert.doesNotMatch(accountSrc, /localeSyncFailed/);
+  assert.match(accountSrc, /\{\(pendingLocaleSync \|\| localeSyncFailed\) && \(/);
+  assert.match(accountSrc, /pendingLocaleSync \? t\("account\.languageOffline"\) : t\("account\.languageSyncFailed"\)/);
+  assert.match(accountSrc, /aria-live="polite"/);
+});
+
+test("offlineStore pending locale helpers validate locales, scope by ownerId, clear on account switch/wipe, and degrade safely", () => {
+  const {
+    OFFLINE_STORE_PREFIX,
+    saveOfflineUser,
+    savePendingLocale,
+    readPendingLocale,
+    clearPendingLocale,
+    clearOfflineStore,
+  } = offlineStoreMod;
+  const prevStorage = globalThis.localStorage;
+  const alice = {
+    id: 11,
+    username: "alice",
+    email: "alice@example.com",
+    avatar_url: null,
+    role: "user",
+    locale: "en",
+    can_request: true,
+  };
+  const bob = {
+    id: 22,
+    username: "bob",
+    email: null,
+    avatar_url: null,
+    role: "user",
+    locale: "el",
+    can_request: true,
+  };
+
+  try {
+    // Missing localStorage degrades gracefully.
+    delete globalThis.localStorage;
+    assert.equal(savePendingLocale(alice.id, "el"), false);
+    assert.equal(readPendingLocale(alice.id), null);
+    assert.doesNotThrow(() => clearPendingLocale());
+
+    // Normal storage: persists valid locales scoped to ownerId.
+    const mem = createMemoryStorage();
+    globalThis.localStorage = mem;
+    saveOfflineUser(alice);
+
+    assert.equal(savePendingLocale(alice.id, "el"), true);
+    assert.equal(readPendingLocale(alice.id), "el");
+    assert.equal(readPendingLocale(), "el");
+    assert.equal(readPendingLocale(bob.id), null);
+
+    // Unsupported locales are rejected on save.
+    assert.equal(savePendingLocale(alice.id, "fr"), false);
+    assert.equal(savePendingLocale(alice.id, "en-US"), false);
+    assert.equal(readPendingLocale(alice.id), "el");
+
+    // Corrupt or tampered storage entries are rejected and cleaned up.
+    const pendingKey = `${OFFLINE_STORE_PREFIX}pending_locale`;
+    mem.setItem(pendingKey, JSON.stringify({ v: 1, ownerId: alice.id, savedAt: Date.now(), data: "de" }));
+    assert.equal(readPendingLocale(alice.id), null);
+    assert.equal(mem.getItem(pendingKey), null);
+
+    mem.setItem(pendingKey, "{bad-json");
+    assert.equal(readPendingLocale(alice.id), null);
+    assert.equal(mem.getItem(pendingKey), null);
+
+    // Switching accounts via saveOfflineUser clears prior user's pending locale.
+    assert.equal(savePendingLocale(alice.id, "el"), true);
+    saveOfflineUser(bob);
+    assert.equal(readPendingLocale(alice.id), null);
+    assert.equal(readPendingLocale(bob.id), null);
+    assert.equal(mem.getItem(pendingKey), null);
+
+    // clearOfflineStore removes pending locale.
+    assert.equal(savePendingLocale(bob.id, "en"), true);
+    clearOfflineStore();
+    assert.equal(readPendingLocale(bob.id), null);
+    assert.equal(mem.getItem(pendingKey), null);
+
+    // Blocked storage (private browsing) does not throw.
+    globalThis.localStorage = {
+      get length() {
+        throw new DOMException("SecurityError");
+      },
+      key() {
+        throw new DOMException("SecurityError");
+      },
+      getItem() {
+        throw new DOMException("SecurityError");
+      },
+      setItem() {
+        throw new DOMException("QuotaExceededError");
+      },
+      removeItem() {
+        throw new DOMException("SecurityError");
+      },
+      clear() {},
+    };
+    assert.equal(savePendingLocale(alice.id, "el"), false);
+    assert.equal(readPendingLocale(alice.id), null);
+    assert.doesNotThrow(() => clearPendingLocale());
+  } finally {
+    if (prevStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prevStorage;
+  }
+});
+
+test("AuthProvider and AccountPage gate offline notice, preserve offline cold boot, replay on reconnect, handle failures, and clear on sign-out/401", async () => {
+  const React = (await import("react")).default;
+  const { createRoot } = await import("react-dom/client");
+  const { I18nextProvider } = await import("react-i18next");
+  const { MemoryRouter } = await import("react-router-dom");
+  const { act } = React;
+  const i18n = i18nMod.default;
+  const AccountPage = accountMod.default;
+
+  // Minimal DOM stub for React 18 createRoot + AccountPage.
+  class StubNode {
+    constructor(nodeType, tagName = "") {
+      this.nodeType = nodeType;
+      this.tagName = tagName;
+      this.nodeName = tagName;
+      this.childNodes = [];
+      this.parentNode = null;
+      this.attributes = new Map();
+      this.style = {};
+      this.listeners = new Map();
+      this.ownerDocument = null;
+      this._text = "";
+    }
+    get firstChild() {
+      return this.childNodes[0] ?? null;
+    }
+    get lastChild() {
+      return this.childNodes[this.childNodes.length - 1] ?? null;
+    }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      return idx >= 0 ? this.parentNode.childNodes[idx + 1] ?? null : null;
+    }
+    get textContent() {
+      if (this.nodeType === 3) return this._text;
+      return this.childNodes.map((c) => c.textContent).join("");
+    }
+    set textContent(val) {
+      if (this.nodeType === 3) {
+        this._text = String(val ?? "");
+      } else {
+        this.childNodes = [];
+        if (val !== "" && val != null) {
+          const textNode = new StubNode(3, "#text");
+          textNode._text = String(val);
+          textNode.parentNode = this;
+          textNode.ownerDocument = this.ownerDocument;
+          this.childNodes.push(textNode);
+        }
+      }
+    }
+    get nodeValue() {
+      return this._text;
+    }
+    set nodeValue(val) {
+      this._text = String(val ?? "");
+    }
+    appendChild(child) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      child.ownerDocument = this.ownerDocument;
+      this.childNodes.push(child);
+      return child;
+    }
+    insertBefore(child, ref) {
+      if (!ref) return this.appendChild(child);
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      child.ownerDocument = this.ownerDocument;
+      const idx = this.childNodes.indexOf(ref);
+      if (idx === -1) this.childNodes.push(child);
+      else this.childNodes.splice(idx, 0, child);
+      return child;
+    }
+    removeChild(child) {
+      const idx = this.childNodes.indexOf(child);
+      if (idx >= 0) this.childNodes.splice(idx, 1);
+      child.parentNode = null;
+      return child;
+    }
+    setAttribute(name, value) {
+      this.attributes.set(name, String(value));
+    }
+    getAttribute(name) {
+      return this.attributes.has(name) ? this.attributes.get(name) : null;
+    }
+    removeAttribute(name) {
+      this.attributes.delete(name);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) {
+      this.listeners.get(type)?.delete(fn);
+    }
+    dispatchEvent(event) {
+      for (const fn of this.listeners.get(event.type) ?? []) fn(event);
+      return true;
+    }
+    focus() {}
+    blur() {}
+    getBoundingClientRect() {
+      return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 };
+    }
+  }
+  class StubHTMLElement extends StubNode {
+    constructor(tagName) {
+      super(1, tagName.toUpperCase());
+      this.className = "";
+    }
+  }
+  const createStubDocument = () => {
+    const doc = {
+      nodeType: 9,
+      documentElement: new StubHTMLElement("html"),
+      body: new StubHTMLElement("body"),
+      head: new StubHTMLElement("head"),
+      activeElement: null,
+      visibilityState: "visible",
+      createElement(tag) {
+        const el = new StubHTMLElement(tag);
+        el.ownerDocument = doc;
+        return el;
+      },
+      createElementNS(_ns, tag) {
+        const el = new StubHTMLElement(tag);
+        el.ownerDocument = doc;
+        return el;
+      },
+      createTextNode(text) {
+        const node = new StubNode(3, "#text");
+        node._text = String(text ?? "");
+        node.ownerDocument = doc;
+        return node;
+      },
+      querySelector() {
+        return null;
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    doc.body.ownerDocument = doc;
+    doc.documentElement.ownerDocument = doc;
+    return doc;
+  };
+
+  const jsonResponse = (body, status = 200) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    statusText: status === 200 ? "OK" : "Error",
+    headers: new Headers({ "content-type": "application/json" }),
+    async json() {
+      return body;
+    },
+    async text() {
+      return JSON.stringify(body);
+    },
+  });
+
+  const flush = async () => {
+    for (let i = 0; i < 6; i++) {
+      await Promise.resolve();
+    }
+  };
+
+  const prevStorage = globalThis.localStorage;
+  const prevFetch = globalThis.fetch;
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const prevHTMLElement = globalThis.HTMLElement;
+  const prevHTMLIFrameElement = globalThis.HTMLIFrameElement;
+  const prevActEnv = globalThis.IS_REACT_ACT_ENVIRONMENT;
+
+  const stubDoc = createStubDocument();
+  const windowListeners = new Map();
+  let navigatorOnline = true;
+
+  const setNavigatorOnline = (online) => {
+    navigatorOnline = online;
+  };
+
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  globalThis.document = stubDoc;
+  globalThis.HTMLElement = StubHTMLElement;
+  globalThis.HTMLIFrameElement = class StubIFrame extends StubHTMLElement {};
+  const navStub = {
+    get onLine() {
+      return navigatorOnline;
+    },
+    userAgent: "Mozilla/5.0",
+    maxTouchPoints: 0,
+  };
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: navStub });
+  globalThis.window = {
+    HTMLElement: StubHTMLElement,
+    HTMLIFrameElement: globalThis.HTMLIFrameElement,
+    navigator: navStub,
+    // The reconnect check is covered on its own; here "online" events drive recovery.
+    setTimeout: () => 0,
+    clearTimeout() {},
+    location: { pathname: "/hub/account", search: "", hash: "", origin: "http://localhost" },
+    matchMedia: () => ({
+      matches: false,
+      addEventListener() {},
+      removeEventListener() {},
+    }),
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      windowListeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(event) {
+      for (const fn of windowListeners.get(event.type) ?? []) fn(event);
+      return true;
+    },
+    scrollTo() {},
+  };
+
+  const mem = createMemoryStorage();
+  globalThis.localStorage = mem;
+  apiMod.clearApiCache();
+
+  const alice = {
+    id: 1,
+    username: "alice",
+    email: "alice@example.com",
+    avatar_url: null,
+    role: "user",
+    locale: "en",
+    can_request: true,
+  };
+
+  try {
+    // --- Scenario 1 & 2 & 3: Offline Profile shows no banner until language changes,
+    // switching back clears it, switching offline + reconnecting replays PATCH /auth/me ---
+    await i18n.changeLanguage("en");
+    let serverUser = { ...alice };
+    let isNetworkDown = true;
+    const patchPayloads = [];
+    let patchStatus = 200;
+
+    authMod.setSignedInHint(true);
+    offlineStoreMod.saveOfflineUser(alice);
+    setNavigatorOnline(false);
+
+    globalThis.fetch = async (url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (isNetworkDown) {
+        throw new TypeError("Failed to fetch");
+      }
+      if (url.endsWith("/auth/me") && method === "GET") {
+        return jsonResponse(serverUser, 200);
+      }
+      if (url.endsWith("/auth/me") && method === "PATCH") {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        patchPayloads.push(body);
+        if (patchStatus !== 200) {
+          return jsonResponse({ detail: "Server error" }, patchStatus);
+        }
+        serverUser = { ...serverUser, locale: body.locale };
+        return jsonResponse(serverUser, 200);
+      }
+      if (url.endsWith("/auth/logout") && method === "POST") {
+        return jsonResponse({ status: "ok" }, 200);
+      }
+      return jsonResponse({}, 200);
+    };
+
+    let observedAuth = null;
+    function Harness() {
+      observedAuth = authMod.useAuth();
+      return React.createElement(AccountPage);
+    }
+
+    const container = stubDoc.createElement("div");
+    stubDoc.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          I18nextProvider,
+          { i18n },
+          React.createElement(
+            MemoryRouter,
+            { initialEntries: ["/account"] },
+            React.createElement(authMod.AuthProvider, null, React.createElement(Harness)),
+          ),
+        ),
+      );
+      await flush();
+    });
+
+    // Offline with no pending change: languageOffline banner must be hidden.
+    assert.equal(observedAuth.offline, true);
+    assert.equal(observedAuth.pendingLocaleSync, false);
+    assert.equal(observedAuth.localeSyncFailed, false);
+    assert.equal(container.textContent.includes(i18nMod.en.account.languageOffline), false);
+    assert.equal(container.textContent.includes(i18nMod.en.account.languageSyncFailed), false);
+
+    // Switch language offline from en -> el: stores pending locale & shows languageOffline.
+    await act(async () => {
+      const saved = await observedAuth.setLocale("el");
+      assert.equal(saved, false);
+      await flush();
+    });
+    assert.equal(i18n.language, "el");
+    assert.equal(offlineStoreMod.readPendingLocale(alice.id), "el");
+    assert.equal(observedAuth.pendingLocaleSync, true);
+    assert.equal(observedAuth.localeSyncFailed, false);
+    assert.equal(container.textContent.includes(i18nMod.el.account.languageOffline), true);
+
+    // Switch back to saved server language (en) while still offline: clears pending & hides banner.
+    await act(async () => {
+      const saved = await observedAuth.setLocale("en");
+      assert.equal(saved, true);
+      await flush();
+    });
+    assert.equal(i18n.language, "en");
+    assert.equal(offlineStoreMod.readPendingLocale(alice.id), null);
+    assert.equal(observedAuth.pendingLocaleSync, false);
+    assert.equal(container.textContent.includes(i18nMod.en.account.languageOffline), false);
+
+    // Switch to el offline again, unmount, and simulate offline cold boot reload.
+    await act(async () => {
+      await observedAuth.setLocale("el");
+      await flush();
+    });
+    assert.equal(offlineStoreMod.readPendingLocale(alice.id), "el");
+
+    await act(async () => {
+      root.unmount();
+    });
+
+    // Simulate reload while offline where cachedUser.locale is still "en" and i18n starts on "en".
+    await i18n.changeLanguage("en");
+    const reloadContainer = stubDoc.createElement("div");
+    stubDoc.body.appendChild(reloadContainer);
+    const reloadRoot = createRoot(reloadContainer);
+
+    await act(async () => {
+      reloadRoot.render(
+        React.createElement(
+          I18nextProvider,
+          { i18n },
+          React.createElement(
+            MemoryRouter,
+            { initialEntries: ["/account"] },
+            React.createElement(authMod.AuthProvider, null, React.createElement(Harness)),
+          ),
+        ),
+      );
+      await flush();
+    });
+
+    // Offline cold boot must preserve pending locale "el" instead of reverting to cachedUser.locale ("en").
+    assert.equal(i18n.language, "el");
+    assert.equal(observedAuth.pendingLocaleSync, true);
+    assert.equal(reloadContainer.textContent.includes(i18nMod.el.account.languageOffline), true);
+
+    // Restore connectivity -> refresh() replays PATCH /auth/me with "el", clears pending, updates cached user.
+    isNetworkDown = false;
+    setNavigatorOnline(true);
+    await act(async () => {
+      await observedAuth.refresh();
+      await flush();
+    });
+
+    assert.deepEqual(patchPayloads, [{ locale: "el" }]);
+    assert.equal(i18n.language, "el");
+    assert.equal(observedAuth.user?.locale, "el");
+    assert.equal(offlineStoreMod.readOfflineUser()?.locale, "el");
+    assert.equal(offlineStoreMod.readPendingLocale(alice.id), null);
+    assert.equal(observedAuth.pendingLocaleSync, false);
+    assert.equal(observedAuth.localeSyncFailed, false);
+    assert.equal(reloadContainer.textContent.includes(i18nMod.el.account.languageOffline), false);
+
+    // --- Scenario 4: Reconnect PATCH failure (HTTP 500) keeps chosen language locally & shows languageSyncFailed ---
+    isNetworkDown = true;
+    setNavigatorOnline(false);
+    await act(async () => {
+      globalThis.window.dispatchEvent({ type: "offline" });
+      await observedAuth.setLocale("en");
+      await flush();
+    });
+    assert.equal(i18n.language, "en");
+    assert.equal(offlineStoreMod.readPendingLocale(alice.id), "en");
+
+    isNetworkDown = false;
+    setNavigatorOnline(true);
+    patchStatus = 500;
+    await act(async () => {
+      await observedAuth.refresh();
+      await flush();
+    });
+    assert.equal(i18n.language, "en");
+    assert.equal(observedAuth.pendingLocaleSync, false);
+    assert.equal(observedAuth.localeSyncFailed, true);
+    assert.equal(reloadContainer.textContent.includes(i18nMod.en.account.languageSyncFailed), true);
+
+    // --- Scenario 5: Online non-network failure shows languageSyncFailed ---
+    patchStatus = 500;
+    await act(async () => {
+      const saved = await observedAuth.setLocale("en");
+      assert.equal(saved, false);
+      await flush();
+    });
+    assert.equal(observedAuth.localeSyncFailed, true);
+    assert.equal(reloadContainer.textContent.includes(i18nMod.en.account.languageSyncFailed), true);
+
+    // --- Scenario 6: Sign-out clears pending locale from localStorage ---
+    isNetworkDown = true;
+    setNavigatorOnline(false);
+    await act(async () => {
+      globalThis.window.dispatchEvent({ type: "offline" });
+      await observedAuth.setLocale("en");
+      await flush();
+    });
+    assert.equal(offlineStoreMod.readPendingLocale(alice.id), "en");
+
+    await act(async () => {
+      await observedAuth.signOut();
+      await flush();
+    });
+    assert.equal(offlineStoreMod.readPendingLocale(alice.id), null);
+    assert.equal(observedAuth.pendingLocaleSync, false);
+
+    // --- Scenario 7: HTTP 401 on refresh clears pending locale from localStorage ---
+    authMod.setSignedInHint(true);
+    offlineStoreMod.saveOfflineUser(alice);
+    offlineStoreMod.savePendingLocale(alice.id, "el");
+    assert.equal(offlineStoreMod.readPendingLocale(alice.id), "el");
+
+    isNetworkDown = false;
+    setNavigatorOnline(true);
+    globalThis.fetch = async () => jsonResponse({ detail: "Unauthorized" }, 401);
+    await act(async () => {
+      await observedAuth.refresh();
+      await flush();
+    });
+    assert.equal(offlineStoreMod.readPendingLocale(alice.id), null);
+    assert.equal(observedAuth.pendingLocaleSync, false);
+
+    await act(async () => {
+      reloadRoot.unmount();
+    });
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prevStorage;
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    if (prevDocument === undefined) delete globalThis.document;
+    else globalThis.document = prevDocument;
+    if (prevNavigator) Object.defineProperty(globalThis, "navigator", prevNavigator);
+    if (prevHTMLElement === undefined) delete globalThis.HTMLElement;
+    else globalThis.HTMLElement = prevHTMLElement;
+    if (prevHTMLIFrameElement === undefined) delete globalThis.HTMLIFrameElement;
+    else globalThis.HTMLIFrameElement = prevHTMLIFrameElement;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+  }
 });
 
 test("Notifications.tsx uses distinct push error copy and wires inline install button for needs-install", () => {
