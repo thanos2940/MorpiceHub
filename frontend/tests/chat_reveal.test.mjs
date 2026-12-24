@@ -381,6 +381,32 @@ test("useSmoothReveal halts immediately on stop and preserves drain + linger on 
   }
 });
 
+test("useSmoothReveal keeps going when new text lands in the frame that caught up", () => {
+  const env = installFakeBrowserTimers();
+  try {
+    const hook = renderHook(({ text, streaming }) => useSmoothReveal(text, streaming), {
+      text: "",
+      streaming: true,
+    });
+    hook.rerender({ text: "One. ", streaming: true });
+    // Step without rendering until the only waiting word has been released, as
+    // when React batches that update with the next piece of network text.
+    for (let t = 16; t <= 200; t += 16) env.stepFrame(t);
+    const full = "One. Two three four.";
+    hook.rerender({ text: full, streaming: true });
+    hook.rerender({ text: full, streaming: false });
+    for (let t = 216; t <= 1200; t += 16) {
+      env.stepFrame(t);
+      hook.rerender({ text: full, streaming: false });
+    }
+    assert.equal(hook.current.shown, full, "the rest of the reply must not stay hidden");
+    assert.equal(env.rafs.size, 0, "the loop ends once everything is shown");
+    hook.unmount();
+  } finally {
+    env.restore();
+  }
+});
+
 test("useSmoothReveal respects prefers-reduced-motion: reduce", () => {
   const env = installFakeBrowserTimers({ reducedMotion: true });
   try {

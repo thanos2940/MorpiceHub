@@ -108,7 +108,10 @@ export function useSmoothReveal(
     const tick = (now: number) => {
       const target = textRef.current;
       const from = Math.min(shownRef.current, target.length);
-      if (from >= target.length) return;
+      // Never end the loop from in here. When the last waiting word and new
+      // network text land in the same frame, React renders both at once and
+      // `caughtUp` stays false, so this effect would not start again and the
+      // rest of the answer would stay hidden. The cleanup stops the loop.
       const dt = last ? Math.min(0.1, (now - last) / 1000) : 1 / 60;
       last = now;
       const backlog = countWords(target, from);
@@ -120,7 +123,6 @@ export function useSmoothReveal(
         const next = advanceWords(target, from, whole);
         shownRef.current = next;
         setShownLen(next);
-        if (next >= target.length) return;
       }
       raf = requestAnimationFrame(tick);
     };
