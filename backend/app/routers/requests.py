@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import json
 import logging
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
 
@@ -1626,6 +1627,16 @@ async def get_my_requests(
             dl_year = dl.get("year")
             dl_tmdb_id = dl.get("tmdb_id")
             dl_tvdb_id = dl.get("tvdb_id")
+            dl_wl_match = watchlist_index.find(
+                None, dl_lookup_title, media_type=dl_media_type
+            )
+            dl_rating_key = (
+                str(dl_wl_match.get("rating_key") or "").strip() or None
+                if dl_wl_match
+                else None
+            )
+            if dl_rating_key:
+                processed_external_ids.add(dl_rating_key)
 
             monitored_val = availability.get_monitored(
                 title=dl_lookup_title,
@@ -1668,6 +1679,7 @@ async def get_my_requests(
                         dl_season=dl_season,
                     ),
                     "audit_id": None,
+                    "rating_key": dl_rating_key,
                     "title": dl_name,
                     "year": dl_year,
                     "media_type": dl_media_type,
@@ -2423,6 +2435,89 @@ def _log_cancel_integration_error(context: str, exc: IntegrationError) -> None:
         log.warning("%s: %s", context, exc)
 
 
+async def _cleanup_plex_watchlist_for_downloads(
+    *,
+    plex_token: str | None,
+    targets: Sequence[tuple[str, str | None]],
+    request_id: str,
+    username: str,
+    failed_services: list[str],
+    maintenance_services: list[str],
+) -> None:
+    """Remove matching entries from the calling user's Plex Watchlist after download teardown.
+
+    Never raises: records failures in ``failed_services`` and maintenance states in
+    ``maintenance_services`` so already-deleted downloads still return a partial/maintenance
+    cancel response.
+    """
+    deduped_targets: list[tuple[str, str | None]] = []
+    seen_targets: set[tuple[str, str | None]] = set()
+    for raw_title, raw_media_type in targets:
+        title = (raw_title or "").strip()
+        norm_title = _normalize_title(title)
+        if not norm_title:
+            continue
+        norm_type = _normalize_media_type(raw_media_type)
+        key = (norm_title, norm_type)
+        if key in seen_targets:
+            continue
+        seen_targets.add(key)
+        deduped_targets.append((title, norm_type))
+
+    if not deduped_targets or not plex_token:
+        return
+
+    lookup_context = (
+        f"Could not inspect Plex watchlist during cancel for {request_id} (user={username})"
+    )
+    try:
+        wl_items = await plex_discover.get_watchlist(plex_token)
+    except NotConfigured:
+        return
+    except ServiceMaintenanceError as exc:
+        _log_cancel_integration_error(lookup_context, exc)
+        record_maintenance(maintenance_services, "plex_watchlist")
+        return
+    except IntegrationError as exc:
+        _log_cancel_integration_error(lookup_context, exc)
+        failed_services.append("plex_watchlist")
+        return
+    except Exception as exc:
+        log.warning("%s: %s", lookup_context, redact_secrets(str(exc)))
+        failed_services.append("plex_watchlist")
+        return
+
+    watchlist_index = _WatchlistIndex(wl_items or [])
+    rating_keys_to_remove: list[str] = []
+    seen_keys: set[str] = set()
+    for title, media_type in deduped_targets:
+        wl_match = watchlist_index.find(None, title, media_type=media_type)
+        if not wl_match:
+            continue
+        rk = str(wl_match.get("rating_key") or "").strip()
+        if rk and rk not in seen_keys:
+            seen_keys.add(rk)
+            rating_keys_to_remove.append(rk)
+
+    for rk in rating_keys_to_remove:
+        remove_context = (
+            f"Could not remove {rk} from watchlist during cancel for {request_id} (user={username})"
+        )
+        try:
+            await plex_discover.remove_from_watchlist(rk, plex_token)
+        except NotConfigured:
+            return
+        except ServiceMaintenanceError as exc:
+            _log_cancel_integration_error(remove_context, exc)
+            record_maintenance(maintenance_services, "plex_watchlist")
+        except IntegrationError as exc:
+            _log_cancel_integration_error(remove_context, exc)
+            failed_services.append("plex_watchlist")
+        except Exception as exc:
+            log.warning("%s: %s", remove_context, redact_secrets(str(exc)))
+            failed_services.append("plex_watchlist")
+
+
 @router.post("/{request_id}/cancel")
 async def cancel_request(
     request_id: str,
@@ -2820,6 +2915,7 @@ async def cancel_request(
         if synth_delete_tasks:
             synth_results = await asyncio.gather(*(coro for _, coro in synth_delete_tasks))
             seen_titles: set[str] = set()
+            deleted_synth_records: list[tuple[str, dict[str, Any], str]] = []
             for (service_name, _), (del_recs, del_int_errs, del_fail) in zip(
                 synth_delete_tasks, synth_results, strict=True
             ):
@@ -2833,6 +2929,7 @@ async def cancel_request(
                 for rec in del_recs:
                     cancelled_something = True
                     audit_title = record_audit_titles.get(id(rec), "")
+                    deleted_synth_records.append((service_name, rec, audit_title))
                     if audit_title and audit_title not in seen_titles:
                         seen_titles.add(audit_title)
                         titles_to_cancel.append(audit_title)
@@ -2843,6 +2940,64 @@ async def cancel_request(
                     for title_to_cancel in titles_to_cancel:
                         _cancel_matching_audits(session, user.id, title_to_cancel)
                     session.commit()
+
+            watchlist_targets: list[tuple[str, str | None]] = []
+            if not is_admin:
+                for service_name, _rec, audit_title in deleted_synth_records:
+                    if audit_title:
+                        media_type = "movie" if service_name == "radarr" else "show"
+                        watchlist_targets.append((audit_title, media_type))
+            else:
+                admin_radarr_tags: set[int] = set()
+                admin_sonarr_tags: set[int] = set()
+                need_radarr_tags = radarr.configured and any(
+                    svc == "radarr" for svc, _, _ in deleted_synth_records
+                )
+                need_sonarr_tags = sonarr.configured and any(
+                    svc == "sonarr" for svc, _, _ in deleted_synth_records
+                )
+
+                async def _safe_admin_tags(client: Any) -> set[int]:
+                    try:
+                        return set(await client.get_user_tag_ids(username) or set())
+                    except Exception as exc:  # noqa: BLE001
+                        log.debug(
+                            "Could not resolve admin tags during cancel for %s: %s",
+                            request_id,
+                            redact_secrets(str(exc)),
+                        )
+                        return set()
+
+                if need_radarr_tags and need_sonarr_tags:
+                    admin_radarr_tags, admin_sonarr_tags = await asyncio.gather(
+                        _safe_admin_tags(radarr),
+                        _safe_admin_tags(sonarr),
+                    )
+                elif need_radarr_tags:
+                    admin_radarr_tags = await _safe_admin_tags(radarr)
+                elif need_sonarr_tags:
+                    admin_sonarr_tags = await _safe_admin_tags(sonarr)
+
+                for service_name, rec, audit_title in deleted_synth_records:
+                    if not audit_title:
+                        continue
+                    if service_name == "radarr":
+                        rec_tags = set((rec.get("movie") or {}).get("tags") or [])
+                        if admin_radarr_tags & rec_tags:
+                            watchlist_targets.append((audit_title, "movie"))
+                    else:
+                        rec_tags = set((rec.get("series") or {}).get("tags") or [])
+                        if admin_sonarr_tags & rec_tags:
+                            watchlist_targets.append((audit_title, "show"))
+
+            await _cleanup_plex_watchlist_for_downloads(
+                plex_token=plex_token,
+                targets=watchlist_targets,
+                request_id=request_id,
+                username=username,
+                failed_services=failed_services,
+                maintenance_services=maintenance_services,
+            )
             return _build_cancel_response(
                 request_id=request_id,
                 failed_services=failed_services,
@@ -2877,7 +3032,10 @@ async def cancel_request(
         cancelled_something = False
         delete_failed = False
         upstream_errors: list[IntegrationError] = []
+        failed_services: list[str] = []
+        maintenance_services: list[str] = []
         titles_to_cancel: list[str] = []
+        watchlist_targets: list[tuple[str, str | None]] = []
 
         # 1 & 2. Check Radarr and Sonarr queues concurrently in one wave
         async def _fetch_arr_for_hash(
@@ -2951,36 +3109,57 @@ async def cancel_request(
                         matched_sonarr_records.append(s)
 
         if matched_radarr_records or matched_sonarr_records:
-            hash_delete_tasks = []
+            hash_delete_tasks: list[tuple[str, Any]] = []
             if matched_radarr_records:
                 hash_delete_tasks.append(
-                    _delete_arr_queue_records(
-                        radarr,
-                        matched_radarr_records,
-                        log_context=f"Failed to delete Radarr queue items for hash {dl_hash}",
+                    (
+                        "radarr",
+                        _delete_arr_queue_records(
+                            radarr,
+                            matched_radarr_records,
+                            log_context=f"Failed to delete Radarr queue items for hash {dl_hash}",
+                        ),
                     )
                 )
             if matched_sonarr_records:
                 hash_delete_tasks.append(
-                    _delete_arr_queue_records(
-                        sonarr,
-                        matched_sonarr_records,
-                        log_context=f"Failed to delete Sonarr queue items for hash {dl_hash}",
+                    (
+                        "sonarr",
+                        _delete_arr_queue_records(
+                            sonarr,
+                            matched_sonarr_records,
+                            log_context=f"Failed to delete Sonarr queue items for hash {dl_hash}",
+                        ),
                     )
                 )
-            hash_delete_results = await asyncio.gather(*hash_delete_tasks)
+            hash_delete_results = await asyncio.gather(*(coro for _, coro in hash_delete_tasks))
             hash_delete_int_errors: list[IntegrationError] = []
             hash_delete_failed = False
-            for del_recs, del_int_errs, del_fail in hash_delete_results:
+            radarr_owner_tags = radarr_lookup[0] if radarr_lookup is not None else set()
+            sonarr_owner_tags = sonarr_lookup[0] if sonarr_lookup is not None else set()
+            for (service_name, _), (del_recs, del_int_errs, del_fail) in zip(
+                hash_delete_tasks, hash_delete_results, strict=True
+            ):
                 hash_delete_int_errors.extend(del_int_errs)
                 if del_fail:
                     hash_delete_failed = True
                 for rec in del_recs:
                     cancelled_something = True
-                    media_obj = rec.get("movie") or rec.get("series") or {}
+                    if service_name == "radarr":
+                        media_obj = rec.get("movie") or {}
+                        media_type = "movie"
+                        rec_tags = set(media_obj.get("tags") or [])
+                        owned_by_caller = (not is_admin) or bool(radarr_owner_tags & rec_tags)
+                    else:
+                        media_obj = rec.get("series") or {}
+                        media_type = "show"
+                        rec_tags = set(media_obj.get("tags") or [])
+                        owned_by_caller = (not is_admin) or bool(sonarr_owner_tags & rec_tags)
                     title_val = media_obj.get("title") or rec.get("title") or ""
                     if title_val:
                         titles_to_cancel.append(title_val)
+                        if owned_by_caller:
+                            watchlist_targets.append((title_val, media_type))
             if hash_delete_int_errors:
                 raise map_integration_error(
                     _pick_priority_integration_error(hash_delete_int_errors),
@@ -3023,6 +3202,42 @@ async def cancel_request(
                     t_name = matching_dl.get("clean_title") or matching_dl.get("name") or ""
                     if t_name:
                         titles_to_cancel.append(t_name)
+                    dl_name, dl_media_type, _dl_season = _download_card_identity(matching_dl)
+                    dl_lookup_title = (
+                        matching_dl.get("base_title") or _strip_episode_suffix(dl_name) or dl_name
+                    )
+                    if dl_lookup_title:
+                        if not is_admin or (not radarr.configured and not sonarr.configured):
+                            qb_owned_by_caller = True
+                        else:
+                            qb_owned_by_caller = False
+                            norm_media = _normalize_media_type(dl_media_type)
+                            if norm_media in {"movie", None} and radarr_lookup is not None:
+                                r_tags, r_q = radarr_lookup
+                                for rec in r_q:
+                                    movie = rec.get("movie") or {}
+                                    rec_title = movie.get("title") or rec.get("title") or ""
+                                    if (r_tags & set(movie.get("tags") or [])) and _matches_title(
+                                        dl_lookup_title, rec_title
+                                    ):
+                                        qb_owned_by_caller = True
+                                        break
+                            if (
+                                not qb_owned_by_caller
+                                and norm_media in {"show", None}
+                                and sonarr_lookup is not None
+                            ):
+                                s_tags, s_q = sonarr_lookup
+                                for rec in s_q:
+                                    series = rec.get("series") or {}
+                                    rec_title = series.get("title") or rec.get("title") or ""
+                                    if (s_tags & set(series.get("tags") or [])) and _matches_title(
+                                        dl_lookup_title, rec_title
+                                    ):
+                                        qb_owned_by_caller = True
+                                        break
+                        if qb_owned_by_caller:
+                            watchlist_targets.append((dl_lookup_title, dl_media_type))
                 elif dl_telemetry.get("maintenance"):
                     upstream_errors.append(ServiceMaintenanceError("qbittorrent"))
                 else:
@@ -3064,7 +3279,19 @@ async def cancel_request(
                     for title_to_cancel in titles_to_cancel:
                         _cancel_matching_audits(session, user.id, title_to_cancel)
                     session.commit()
-            return _build_cancel_response(request_id=request_id)
+            await _cleanup_plex_watchlist_for_downloads(
+                plex_token=plex_token,
+                targets=watchlist_targets,
+                request_id=request_id,
+                username=username,
+                failed_services=failed_services,
+                maintenance_services=maintenance_services,
+            )
+            return _build_cancel_response(
+                request_id=request_id,
+                failed_services=failed_services,
+                maintenance_services=maintenance_services,
+            )
 
         if upstream_errors:
             raise map_integration_error(
