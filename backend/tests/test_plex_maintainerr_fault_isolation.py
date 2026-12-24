@@ -148,7 +148,12 @@ async def test_maintainerr_skips_plex_calls_during_maintenance_and_does_not_cach
     async def fake_plex_get(path: str, **kwargs: Any) -> Any:
         nonlocal plex_calls
         plex_calls += 1
-        return {"MediaContainer": {"Metadata": [{"ratingKey": "100", "title": "Dune", "type": "movie"}]}}
+        keys = path.rsplit("/", 1)[-1].split(",")
+        return {
+            "MediaContainer": {
+                "Metadata": [{"ratingKey": rk, "title": "Dune", "type": "movie"} for rk in keys]
+            }
+        }
 
     monkeypatch.setattr(client, "get", fake_collections)
     monkeypatch.setattr(plex, "get", fake_plex_get)
@@ -162,7 +167,7 @@ async def test_maintainerr_skips_plex_calls_during_maintenance_and_does_not_cach
     set_service_maintenance("plex", False, session=db)
     items = await client.get_leaving_soon()
     assert collections_calls == 2
-    assert plex_calls == 3
+    assert plex_calls == 1
     assert all(item["title"] == "Dune" for item in items)
 
 
@@ -192,7 +197,12 @@ async def test_maintainerr_skips_plex_calls_when_circuit_breaker_open_and_does_n
     async def fake_plex_get(path: str, **kwargs: Any) -> Any:
         nonlocal plex_calls
         plex_calls += 1
-        return {"MediaContainer": {"Metadata": [{"ratingKey": "100", "title": "Arrival", "type": "movie"}]}}
+        keys = path.rsplit("/", 1)[-1].split(",")
+        return {
+            "MediaContainer": {
+                "Metadata": [{"ratingKey": rk, "title": "Arrival", "type": "movie"} for rk in keys]
+            }
+        }
 
     monkeypatch.setattr(client, "get", fake_collections)
     monkeypatch.setattr(plex, "get", fake_plex_get)
@@ -205,7 +215,7 @@ async def test_maintainerr_skips_plex_calls_when_circuit_breaker_open_and_does_n
     plex.breaker.reset()
     items = await client.get_leaving_soon()
     assert collections_calls == 2
-    assert plex_calls == 4
+    assert plex_calls == 1
     assert all(item["title"] == "Arrival" for item in items)
 
 
@@ -272,12 +282,15 @@ async def test_maintainerr_preserves_per_item_404_fallback_when_plex_healthy(
         return _collections_payload(3)
 
     async def fake_plex_get(path: str, **kwargs: Any) -> Any:
-        if path.endswith("/101"):
+        keys = path.rsplit("/", 1)[-1].split(",")
+        if "101" in keys:
             raise IntegrationError("plex", "HTTP 404: Not Found", status_code=404)
-        rk = path.rsplit("/", 1)[-1]
         return {
             "MediaContainer": {
-                "Metadata": [{"ratingKey": rk, "title": f"Title {rk}", "year": 2023, "type": "movie"}]
+                "Metadata": [
+                    {"ratingKey": rk, "title": f"Title {rk}", "year": 2023, "type": "movie"}
+                    for rk in keys
+                ]
             }
         }
 

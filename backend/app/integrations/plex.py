@@ -12,6 +12,7 @@ import hashlib
 import io
 import logging
 import zipfile
+from collections.abc import Iterable
 from typing import Any
 
 from app import __version__
@@ -25,7 +26,9 @@ from app.integrations.base import (
     ServiceMaintenanceError,
     async_ttl_cache,
     format_transport_error,
+    is_service_in_maintenance,
 )
+from app.resilience import run_bounded_batch
 
 log = logging.getLogger(__name__)
 
@@ -322,7 +325,22 @@ class PlexClient(ServiceClient):
             f"/details?key=%2Flibrary%2Fmetadata%2F{rating_key}"
         )
 
-    @async_ttl_cache(ttl=TTL_METADATA, cache_none=False)
+    @staticmethod
+    def _normalize_metadata_item(item: dict[str, Any], fallback_rating_key: str = "") -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "rating_key": str(item.get("ratingKey") or fallback_rating_key),
+            "title": item.get("title"),
+            "year": item.get("year"),
+            "media_type": "movie" if item.get("type") == "movie" else "show",
+            "thumb": item.get("thumb"),
+            "guid": item.get("guid"),
+            "summary": (item.get("summary") or "")[:400],
+        }
+        if item.get("Media"):
+            result["tracks"] = _parse_tracks_from_item(item)
+        return result
+
+    @async_ttl_cache(ttl=TTL_METADATA, maxsize=2048, cache_none=False)
     async def get_metadata(self, rating_key: str) -> dict | None:
         """Fetch library item metadata by ratingKey (cached 5 min)."""
         if not self.configured or not rating_key:
@@ -339,19 +357,135 @@ class PlexClient(ServiceClient):
         meta_list = ((payload or {}).get("MediaContainer") or {}).get("Metadata") or []
         if not meta_list:
             return None
-        item = meta_list[0]
-        result: dict[str, Any] = {
-            "rating_key": str(item.get("ratingKey") or rating_key),
-            "title": item.get("title"),
-            "year": item.get("year"),
-            "media_type": "movie" if item.get("type") == "movie" else "show",
-            "thumb": item.get("thumb"),
-            "guid": item.get("guid"),
-            "summary": (item.get("summary") or "")[:400],
-        }
-        if item.get("Media"):
-            result["tracks"] = _parse_tracks_from_item(item)
-        return result
+        return self._normalize_metadata_item(meta_list[0], rating_key)
+
+    async def get_metadata_batch(
+        self,
+        rating_keys: Iterable[str],
+        chunk_size: int = 50,
+    ) -> dict[str, dict[str, Any]]:
+        """Fetch metadata for multiple ratingKeys in bounded comma-separated chunks."""
+        if not self.configured:
+            return {}
+
+        unique_keys: list[str] = []
+        seen: set[str] = set()
+        for raw_key in rating_keys:
+            key = str(raw_key or "").strip()
+            if key and key not in seen:
+                seen.add(key)
+                unique_keys.append(key)
+        if not unique_keys:
+            return {}
+
+        if is_service_in_maintenance(self.name):
+            raise ServiceMaintenanceError(self.name)
+
+        cache_get = getattr(self.get_metadata, "cache_get", None)
+        cache_set = getattr(self.get_metadata, "cache_set", None)
+
+        resolved: dict[str, dict[str, Any]] = {}
+        missing: list[str] = []
+        for key in unique_keys:
+            cached = cache_get(self, key) if callable(cache_get) else None
+            if isinstance(cached, dict):
+                resolved[key] = cached
+            else:
+                missing.append(key)
+
+        if not missing:
+            return resolved
+
+        if self.breaker.is_open:
+            raise self._breaker_open_error(self.breaker.retry_after())
+
+        bounded_chunk_size = max(1, min(int(chunk_size), 50))
+        chunks = [
+            missing[i : i + bounded_chunk_size]
+            for i in range(0, len(missing), bounded_chunk_size)
+        ]
+        abort_event = asyncio.Event()
+
+        async def _fetch_chunk(chunk: list[str]) -> dict[str, dict[str, Any]]:
+            try:
+                payload = await self.get(f"/library/metadata/{','.join(chunk)}")
+            except (CircuitBreakerOpenError, ServiceMaintenanceError):
+                raise
+            except Exception as chunk_err:  # noqa: BLE001
+                if len(chunk) == 1:
+                    if isinstance(chunk_err, IntegrationError) and chunk_err.status_code == 404:
+                        return {}
+                    raise
+
+                fallback_outcome = await run_bounded_batch(
+                    chunk,
+                    self.get_metadata,
+                    concurrency=4,
+                    abort_event=abort_event,
+                )
+                if fallback_outcome.aborted and fallback_outcome.aborted_by is not None:
+                    raise fallback_outcome.aborted_by
+
+                fallback_results: dict[str, dict[str, Any]] = {}
+                for item_outcome in fallback_outcome.items:
+                    if item_outcome.ok and isinstance(item_outcome.value, dict):
+                        fallback_results[item_outcome.item] = item_outcome.value
+
+                if not fallback_outcome.succeeded:
+                    first_integration_error = next(
+                        (
+                            item_outcome.error
+                            for item_outcome in fallback_outcome.errors
+                            if isinstance(item_outcome.error, IntegrationError)
+                        ),
+                        None,
+                    )
+                    if first_integration_error is not None:
+                        raise first_integration_error
+                    raise chunk_err
+
+                return fallback_results
+
+            meta_list = ((payload or {}).get("MediaContainer") or {}).get("Metadata") or []
+            chunk_results: dict[str, dict[str, Any]] = {}
+            for item in meta_list:
+                if not isinstance(item, dict):
+                    continue
+                rk = str(item.get("ratingKey") or "").strip()
+                if not rk:
+                    continue
+                normalized = self._normalize_metadata_item(item, rk)
+                chunk_results[rk] = normalized
+                if callable(cache_set):
+                    cache_set(normalized, self, rk)
+            return chunk_results
+
+        outcome = await run_bounded_batch(
+            chunks,
+            _fetch_chunk,
+            concurrency=4,
+            abort_event=abort_event,
+        )
+        if outcome.aborted and outcome.aborted_by is not None:
+            raise outcome.aborted_by
+
+        for chunk_outcome in outcome.items:
+            if chunk_outcome.ok and isinstance(chunk_outcome.value, dict):
+                resolved.update(chunk_outcome.value)
+
+        if not resolved and not outcome.succeeded:
+            first_integration_error = next(
+                (
+                    chunk_outcome.error
+                    for chunk_outcome in outcome.errors
+                    if isinstance(chunk_outcome.error, IntegrationError)
+                ),
+                None,
+            )
+            if first_integration_error is not None:
+                raise first_integration_error
+
+        return resolved
 
     async def get_media_tracks(self, rating_key: str) -> dict[str, Any] | None:
         """Fetch video, audio, and subtitle track info for a Plex ratingKey."""
