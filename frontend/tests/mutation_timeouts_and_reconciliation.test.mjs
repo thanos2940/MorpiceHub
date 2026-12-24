@@ -761,5 +761,219 @@ describe("mutation timeout budgets, RequestTimeoutError, and confirmation reconc
     assert.match(checkBlock, /if \(convId == null\)/);
     assert.match(checkBlock, /reconcileExhausted:\s*true/);
     assert.match(checkBlock, /reconcilingUnavailable/);
+
+    // 6. openConversation wires AbortSignal, peekApiCache, revalidate: "await", and isAbortError
+    assert.match(openBlock, /const \{ epoch, signal \} = beginRequest\(\{ busy: false \}\);/);
+    assert.match(openBlock, /peekApiCache<ConversationDetailResponse>\([\s\S]*?\/chat\/conversations\/\$\{id\}/);
+    assert.match(openBlock, /revalidate:\s*"await"/);
+    assert.match(openBlock, /if \(isAbortError\(err\) \|\| !isCurrentRequest\(epoch\)\) return;/);
+
+    // 7. reconcileConfirmation wires per-token AbortController, force: true, isAbortError, and document.hidden / visibilitychange
+    const recStart = chatSrc.indexOf("const reconcilingConfirmationsRef = useRef");
+    const recEnd = chatSrc.indexOf("const openConversation = useCallback(", recStart);
+    const recBlock = chatSrc.slice(recStart, recEnd);
+    assert.match(recBlock, /controller:\s*AbortController \| null/);
+    assert.match(recBlock, /entry\.controller\?\.abort\(\)/);
+    assert.match(recBlock, /existing\.controller\?\.abort\(\)/);
+    assert.match(recBlock, /api\.conversation\(conversationId,\s*\{\s*force:\s*true,\s*signal:\s*controller\.signal/);
+    assert.match(recBlock, /if \(isAbortError\(err\) \|\| controller\.signal\.aborted\)/);
+    assert.match(recBlock, /document\.hidden/);
+    assert.match(recBlock, /addEventListener\("visibilitychange",\s*onVisibilityChange\)/);
+  });
+
+  it("bypasses SWR cache, aborts in-flight confirmation polls on switch/unmount, and pauses/resumes on document.hidden without burning retry attempts", async () => {
+    const timers = new Map();
+    let nextTimerId = 1;
+    globalThis.setTimeout = (fn, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { id, fn, ms });
+      return id;
+    };
+    globalThis.clearTimeout = (id) => {
+      timers.delete(id);
+    };
+
+    const docListeners = new Map();
+    const prevDoc = globalThis.document;
+    globalThis.document = {
+      hidden: false,
+      visibilityState: "visible",
+      documentElement: { lang: "en" },
+      addEventListener(type, fn) {
+        let set = docListeners.get(type);
+        if (!set) {
+          set = new Set();
+          docListeners.set(type, set);
+        }
+        set.add(fn);
+      },
+      removeEventListener(type, fn) {
+        docListeners.get(type)?.delete(fn);
+      },
+    };
+    const dispatchVisibility = (hidden) => {
+      globalThis.document.hidden = hidden;
+      globalThis.document.visibilityState = hidden ? "hidden" : "visible";
+      for (const fn of docListeners.get("visibilitychange") ?? []) {
+        fn();
+      }
+    };
+
+    const requests = [];
+    globalThis.fetch = (url, init = {}) => {
+      let resolveReq;
+      let rejectReq;
+      const entry = {
+        url: String(url),
+        signal: init.signal,
+        aborted: false,
+        resolve(payload) {
+          resolveReq(jsonResponse(payload));
+        },
+        reject(err) {
+          rejectReq(err);
+        },
+      };
+      requests.push(entry);
+      return new Promise((resolve, reject) => {
+        resolveReq = resolve;
+        rejectReq = reject;
+        const onAbort = () => {
+          entry.aborted = true;
+          reject(new DOMException("Aborted", "AbortError"));
+        };
+        if (init.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        init.signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    };
+
+    // Harness mirroring Chat.tsx's reconcileConfirmation + visibilitychange lifecycle
+    const tracked = new Map();
+    let currentConversationId = 7;
+    let exhaustedCount = 0;
+
+    const clearAll = () => {
+      for (const e of tracked.values()) {
+        if (e.timerId !== null) clearTimeout(e.timerId);
+        e.controller?.abort();
+      }
+      tracked.clear();
+    };
+
+    const reconcile = async (conversationId, messageId, token) => {
+      if (currentConversationId !== conversationId) {
+        const existing = tracked.get(token);
+        if (existing) {
+          if (existing.timerId !== null) clearTimeout(existing.timerId);
+          existing.controller?.abort();
+          tracked.delete(token);
+        }
+        return;
+      }
+      const existing = tracked.get(token);
+      if (existing?.timerId !== null && existing?.timerId !== undefined) {
+        clearTimeout(existing.timerId);
+        existing.timerId = null;
+      }
+      if (existing?.controller) {
+        existing.controller.abort();
+        existing.controller = null;
+      }
+      const attemptsSoFar = existing?.attempts ?? 0;
+      if (globalThis.document.hidden) {
+        tracked.set(token, { conversationId, messageId, timerId: null, controller: null, attempts: attemptsSoFar });
+        return;
+      }
+      const controller = new AbortController();
+      tracked.set(token, { conversationId, messageId, timerId: null, controller, attempts: attemptsSoFar });
+      try {
+        await apiMod.api.conversation(conversationId, { force: true, signal: controller.signal });
+      } catch (err) {
+        if (apiMod.isAbortError(err) || controller.signal.aborted) return;
+      }
+      const cur = tracked.get(token);
+      if (controller.signal.aborted || currentConversationId !== conversationId || !cur) return;
+      cur.controller = null;
+      cur.attempts += 1;
+      if (cur.attempts < 15) {
+        if (globalThis.document.hidden) return;
+        cur.timerId = setTimeout(() => {
+          void reconcile(conversationId, messageId, token);
+        }, 4_000);
+      } else {
+        tracked.delete(token);
+        exhaustedCount += 1;
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (globalThis.document.hidden) {
+        for (const e of tracked.values()) {
+          if (e.timerId !== null) {
+            clearTimeout(e.timerId);
+            e.timerId = null;
+          }
+          if (e.controller) {
+            e.controller.abort();
+            e.controller = null;
+          }
+        }
+        return;
+      }
+      for (const [token, e] of Array.from(tracked.entries())) {
+        if (e.conversationId === currentConversationId) {
+          void reconcile(e.conversationId, e.messageId, token);
+        }
+      }
+    };
+    globalThis.document.addEventListener("visibilitychange", onVisibilityChange);
+
+    const flushMicrotasks = async (rounds = 12) => {
+      for (let i = 0; i < rounds; i++) {
+        await new Promise((r) => queueMicrotask(r));
+      }
+    };
+
+    try {
+      // Seed SLOW cache for thread 7; confirmation poll must still hit network via { force: true }
+      apiMod.setApiCache("/chat/conversations/7", { id: 7, title: "Cached", messages: [] });
+      assert.ok(apiMod.peekApiCache("/chat/conversations/7"));
+
+      // 1. Poll starts while hidden -> no network call, 0 attempts consumed
+      dispatchVisibility(true);
+      await reconcile(7, "m1", "tok-1");
+      assert.equal(requests.length, 0, "hidden tab must skip confirmation poll");
+      assert.equal(tracked.get("tok-1")?.attempts, 0, "hidden skip must not consume retry attempts");
+      assert.equal(timers.size, 0, "hidden tab must not schedule retry timer");
+
+      // 2. Tab becomes visible -> resumes immediately with { force: true } bypassing cache
+      dispatchVisibility(false);
+      assert.equal(requests.length, 1, "visibilitychange to visible must resume polling");
+      requests[0].resolve({ id: 7, title: "Poll 1", messages: [] });
+      await flushMicrotasks();
+      assert.equal(tracked.get("tok-1")?.attempts, 1);
+      assert.equal(timers.size, 1, "non-reconciled poll schedules 4s retry timer");
+
+      // 3. Tab hides while timer is pending -> cancels timer without losing token or incrementing attempts
+      dispatchVisibility(true);
+      assert.equal(timers.size, 0, "hiding tab must clear pending retry timer");
+      assert.equal(tracked.get("tok-1")?.attempts, 1, "hiding tab must preserve attempt count");
+
+      // 4. Tab becomes visible -> starts poll 2; switching threads aborts it cleanly
+      dispatchVisibility(false);
+      assert.equal(requests.length, 2);
+      currentConversationId = 8;
+      clearAll();
+      await flushMicrotasks();
+      assert.equal(requests[1].aborted, true, "thread switch/unmount must abort in-flight confirmation poll");
+      assert.equal(timers.size, 0, "aborted poll must not schedule a retry timer");
+      assert.equal(exhaustedCount, 0, "aborted poll must not mark confirmation exhausted");
+    } finally {
+      globalThis.document.removeEventListener("visibilitychange", onVisibilityChange);
+      globalThis.document = prevDoc;
+    }
   });
 });

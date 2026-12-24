@@ -33,6 +33,7 @@ import {
   type ChatWidget,
   type ConfirmationKind,
   type ConfirmationPayload,
+  type ConversationDetailResponse,
   type ConversationMessage,
   type DownloadItem,
   type PersistedConfirmation,
@@ -1984,7 +1985,13 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const reconcilingConfirmationsRef = useRef<
     Map<
       string,
-      { conversationId: number; messageId: string; timerId: number | null; attempts: number }
+      {
+        conversationId: number;
+        messageId: string;
+        timerId: number | null;
+        controller: AbortController | null;
+        attempts: number;
+      }
     >
   >(new Map());
 
@@ -1993,16 +2000,20 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       if (entry.timerId !== null) {
         window.clearTimeout(entry.timerId);
       }
+      entry.controller?.abort();
     }
     reconcilingConfirmationsRef.current.clear();
   }, []);
 
   const stopReconcilingToken = useCallback((token: string) => {
     const existing = reconcilingConfirmationsRef.current.get(token);
-    if (existing?.timerId !== null && existing?.timerId !== undefined) {
-      window.clearTimeout(existing.timerId);
+    if (existing) {
+      if (existing.timerId !== null) {
+        window.clearTimeout(existing.timerId);
+      }
+      existing.controller?.abort();
+      reconcilingConfirmationsRef.current.delete(token);
     }
-    reconcilingConfirmationsRef.current.delete(token);
   }, []);
 
   const reconcileConfirmation = useCallback(
@@ -2016,12 +2027,30 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         window.clearTimeout(existing.timerId);
         existing.timerId = null;
       }
-      const nextAttempts = (existing?.attempts ?? 0) + 1;
+      if (existing?.controller) {
+        existing.controller.abort();
+        existing.controller = null;
+      }
+
+      const attemptsSoFar = existing?.attempts ?? 0;
+      if (typeof document !== "undefined" && document.hidden) {
+        reconcilingConfirmationsRef.current.set(token, {
+          conversationId,
+          messageId,
+          timerId: null,
+          controller: null,
+          attempts: attemptsSoFar,
+        });
+        return;
+      }
+
+      const controller = new AbortController();
       reconcilingConfirmationsRef.current.set(token, {
         conversationId,
         messageId,
         timerId: null,
-        attempts: nextAttempts,
+        controller,
+        attempts: attemptsSoFar,
       });
 
       const notices = {
@@ -2030,11 +2059,19 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       };
 
       try {
-        const conversation = await api.conversation(conversationId);
-        if (conversationIdRef.current !== conversationId) {
-          stopReconcilingToken(token);
+        const conversation = await api.conversation(conversationId, {
+          force: true,
+          signal: controller.signal,
+        });
+        const activeEntry = reconcilingConfirmationsRef.current.get(token);
+        if (
+          controller.signal.aborted ||
+          conversationIdRef.current !== conversationId ||
+          activeEntry?.controller !== controller
+        ) {
           return;
         }
+        activeEntry.controller = null;
         const reconciled = reconcileConfirmationMessages(
           messagesRef.current,
           token,
@@ -2054,24 +2091,34 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           });
           return;
         }
-      } catch {
+      } catch (err) {
+        if (isAbortError(err) || controller.signal.aborted) {
+          return;
+        }
         // Still offline or transiently unreachable — fall through to bounded retry / reconnect.
       }
 
+      const currentEntry = reconcilingConfirmationsRef.current.get(token);
       if (
+        controller.signal.aborted ||
         conversationIdRef.current !== conversationId ||
-        !reconcilingConfirmationsRef.current.has(token)
+        !currentEntry ||
+        (currentEntry.controller !== null && currentEntry.controller !== controller)
       ) {
         return;
       }
+      currentEntry.controller = null;
+      const nextAttempts = currentEntry.attempts + 1;
+      currentEntry.attempts = nextAttempts;
+
       if (nextAttempts < 15) {
+        if (typeof document !== "undefined" && document.hidden) {
+          return;
+        }
         const timerId = window.setTimeout(() => {
           void reconcileConfirmation(conversationId, messageId, token);
         }, 4_000);
-        const currentEntry = reconcilingConfirmationsRef.current.get(token);
-        if (currentEntry) {
-          currentEntry.timerId = timerId;
-        }
+        currentEntry.timerId = timerId;
       } else {
         stopReconcilingToken(token);
         setMessages((current) =>
@@ -2097,27 +2144,53 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     [stopReconcilingToken, t],
   );
 
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        for (const entry of reconcilingConfirmationsRef.current.values()) {
+          if (entry.timerId !== null) {
+            window.clearTimeout(entry.timerId);
+            entry.timerId = null;
+          }
+          if (entry.controller) {
+            entry.controller.abort();
+            entry.controller = null;
+          }
+        }
+        return;
+      }
+      for (const [token, entry] of Array.from(reconcilingConfirmationsRef.current.entries())) {
+        if (entry.conversationId === conversationIdRef.current) {
+          void reconcileConfirmation(entry.conversationId, entry.messageId, token);
+        }
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [reconcileConfirmation]);
+
   const openConversation = useCallback(async (id: number) => {
     clearReconcilingConfirmations();
-    const { epoch } = beginRequest({ busy: false });
+    const { epoch, signal } = beginRequest({ busy: false });
     resetPaginationState();
     cancelScheduledTextFlush();
     cancelPendingScrollUi();
     smoothScrollingRef.current = false;
     pendingTextRef.current = null;
-    conversationIdRef.current = null;
+    const cachedConversation = peekApiCache<ConversationDetailResponse>(
+      `/chat/conversations/${id}`,
+    );
+    const hasCachedConversation = cachedConversation !== undefined;
     loadingConversationIdRef.current = { id, epoch };
-    loadingConversationRef.current = true;
     threadLoadErrorRef.current = null;
-    messagesRef.current = [];
-    setConversationId(null);
-    setMessages([]);
     setThreadLoadError(null);
     setShowHistory(false);
     setShowJumpToLatest(false);
     setPendingImage(null);
     setImageError(null);
-    setLoadingConversation(true);
     scrollFollowRef.current = openConversationScrollState();
     syncChatUrl(id);
     warmMarkdown();
@@ -2125,9 +2198,13 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     if (isAdminRef.current) warmAdminChatWidgets();
     warmConfirmationCards();
     void loadMediaHelpers().catch(() => undefined);
-    try {
-      const conversation = await api.conversation(id);
-      if (!isCurrentRequest(epoch)) return;
+
+    const historyNotices: HydrateConfirmationNotices = {
+      inProgressNotice: t("chat.confirm.reconcilingInProgress"),
+      expiredNotice: t("chat.confirm.reconcilingExpired"),
+    };
+
+    const applyConversation = (conversation: ConversationDetailResponse) => {
       conversationIdRef.current = id;
       setConversationId(id);
       setShowJumpToLatest(false);
@@ -2135,20 +2212,46 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       setHasMoreMessages(Boolean(conversation.has_more));
       setNextBeforeId(conversation.next_before_id ?? null);
       setLoadEarlierError(false);
-      const historyNotices: HydrateConfirmationNotices = {
-        inProgressNotice: t("chat.confirm.reconcilingInProgress"),
-        expiredNotice: t("chat.confirm.reconcilingExpired"),
-      };
       const hydratedMessages = conversation.messages.map((m) =>
         mapHistoryMessage(m, historyNotices),
       );
       messagesRef.current = hydratedMessages;
       setMessages(hydratedMessages);
-      for (const { messageId, token } of collectReconcilingConfirmations(hydratedMessages)) {
+      return hydratedMessages;
+    };
+
+    if (hasCachedConversation) {
+      loadingConversationRef.current = false;
+      setLoadingConversation(false);
+      const cachedMessages = applyConversation(cachedConversation);
+      for (const { messageId, token } of collectReconcilingConfirmations(cachedMessages)) {
         void reconcileConfirmation(id, messageId, token);
       }
-    } catch (err) {
+    } else {
+      conversationIdRef.current = null;
+      loadingConversationRef.current = true;
+      messagesRef.current = [];
+      setConversationId(null);
+      setMessages([]);
+      setLoadingConversation(true);
+    }
+
+    try {
+      const conversation = await api.conversation(
+        id,
+        hasCachedConversation ? { signal, revalidate: "await" } : { signal },
+      );
       if (!isCurrentRequest(epoch)) return;
+      if (hasCachedConversation && conversation === cachedConversation) return;
+      const hydratedMessages = applyConversation(conversation);
+      for (const { messageId, token } of collectReconcilingConfirmations(hydratedMessages)) {
+        if (!reconcilingConfirmationsRef.current.has(token)) {
+          void reconcileConfirmation(id, messageId, token);
+        }
+      }
+    } catch (err) {
+      if (isAbortError(err) || !isCurrentRequest(epoch)) return;
+      if (hasCachedConversation) return;
       setHasMoreMessages(false);
       setNextBeforeId(null);
       setLoadEarlierError(false);
@@ -2285,7 +2388,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       if (retryId != null && !loadingConversationRef.current) {
         void openConversation(retryId);
       }
-      for (const [token, entry] of reconcilingConfirmationsRef.current.entries()) {
+      for (const [token, entry] of Array.from(reconcilingConfirmationsRef.current.entries())) {
         if (entry.conversationId === conversationIdRef.current) {
           void reconcileConfirmation(entry.conversationId, entry.messageId, token);
         }
