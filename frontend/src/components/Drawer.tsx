@@ -1,5 +1,6 @@
 import {
   forwardRef,
+  useCallback,
   useEffect,
   useId,
   useImperativeHandle,
@@ -66,6 +67,8 @@ export const Drawer = forwardRef<
   // Where a finger last put the panel, in px from fully closed. While set,
   // the next settle starts from there rather than from the closed edge.
   const draggedRef = useRef<number | null>(null);
+  const dragWidthRef = useRef<number | null>(null);
+  const dragRafRef = useRef<number | null>(null);
   const drag = useRef<{
     x: number;
     y: number;
@@ -77,14 +80,35 @@ export const Drawer = forwardRef<
 
   useModalDialog({ open, onClose, panelRef });
 
-  const width = () => panelRef.current?.offsetWidth || FALLBACK_WIDTH;
+  const width = useCallback(() => panelRef.current?.offsetWidth || FALLBACK_WIDTH, []);
 
-  const cancelOpenTransformClear = () => {
+  const getDragWidth = useCallback(() => {
+    if (dragWidthRef.current !== null) return dragWidthRef.current;
+    const measured = panelRef.current?.offsetWidth;
+    if (measured && measured > 0) {
+      dragWidthRef.current = measured;
+      return measured;
+    }
+    return FALLBACK_WIDTH;
+  }, []);
+
+  const cancelDragFrame = useCallback(() => {
+    if (dragRafRef.current !== null) {
+      if (typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(dragRafRef.current);
+      } else if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(dragRafRef.current);
+      }
+      dragRafRef.current = null;
+    }
+  }, []);
+
+  const cancelOpenTransformClear = useCallback(() => {
     openClearCleanupRef.current?.();
     openClearCleanupRef.current = null;
-  };
+  }, []);
 
-  const scheduleOpenTransformClear = () => {
+  const scheduleOpenTransformClear = useCallback(() => {
     cancelOpenTransformClear();
     const panel = panelRef.current;
     if (!panel) return;
@@ -111,58 +135,111 @@ export const Drawer = forwardRef<
       panel.removeEventListener("transitionend", onEnd);
       window.clearTimeout(timer);
     };
-  };
+  }, [cancelOpenTransformClear]);
 
-  useEffect(() => () => cancelOpenTransformClear(), []);
-
-  const place = (openPx: number, animate: boolean) => {
-    cancelOpenTransformClear();
-    const panel = panelRef.current;
-    const scrim = scrimRef.current;
-    const w = width();
-    const px = Math.max(0, Math.min(w, openPx));
-    const motion = animate && !prefersReducedMotion();
-    if (panel) {
-      panel.style.transition = motion ? `transform ${DRAWER_EXIT_MS}ms ${TAB_SWIPE_EASE}` : "none";
-      panel.style.transform = `translate3d(${px - w}px, 0, 0)`;
-    }
-    if (scrim) {
-      scrim.style.transition = motion ? `opacity ${DRAWER_EXIT_MS}ms ease` : "none";
-      scrim.style.opacity = String((px / w) * SCRIM_OPACITY);
-    }
-  };
-
-  useImperativeHandle(ref, () => ({
-    dragTo: (dx: number) => {
-      draggedRef.current = Math.max(0, dx);
-      place(draggedRef.current, false);
+  useEffect(
+    () => () => {
+      cancelDragFrame();
+      cancelOpenTransformClear();
+      dragWidthRef.current = null;
     },
-  }));
+    [cancelDragFrame, cancelOpenTransformClear],
+  );
+
+  const place = useCallback(
+    (openPx: number, animate: boolean, panelWidth?: number) => {
+      cancelOpenTransformClear();
+      const panel = panelRef.current;
+      const scrim = scrimRef.current;
+      const w = panelWidth ?? width();
+      const px = Math.max(0, Math.min(w, openPx));
+      const motion = animate && !prefersReducedMotion();
+      if (panel) {
+        panel.style.transition = motion ? `transform ${DRAWER_EXIT_MS}ms ${TAB_SWIPE_EASE}` : "none";
+        panel.style.transform = `translate3d(${px - w}px, 0, 0)`;
+      }
+      if (scrim) {
+        scrim.style.transition = motion ? `opacity ${DRAWER_EXIT_MS}ms ease` : "none";
+        scrim.style.opacity = String((px / w) * SCRIM_OPACITY);
+      }
+    },
+    [cancelOpenTransformClear, width],
+  );
+
+  const scheduleDragPlace = useCallback(() => {
+    if (!panelRef.current || dragRafRef.current !== null) return;
+    const flush = () => {
+      dragRafRef.current = null;
+      if (draggedRef.current !== null) {
+        place(draggedRef.current, false, getDragWidth());
+      }
+    };
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      dragRafRef.current = window.requestAnimationFrame(flush);
+    } else if (typeof requestAnimationFrame === "function") {
+      dragRafRef.current = requestAnimationFrame(flush);
+    } else {
+      flush();
+    }
+  }, [getDragWidth, place]);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      dragTo: (dx: number) => {
+        draggedRef.current = Math.max(0, dx);
+        scheduleDragPlace();
+      },
+    }),
+    [scheduleDragPlace],
+  );
 
   // Settle wherever the props say, starting from the finger if one was there.
   useLayoutEffect(() => {
-    if (!mounted) return;
+    cancelDragFrame();
+    if (!mounted) {
+      dragWidthRef.current = null;
+      return;
+    }
     if (open) {
+      const w = dragWidthRef.current ?? width();
       if (draggedRef.current === null) {
-        place(0, false);
+        place(0, false, w);
         void panelRef.current?.offsetWidth;
       }
-      place(width(), true);
+      place(w, true, w);
       scheduleOpenTransformClear();
     } else if (peeking && present) {
-      place(draggedRef.current ?? 0, false);
+      place(draggedRef.current ?? 0, false, getDragWidth());
       return;
     } else {
-      place(draggedRef.current ?? width(), false);
+      const w = dragWidthRef.current ?? width();
+      place(draggedRef.current ?? w, false, w);
       void panelRef.current?.offsetWidth;
-      place(0, true);
+      place(0, true, w);
     }
     draggedRef.current = null;
-    return () => cancelOpenTransformClear();
-  }, [open, peeking, present, mounted]);
+    dragWidthRef.current = null;
+    return () => {
+      cancelDragFrame();
+      cancelOpenTransformClear();
+    };
+  }, [
+    open,
+    peeking,
+    present,
+    mounted,
+    cancelDragFrame,
+    cancelOpenTransformClear,
+    getDragWidth,
+    place,
+    scheduleOpenTransformClear,
+    width,
+  ]);
 
   const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
     if (!open || event.pointerType === "mouse") return;
+    dragWidthRef.current = null;
     drag.current = {
       x: event.clientX,
       y: event.clientY,
@@ -182,32 +259,37 @@ export const Drawer = forwardRef<
       if (Math.abs(dx) < LOCK_PX && Math.abs(dy) < LOCK_PX) return;
       if (Math.abs(dy) >= Math.abs(dx) || dx > 0) {
         drag.current = null; // a scroll, or a push the wrong way
+        dragWidthRef.current = null;
         return;
       }
       d.locked = true;
+      cancelOpenTransformClear();
       try {
         event.currentTarget.setPointerCapture(d.id);
       } catch {
         // The pointer may already be gone; the drag still works without it.
       }
-      // Re-anchor from settled `transform: none` before applying live drag offset.
-      place(width(), false);
     }
+    const w = getDragWidth();
     d.dx = Math.min(0, dx);
-    draggedRef.current = width() + d.dx;
-    place(draggedRef.current, false);
+    draggedRef.current = w + d.dx;
+    scheduleDragPlace();
   };
 
   const onPointerUp = () => {
     const d = drag.current;
     drag.current = null;
+    cancelDragFrame();
+    const cachedWidth = dragWidthRef.current;
+    dragWidthRef.current = null;
     if (!d || !d.locked) return;
-    if (tabSwipeCommits(d.dx, performance.now() - d.t, width())) {
+    const w = cachedWidth ?? width();
+    if (tabSwipeCommits(d.dx, performance.now() - d.t, w)) {
       haptic();
       onClose();
       return;
     }
-    place(width(), true);
+    place(w, true, w);
     draggedRef.current = null;
     scheduleOpenTransformClear();
   };

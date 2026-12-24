@@ -381,8 +381,9 @@ test("closed Drawer renders zero DOM nodes in document.body while buffering pre-
     assert.equal(dialog.style.transition, "none");
     assert.ok(Number(scrim.style.opacity) > 0, "Scrim opacity must reflect buffered finger position");
 
-    // 4. Subsequent dragTo calls move the drawer live without React re-renders.
+    // 4. Subsequent dragTo calls move the drawer live on the next animation frame without React re-renders.
     drawerRef.current.dragTo(180);
+    await delay(10);
     assert.equal(dialog.style.transform, "translate3d(-140px, 0, 0)");
 
     await act(async () => {

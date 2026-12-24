@@ -613,3 +613,484 @@ test("settleMain ignores bubbling child and non-transform transitionend events a
     resetGestureLock();
   }
 });
+
+async function withDrawerStubDom({ reducedMotion = false, initialOffsetWidth = 320 } = {}, fn) {
+  let offsetWidthReads = 0;
+  let styleWrites = 0;
+  let rafScheduled = 0;
+  let rafCancelled = 0;
+  let nextRafId = 1;
+  const activeRafs = new Map();
+
+  class StubStyle {
+    constructor() {
+      this._transition = "";
+      this._transform = "";
+      this._opacity = "";
+      this._props = new Map();
+    }
+    get transition() {
+      return this._transition;
+    }
+    set transition(v) {
+      styleWrites += 1;
+      this._transition = String(v);
+    }
+    get transform() {
+      return this._transform;
+    }
+    set transform(v) {
+      styleWrites += 1;
+      this._transform = String(v);
+    }
+    get opacity() {
+      return this._opacity;
+    }
+    set opacity(v) {
+      styleWrites += 1;
+      this._opacity = String(v);
+    }
+    setProperty(k, v) {
+      this._props.set(k, String(v));
+    }
+    getPropertyValue(k) {
+      return this._props.get(k) ?? "";
+    }
+    removeProperty(k) {
+      const prev = this._props.get(k) ?? "";
+      this._props.delete(k);
+      return prev;
+    }
+  }
+
+  class StubTextNode {
+    constructor(text) {
+      this.nodeType = 3;
+      this.nodeValue = String(text);
+      this.parentNode = null;
+      this.ownerDocument = null;
+    }
+  }
+
+  class StubNode {
+    constructor(tag = "div") {
+      this.tagName = tag.toUpperCase();
+      this.nodeName = this.tagName;
+      this.nodeType = 1;
+      this.children = [];
+      this.childNodes = this.children;
+      this.parentNode = null;
+      this.isConnected = true;
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.style = new StubStyle();
+      this.ownerDocument = null;
+      this._className = "";
+      this._offsetWidth = initialOffsetWidth;
+    }
+    get offsetWidth() {
+      offsetWidthReads += 1;
+      return this._offsetWidth;
+    }
+    set offsetWidth(v) {
+      this._offsetWidth = v;
+    }
+    get className() {
+      return this._className;
+    }
+    set className(val) {
+      this._className = String(val ?? "");
+      this.attributes.set("class", this._className);
+    }
+    get id() {
+      return this.attributes.get("id") ?? "";
+    }
+    set id(val) {
+      this.attributes.set("id", String(val));
+    }
+    get firstChild() {
+      return this.children[0] ?? null;
+    }
+    setAttribute(name, value) {
+      this.attributes.set(name, String(value));
+      if (name === "class") this._className = String(value);
+    }
+    getAttribute(name) {
+      return this.attributes.get(name) ?? null;
+    }
+    removeAttribute(name) {
+      this.attributes.delete(name);
+    }
+    appendChild(child) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      child.ownerDocument = this.ownerDocument;
+      this.children.push(child);
+      return child;
+    }
+    insertBefore(child, ref) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      child.ownerDocument = this.ownerDocument;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx === -1) this.children.push(child);
+      else this.children.splice(idx, 0, child);
+      return child;
+    }
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx !== -1) this.children.splice(idx, 1);
+      child.parentNode = null;
+      return child;
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) {
+      this.listeners.get(type)?.delete(fn);
+    }
+    dispatchEvent(event) {
+      const ev = { target: this, currentTarget: this, preventDefault() {}, ...event };
+      for (const fn of [...(this.listeners.get(ev.type) ?? [])]) fn(ev);
+      return true;
+    }
+    setPointerCapture() {}
+    focus() {}
+    contains(other) {
+      return other === this || this.children.some((c) => c.contains?.(other));
+    }
+    getClientRects() {
+      return [{ width: 44, height: 44 }];
+    }
+    querySelectorAll() {
+      return [];
+    }
+  }
+
+  const body = new StubNode("body");
+  const documentElement = new StubNode("html");
+  const stubDocument = {
+    nodeType: 9,
+    body,
+    documentElement,
+    activeElement: null,
+    createElement(tag) {
+      const el = new StubNode(tag);
+      el.ownerDocument = stubDocument;
+      return el;
+    },
+    createElementNS(_ns, tag) {
+      return this.createElement(tag);
+    },
+    createTextNode(text) {
+      const n = new StubTextNode(text);
+      n.ownerDocument = stubDocument;
+      return n;
+    },
+    getElementById() {
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  body.ownerDocument = stubDocument;
+  documentElement.ownerDocument = stubDocument;
+
+  class StubHTMLElement {}
+  class StubHTMLIFrameElement extends StubHTMLElement {}
+
+  const prev = {
+    document: globalThis.document,
+    window: globalThis.window,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLIFrameElement: globalThis.HTMLIFrameElement,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    matchMedia: globalThis.matchMedia,
+    IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+  };
+
+  const stubWindow = {
+    document: stubDocument,
+    HTMLElement: StubHTMLElement,
+    HTMLIFrameElement: StubHTMLIFrameElement,
+    setTimeout: (...args) => globalThis.setTimeout(...args),
+    clearTimeout: (...args) => globalThis.clearTimeout(...args),
+    requestAnimationFrame(cb) {
+      rafScheduled += 1;
+      const id = nextRafId++;
+      activeRafs.set(id, cb);
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      if (activeRafs.delete(id)) rafCancelled += 1;
+    },
+    matchMedia: (query) => ({
+      matches: query.includes("prefers-reduced-motion: reduce") ? reducedMotion : false,
+      addEventListener() {},
+      removeEventListener() {},
+    }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  globalThis.HTMLElement = StubHTMLElement;
+  globalThis.HTMLIFrameElement = StubHTMLIFrameElement;
+  globalThis.document = stubDocument;
+  globalThis.window = stubWindow;
+  globalThis.requestAnimationFrame = stubWindow.requestAnimationFrame;
+  globalThis.cancelAnimationFrame = stubWindow.cancelAnimationFrame;
+  globalThis.matchMedia = stubWindow.matchMedia;
+
+  const findDialog = (node = body) => {
+    for (const c of node.children) {
+      if (c.nodeType === 1) {
+        if (c.getAttribute("role") === "dialog") return c;
+        const found = findDialog(c);
+        if (found) return found;
+      }
+    }
+    return null;
+  };
+
+  const flushRafs = () => {
+    const entries = [...activeRafs.entries()];
+    activeRafs.clear();
+    for (const [, cb] of entries) cb(performance.now());
+  };
+
+  const resetCounters = () => {
+    offsetWidthReads = 0;
+    styleWrites = 0;
+    rafScheduled = 0;
+    rafCancelled = 0;
+  };
+
+  try {
+    return await fn({
+      stubDocument,
+      findDialog,
+      flushRafs,
+      activeRafs,
+      resetCounters,
+      getCounters: () => ({
+        offsetWidthReads,
+        styleWrites,
+        rafScheduled,
+        rafCancelled,
+        pendingRafs: activeRafs.size,
+      }),
+    });
+  } finally {
+    globalThis.document = prev.document;
+    globalThis.window = prev.window;
+    globalThis.HTMLElement = prev.HTMLElement;
+    globalThis.HTMLIFrameElement = prev.HTMLIFrameElement;
+    globalThis.requestAnimationFrame = prev.requestAnimationFrame;
+    globalThis.cancelAnimationFrame = prev.cancelAnimationFrame;
+    globalThis.matchMedia = prev.matchMedia;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prev.IS_REACT_ACT_ENVIRONMENT;
+  }
+}
+
+test("Drawer caches panel width once per drag and coalesces 60 dragTo / pointermove updates into a single rAF", async () => {
+  const React = (await import("react")).default;
+  const { act, createRef } = await import("react");
+  const { createRoot } = await import("react-dom/client");
+  const { Drawer } = await server.ssrLoadModule("./src/components/Drawer.tsx");
+
+  await withDrawerStubDom({ initialOffsetWidth: 300 }, async (dom) => {
+    const container = dom.stubDocument.createElement("div");
+    const root = createRoot(container);
+    const drawerRef = createRef();
+
+    // 1. Swipe-to-open via dragTo: 60 events in one frame -> 0 extra offsetWidth reads, 1 rAF, 4 style writes
+    await act(async () => {
+      root.render(
+        React.createElement(Drawer, {
+          ref: drawerRef,
+          open: false,
+          peeking: true,
+          onClose: () => {},
+          title: "History",
+          children: React.createElement("div", null, "Body"),
+        }),
+      );
+    });
+    const dialog = dom.findDialog();
+    assert.ok(dialog);
+    dom.resetCounters();
+
+    for (let i = 1; i <= 60; i++) {
+      drawerRef.current.dragTo(i * 4);
+    }
+    assert.equal(dom.getCounters().rafScheduled, 1, "60 dragTo calls in one frame must schedule only 1 rAF");
+    assert.equal(dom.getCounters().styleWrites, 0, "dragTo must not write styles synchronously before rAF");
+    dom.flushRafs();
+    assert.equal(dom.getCounters().offsetWidthReads, 0, "peeking dragTo must reuse cached width without reading offsetWidth");
+    assert.equal(dom.getCounters().styleWrites, 4, "rAF flush must write panel+scrim styles once (4 properties)");
+    assert.equal(dialog.style.transform, "translate3d(-60px, 0, 0)", "rAF flush must apply latest offset (240 - 300 = -60)");
+
+    // 2. Swipe-to-close via pointer events: 60 pointermoves in one frame -> 1 offsetWidth read, 1 rAF, 4 style writes
+    await act(async () => {
+      root.render(
+        React.createElement(Drawer, {
+          ref: drawerRef,
+          open: true,
+          peeking: false,
+          onClose: () => {},
+          title: "History",
+          children: React.createElement("div", null, "Body"),
+        }),
+      );
+    });
+    const reactPropsKey = Object.keys(dialog).find((k) => k.startsWith("__reactProps$"));
+    const props = dialog[reactPropsKey];
+    dom.resetCounters();
+
+    props.onPointerDown({ clientX: 300, clientY: 100, pointerId: 1, pointerType: "touch", currentTarget: dialog });
+    for (let i = 1; i <= 60; i++) {
+      props.onPointerMove({
+        clientX: 300 - (10 + i * 2),
+        clientY: 100,
+        pointerId: 1,
+        pointerType: "touch",
+        currentTarget: dialog,
+      });
+    }
+    assert.equal(dom.getCounters().offsetWidthReads, 1, "pointermove drag must read offsetWidth once and cache it");
+    assert.equal(dom.getCounters().rafScheduled, 1, "60 pointermove events must coalesce to 1 rAF");
+    assert.equal(dom.getCounters().styleWrites, 0, "pointermove must defer style writes to rAF");
+
+    dom.flushRafs();
+    assert.equal(dom.getCounters().offsetWidthReads, 1, "rAF flush must reuse cached width");
+    assert.equal(dom.getCounters().styleWrites, 4, "rAF flush must write styles once");
+    assert.equal(dialog.style.transform, "translate3d(-130px, 0, 0)");
+
+    // Release short of commit threshold -> springs back without extra offsetWidth read and clears cache
+    let closed = false;
+    await act(async () => {
+      root.render(
+        React.createElement(Drawer, {
+          ref: drawerRef,
+          open: true,
+          peeking: false,
+          onClose: () => {
+            closed = true;
+          },
+          title: "History",
+          children: React.createElement("div", null, "Body"),
+        }),
+      );
+    });
+    const props2 = dialog[Object.keys(dialog).find((k) => k.startsWith("__reactProps$"))];
+    dom.resetCounters();
+    props2.onPointerDown({ clientX: 300, clientY: 100, pointerId: 2, pointerType: "touch", currentTarget: dialog });
+    props2.onPointerMove({ clientX: 280, clientY: 100, pointerId: 2, pointerType: "touch", currentTarget: dialog });
+    assert.equal(dom.getCounters().pendingRafs, 1);
+    // Cancel before rAF fires -> pending frame must be cancelled
+    props2.onPointerCancel();
+    assert.equal(dom.getCounters().pendingRafs, 0, "onPointerCancel must cancel pending drag rAF");
+    assert.equal(dom.getCounters().rafCancelled, 1);
+    assert.equal(closed, false);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+});
+
+test("Drawer does not cache zero width, caches first positive width, cancels rAF on settle and unmount, and keeps stable imperative handle", async () => {
+  const React = (await import("react")).default;
+  const { act, createRef } = await import("react");
+  const { createRoot } = await import("react-dom/client");
+  const { Drawer } = await server.ssrLoadModule("./src/components/Drawer.tsx");
+
+  const drawerSrc = readSrc("components/Drawer.tsx");
+  assert.match(
+    drawerSrc,
+    /useImperativeHandle\([\s\S]*?,\s*\[[^\]]*\]\s*,?\s*\)/,
+    "useImperativeHandle in Drawer.tsx must specify a dependency array",
+  );
+
+  await withDrawerStubDom({ initialOffsetWidth: 0 }, async (dom) => {
+    const container = dom.stubDocument.createElement("div");
+    const root = createRoot(container);
+    const drawerRef = createRef();
+
+    await act(async () => {
+      root.render(
+        React.createElement(Drawer, {
+          ref: drawerRef,
+          open: false,
+          peeking: true,
+          onClose: () => {},
+          title: "History",
+          children: React.createElement("div", null, "Body"),
+        }),
+      );
+    });
+    const firstHandle = drawerRef.current;
+    const dialog = dom.findDialog();
+    assert.ok(dialog);
+    assert.ok(firstHandle);
+
+    // 1. While offsetWidth === 0, dragTo falls back to 320 without caching 0
+    drawerRef.current.dragTo(100);
+    dom.flushRafs();
+    assert.equal(dialog.style.transform, "translate3d(-220px, 0, 0)", "Zero offsetWidth must fall back to 320");
+
+    // 2. Once offsetWidth becomes positive (280), Drawer caches 280 and stops reading offsetWidth
+    dialog.offsetWidth = 280;
+    dom.resetCounters();
+    drawerRef.current.dragTo(100);
+    dom.flushRafs();
+    assert.equal(dom.getCounters().offsetWidthReads, 1, "First positive width must be measured once");
+    assert.equal(dialog.style.transform, "translate3d(-180px, 0, 0)", "Cached positive width 280 must be used (100 - 280 = -180)");
+
+    drawerRef.current.dragTo(140);
+    dom.flushRafs();
+    assert.equal(dom.getCounters().offsetWidthReads, 1, "Subsequent moves must reuse cached positive width");
+    assert.equal(dialog.style.transform, "translate3d(-140px, 0, 0)");
+
+    // 3. Queued dragTo rAF is cancelled when settle useLayoutEffect runs (e.g. open transitions to true)
+    dom.resetCounters();
+    drawerRef.current.dragTo(150);
+    assert.equal(dom.getCounters().pendingRafs, 1);
+
+    await act(async () => {
+      root.render(
+        React.createElement(Drawer, {
+          ref: drawerRef,
+          open: true,
+          peeking: false,
+          onClose: () => {},
+          title: "History",
+          children: React.createElement("div", null, "Body"),
+        }),
+      );
+    });
+    assert.equal(dom.getCounters().rafCancelled, 1, "settle useLayoutEffect must cancel the pending drag rAF");
+    // Flushing any remaining rAFs (e.g. useModalDialog focus frame) must not overwrite settled transform
+    dom.flushRafs();
+    assert.equal(dialog.style.transform, "translate3d(0px, 0, 0)", "Settled open transform must not be overwritten");
+
+    // 4. Imperative handle stays referentially stable across re-renders
+    assert.strictEqual(drawerRef.current, firstHandle, "DrawerHandle must keep stable identity across re-renders");
+
+    // 5. Pending drag rAF is cancelled on unmount
+    dom.resetCounters();
+    drawerRef.current.dragTo(120);
+    assert.equal(dom.getCounters().pendingRafs, 1);
+    await act(async () => {
+      root.unmount();
+    });
+    assert.equal(dom.getCounters().pendingRafs, 0, "unmount cleanup must cancel any pending drag rAF");
+    assert.equal(dom.getCounters().rafCancelled, 1);
+  });
+});
