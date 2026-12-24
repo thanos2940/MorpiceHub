@@ -1,4 +1,4 @@
-import { memo } from "react";
+import { memo, useId } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { LeavingSoonItem } from "../../api";
@@ -20,6 +20,7 @@ export interface LeavingSoonTabProps {
   loading: boolean;
   items: LeavingSoonItem[];
   loadFailed: boolean;
+  offline?: boolean;
   /** Localized names of the services in maintenance, or null when none are. */
   maintenanceServices: string | null;
   hasDegraded: boolean;
@@ -32,13 +33,17 @@ export interface LeavingSoonTabProps {
 const LeavingSoonCard = memo(function LeavingSoonCard({
   item,
   rescuing,
+  offline = false,
   onRescue,
 }: {
   item: LeavingSoonItem;
   rescuing: boolean;
+  offline?: boolean;
   onRescue: (item: LeavingSoonItem) => void;
 }) {
   const { t } = useTranslation();
+  const offlineHintId = useId();
+  const offlineHint = offline ? t("requests.offlineAction") : undefined;
   const countdown =
     item.days_left <= 0
       ? t("requests.daysLeftToday")
@@ -75,9 +80,16 @@ const LeavingSoonCard = memo(function LeavingSoonCard({
       </div>
 
       <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-sep pt-3">
+        {offline && (
+          <span id={offlineHintId} className="sr-only">
+            {t("requests.offlineAction")}
+          </span>
+        )}
         <button
           type="button"
-          disabled={rescuing}
+          disabled={rescuing || offline}
+          title={offlineHint}
+          aria-describedby={offline ? offlineHintId : undefined}
           onClick={() => void onRescue(item)}
           className="btn btn-sm btn-filled gap-1.5"
         >
@@ -105,6 +117,7 @@ export default function LeavingSoonTab({
   loading,
   items,
   loadFailed,
+  offline = false,
   maintenanceServices,
   hasDegraded,
   rescuingIds,
@@ -147,12 +160,32 @@ export default function LeavingSoonTab({
                 key={key}
                 item={item}
                 rescuing={Boolean(rescuingIds[key])}
+                offline={offline}
                 onRescue={onRescue}
               />
             );
           })}
         </div>
       </div>
+    );
+  }
+
+  if (offline) {
+    return (
+      <EmptyState
+        icon={<ClockIcon className="h-7 w-7" />}
+        title={t("requests.leavingOfflineTitle")}
+        blurb={t("requests.leavingOfflineBlurb")}
+        action={
+          <button
+            type="button"
+            onClick={onShowAll}
+            className="btn btn-gray"
+          >
+            {t("requests.tabs.all")}
+          </button>
+        }
+      />
     );
   }
 

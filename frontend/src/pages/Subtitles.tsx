@@ -4,6 +4,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useId,
   useImperativeHandle,
   useMemo,
   useRef,
@@ -305,6 +306,8 @@ export default function SubtitlesPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const { user, sessionExpired } = useAuth();
   const { offline } = useAuth();
+  const offlineActionHint = offline ? t("requests.offlineAction") : undefined;
+  const sheetOfflineHintId = useId();
   const offlineRef = useRef(offline);
   offlineRef.current = offline;
   const isAdmin = user?.role === "admin";
@@ -1484,7 +1487,7 @@ export default function SubtitlesPage() {
               <EmptyState
                 framed
                 icon={<SubtitlesIcon className="h-7 w-7 text-accent-text" />}
-                title={t("subtitles.emptyTitle")}
+                title={t("subtitles.offlineEmptyTitle")}
                 blurb={t("subtitles.offlineEmptyBlurb")}
               />
             ) : mineError ? (
@@ -1518,7 +1521,7 @@ export default function SubtitlesPage() {
               title={t("subtitles.emptyTitle")}
               blurb={t("subtitles.emptyBlurb")}
               action={
-                configured ? (
+                configured && !offline ? (
                   <button
                     type="button"
                     onClick={() => {
@@ -1620,9 +1623,17 @@ export default function SubtitlesPage() {
           >
             {activeSheetRequest && (
               <div className="flex flex-col gap-2.5 pt-1">
+                {offline && (
+                  <p id={sheetOfflineHintId} className="px-1 text-footnote text-label-2">
+                    {t("requests.offlineAction")}
+                  </p>
+                )}
                 {activeSheetIsFailure && (
                   <button
                     type="button"
+                    disabled={offline}
+                    title={offlineActionHint}
+                    aria-describedby={offline ? sheetOfflineHintId : undefined}
                     onClick={() => {
                       const target = activeSheetRequest;
                       closeCardActions();
@@ -1636,6 +1647,9 @@ export default function SubtitlesPage() {
                 )}
                 <button
                   type="button"
+                  disabled={offline}
+                  title={offlineActionHint}
+                  aria-describedby={offline ? sheetOfflineHintId : undefined}
                   onClick={() => {
                     const target = activeSheetRequest;
                     closeCardActions();
@@ -1651,6 +1665,9 @@ export default function SubtitlesPage() {
                 {activeSheetCanCancel && (
                   <button
                     type="button"
+                    disabled={offline}
+                    title={offlineActionHint}
+                    aria-describedby={offline ? sheetOfflineHintId : undefined}
                     onClick={() => {
                       const target = activeSheetRequest;
                       closeCardActions();
@@ -1886,6 +1903,8 @@ const RequestCard = memo(function RequestCard({
         : 0;
   const canCancel = request.can_cancel ?? working;
   const { offline } = useAuth();
+  const offlineHintId = useId();
+  const offlineHint = offline ? t("requests.offlineAction") : undefined;
 
   const scope = request.whole_show
     ? t("subtitles.wholeShow")
@@ -2091,12 +2110,19 @@ const RequestCard = memo(function RequestCard({
 
       {(canCancel || hasProblem) && (
         <div className="mt-3 flex flex-wrap items-stretch gap-2 border-t border-sep pt-3">
+          {offline && (
+            <span id={offlineHintId} className="sr-only">
+              {t("requests.offlineAction")}
+            </span>
+          )}
           {hasProblem ? (
             <>
               {isFailure ? (
                 <button
                   type="button"
                   disabled={retrying || offline}
+                  title={offlineHint}
+                  aria-describedby={offline ? offlineHintId : undefined}
                   onClick={() => onRetry(request)}
                   aria-label={`${t("common.retry")} — ${request.title}`}
                   className="btn btn-filled btn-wrap min-w-0 flex-1 gap-1.5 px-4"
@@ -2111,6 +2137,9 @@ const RequestCard = memo(function RequestCard({
               ) : (
                 <button
                   type="button"
+                  disabled={offline}
+                  title={offlineHint}
+                  aria-describedby={offline ? offlineHintId : undefined}
                   onClick={() => onAskAi(request)}
                   className="btn btn-tinted btn-wrap min-w-0 flex-1 gap-1.5 px-4"
                 >
@@ -2120,6 +2149,9 @@ const RequestCard = memo(function RequestCard({
               )}
               <button
                 type="button"
+                disabled={offline}
+                title={offlineHint}
+                aria-describedby={offline ? offlineHintId : undefined}
                 onClick={() => onOpenActions?.(request)}
                 aria-haspopup="dialog"
                 aria-expanded={actionsOpen}
@@ -2133,6 +2165,9 @@ const RequestCard = memo(function RequestCard({
           ) : canCancel ? (
             <button
               type="button"
+              disabled={offline}
+              title={offlineHint}
+              aria-describedby={offline ? offlineHintId : undefined}
               onClick={() => onCancel(request)}
               className="btn btn-destructive btn-wrap gap-1.5 px-4"
             >
