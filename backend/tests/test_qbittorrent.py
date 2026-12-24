@@ -2145,6 +2145,50 @@ async def test_resume_and_reannounce_empty_hash_return_false_without_request(
     assert called is False
 
 
+def test_merge_torrents_by_hash_deduplicates_case_insensitively_preserving_first_seen():
+    from app.integrations.qbittorrent import merge_torrents_by_hash
+
+    first = {"hash": "  ABC123 ", "name": "first-seen"}
+    unique_a = {"hash": "def456", "name": "unique-a"}
+    duplicate_lower = {"hash": "abc123", "name": "duplicate-lower"}
+    duplicate_upper = {"hash": "DEF456", "name": "duplicate-upper"}
+    unique_b = {"hash": "789ghi", "name": "unique-b"}
+
+    merged = merge_torrents_by_hash(
+        [first, unique_a],
+        (duplicate_lower, unique_b),
+        (item for item in [duplicate_upper]),
+    )
+
+    assert merged == [first, unique_a, unique_b]
+    assert merged[0] is first
+    assert merged[1] is unique_a
+    assert merged[2] is unique_b
+
+
+def test_merge_torrents_by_hash_skips_non_dicts_and_retains_multiple_hashless_entries():
+    from app.integrations.qbittorrent import merge_torrents_by_hash
+
+    missing_hash = {"name": "no-hash-key"}
+    blank_hash = {"hash": "   ", "name": "blank-hash"}
+    none_hash = {"hash": None, "name": "none-hash"}
+    valid = {"hash": "a1b2", "name": "valid"}
+
+    merged = merge_torrents_by_hash(
+        [None, "not-a-dict", 42, missing_hash, valid],
+        [["nested"], blank_hash, {"hash": "A1B2", "name": "dup"}, none_hash],
+    )
+
+    assert merged == [missing_hash, valid, blank_hash, none_hash]
+
+
+def test_merge_torrents_by_hash_handles_empty_batches():
+    from app.integrations.qbittorrent import merge_torrents_by_hash
+
+    assert merge_torrents_by_hash() == []
+    assert merge_torrents_by_hash([], (), []) == []
+
+
 # --------------------------------------------------------------------------
 # Re-login coalescing, bounded chunk fan-out, and inherited deadline tests
 # --------------------------------------------------------------------------
