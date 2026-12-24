@@ -1,13 +1,30 @@
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
 
-import { api, type IntegrationDiagnostic } from "../../api";
+import { api, isAbortError, type IntegrationDiagnostic } from "../../api";
 import { CheckIcon, RefreshIcon, Spinner, XIcon } from "../../components/Icons";
 import { Switch } from "../../components/Switch";
 import type { ToastData } from "../../components/Toast";
 import { resolveAdminError, resolveProbeError } from "../../utils/adminLocalization";
 import { formatIntegrationName } from "../../utils/statusMappers";
 import { formatDateTime } from "./adminFormatters";
+
+export interface IntegrationActionCoordinator {
+  /**
+   * Abort any competing in-flight integration poll or force refresh, advance the
+   * shared generation counter, and mark an operator action or force refresh in flight.
+   */
+  beginAction: (options?: { abortController?: AbortController }) => number;
+  /**
+   * Abort any competing in-flight integration poll (and optionally force refresh)
+   * and advance the shared generation counter.
+   */
+  advanceGeneration: (options?: { abortForceRefresh?: boolean }) => number;
+  /** Mark an operator action or force refresh settled so background polling can resume. */
+  endAction: (abortController?: AbortController) => void;
+  /** Return whether `generation` is still the latest shared integration generation. */
+  isCurrentGeneration: (generation: number) => boolean;
+}
 
 export interface IntegrationsTabProps {
   integrations: Record<string, IntegrationDiagnostic>;
@@ -17,6 +34,8 @@ export interface IntegrationsTabProps {
   onReloadOverview: (force?: boolean) => void;
   /** Clears dependent tab errors and refreshes the overview after a test, maintenance toggle or breaker reset. */
   onIntegrationActionComplete?: (service: string) => void;
+  /** Shared generation and abort coordinator owned by Admin.tsx to prevent poll/action races. */
+  integrationCoordinator?: IntegrationActionCoordinator;
   onToast: (toast: ToastData | null) => void;
 }
 
@@ -27,6 +46,7 @@ export default function IntegrationsTab({
   onMarkLoaded,
   onReloadOverview,
   onIntegrationActionComplete,
+  integrationCoordinator,
   onToast,
 }: IntegrationsTabProps) {
   const completeIntegrationAction = (service: string) => {
@@ -42,22 +62,83 @@ export default function IntegrationsTab({
   const [resettingBreaker, setResettingBreaker] = useState<string | null>(null);
   const [forceRefreshingIntegrations, setForceRefreshingIntegrations] = useState(false);
   const actionSeqRef = useRef(0);
+  const forceRefreshAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  const coordinatorRef = useRef(integrationCoordinator);
+  coordinatorRef.current = integrationCoordinator;
   const [countdownTick, setCountdownTick] = useState(0);
   const breakerSyncRef = useRef<
     Record<string, { baseSeconds: number; checkedAt: string | null | undefined; baseTick: number }>
   >({});
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      forceRefreshAbortRef.current?.abort();
+      forceRefreshAbortRef.current = null;
+      actionSeqRef.current += 1;
+      coordinatorRef.current?.advanceGeneration({ abortForceRefresh: true });
+    };
+  }, []);
+
+  const beginIntegrationAction = (abortController?: AbortController): number => {
+    if (forceRefreshAbortRef.current && forceRefreshAbortRef.current !== abortController) {
+      forceRefreshAbortRef.current.abort();
+    }
+    forceRefreshAbortRef.current = abortController ?? null;
+    if (coordinatorRef.current) {
+      return coordinatorRef.current.beginAction(
+        abortController ? { abortController } : undefined,
+      );
+    }
+    return ++actionSeqRef.current;
+  };
+
+  const advanceIntegrationGeneration = (abortForceRefresh = true): number => {
+    if (abortForceRefresh) {
+      forceRefreshAbortRef.current?.abort();
+      forceRefreshAbortRef.current = null;
+    }
+    if (coordinatorRef.current) {
+      return coordinatorRef.current.advanceGeneration({ abortForceRefresh });
+    }
+    return ++actionSeqRef.current;
+  };
+
+  const endIntegrationAction = (abortController?: AbortController) => {
+    if (abortController && forceRefreshAbortRef.current === abortController) {
+      forceRefreshAbortRef.current = null;
+    }
+    coordinatorRef.current?.endAction(abortController);
+  };
+
+  const isCurrentIntegrationGeneration = (generation: number): boolean => {
+    if (coordinatorRef.current) {
+      return coordinatorRef.current.isCurrentGeneration(generation);
+    }
+    return generation === actionSeqRef.current;
+  };
+
   const handleForceRefreshIntegrations = async () => {
     if (forceRefreshingIntegrations) return;
-    const refreshSeq = ++actionSeqRef.current;
+    const controller = new AbortController();
+    const refreshGen = beginIntegrationAction(controller);
     setForceRefreshingIntegrations(true);
     try {
-      const fresh = await api.integrations(true);
-      if (refreshSeq !== actionSeqRef.current) return;
+      const fresh = await api.integrations(true, { signal: controller.signal });
+      if (controller.signal.aborted || !isCurrentIntegrationGeneration(refreshGen)) return;
+      advanceIntegrationGeneration(false);
       onSetIntegrations(fresh);
       onMarkLoaded();
     } catch (err) {
-      if (refreshSeq !== actionSeqRef.current) return;
+      if (
+        isAbortError(err) ||
+        controller.signal.aborted ||
+        !isCurrentIntegrationGeneration(refreshGen)
+      ) {
+        return;
+      }
       const resolved = resolveAdminError(err, t, t("admin.loadError"));
       onToast({
         id: `int-refresh-err-${Date.now()}`,
@@ -67,13 +148,16 @@ export default function IntegrationsTab({
         diagnostic: resolved.diagnostic,
       });
     } finally {
-      setForceRefreshingIntegrations(false);
+      endIntegrationAction(controller);
+      if (mountedRef.current) {
+        setForceRefreshingIntegrations(false);
+      }
     }
   };
 
   const handleTestIntegration = async (service: string) => {
     if (testingService || forceRefreshingIntegrations) return;
-    actionSeqRef.current += 1;
+    beginIntegrationAction();
     setTestingService(service);
     try {
       const res = await api.testIntegration(service);
@@ -88,7 +172,7 @@ export default function IntegrationsTab({
         checked_at: res.checked_at,
         circuit_breaker: res.circuit_breaker,
       };
-      actionSeqRef.current += 1;
+      advanceIntegrationGeneration();
       onSetIntegrations((prev) => ({ ...prev, [service]: updated }));
       const label = formatIntegrationName(service);
       if (res.reachable) {
@@ -122,17 +206,20 @@ export default function IntegrationsTab({
         diagnostic: resolved.diagnostic,
       });
     } finally {
-      setTestingService(null);
+      endIntegrationAction();
+      if (mountedRef.current) {
+        setTestingService(null);
+      }
     }
   };
 
   const handleToggleMaintenance = async (service: string, next: boolean) => {
     if (togglingMaintenance || forceRefreshingIntegrations) return;
-    actionSeqRef.current += 1;
+    beginIntegrationAction();
     setTogglingMaintenance(service);
     try {
       const res = await api.setIntegrationMaintenance(service, next);
-      actionSeqRef.current += 1;
+      advanceIntegrationGeneration();
       onSetIntegrations((prev) => ({ ...prev, [service]: res.status }));
       const label = formatIntegrationName(service);
       onToast({
@@ -155,17 +242,20 @@ export default function IntegrationsTab({
         diagnostic: resolved.diagnostic,
       });
     } finally {
-      setTogglingMaintenance(null);
+      endIntegrationAction();
+      if (mountedRef.current) {
+        setTogglingMaintenance(null);
+      }
     }
   };
 
   const handleResetBreaker = async (service: string) => {
     if (resettingBreaker || forceRefreshingIntegrations) return;
-    actionSeqRef.current += 1;
+    beginIntegrationAction();
     setResettingBreaker(service);
     try {
       const res = await api.resetIntegrationBreaker(service);
-      actionSeqRef.current += 1;
+      advanceIntegrationGeneration();
       onSetIntegrations((prev) => ({ ...prev, [service]: res.status }));
       const label = formatIntegrationName(service);
       if (res.status.reachable) {
@@ -204,7 +294,10 @@ export default function IntegrationsTab({
         diagnostic: resolved.diagnostic,
       });
     } finally {
-      setResettingBreaker(null);
+      endIntegrationAction();
+      if (mountedRef.current) {
+        setResettingBreaker(null);
+      }
     }
   };
 

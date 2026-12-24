@@ -1148,8 +1148,8 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     assert.ok(handlerMatch, "handleForceRefreshIntegrations must exist in IntegrationsTab.tsx");
     assert.match(
       handlerMatch[1],
-      /await api\.integrations\(true\)/,
-      "handleForceRefreshIntegrations must call api.integrations(true)",
+      /await api\.integrations\(true,\s*\{\s*signal:\s*controller\.signal\s*\}\)/,
+      "handleForceRefreshIntegrations must call api.integrations(true, { signal })",
     );
     assert.match(
       handlerMatch[1],

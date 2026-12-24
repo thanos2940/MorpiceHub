@@ -491,8 +491,8 @@ test("IntegrationsTab ticks open breaker countdown every second, stops at zero/c
   );
   assert.match(
     src,
-    /const refreshSeq = \+\+actionSeqRef\.current;[\s\S]*?const fresh = await api\.integrations\(true\);[\s\S]*?if \(refreshSeq !== actionSeqRef\.current\) return;/,
-    "handleForceRefreshIntegrations must guard state updates with a monotonic sequence check",
+    /const controller = new AbortController\(\);[\s\S]*?const refreshGen = beginIntegrationAction\(controller\);[\s\S]*?const fresh = await api\.integrations\(true, \{ signal: controller\.signal \}\);[\s\S]*?if \(controller\.signal\.aborted \|\| !isCurrentIntegrationGeneration\(refreshGen\)\) return;/,
+    "handleForceRefreshIntegrations must pass an AbortSignal and guard state updates with the shared generation check",
   );
 
   // Runtime verification of live 1s countdown and Force Refresh sequence guard via React hook harness
