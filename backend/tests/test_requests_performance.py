@@ -940,6 +940,8 @@ def test_request_audit_index_migration_and_explain_query_plan(tmp_path, monkeypa
         }
         assert "ix_request_audit_created_at" in indexes
         assert "ix_request_audit_user_id_created_at" in indexes
+        assert "ix_request_audit_user_id_result_created_at" in indexes
+        assert "ix_request_audit_user_id_external_id" in indexes
 
         plan_rows = conn.execute(
             text(
@@ -956,6 +958,60 @@ def test_request_audit_index_migration_and_explain_query_plan(tmp_path, monkeypa
         )
         assert "USE TEMP B-TREE FOR ORDER BY" not in plan_text, (
             f"Expected index-ordered scan without temp B-tree, got: {plan_text}"
+        )
+
+        # Non-terminal status lookup uses (user_id, result, created_at)
+        non_term_plan = " ".join(
+            str(row)
+            for row in conn.execute(
+                text(
+                    "EXPLAIN QUERY PLAN "
+                    "SELECT id, title, external_id, result, created_at, media_type "
+                    "FROM request_audit "
+                    "WHERE user_id = 1 "
+                    "AND result IN ('submitted', 'approved', 'error', 'queued', 'pending', 'requested') "
+                    "AND created_at <= '2026-01-01 00:00:00'"
+                )
+            ).fetchall()
+        )
+        assert "ix_request_audit_user_id_result_created_at" in non_term_plan, (
+            f"Expected SQLite to use (user_id, result, created_at) index, got: {non_term_plan}"
+        )
+
+        # Completed show lookup uses (user_id, result, created_at)
+        completed_show_plan = " ".join(
+            str(row)
+            for row in conn.execute(
+                text(
+                    "EXPLAIN QUERY PLAN "
+                    "SELECT id, title, external_id, result, created_at, media_type "
+                    "FROM request_audit "
+                    "WHERE user_id = 1 "
+                    "AND result = 'completed' "
+                    "AND lower(media_type) IN ('show', 'series') "
+                    "AND created_at <= '2026-01-01 00:00:00'"
+                )
+            ).fetchall()
+        )
+        assert "ix_request_audit_user_id_result_created_at" in completed_show_plan, (
+            f"Expected SQLite to use (user_id, result, created_at) index for completed shows, got: {completed_show_plan}"
+        )
+
+        # external_id lookup uses (user_id, external_id)
+        ext_plan = " ".join(
+            str(row)
+            for row in conn.execute(
+                text(
+                    "EXPLAIN QUERY PLAN "
+                    "SELECT id FROM request_audit "
+                    "WHERE user_id = 1 AND external_id IN ('rk-1', '42') "
+                    "AND result NOT IN ('cancelled', 'rejected') "
+                    "LIMIT 1"
+                )
+            ).fetchall()
+        )
+        assert "ix_request_audit_user_id_external_id" in ext_plan, (
+            f"Expected SQLite to use (user_id, external_id) index, got: {ext_plan}"
         )
 
     test_engine.dispose()
@@ -1953,20 +2009,35 @@ async def test_get_my_requests_paginates_lightweight_projections_and_hydrates_on
         proj_queries_p1 = [
             (sql, params) for sql, params in page1_queries if "limit ?" in sql.lower()
         ]
-        hydrate_queries_p1 = [
-            (sql, params) for sql, params in page1_queries if " in (" in sql.lower()
+        non_term_queries_p1 = [
+            (sql, params)
+            for sql, params in page1_queries
+            if "request_audit.result in (" in sql.lower()
         ]
-        assert len(proj_queries_p1) >= 2, (
-            f"Expected batched projection queries for 420 rows, got {len(proj_queries_p1)}"
+        hydrate_queries_p1 = [
+            (sql, params)
+            for sql, params in page1_queries
+            if "request_audit.id in (" in sql.lower()
+        ]
+        assert len(proj_queries_p1) == 1, (
+            f"Expected page 1 to exit early after 1 bounded projection batch, got {len(proj_queries_p1)}"
         )
-        assert len(proj_queries_p1) + len(hydrate_queries_p1) == len(page1_queries), (
-            f"Unexpected unbounded request_audit query in {[q[0] for q in page1_queries]}"
+        assert len(non_term_queries_p1) == 1, (
+            f"Expected 1 indexed non-terminal projection query beyond page 1, got {len(non_term_queries_p1)}"
         )
+        assert (
+            len(proj_queries_p1) + len(non_term_queries_p1) + len(hydrate_queries_p1)
+            == len(page1_queries)
+        ), f"Unexpected unbounded request_audit query in {[q[0] for q in page1_queries]}"
         for sql, _params in proj_queries_p1:
             assert "request_audit.detail" not in sql.lower(), (
                 f"Projection query must not read detail payload: {sql}"
             )
             assert "order by request_audit.created_at desc, request_audit.id desc" in sql.lower()
+        for sql, _params in non_term_queries_p1:
+            assert "request_audit.detail" not in sql.lower(), (
+                f"Non-terminal projection query must not read detail payload: {sql}"
+            )
         assert len(hydrate_queries_p1) == 1
         assert len(hydrate_queries_p1[0][1]) == 20, (
             f"Expected at most 20 hydrated IDs on page 1, got {len(hydrate_queries_p1[0][1])}"
@@ -2180,5 +2251,369 @@ def test_paginated_audit_projections_keyset_tiebreaker_and_cancelled_suppression
         assert "USE TEMP B-TREE FOR ORDER BY" not in plan_text, (
             f"Expected index-ordered keyset scan without temp B-tree, got: {plan_text}"
         )
+
+
+@pytest.mark.asyncio
+async def test_page1_constant_query_count_with_2000_terminal_rows_and_5_active_rows(
+    perf_user: User, db: Session, monkeypatch
+):
+    """Benchmark & regression test: 2,000 terminal RequestAudit rows + 5 active rows execute
+    a constant number of SQLite queries on page 1 (never falling back to full-history scans),
+    preserve newest-row-wins deduplication, watchlist suppression, completed-show pinning,
+    and skip iterating older_non_terminal_audits when downloads and queues are empty.
+    """
+    requests_router.build_availability_index.cache_clear()
+    base_time = datetime(2025, 1, 1, tzinfo=UTC)
+
+    # 5 active rows deep in history (oldest timestamps, well beyond page 1):
+    # - Active 0: matches an active download (must pin onto page 1)
+    # - Active 1: matches a Plex Watchlist item (must suppress synthetic wl-* card)
+    # - Active 2: superseded by a newer cancelled row on page 1 (must NOT suppress wl-* card)
+    # - Active 3..4: other older active requests
+    active_specs = [
+        ("Active Pinned Movie", "rk-act-0", "movie"),
+        ("Active Watchlisted Movie", "rk-act-1", "movie"),
+        ("Superseded Active Movie", "rk-act-2", "movie"),
+        ("Active Older Movie 3", "rk-act-3", "movie"),
+        ("Active Older Movie 4", "rk-act-4", "movie"),
+    ]
+    for idx, (title, ext_id, media_type) in enumerate(active_specs):
+        db.add(
+            RequestAudit(
+                user_id=perf_user.id,
+                media_type=media_type,
+                title=title,
+                external_id=ext_id,
+                backend="pulsarr",
+                result="submitted",
+                detail=json.dumps({"year": 2024}),
+                created_at=base_time + timedelta(seconds=idx),
+            )
+        )
+
+    # 1 older completed TV show (non-terminal per _is_terminal_audit; must pin when downloading)
+    db.add(
+        RequestAudit(
+            user_id=perf_user.id,
+            media_type="show",
+            title="Completed Older Show",
+            external_id="rk-old-show",
+            backend="pulsarr",
+            result="completed",
+            detail=json.dumps({"year": 2023}),
+            created_at=base_time + timedelta(seconds=10),
+        )
+    )
+
+    # 2,000 terminal rows (1,999 completed/cancelled/rejected + 1 newer cancelled row superseding Active 2)
+    terminal_statuses = ("completed", "cancelled", "rejected")
+    for i in range(1999):
+        db.add(
+            RequestAudit(
+                user_id=perf_user.id,
+                media_type="movie",
+                title=f"Historical Terminal {i:04d}",
+                external_id=f"rk-hist-{i:04d}",
+                backend="pulsarr",
+                result=terminal_statuses[i % 3],
+                detail=json.dumps({"year": 2022}),
+                created_at=base_time + timedelta(minutes=1 + i),
+            )
+        )
+    # Newest row on page 1: cancelled row superseding "Superseded Active Movie"
+    db.add(
+        RequestAudit(
+            user_id=perf_user.id,
+            media_type="movie",
+            title="Superseded Active Movie",
+            external_id="rk-act-2",
+            backend="pulsarr",
+            result="cancelled",
+            detail=json.dumps({"year": 2024}),
+            created_at=base_time + timedelta(minutes=2500),
+        )
+    )
+    db.commit()
+
+    current_downloads: list[dict] = []
+    current_watchlist: list[dict] = [
+        {
+            "rating_key": "rk-act-1",
+            "title": "Active Watchlisted Movie",
+            "year": 2024,
+            "media_type": "movie",
+        },
+        {
+            "rating_key": "rk-fresh-wl-2000",
+            "title": "Fresh Watchlist Title",
+            "year": 2025,
+            "media_type": "movie",
+        },
+    ]
+
+    async def fake_dl(_user):
+        return {"available": True, "downloads": list(current_downloads)}
+
+    async def fake_watchlist(_token: str):
+        return list(current_watchlist)
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(pulsarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(plex), "configured", property(lambda self: False))
+    monkeypatch.setattr(requests_router, "get_filtered_download_telemetry", fake_dl)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_watchlist)
+
+    # Track _match_queue_record titles to verify empty downloads/queues skip older_non_terminal iteration
+    matched_queue_titles: set[str] = set()
+    orig_match_queue = requests_router._match_queue_record
+
+    def counted_match_queue(title, *args, **kwargs):
+        matched_queue_titles.add(title)
+        return orig_match_queue(title, *args, **kwargs)
+
+    monkeypatch.setattr(requests_router, "_match_queue_record", counted_match_queue)
+
+    executed_queries: list[tuple[str, object]] = []
+
+    def _on_before_cursor_execute(conn, cursor, statement, parameters, context, executemany):
+        if "request_audit" in statement.lower():
+            executed_queries.append((statement, parameters))
+
+    event.listen(db_mod.engine, "before_cursor_execute", _on_before_cursor_execute)
+    try:
+        # Case 1: Idle poll (no active downloads, no queues)
+        executed_queries.clear()
+        matched_queue_titles.clear()
+        t0 = time.perf_counter()
+        idle_payload = await requests_router.get_my_requests(limit=50, offset=0, user=perf_user)
+        idle_elapsed_ms = (time.perf_counter() - t0) * 1000
+
+        # Constant 3 queries: 1 page-1 LIMIT batch + 1 indexed non-terminal query + 1 id IN hydration
+        # A full-history scan of 2,006 rows at 250/batch would take >= 9 queries.
+        assert len(executed_queries) == 3, (
+            f"Expected constant 3 request_audit queries with 2,000 terminal rows, "
+            f"got {len(executed_queries)}: {[q[0] for q in executed_queries]}"
+        )
+        older_titles = {
+            "Active Pinned Movie",
+            "Active Watchlisted Movie",
+            "Active Older Movie 3",
+            "Active Older Movie 4",
+            "Completed Older Show",
+        }
+        assert older_titles.isdisjoint(matched_queue_titles), (
+            f"Expected idle poll to skip older_non_terminal_audits, checked: "
+            f"{older_titles & matched_queue_titles}"
+        )
+        assert idle_elapsed_ms < 500, f"Idle page-1 poll took too long: {idle_elapsed_ms:.1f}ms"
+        assert idle_payload["has_more"] is True
+
+        idle_titles = [r["title"] for r in idle_payload["requests"]]
+        idle_ids = {r["id"] for r in idle_payload["requests"]}
+        assert idle_titles[0] == "Superseded Active Movie"
+        assert idle_payload["requests"][0]["status"] == "cancelled"
+        # Older active watchlist item is suppressed; truly new watchlist item appears
+        assert "Active Watchlisted Movie" not in idle_titles
+        assert "wl-rk-act-1" not in idle_ids
+        assert "wl-rk-fresh-wl-2000" in idle_ids
+
+        # Case 2: Active downloads present -> older active movie AND older completed show pin onto page 1
+        current_downloads.extend(
+            [
+                {
+                    "hash": "hash-pin-movie",
+                    "name": "Active Pinned Movie",
+                    "clean_title": "Active Pinned Movie",
+                    "media_type": "movie",
+                    "progress": 42.0,
+                },
+                {
+                    "hash": "hash-pin-show",
+                    "name": "Completed Older Show - S02E01",
+                    "clean_title": "Completed Older Show",
+                    "base_title": "Completed Older Show",
+                    "media_type": "show",
+                    "progress": 77.0,
+                },
+            ]
+        )
+        executed_queries.clear()
+        active_payload = await requests_router.get_my_requests(limit=50, offset=0, user=perf_user)
+
+        # Constant 4 queries: 3 base queries + 1 hydration query for the 2 pinned older rows
+        assert len(executed_queries) == 4, (
+            f"Expected constant 4 request_audit queries with 2 pinned older rows, "
+            f"got {len(executed_queries)}: {[q[0] for q in executed_queries]}"
+        )
+        by_title = {r["title"]: r for r in active_payload["requests"]}
+        assert "Active Pinned Movie" in by_title
+        assert by_title["Active Pinned Movie"]["audit_id"] is not None
+        assert by_title["Active Pinned Movie"]["status"] == "downloading"
+        assert "Completed Older Show" in by_title
+        assert by_title["Completed Older Show"]["audit_id"] is not None
+        assert by_title["Completed Older Show"]["status"] == "downloading"
+    finally:
+        event.remove(db_mod.engine, "before_cursor_execute", _on_before_cursor_execute)
+
+
+@pytest.mark.asyncio
+async def test_ownership_watchlist_removal_and_cancel_use_filtered_and_batched_queries(
+    perf_user: User, db: Session, monkeypatch
+):
+    """Verify is_library_item_research_allowed, remove_watchlist_request, and
+    _cancel_matching_audits filter statuses in SQL, use composite indexes, and batch
+    multi-title cancellations into one query.
+    """
+    from app import media_requests
+
+    base_time = datetime(2025, 6, 1, tzinfo=UTC)
+    for i in range(200):
+        db.add(
+            RequestAudit(
+                user_id=perf_user.id,
+                media_type="movie",
+                title=f"Finished Archive {i:03d}",
+                external_id=f"rk-done-{i:03d}",
+                backend="pulsarr",
+                result="completed" if i % 2 == 0 else "cancelled",
+                created_at=base_time + timedelta(minutes=i),
+            )
+        )
+    active_by_ext = RequestAudit(
+        user_id=perf_user.id,
+        media_type="movie",
+        title="Indexed External Match",
+        external_id="rk-ext-match",
+        backend="pulsarr",
+        result="submitted",
+        created_at=base_time + timedelta(minutes=300),
+    )
+    cancelled_ext = RequestAudit(
+        user_id=perf_user.id,
+        media_type="movie",
+        title="Cancelled External Film",
+        external_id="rk-cancelled-ext",
+        backend="pulsarr",
+        result="cancelled",
+        created_at=base_time + timedelta(minutes=301),
+    )
+    active_title_only = RequestAudit(
+        user_id=perf_user.id,
+        media_type="movie",
+        title="Title Fallback Target",
+        external_id="",
+        backend="radarr",
+        result="submitted",
+        created_at=base_time + timedelta(minutes=302),
+    )
+    cancel_a = RequestAudit(
+        user_id=perf_user.id,
+        media_type="movie",
+        title="Batch Cancel Alpha",
+        external_id="rk-cancel-a",
+        backend="pulsarr",
+        result="submitted",
+        created_at=base_time + timedelta(minutes=303),
+    )
+    cancel_b = RequestAudit(
+        user_id=perf_user.id,
+        media_type="movie",
+        title="Batch Cancel Beta",
+        external_id="rk-cancel-b",
+        backend="pulsarr",
+        result="submitted",
+        created_at=base_time + timedelta(minutes=304),
+    )
+    db.add_all([active_by_ext, cancelled_ext, active_title_only, cancel_a, cancel_b])
+    db.commit()
+    db.refresh(active_by_ext)
+    db.refresh(cancelled_ext)
+    db.refresh(active_title_only)
+    db.refresh(cancel_a)
+    db.refresh(cancel_b)
+
+    class _DummyClient:
+        async def get_user_tag_ids(self, _username: str) -> set[int]:
+            return set()
+
+    executed_queries: list[str] = []
+
+    def _on_before_cursor_execute(conn, cursor, statement, parameters, context, executemany):
+        if "request_audit" in statement.lower():
+            executed_queries.append(statement)
+
+    event.listen(db_mod.engine, "before_cursor_execute", _on_before_cursor_execute)
+    try:
+        # 1. is_library_item_research_allowed matches by external_id without scanning all titles
+        executed_queries.clear()
+        allowed_ext = await media_requests.is_library_item_research_allowed(
+            user=perf_user,
+            session=db,
+            client=_DummyClient(),
+            library_item={"id": 9999, "monitored": False, "hasFile": True, "tags": []},
+            resolved_type="movie",
+            item_title="Indexed External Match",
+            rating_key="rk-ext-match",
+        )
+        assert allowed_ext is True
+        assert len(executed_queries) == 1
+        assert "request_audit.external_id in (" in executed_queries[0].lower()
+        assert "request_audit.result not in (" in executed_queries[0].lower()
+
+        # Cancelled audit is NOT allowed
+        executed_queries.clear()
+        denied_cancelled = await media_requests.is_library_item_research_allowed(
+            user=perf_user,
+            session=db,
+            client=_DummyClient(),
+            library_item={"id": 8888, "monitored": False, "hasFile": True, "tags": []},
+            resolved_type="movie",
+            item_title="Cancelled External Film",
+            rating_key="rk-cancelled-ext",
+        )
+        assert denied_cancelled is False
+
+        # 2. remove_watchlist_request title fallback filters result IN (...) in SQL
+        async def fake_remove_wl(_rk: str, _token: str):
+            return True
+
+        monkeypatch.setattr(plex_discover, "remove_from_watchlist", fake_remove_wl)
+        monkeypatch.setattr(type(pulsarr), "configured", property(lambda self: False))
+
+        executed_queries.clear()
+        await media_requests.remove_watchlist_request(
+            perf_user,
+            db,
+            rating_key="rk-missing-ext",
+            plex_token="tok",
+            title="Title Fallback Target",
+            refresh_quota=False,
+        )
+        select_queries = [q.lower() for q in executed_queries if q.lstrip().lower().startswith("select")]
+        assert len(select_queries) == 2
+        assert "request_audit.external_id =" in select_queries[0]
+        assert "request_audit.result in (" in select_queries[1]
+        db.refresh(active_title_only)
+        assert active_title_only.result == "cancelled"
+
+        # 3. _cancel_matching_audits batches multiple titles into one SQL query filtering cancelled/rejected
+        executed_queries.clear()
+        requests_router._cancel_matching_audits(
+            db,
+            perf_user.id,
+            ["Batch Cancel Alpha", "Batch Cancel Beta"],
+        )
+        db.commit()
+        cancel_selects = [q.lower() for q in executed_queries if q.lstrip().lower().startswith("select")]
+        assert len(cancel_selects) == 1
+        assert "request_audit.result not in (" in cancel_selects[0]
+        db.refresh(cancel_a)
+        db.refresh(cancel_b)
+        assert cancel_a.result == "cancelled"
+        assert cancel_b.result == "cancelled"
+    finally:
+        event.remove(db_mod.engine, "before_cursor_execute", _on_before_cursor_execute)
+
 
 

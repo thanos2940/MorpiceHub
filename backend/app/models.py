@@ -137,6 +137,16 @@ class Escalation(SQLModel, table=True):
     created_at: datetime = Field(default_factory=utcnow)
 
 
+ACTIVE_AUDIT_RESULTS: tuple[str, ...] = (
+    "submitted",
+    "approved",
+    "error",
+    "queued",
+    "pending",
+    "requested",
+)
+
+
 class RequestAudit(SQLModel, table=True):
     """Every content request the agent submitted, and what came back.
 
@@ -147,6 +157,13 @@ class RequestAudit(SQLModel, table=True):
     __tablename__ = "request_audit"
     __table_args__ = (
         Index("ix_request_audit_user_id_created_at", "user_id", "created_at"),
+        Index(
+            "ix_request_audit_user_id_result_created_at",
+            "user_id",
+            "result",
+            "created_at",
+        ),
+        Index("ix_request_audit_user_id_external_id", "user_id", "external_id"),
     )
 
     id: int | None = Field(default=None, primary_key=True)
