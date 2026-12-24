@@ -68,3 +68,32 @@ test("ChatComposer placeholder wraps inside a single-cell grid instead of clippi
   assert.match(textareaMatch[1], /\bcol-start-1\b/);
   assert.match(textareaMatch[1], /\brow-start-1\b/);
 });
+
+test("ChatComposer uses a two-row mobile card collapsing to single-row at lg+ with clean focus order", () => {
+  const composerStart = chatSrc.indexOf("export const ChatComposer = memo(");
+  const composerEnd = chatSrc.indexOf("export const ChatHistorySidebar = memo(");
+  assert.ok(composerStart !== -1 && composerEnd > composerStart, "ChatComposer block must exist");
+  const composerSrc = chatSrc.slice(composerStart, composerEnd);
+
+  // Two-row mobile flex-col that collapses to single-row lg:flex-row on desktop
+  assert.match(composerSrc, /flex w-full flex-col gap-1\.5 rounded-\[28px\][\s\S]*?lg:flex-row lg:items-end/);
+  assert.match(composerSrc, /flex items-center justify-between gap-2 lg:contents/);
+
+  // Keyboard focus order: textarea -> Attach -> Stream toggle -> Send/Stop.
+  // History and New chat live in the mobile NavBar, not here.
+  const textareaIdx = composerSrc.indexOf("<textarea");
+  const attachIdx = composerSrc.indexOf("aria-label={attachLabel}");
+  const streamIdx = composerSrc.indexOf("aria-pressed={Boolean(attachedStream)}");
+  const sendIdx = composerSrc.search(/aria-label=\{[^}]*t\("chat\.send"\)/);
+
+  assert.ok(textareaIdx > 0, "Expected textarea in ChatComposer");
+  assert.ok(textareaIdx < attachIdx, "Textarea should precede Attach in DOM focus order");
+  assert.ok(attachIdx < streamIdx, "Attach should precede Plex stream toggle in DOM focus order");
+  assert.ok(streamIdx < sendIdx, "Plex stream toggle should precede Send in DOM focus order");
+  assert.doesNotMatch(composerSrc, /t\("chat\.(?:history|newChat)"\)/);
+
+  // Every composer control keeps a 44x44px (h-11 w-11) tap target
+  const h11w11Matches = composerSrc.match(/\bh-11 w-11\b/g) ?? [];
+  assert.ok(h11w11Matches.length >= 4, "Attach, stream, Stop and Send must be h-11 w-11");
+});
+

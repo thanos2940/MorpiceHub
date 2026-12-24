@@ -4231,112 +4231,122 @@ export const ChatComposer = memo(
               setFocused(false);
             }
           }}
-          className={`relative z-[1] flex w-full items-end gap-1.5 rounded-[28px] ring-1 ring-inset ring-control-border ${
+          className={`relative z-[1] flex w-full flex-col gap-1.5 rounded-[28px] px-3.5 pb-2.5 pt-2 ring-1 ring-inset ring-control-border lg:flex-row lg:items-end lg:gap-1.5 ${
             isLanding
-              ? "min-h-[60px] bg-surface-composer/[0.94] p-2"
-              : "bg-surface-composer/[0.94] p-1.5"
+              ? "bg-surface-composer/[0.94] lg:min-h-[60px] lg:p-2"
+              : "bg-surface-composer/[0.94] lg:p-1.5"
           }`}
         >
-          {(attachedStream || activeSession) && (
-            <button
-              type="button"
-              onClick={onToggleStream}
-              aria-pressed={Boolean(attachedStream)}
-              aria-label={
-                attachedStream
-                  ? `${t("chat.attachedStream.detach")}: ${attachedStreamTitle}`
-                  : t("chat.attachedStream.attachActive")
-              }
-              title={
-                attachedStream
-                  ? `${t("now.askingAbout")} ${attachedStreamTitle}`
-                  : t("chat.attachedStream.attachActive")
-              }
-              className={`relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-colors duration-300 active:scale-90 ${
-                attachedStream
-                  ? "bg-warning/[0.14] text-warning hover:bg-warning/[0.2]"
-                  : "text-label-3 hover:text-label active:bg-fill-2"
-              }`}
-            >
-              <FilmIcon className={iconSizeClass} />
-              {attachedStream && (
-                <span className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-warning ring-2 ring-surface-solid" />
+          <div className="w-full px-0.5 lg:order-2 lg:min-w-0 lg:flex-1 lg:px-0">
+            <div className="grid min-w-0 flex-1 grid-cols-1 items-center">
+              {input.length === 0 && (
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none col-start-1 row-start-1 min-w-0 select-none whitespace-normal break-words py-2.5 text-body text-label-3"
+                >
+                  {placeholderText}
+                </span>
               )}
-            </button>
-          )}
-          <button
-            type="button"
-            disabled={offline}
-            onClick={onAttachImageClick}
-            aria-label={attachLabel}
-            title={attachLabel}
-            className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-colors duration-200 active:scale-90 disabled:opacity-40 ${
-              hasPendingImage ? "bg-accent/[0.16] text-accent-text" : "text-label-3 hover:text-label"
-            }`}
-          >
-            <ImageAttachIcon className={iconSizeClass} />
-          </button>
-          <div className="grid min-w-0 flex-1 grid-cols-1 items-center">
-            {input.length === 0 && (
-              <span
-                aria-hidden="true"
-                className="pointer-events-none col-start-1 row-start-1 min-w-0 select-none whitespace-normal break-words py-2.5 text-body text-label-3"
-              >
-                {placeholderText}
-              </span>
-            )}
-            <textarea
-              ref={textareaRef}
-              value={input}
-              rows={1}
-              onChange={(event) => {
-                const nextValue = event.target.value;
-                setInput(nextValue);
-                scheduleAutosize(event.target, nextValue);
-              }}
-              onPaste={onPaste}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-                  event.preventDefault();
-                  submitCurrent();
-                }
-              }}
-              onBlur={onBlur}
-              enterKeyHint="send"
-              aria-label={textareaAriaLabel}
-              className={`col-start-1 row-start-1 block max-h-[160px] min-h-[44px] w-full min-w-0 resize-none select-text bg-transparent py-2.5 text-body text-label outline-none ${
-                textareaOverflow
-                  ? "touch-pan-y overflow-y-auto overscroll-contain"
-                  : isLanding
-                    ? "overflow-y-hidden overscroll-none"
-                    : "overflow-y-hidden overscroll-none"
-              }`}
-            />
+              <textarea
+                ref={textareaRef}
+                value={input}
+                rows={1}
+                onChange={(event) => {
+                  const nextValue = event.target.value;
+                  setInput(nextValue);
+                  scheduleAutosize(event.target, nextValue);
+                }}
+                onPaste={onPaste}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                    event.preventDefault();
+                    submitCurrent();
+                  }
+                }}
+                onBlur={onBlur}
+                enterKeyHint="send"
+                aria-label={textareaAriaLabel}
+                className={`col-start-1 row-start-1 block max-h-[160px] min-h-[44px] w-full min-w-0 resize-none select-text bg-transparent py-2.5 text-body text-label outline-none ${
+                  textareaOverflow
+                    ? "touch-pan-y overflow-y-auto overscroll-contain"
+                    : isLanding
+                      ? "overflow-y-hidden overscroll-none"
+                      : "overflow-y-hidden overscroll-none"
+                }`}
+              />
+            </div>
           </div>
-          {!isLanding && busy ? (
-            <button
-              type="button"
-              onClick={onStop}
-              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-label text-canvas shadow-[0_6px_18px_-6px_rgb(235_229_222/0.45)] transition-transform duration-300 active:scale-90"
-              aria-label={t("chat.stop")}
-              title={t("chat.stop")}
-            >
-              <StopIcon className="h-4 w-4" />
-            </button>
-          ) : (
-            <button
-              type="submit"
-              disabled={offline || (input.trim().length === 0 && !hasPendingImage)}
-              aria-label={offline ? t("chat.offlinePlaceholder") : t("chat.send")}
-              className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-accent-grad-from to-accent-grad-to text-accent-on active:scale-90 ${
-                isLanding
-                  ? "shadow-[0_6px_18px_-6px_rgb(216_140_90/0.8)] transition-[transform,opacity,filter] duration-500 ease-spring disabled:opacity-40 disabled:saturate-50"
-                  : "shadow-[0_6px_18px_-6px_rgb(216_140_90/0.75)] transition-[transform,background-color,color,opacity,box-shadow] duration-300 disabled:bg-fill-2 disabled:bg-none disabled:text-label-3 disabled:shadow-none"
-              }`}
-            >
-              <ArrowUpIcon className="h-5 w-5 [stroke-width:2.4]" />
-            </button>
-          )}
+          <div className="flex items-center justify-between gap-2 lg:contents">
+            <div className="flex items-center gap-2 lg:order-1 lg:gap-1.5">
+              <button
+                type="button"
+                disabled={offline}
+                onClick={onAttachImageClick}
+                aria-label={attachLabel}
+                title={attachLabel}
+                className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-[transform,background-color,color] duration-200 active:scale-90 disabled:opacity-40 ${
+                  hasPendingImage
+                    ? "bg-accent/[0.16] text-accent-text ring-1 ring-inset ring-accent/30 lg:ring-0"
+                    : "bg-surface-2 text-label-2 ring-1 ring-inset ring-sep hover:bg-surface-3 hover:text-label lg:bg-transparent lg:text-label-3 lg:ring-0 lg:hover:bg-transparent lg:hover:text-label"
+                }`}
+              >
+                <ImageAttachIcon className={iconSizeClass} />
+              </button>
+              {(attachedStream || activeSession) && (
+                <button
+                  type="button"
+                  onClick={onToggleStream}
+                  aria-pressed={Boolean(attachedStream)}
+                  aria-label={
+                    attachedStream
+                      ? `${t("chat.attachedStream.detach")}: ${attachedStreamTitle}`
+                      : t("chat.attachedStream.attachActive")
+                  }
+                  title={
+                    attachedStream
+                      ? `${t("now.askingAbout")} ${attachedStreamTitle}`
+                      : t("chat.attachedStream.attachActive")
+                  }
+                  className={`relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-[transform,background-color,color] duration-300 active:scale-90 ${
+                    attachedStream
+                      ? "bg-warning/[0.14] text-warning ring-1 ring-inset ring-warning/30 hover:bg-warning/[0.2] lg:ring-0"
+                      : "bg-surface-2 text-label-2 ring-1 ring-inset ring-sep hover:bg-surface-3 hover:text-label active:bg-fill-2 lg:bg-transparent lg:text-label-3 lg:ring-0 lg:hover:bg-transparent lg:hover:text-label"
+                  }`}
+                >
+                  <FilmIcon className={iconSizeClass} />
+                  {attachedStream && (
+                    <span className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-warning ring-2 ring-surface-solid" />
+                  )}
+                </button>
+              )}
+            </div>
+            <div className="flex items-center gap-2 lg:order-3 lg:gap-1.5">
+              {!isLanding && busy ? (
+                <button
+                  type="button"
+                  onClick={onStop}
+                  className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-label text-canvas shadow-[0_6px_18px_-6px_rgb(235_229_222/0.45)] transition-transform duration-300 active:scale-90"
+                  aria-label={t("chat.stop")}
+                  title={t("chat.stop")}
+                >
+                  <StopIcon className="h-4 w-4" />
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={offline || (input.trim().length === 0 && !hasPendingImage)}
+                  aria-label={offline ? t("chat.offlinePlaceholder") : t("chat.send")}
+                  className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-accent-grad-from to-accent-grad-to text-accent-on active:scale-90 ${
+                    isLanding
+                      ? "shadow-[0_6px_18px_-6px_rgb(216_140_90/0.8)] transition-[transform,opacity,filter] duration-500 ease-spring disabled:opacity-40 disabled:saturate-50"
+                      : "shadow-[0_6px_18px_-6px_rgb(216_140_90/0.75)] transition-[transform,background-color,color,opacity,box-shadow] duration-300 disabled:bg-fill-2 disabled:bg-none disabled:text-label-3 disabled:shadow-none"
+                  }`}
+                >
+                  <ArrowUpIcon className="h-5 w-5 [stroke-width:2.4]" />
+                </button>
+              )}
+            </div>
+          </div>
         </form>
       </ComposerAuraShell>
     );
