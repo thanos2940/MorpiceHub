@@ -1905,6 +1905,67 @@ async def test_get_my_requests_partial_watchlist_fallback_and_limit_cooldown(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("locale", ["en", "el"])
+async def test_get_my_requests_linked_circuit_breaker_watchlist_fallback_and_propagation(
+    viewer: User,
+    db,
+    monkeypatch,
+    caplog,
+    locale: str,
+):
+    _configure_client(monkeypatch, pulsarr, "http://pulsarr.test")
+    ctx_linked = _real_ctx(viewer, db, locale=locale, pulsarr_user_id="pulsarr-42")
+    monkeypatch.setattr(
+        pulsarr,
+        "get_user_requests",
+        AsyncMock(side_effect=CircuitBreakerOpenError("pulsarr", retry_after=18)),
+    )
+    monkeypatch.setattr(
+        pulsarr,
+        "get_user_limit_summary",
+        AsyncMock(side_effect=CircuitBreakerOpenError("pulsarr", retry_after=18)),
+    )
+
+    # Case 1: Linked user with healthy Plex Watchlist gets degraded quota_watchlist card
+    monkeypatch.setattr(
+        plex_discover,
+        "get_watchlist",
+        AsyncMock(return_value=[{"title": "Dune", "year": 2021, "media_type": "movie", "rating_key": "rk-1"}]),
+    )
+    monkeypatch.setattr(
+        "app.agent.handlers._enrich_watchlist_items",
+        AsyncMock(return_value=[{"title": "Dune", "year": 2021, "media_type": "movie", "rating_key": "rk-1", "on_server": False}]),
+    )
+
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        fb_res = await _dispatch(ctx_linked, "get_my_requests", {})
+
+    assert fb_res["circuit_breaker_open"] is True
+    assert fb_res["retry_after"] == 18
+    assert fb_res["watchlist"]
+    assert fb_res["_widgets"][0]["kind"] == "quota_watchlist"
+    assert "18" in fb_res["note"]
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+    assert [r for r in caplog.records if r.levelno == logging.INFO]
+
+    # Case 2: Linked user with empty Plex Watchlist propagates CircuitBreakerOpenError to _dispatch
+    caplog.clear()
+    monkeypatch.setattr(plex_discover, "get_watchlist", AsyncMock(return_value=[]))
+
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        prop_res = await _dispatch(ctx_linked, "get_my_requests", {})
+
+    assert prop_res["circuit_breaker_open"] is True
+    assert prop_res["retryable"] is True
+    assert prop_res["retry_after"] == 18
+    assert "18" in prop_res["error"]
+    assert "_widgets" not in prop_res
+    assert "_options" not in prop_res
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+    assert [r for r in caplog.records if r.levelno == logging.INFO]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
 @pytest.mark.parametrize("error_kind", ["maintenance", "breaker"])
 async def test_prepare_admin_fix_stuck_download_reports_deferred_backends_instead_of_not_found(
     owner: User,
