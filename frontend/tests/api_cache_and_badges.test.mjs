@@ -2386,6 +2386,71 @@ describe("Layout badge hooks (useAdminAttentionCount & useUnseenSubtitles)", () 
     }
   });
 
+  it("uses 180s idle interval for useUnseenSubtitles when count is 0 and 60s active interval when count > 0", async () => {
+    const scheduledDelays = [];
+    const scheduled = [];
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    let nextTimerId = 1;
+    globalThis.setTimeout = (fn, delay) => {
+      const id = nextTimerId++;
+      scheduledDelays.push(delay);
+      scheduled.push({ id, fn, delay, cleared: false });
+      return id;
+    };
+    globalThis.clearTimeout = (id) => {
+      const item = scheduled.find((t) => t.id === id);
+      if (item) item.cleared = true;
+    };
+
+    let unseenCount = 0;
+    globalThis.fetch = async (url, init) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      if (url.endsWith("/subtitles/unseen")) {
+        return jsonResponse({ unseen: unseenCount });
+      }
+      return jsonResponse({});
+    };
+
+    try {
+      const subHook = renderHook(
+        ({ signedIn, section }) => layoutMod.useUnseenSubtitles(signedIn, section),
+        { signedIn: true, section: "requests" },
+      );
+
+      // Fire initial 1.5s startup delay timer
+      for (const t of scheduled.filter((item) => !item.cleared && item.delay === 1_500)) {
+        t.cleared = true;
+        t.fn();
+      }
+      await flushMicrotasks();
+
+      assert.equal(subHook.current, 0);
+      assert.deepEqual(
+        scheduled.filter((t) => !t.cleared).map((t) => t.delay),
+        [180_000],
+        `expected active 180_000ms idle poll timer when unseen === 0, saw ${JSON.stringify(scheduledDelays)}`,
+      );
+
+      // Unseen subtitle arrives via cache sync -> cadence tightens to 60_000ms
+      unseenCount = 2;
+      apiMod.setApiCache("/subtitles/unseen", { unseen: 2 });
+      await flushMicrotasks();
+
+      assert.equal(subHook.current, 2);
+      assert.deepEqual(
+        scheduled.filter((t) => !t.cleared).map((t) => t.delay),
+        [60_000],
+        `expected active 60_000ms poll timer when unseen > 0, saw ${JSON.stringify(scheduledDelays)}`,
+      );
+
+      subHook.unmount();
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }
+  });
+
   it("uses a 70s timeout for api.revertSharedMutation so slow Omnisub shifts do not abort early", async () => {
     const recordedDelays = [];
     const origSetTimeout = globalThis.setTimeout;

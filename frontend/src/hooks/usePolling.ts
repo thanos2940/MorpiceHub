@@ -75,6 +75,7 @@ export function usePolling(
   const timerRef = useRef<number | undefined>(undefined);
   const runRef = useRef<() => void>(() => {});
   const scheduledDelayRef = useRef(delay);
+  const runningRef = useRef(false);
 
   useEffect(() => {
     if (!enabled) return;
@@ -83,6 +84,7 @@ export function usePolling(
     // Guards against a second chain being started while a request is still
     // in flight — the in-flight one will reschedule itself when it lands.
     let running = false;
+    runningRef.current = false;
     // The very first poll runs even in a hidden tab. Pages gate their loading
     // spinner on it, and a tab restored in the background would otherwise sit
     // on that spinner until someone looked at it.
@@ -92,13 +94,19 @@ export function usePolling(
 
     const schedule = (ms = delayRef.current) => {
       window.clearTimeout(timerRef.current);
+      timerRef.current = undefined;
+      if (cancelled || document.hidden) return;
       scheduledDelayRef.current = ms;
-      timerRef.current = window.setTimeout(() => void run(), ms);
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = undefined;
+        void run();
+      }, ms);
     };
 
     const run = async () => {
       if (cancelled || running) return;
       running = true;
+      runningRef.current = true;
       try {
         if (isFirstRun || !document.hidden) {
           const wasVisible = !document.hidden;
@@ -120,16 +128,24 @@ export function usePolling(
         }
       } finally {
         running = false;
+        if (!cancelled) {
+          runningRef.current = false;
+        }
       }
-      if (cancelled) return;
+      if (cancelled || document.hidden) return;
       schedule();
     };
 
     runRef.current = () => void run();
     const startDelay = Math.max(0, initialDelayRef.current);
     if (startDelay > 0) {
-      scheduledDelayRef.current = startDelay;
-      timerRef.current = window.setTimeout(() => void run(), startDelay);
+      if (!document.hidden) {
+        scheduledDelayRef.current = startDelay;
+        timerRef.current = window.setTimeout(() => {
+          timerRef.current = undefined;
+          void run();
+        }, startDelay);
+      }
     } else {
       void run();
     }
@@ -137,11 +153,8 @@ export function usePolling(
     const onVisibilityChange = () => {
       if (cancelled) return;
       if (document.hidden) {
-        // Hold a poll still waiting out its startup delay until the tab returns.
-        if (isFirstRun && startDelay > 0) {
-          window.clearTimeout(timerRef.current);
-          timerRef.current = undefined;
-        }
+        window.clearTimeout(timerRef.current);
+        timerRef.current = undefined;
         return;
       }
       if (running) return;
@@ -154,6 +167,7 @@ export function usePolling(
         }
       }
       window.clearTimeout(timerRef.current);
+      timerRef.current = undefined;
       void run();
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
@@ -161,14 +175,17 @@ export function usePolling(
     const unsubscribeTransport = subscribeApiTransport((event) => {
       if (event.type !== "reconnect" || cancelled || document.hidden) return;
       window.clearTimeout(timerRef.current);
+      timerRef.current = undefined;
       void run();
     });
 
     return () => {
       cancelled = true;
+      runningRef.current = false;
       activeController?.abort();
       activeController = null;
       window.clearTimeout(timerRef.current);
+      timerRef.current = undefined;
       document.removeEventListener("visibilitychange", onVisibilityChange);
       unsubscribeTransport();
     };
@@ -178,10 +195,13 @@ export function usePolling(
   // the clock. When the cadence tightens, pull the pending tick forward to
   // whatever time is left under the new, shorter delay.
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || document.hidden || runningRef.current || timerRef.current === undefined) return;
     if (delay >= scheduledDelayRef.current) return;
     window.clearTimeout(timerRef.current);
     scheduledDelayRef.current = delay;
-    timerRef.current = window.setTimeout(() => runRef.current(), delay);
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = undefined;
+      runRef.current();
+    }, delay);
   }, [delay, enabled]);
 }
