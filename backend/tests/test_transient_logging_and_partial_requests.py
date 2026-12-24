@@ -358,9 +358,11 @@ async def test_pulsarr_client_methods_log_transient_errors_at_debug(
     monkeypatch.setattr(pulsarr, "get_user_limit_summary", _fake_limit)
     pulsarr._get_bulk_quota_status_cached.cache_clear()
     with caplog.at_level(logging.DEBUG, logger="app.integrations.pulsarr"):
-        bulk = await pulsarr._get_bulk_quota_status_cached(("u1", "u2"))
-    assert "u1" in bulk
+        with pytest.raises(CircuitBreakerOpenError):
+            await pulsarr._get_bulk_quota_status_cached(("u1", "u2"))
+    assert not pulsarr._get_bulk_quota_status_cached.cache_has(pulsarr, ("u1", "u2"))
     assert _warnings_or_higher(caplog.records) == []
+    assert any(r.levelno == logging.DEBUG and "aborted" in r.message for r in caplog.records)
 
     # 3) get_user_limit_summary: partial subcall transient errors
     caplog.clear()
