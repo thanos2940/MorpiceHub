@@ -9,7 +9,7 @@ router = APIRouter(tags=["health"])
 
 
 @router.get("/health")
-async def health() -> dict:
+def health() -> dict:
     """Cheap liveness probe — no upstream calls, safe for Docker healthchecks.
 
     Reports which integrations have credentials configured, not whether they
@@ -23,7 +23,7 @@ async def health() -> dict:
 
 
 @router.get("/config")
-async def public_config() -> dict:
+def public_config() -> dict:
     """The handful of settings the SPA needs before it can render.
 
     Deliberately public and deliberately small: an app name, who to contact,

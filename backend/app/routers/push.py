@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
@@ -39,13 +41,13 @@ def _check_endpoint(endpoint: str) -> None:
 
 
 @router.get("/key")
-async def application_server_key() -> dict:
+def application_server_key() -> dict:
     """The public key a browser subscribes with."""
     return {"public_key": push.public_key()}
 
 
 @router.post("/subscribe")
-async def subscribe(
+def subscribe(
     body: SubscribeBody,
     user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
@@ -75,7 +77,7 @@ async def subscribe(
 
 
 @router.post("/unsubscribe")
-async def unsubscribe(
+def unsubscribe(
     body: UnsubscribeBody,
     user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
@@ -94,6 +96,6 @@ async def unsubscribe(
 @router.post("/test")
 async def send_test(user: User = Depends(get_current_user)) -> dict:
     """Send a notification to this user's devices, to see it arrive."""
-    if not push.has_subscriptions(user.id):
+    if not await asyncio.to_thread(push.has_subscriptions, user.id):
         raise HTTPException(status.HTTP_409_CONFLICT, "no devices subscribed")
     return {"delivered": await push.notify_test(user.id)}

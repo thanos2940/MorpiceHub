@@ -25,7 +25,7 @@ def _locale(requested: str | None, user: User | None) -> str:
 
 
 @router.get("")
-async def index(
+def index(
     locale: str | None = Query(default=None),
     user: User | None = Depends(get_optional_user),
 ) -> dict:
@@ -34,7 +34,7 @@ async def index(
 
 
 @router.get("/search")
-async def search(
+def search(
     q: str = Query(min_length=2),
     locale: str | None = Query(default=None),
     user: User | None = Depends(get_optional_user),
@@ -44,7 +44,7 @@ async def search(
 
 
 @router.get("/{guide_id}")
-async def detail(
+def detail(
     guide_id: str,
     locale: str | None = Query(default=None),
     user: User | None = Depends(get_optional_user),
@@ -56,7 +56,7 @@ async def detail(
 
 
 @router.post("/reload")
-async def reload(_: User = Depends(require_admin)) -> dict:
+def reload(_: User = Depends(require_admin)) -> dict:
     """Re-read guides from disk without restarting the container."""
     guides = load_guides(force=True)
     return {"status": "reloaded", "documents": len(guides)}

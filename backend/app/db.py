@@ -1,8 +1,11 @@
 """SQLite engine and session management."""
 
+import asyncio
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager
 from datetime import timedelta
+from typing import TypeVar
 
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
@@ -11,6 +14,7 @@ from sqlmodel import Session, SQLModel, create_engine, delete
 from app.config import settings
 
 log = logging.getLogger(__name__)
+T = TypeVar("T")
 
 # check_same_thread=False is required because FastAPI runs handlers across a
 # threadpool; SQLModel sessions are still created per-request so this is safe.
@@ -130,7 +134,7 @@ def prune_old_rate_limit_events(days: int = 7) -> int:
     from app.models import RateLimitEvent, utcnow
 
     cutoff = utcnow() - timedelta(days=max(1, int(days)))
-    with Session(engine) as session:
+    with open_session() as session:
         result = session.exec(
             delete(RateLimitEvent).where(RateLimitEvent.created_at < cutoff)
         )
@@ -149,6 +153,26 @@ def open_session() -> Session:
     pinned across upstream network awaits.
     """
     return Session(engine, expire_on_commit=False)
+
+
+async def run_db(
+    fn: Callable[[Session], T],
+    *,
+    session_factory: Callable[[], AbstractContextManager[Session]] | None = None,
+) -> T:
+    """Run a synchronous SQLModel callable on a worker thread with a short-lived session.
+
+    Opens and closes the session inside the worker thread so SQLite I/O and lock
+    waits never block the asyncio event loop, and no attached ``Session`` is ever
+    shared across threads or held across ``await`` boundaries.
+    """
+    factory = session_factory or open_session
+
+    def _runner() -> T:
+        with factory() as session:
+            return fn(session)
+
+    return await asyncio.to_thread(_runner)
 
 
 def get_session() -> Iterator[Session]:

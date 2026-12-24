@@ -11,7 +11,7 @@ from sqlmodel import Session, select
 from app.auth.deps import get_current_user
 from app.auth.plex_oauth import authorise, build_auth_url, plex_tv
 from app.config import settings
-from app.db import get_session, open_session
+from app.db import get_session, run_db
 from app.errors import StructuredHTTPException, map_integration_error
 from app.integrations.base import (
     CircuitBreakerOpenError,
@@ -168,14 +168,17 @@ async def claim_login(
             "Ask the owner for an invite first.",
         )
 
-    with open_session() as session:
+    def _load_existing_user(session: Session) -> tuple[str | None, str]:
         existing_user = session.exec(
             select(User).where(User.plex_uuid == account["plex_uuid"])
         ).first()
-        existing_pulsarr_user_id = existing_user.pulsarr_user_id if existing_user else None
-        lookup_username = account["username"] or (
+        existing_pid = existing_user.pulsarr_user_id if existing_user else None
+        username = account["username"] or (
             existing_user.username if existing_user else "Unknown"
         )
+        return existing_pid, username
+
+    existing_pulsarr_user_id, lookup_username = await run_db(_load_existing_user)
 
     resolved_pulsarr_user_id: str | None = existing_pulsarr_user_id
     if pulsarr.configured and not resolved_pulsarr_user_id:
@@ -199,7 +202,7 @@ async def claim_login(
         except Exception as exc:  # noqa: BLE001 - non-fatal mapping
             log.warning("Could not map %s onto a Pulsarr user: %s", lookup_username, exc)
 
-    with open_session() as session:
+    def _upsert_user(session: Session) -> tuple[int | None, str, PublicUser]:
         user = session.exec(
             select(User).where(User.plex_uuid == account["plex_uuid"])
         ).first()
@@ -233,9 +236,9 @@ async def claim_login(
         session.add(user)
         session.commit()
         session.refresh(user)
-        user_id = user.id
-        user_username = user.username
-        public_user = PublicUser.of(user)
+        return user.id, user.username, PublicUser.of(user)
+
+    user_id, user_username, public_user = await run_db(_upsert_user)
 
     response.delete_cookie(PIN_COOKIE_NAME)
     response.set_cookie(
@@ -251,12 +254,12 @@ async def claim_login(
 
 
 @router.get("/me", response_model=PublicUser)
-async def me(user: User = Depends(get_current_user)) -> PublicUser:
+def me(user: User = Depends(get_current_user)) -> PublicUser:
     return PublicUser.of(user)
 
 
 @router.patch("/me", response_model=PublicUser)
-async def update_me(
+def update_me(
     payload: LocaleUpdate,
     user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
@@ -276,6 +279,6 @@ async def update_me(
 
 
 @router.post("/logout")
-async def logout(response: Response) -> dict:
+def logout(response: Response) -> dict:
     response.delete_cookie(COOKIE_NAME)
     return {"status": "signed out"}

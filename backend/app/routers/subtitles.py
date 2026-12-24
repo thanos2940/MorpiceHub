@@ -23,7 +23,7 @@ from sqlmodel import Session, col, select
 from app import subtitles
 from app.auth.deps import get_current_user
 from app.config import settings
-from app.db import engine, get_session
+from app.db import get_session, run_db
 from app.errors import retry_after_headers
 from app.integrations.base import (
     TRANSIENT_SERVICE_ERRORS,
@@ -125,13 +125,16 @@ async def my_subtitle_requests(
     """The caller's requests (a whole-show batch is one item). Opening the page
     is seeing them, so finished ones stop counting towards the tab badge."""
     admin = subtitles.is_admin(user)
-    with Session(engine, expire_on_commit=False) as session:
-        rows = list(session.exec(
-            select(SubtitleRequest)
-            .where(SubtitleRequest.user_id == user.id)
-            .order_by(col(SubtitleRequest.created_at).desc(), col(SubtitleRequest.id).desc())
-            .limit(_PAGE_SIZE)
-        ).all())
+    rows = await run_db(
+        lambda session: list(
+            session.exec(
+                select(SubtitleRequest)
+                .where(SubtitleRequest.user_id == user.id)
+                .order_by(col(SubtitleRequest.created_at).desc(), col(SubtitleRequest.id).desc())
+                .limit(_PAGE_SIZE)
+            ).all()
+        )
+    )
 
     degraded: dict[str, str] = {}
     maintenance: list[str] = []
@@ -181,8 +184,7 @@ async def my_subtitle_requests(
             )
             for g in groups
         ]
-        with Session(engine, expire_on_commit=False) as session:
-            subtitles.mark_seen(session, user)
+        await run_db(lambda session: subtitles.mark_seen(session, user))
     payload: dict[str, Any] = {
         "configured": omnisub.configured,
         "language": omnisub.language,
@@ -196,7 +198,7 @@ async def my_subtitle_requests(
 
 
 @router.get("/unseen")
-async def unseen_subtitle_requests(
+def unseen_subtitle_requests(
     user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
 ) -> dict[str, int]:
@@ -391,9 +393,11 @@ async def get_subtitle_request(
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Detailed status, per-episode breakdown, error, and recent logs for one request."""
-    with Session(engine, expire_on_commit=False) as session:
+    def _load_batch(session: Session) -> list[SubtitleRequest]:
         row = _load_owned_request(session, request_id, user)
-        rows = subtitles.batch_rows(session, row)
+        return subtitles.batch_rows(session, row)
+
+    rows = await run_db(_load_batch)
     degraded: dict[str, str] = {}
     maintenance: list[str] = []
     retry_after: int | None = None
@@ -424,8 +428,7 @@ async def cancel_subtitle_request(
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Cancel a pending/active subtitle request (owner or admin)."""
-    with Session(engine, expire_on_commit=False) as session:
-        row = _load_owned_request(session, request_id, user)
+    row = await run_db(lambda session: _load_owned_request(session, request_id, user))
     try:
         outcome = await subtitles.cancel_request(None, row, with_outcome=True)
     except subtitles.SubtitleError as exc:
@@ -477,9 +480,11 @@ async def escalate_subtitle_request(
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Send a user message about a subtitle request to the admin via Discord."""
-    with Session(engine, expire_on_commit=False) as session:
-        row = _load_owned_request(session, request_id, user)
-        rows = subtitles.batch_rows(session, row)
+    def _load_for_escalation(session: Session) -> tuple[SubtitleRequest, list[SubtitleRequest]]:
+        loaded_row = _load_owned_request(session, request_id, user)
+        return loaded_row, subtitles.batch_rows(session, loaded_row)
+
+    row, rows = await run_db(_load_for_escalation)
     view = subtitles.public_group(rows, admin=True)
 
     ep_summaries = [
@@ -548,11 +553,13 @@ async def escalate_subtitle_request(
         summary=f"[Subtitles: {view['title']}] {body.message.strip()}",
         context_json=json.dumps(subtitle_context, ensure_ascii=False, default=str),
     )
-    with Session(engine, expire_on_commit=False) as session:
+    def _persist_escalation(session: Session) -> int | None:
         session.add(escalation)
         session.commit()
         session.refresh(escalation)
-        escalation_id = escalation.id
+        return escalation.id
+
+    escalation_id = await run_db(_persist_escalation)
 
     owner = settings.owner_display_name
     el = user.locale == "el"

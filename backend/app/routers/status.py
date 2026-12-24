@@ -578,7 +578,7 @@ async def playback_checkup(user: User = Depends(get_current_user)) -> dict:
 
 
 @router.get("/escalations/mine")
-async def my_escalations(
+def my_escalations(
     user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
 ) -> dict:
