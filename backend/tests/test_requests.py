@@ -226,7 +226,7 @@ def test_cannot_cancel_completed_request(client: TestClient, linked_viewer: User
         title="Inception",
         external_id="rk-inc",
         backend="pulsarr",
-        result="approved",  # already completed/approved
+        result="completed",  # already completed
     )
     db.add(audit)
     db.commit()
@@ -238,6 +238,75 @@ def test_cannot_cancel_completed_request(client: TestClient, linked_viewer: User
     body = resp.json()
     assert body["error_code"] == "request_already_completed"
     assert "already completed" in body["detail"]
+
+
+def test_cancel_legacy_approved_request_without_files_succeeds(
+    client: TestClient, linked_viewer: User, db: Session, stub_plex_discover, monkeypatch
+):
+    checked = {"called": False}
+
+    async def fake_not_complete(**kwargs):
+        checked["called"] = True
+        return False
+
+    monkeypatch.setattr("app.routers.requests.is_media_complete_on_server", fake_not_complete)
+
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Anora",
+        external_id="rk-anora",
+        backend="pulsarr",
+        result="approved",
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post(f"/api/requests/{audit.id}/cancel")
+    assert resp.status_code == 200
+    assert resp.json()["ok"] is True
+    assert checked["called"] is True
+
+    db.refresh(audit)
+    assert audit.result == "cancelled"
+
+    me_resp = client.get("/api/requests/me")
+    assert me_resp.status_code == 200
+    anora_item = next(r for r in me_resp.json()["requests"] if r["title"] == "Anora")
+    assert anora_item["status"] == "cancelled"
+
+
+def test_cancel_legacy_approved_request_with_server_files_marks_completed(
+    client: TestClient, linked_viewer: User, db: Session, monkeypatch
+):
+    async def fake_complete(**kwargs):
+        return True
+
+    monkeypatch.setattr("app.routers.requests.is_media_complete_on_server", fake_complete)
+
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Inception",
+        external_id="rk-inc-complete",
+        backend="pulsarr",
+        result="approved",
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post(f"/api/requests/{audit.id}/cancel")
+    assert resp.status_code == 400
+    body = resp.json()
+    assert body["error_code"] == "request_already_completed"
+    assert "already completed" in body["detail"]
+
+    db.refresh(audit)
+    assert audit.result == "completed"
 
 
 def test_title_matching_accuracy():
