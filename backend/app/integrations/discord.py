@@ -13,7 +13,15 @@ from typing import Any
 import httpx
 
 from app.config import settings
-from app.integrations.base import IntegrationError, ServiceClient
+from app.integrations.base import (
+    IntegrationError,
+    NotConfigured,
+    ServiceClient,
+    ServiceMaintenanceError,
+    format_transport_error,
+    is_service_in_maintenance,
+)
+from app.redaction import sanitize_error_message
 
 log = logging.getLogger(__name__)
 
@@ -45,18 +53,30 @@ class DiscordClient(ServiceClient):
     def configured(self) -> bool:
         return bool(self.webhook_url)
 
-    async def _request_webhook(self, method: str, **kwargs: Any) -> httpx.Response:
+    def _require_webhook(self) -> str:
         if not self.webhook_url:
-            raise IntegrationError(self.name, "not configured")
+            raise NotConfigured(self.name)
+        if is_service_in_maintenance(self.name):
+            raise ServiceMaintenanceError(self.name)
+        return self.webhook_url
+
+    async def _request_webhook(self, method: str, **kwargs: Any) -> httpx.Response:
+        webhook_url = self._require_webhook()
         try:
-            response = await self._send(method, self.webhook_url, **kwargs)
+            response = await self._send(method, webhook_url, **kwargs)
         except (httpx.TransportError, httpx.TimeoutException) as exc:
-            raise IntegrationError(self.name, f"unreachable: {exc}") from exc
+            raise IntegrationError(self.name, format_transport_error(exc)) from exc
 
         if response.status_code >= 400:
+            detail = sanitize_error_message(response.text[:4000])
+            msg = (
+                f"HTTP {response.status_code}: {detail}"
+                if detail
+                else f"HTTP {response.status_code}"
+            )
             raise IntegrationError(
                 self.name,
-                f"HTTP {response.status_code}: {response.text[:200]}",
+                msg,
                 status_code=response.status_code,
             )
         return response
@@ -76,8 +96,7 @@ class DiscordClient(ServiceClient):
         subtitle_context: dict | None = None,
     ) -> str | None:
         """Post an escalation embed. Returns the Discord message id."""
-        if not self.webhook_url:
-            raise IntegrationError(self.name, "not configured")
+        self._require_webhook()
 
         fields: list[dict[str, Any]] = []
 
@@ -189,8 +208,7 @@ class DiscordClient(ServiceClient):
         severity: str = "problem",
     ) -> None:
         """Post a lightweight service health or disk warning embed to Discord."""
-        if not self.webhook_url:
-            raise IntegrationError(self.name, "not configured")
+        self._require_webhook()
 
         color = (
             COLOUR_OK

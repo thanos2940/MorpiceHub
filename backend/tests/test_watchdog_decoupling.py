@@ -15,7 +15,12 @@ from sqlmodel import Session
 from app import main, push, watchdog
 from app.integrations import arr as arr_mod
 from app.integrations.arr import radarr, sonarr
-from app.integrations.base import CircuitBreakerOpenError, ServiceMaintenanceError
+from app.integrations.base import (
+    CircuitBreakerOpenError,
+    IntegrationError,
+    ServiceMaintenanceError,
+)
+from app.integrations.discord import discord
 from app.integrations.downloads import user_can_see_media_download
 from app.integrations.maintainerr import maintainerr
 from app.integrations.pulsarr import pulsarr
@@ -972,5 +977,175 @@ async def test_sync_qbit_vpn_interface_without_state_handles_skips_and_warning_f
         assert len(caplog.records) == 1
         assert caplog.records[0].levelno == logging.WARNING
         assert caplog.records[0].message == "qBittorrent VPN interface check failed: qbit offline"
+
+
+@pytest.mark.asyncio
+async def test_send_discord_watchdog_alert_suppresses_maintenance_breaker_and_outages(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """_send_discord_watchdog_alert skips unconfigured/maintenance/breaker at DEBUG and logs outages on transitions."""
+    state = watchdog.WatchdogState()
+    calls: list[str] = []
+    outcome: list[Exception | None] = [None]
+
+    async def fake_send_watchdog_alert(
+        *,
+        title: str,
+        description: str,
+        fields: list[dict] | None = None,
+        severity: str = "problem",
+    ) -> None:
+        calls.append(title)
+        if outcome[0] is not None:
+            raise outcome[0]
+
+    monkeypatch.setattr(discord, "send_watchdog_alert", fake_send_watchdog_alert)
+
+    # Unconfigured: early return, no call, no log.
+    monkeypatch.setattr(discord, "webhook_url", None)
+    with caplog.at_level(logging.DEBUG, logger="app.watchdog"):
+        await watchdog._send_discord_watchdog_alert(
+            state,
+            "Watchdog down alert",
+            title="Service unreachable",
+            description="Down",
+        )
+        assert calls == []
+        assert caplog.records == []
+        assert state.outages.is_in_outage("discord_alerts") is False
+
+        # Configured from here on.
+        monkeypatch.setattr(discord, "webhook_url", "https://discord.com/api/webhooks/123/token")
+
+        # Maintenance mode: DEBUG only, no outage recorded.
+        outcome[0] = ServiceMaintenanceError("discord")
+        await watchdog._send_discord_watchdog_alert(
+            state,
+            "Watchdog down alert",
+            title="Service unreachable",
+            description="Down",
+        )
+        assert state.outages.is_in_outage("discord_alerts") is False
+        assert len(caplog.records) == 1
+        assert caplog.records[0].levelno == logging.DEBUG
+        assert caplog.records[0].message == "Watchdog down alert skipped (maintenance mode)"
+
+        # Open circuit breaker: DEBUG only, no outage recorded.
+        caplog.clear()
+        outcome[0] = CircuitBreakerOpenError("discord", retry_after=25)
+        await watchdog._send_discord_watchdog_alert(
+            state,
+            "Watchdog disk alert",
+            title="Low disk",
+            description="Low",
+        )
+        assert state.outages.is_in_outage("discord_alerts") is False
+        assert len(caplog.records) == 1
+        assert caplog.records[0].levelno == logging.DEBUG
+        assert "Watchdog disk alert skipped (circuit breaker open):" in caplog.records[0].message
+
+        # First failure: single WARNING and enters outage.
+        caplog.clear()
+        outcome[0] = IntegrationError("discord", "timed out")
+        await watchdog._send_discord_watchdog_alert(
+            state,
+            "Watchdog down alert",
+            title="Service unreachable",
+            description="Down",
+        )
+        assert state.outages.is_in_outage("discord_alerts") is True
+        assert len(caplog.records) == 1
+        assert caplog.records[0].levelno == logging.WARNING
+        assert caplog.records[0].message == "Watchdog down alert failed: [discord] timed out"
+
+        # Repeated failure from another alert type: downgraded to DEBUG.
+        caplog.clear()
+        await watchdog._send_discord_watchdog_alert(
+            state,
+            "Watchdog backup alert",
+            title="Backup stale",
+            description="Stale",
+        )
+        assert state.outages.is_in_outage("discord_alerts") is True
+        assert len(caplog.records) == 1
+        assert caplog.records[0].levelno == logging.DEBUG
+        assert caplog.records[0].message == "Watchdog backup alert still failing: [discord] timed out"
+
+        # Recovery: single INFO and clears outage state.
+        caplog.clear()
+        outcome[0] = None
+        await watchdog._send_discord_watchdog_alert(
+            state,
+            "Watchdog recovery alert",
+            title="Service recovered",
+            description="Online",
+            severity="ok",
+        )
+        assert state.outages.is_in_outage("discord_alerts") is False
+        assert len(caplog.records) == 1
+        assert caplog.records[0].levelno == logging.INFO
+        assert caplog.records[0].message == "Watchdog Discord alerts recovered"
+
+        # Subsequent healthy alert: silent.
+        caplog.clear()
+        await watchdog._send_discord_watchdog_alert(
+            state,
+            "Watchdog recovery alert",
+            title="Service recovered",
+            description="Online",
+            severity="ok",
+        )
+        assert caplog.records == []
+
+
+@pytest.mark.asyncio
+async def test_watchdog_check_once_emits_single_warning_for_multiple_discord_failures(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """Multiple Discord alerts failing in one watchdog tick log only one WARNING."""
+    state = watchdog.WatchdogState(failures={"plex": watchdog.STRIKES_BEFORE_ALERT - 1})
+    monkeypatch.setattr(discord, "webhook_url", "https://discord.com/api/webhooks/123/token")
+
+    async def fake_probe_all():
+        return {"plex": False}
+
+    def fake_disk_reader(_drive: str) -> tuple[int, int, int]:
+        gb = 1024**3
+        return (100 * gb, 99 * gb, 1 * gb)
+
+    async def noop_async(_state: watchdog.WatchdogState) -> int:
+        return 0
+
+    alert_titles: list[str] = []
+
+    async def failing_discord_alert(*, title: str, **kwargs) -> None:
+        alert_titles.append(title)
+        raise IntegrationError("discord", "timed out")
+
+    monkeypatch.setattr(watchdog, "get_disk_thresholds", lambda: (("C:\\", 10.0, 12.0),))
+    monkeypatch.setattr(watchdog, "_check_stuck_downloads_notifications", noop_async)
+    monkeypatch.setattr(watchdog, "_check_pending_approvals_notifications", noop_async)
+    monkeypatch.setattr(watchdog, "_check_leaving_soon_notifications", noop_async)
+    monkeypatch.setattr(discord, "send_watchdog_alert", failing_discord_alert)
+
+    with caplog.at_level(logging.DEBUG, logger="app.watchdog"):
+        result = await watchdog.watchdog_check_once(
+            state,
+            service_prober=fake_probe_all,
+            disk_reader=fake_disk_reader,
+            now=1000.0,
+        )
+
+    assert result["newly_down"] == ["plex"]
+    assert len(result["low_disks"]) == 1
+    assert len(alert_titles) == 2
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    debugs = [r for r in caplog.records if r.levelno == logging.DEBUG and "still failing" in r.message]
+    assert len(warnings) == 1
+    assert "Watchdog down alert failed: [discord] timed out" in warnings[0].message
+    assert len(debugs) == 1
+    assert "Watchdog disk alert still failing: [discord] timed out" in debugs[0].message
 
 

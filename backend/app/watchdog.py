@@ -184,6 +184,32 @@ def _suppress_service_outage(
             log.warning("%s failed: %s", effective_fail_label, exc)
 
 
+async def _send_discord_watchdog_alert(
+    state: WatchdogState,
+    alert_label: str,
+    *,
+    title: str,
+    description: str,
+    fields: list[dict[str, Any]] | None = None,
+    severity: str = "problem",
+) -> None:
+    """Send a watchdog Discord alert with maintenance, breaker, and outage suppression."""
+    if not discord.configured:
+        return
+    with _suppress_service_outage(state.outages, "discord_alerts", alert_label):
+        await discord.send_watchdog_alert(
+            title=title,
+            description=description,
+            fields=fields,
+            severity=severity,
+        )
+        state.outages.record_recovery(
+            "discord_alerts",
+            log,
+            "Watchdog Discord alerts recovered",
+        )
+
+
 def _get_kv(key: str) -> str | None:
     try:
         with Session(engine) as session:
@@ -415,23 +441,21 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
                 tag="admin-stuck-downloads",
                 count=len(newly_admin_stuck),
             )
-            if discord.configured:
-                try:
-                    await discord.send_watchdog_alert(
-                        title=f"Stuck download(s) need attention ({len(newly_admin_stuck)})",
-                        description="One or more downloads require owner intervention.",
-                        fields=[
-                            {
-                                "name": str(d.get("title") or d.get("name") or "Download")[:256],
-                                "value": str(d.get("stuck_reason") or "unknown")[:1024],
-                                "inline": True,
-                            }
-                            for d in newly_admin_stuck[:6]
-                        ],
-                        severity="degraded",
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("Watchdog stuck download Discord alert failed: %s", exc)
+            await _send_discord_watchdog_alert(
+                state,
+                "Watchdog stuck download Discord alert",
+                title=f"Stuck download(s) need attention ({len(newly_admin_stuck)})",
+                description="One or more downloads require owner intervention.",
+                fields=[
+                    {
+                        "name": str(d.get("title") or d.get("name") or "Download")[:256],
+                        "value": str(d.get("stuck_reason") or "unknown")[:1024],
+                        "inline": True,
+                    }
+                    for d in newly_admin_stuck[:6]
+                ],
+                severity="degraded",
+            )
 
         if not stuck_downloads:
             if telemetry_complete:
@@ -595,23 +619,21 @@ async def _check_pending_approvals_notifications(state: WatchdogState) -> int:
                 tag="admin-pulsarr-approvals",
                 count=len(newly_pending),
             )
-            if discord.configured:
-                try:
-                    await discord.send_watchdog_alert(
-                        title=f"New pending request approval(s) ({len(newly_pending)})",
-                        description="Waiting for owner approval in MorpiceHub Admin.",
-                        fields=[
-                            {
-                                "name": str(r.get("title") or "Request")[:256],
-                                "value": f"By {r.get('username') or '?'} ({r.get('media_type') or 'media'})",
-                                "inline": True,
-                            }
-                            for r in newly_pending[:6]
-                        ],
-                        severity="degraded",
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("Watchdog approval Discord alert failed: %s", exc)
+            await _send_discord_watchdog_alert(
+                state,
+                "Watchdog approval Discord alert",
+                title=f"New pending request approval(s) ({len(newly_pending)})",
+                description="Waiting for owner approval in MorpiceHub Admin.",
+                fields=[
+                    {
+                        "name": str(r.get("title") or "Request")[:256],
+                        "value": f"By {r.get('username') or '?'} ({r.get('media_type') or 'media'})",
+                        "inline": True,
+                    }
+                    for r in newly_pending[:6]
+                ],
+                severity="degraded",
+            )
     return sent
 
 
@@ -841,68 +863,63 @@ async def watchdog_check_once(
             del state.disk_alerted_at[drive]
             recovered_disks.append((drive, free_gb))
 
-    if discord.configured:
-        if newly_down:
-            try:
-                await discord.send_watchdog_alert(
-                    title=f"Service(s) unreachable: {', '.join(newly_down)}",
-                    description=(
-                        "Failed 2 consecutive health checks (every 5 minutes)."
-                    ),
-                    fields=[
-                        {"name": s.capitalize(), "value": "Unreachable", "inline": True}
-                        for s in newly_down
-                    ],
-                    severity="problem",
-                )
-            except Exception as exc:  # noqa: BLE001
-                log.warning("Watchdog down alert failed: %s", exc)
+    if newly_down:
+        await _send_discord_watchdog_alert(
+            state,
+            "Watchdog down alert",
+            title=f"Service(s) unreachable: {', '.join(newly_down)}",
+            description=(
+                "Failed 2 consecutive health checks (every 5 minutes)."
+            ),
+            fields=[
+                {"name": s.capitalize(), "value": "Unreachable", "inline": True}
+                for s in newly_down
+            ],
+            severity="problem",
+        )
 
-        if recovered:
-            try:
-                await discord.send_watchdog_alert(
-                    title=f"Service(s) recovered: {', '.join(recovered)}",
-                    description="Responding normally again.",
-                    fields=[
-                        {"name": s.capitalize(), "value": "Online", "inline": True}
-                        for s in recovered
-                    ],
-                    severity="ok",
-                )
-            except Exception as exc:  # noqa: BLE001
-                log.warning("Watchdog recovery alert failed: %s", exc)
+    if recovered:
+        await _send_discord_watchdog_alert(
+            state,
+            "Watchdog recovery alert",
+            title=f"Service(s) recovered: {', '.join(recovered)}",
+            description="Responding normally again.",
+            fields=[
+                {"name": s.capitalize(), "value": "Online", "inline": True}
+                for s in recovered
+            ],
+            severity="ok",
+        )
 
-        if low_disks:
-            try:
-                await discord.send_watchdog_alert(
-                    title="Low disk space warning",
-                    description="Free space dropped below watchdog threshold.",
-                    fields=[
-                        {
-                            "name": f"Drive {drv}",
-                            "value": f"**{fgb:.2f} GB** free (threshold {wgb:.0f} GB)",
-                            "inline": True,
-                        }
-                        for drv, fgb, wgb in low_disks
-                    ],
-                    severity="degraded",
-                )
-            except Exception as exc:  # noqa: BLE001
-                log.warning("Watchdog disk alert failed: %s", exc)
+    if low_disks:
+        await _send_discord_watchdog_alert(
+            state,
+            "Watchdog disk alert",
+            title="Low disk space warning",
+            description="Free space dropped below watchdog threshold.",
+            fields=[
+                {
+                    "name": f"Drive {drv}",
+                    "value": f"**{fgb:.2f} GB** free (threshold {wgb:.0f} GB)",
+                    "inline": True,
+                }
+                for drv, fgb, wgb in low_disks
+            ],
+            severity="degraded",
+        )
 
-        if recovered_disks:
-            try:
-                await discord.send_watchdog_alert(
-                    title="Disk space recovered",
-                    description="Free space is back above threshold.",
-                    fields=[
-                        {"name": f"Drive {drv}", "value": f"{fgb:.2f} GB free", "inline": True}
-                        for drv, fgb in recovered_disks
-                    ],
-                    severity="ok",
-                )
-            except Exception as exc:  # noqa: BLE001
-                log.warning("Watchdog disk recovery alert failed: %s", exc)
+    if recovered_disks:
+        await _send_discord_watchdog_alert(
+            state,
+            "Watchdog disk recovery alert",
+            title="Disk space recovered",
+            description="Free space is back above threshold.",
+            fields=[
+                {"name": f"Drive {drv}", "value": f"{fgb:.2f} GB free", "inline": True}
+                for drv, fgb in recovered_disks
+            ],
+            severity="ok",
+        )
 
     stuck_sent = await _check_stuck_downloads_notifications(state)
     approvals_sent = await _check_pending_approvals_notifications(state)
@@ -1103,31 +1120,27 @@ async def check_backup_freshness(
         if last is None or (now_ts - last) >= DISK_REALERT_SECONDS:
             state.backup_alerted_at = now_ts
             alerted = True
-            if discord.configured:
-                try:
-                    await discord.send_watchdog_alert(
-                        title="Nightly backup health alert",
-                        description=problem,
-                        fields=[
-                            {"name": "Status File", "value": str(path), "inline": False},
-                        ],
-                        severity="problem",
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("Watchdog backup alert failed: %s", exc)
+            await _send_discord_watchdog_alert(
+                state,
+                "Watchdog backup alert",
+                title="Nightly backup health alert",
+                description=problem,
+                fields=[
+                    {"name": "Status File", "value": str(path), "inline": False},
+                ],
+                severity="problem",
+            )
     elif state.backup_alerted_at is not None:
         state.backup_alerted_at = None
         recovered = True
-        if discord.configured:
-            try:
-                await discord.send_watchdog_alert(
-                    title="Nightly backup recovered",
-                    description=f"Latest backup succeeded ({age_hours:.1f}h ago)." if age_hours is not None else "Latest backup succeeded.",
-                    fields=[],
-                    severity="ok",
-                )
-            except Exception as exc:  # noqa: BLE001
-                log.warning("Watchdog backup recovery alert failed: %s", exc)
+        await _send_discord_watchdog_alert(
+            state,
+            "Watchdog backup recovery alert",
+            title="Nightly backup recovered",
+            description=f"Latest backup succeeded ({age_hours:.1f}h ago)." if age_hours is not None else "Latest backup succeeded.",
+            fields=[],
+            severity="ok",
+        )
 
     return {"ok": problem is None, "problem": problem, "age_hours": age_hours, "alerted": alerted, "recovered": recovered}
 
