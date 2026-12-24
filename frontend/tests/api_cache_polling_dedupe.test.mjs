@@ -652,9 +652,12 @@ describe("API cache payload deduplication and polling stability", () => {
       "Chat.tsx checkTelemetry must preserve existing empty array reference for activeDownloads",
     );
     assert.doesNotMatch(
-      chatSrc.slice(chatSrc.indexOf("const checkTelemetry ="), chatSrc.indexOf("usePolling(checkTelemetry")),
+      chatSrc.slice(
+        chatSrc.indexOf("const checkDownloadTelemetry ="),
+        chatSrc.indexOf("usePolling(checkDownloadTelemetry"),
+      ),
       /setActiveDownloads\(\[\]\)/,
-      "Chat.tsx checkTelemetry must not unconditionally allocate []",
+      "Chat.tsx checkDownloadTelemetry must not unconditionally allocate []",
     );
 
     // Seed identical responses for all 4 polled endpoints
