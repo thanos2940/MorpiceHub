@@ -205,9 +205,17 @@ async def test_get_my_requests_unlinked_plex_watchlist_error_falls_back_to_note(
     "exc",
     [IntegrationError("pulsarr", "pulsarr timeout"), RuntimeError("unexpected boom")],
 )
-async def test_get_my_requests_pulsarr_requests_error(db: Session, monkeypatch, exc):
+@pytest.mark.parametrize("watchlist_mode", ["empty", "error", "no_token"])
+async def test_get_my_requests_pulsarr_requests_error(
+    db: Session, monkeypatch, exc, watchlist_mode: str
+):
     _enable_pulsarr(monkeypatch)
-    ctx = _make_ctx(db, locale="en", pulsarr_user_id="7")
+    ctx = _make_ctx(
+        db,
+        locale="en",
+        pulsarr_user_id="7",
+        with_plex_token=watchlist_mode != "no_token",
+    )
 
     async def _get_pid(_user, _session, **_kwargs):
         return "7"
@@ -218,12 +226,241 @@ async def test_get_my_requests_pulsarr_requests_error(db: Session, monkeypatch, 
     async def _ok_limits(_pid):
         return {}
 
+    async def _get_wl(_token: str):
+        if watchlist_mode == "error":
+            raise IntegrationError("plex_discover", "plex.tv down")
+        return []
+
     monkeypatch.setattr(handlers, "ensure_pulsarr_user_id", _get_pid)
     monkeypatch.setattr(pulsarr, "get_user_requests", _fail_requests)
     monkeypatch.setattr(pulsarr, "get_user_limit_summary", _ok_limits)
+    monkeypatch.setattr(plex_discover, "get_watchlist", _get_wl)
 
     res = await get_my_requests(ctx)
-    assert res == {"error": "The request system is not responding right now."}
+    assert res["error"] == "The request system is not responding right now."
+    assert "pulsarr" in res["degraded"]
+    assert "temporarily unavailable" in res["note"].lower()
+    assert "_widgets" not in res
+
+
+@pytest.mark.parametrize("locale", ["en", "el"])
+@pytest.mark.parametrize(
+    "exc",
+    [
+        IntegrationError("pulsarr", "HTTP 503: token=secret123", status_code=503),
+        RuntimeError("unexpected boom"),
+    ],
+)
+@pytest.mark.parametrize("limit_ok", [True, False])
+async def test_get_my_requests_linked_requests_error_falls_back_to_plex_watchlist(
+    db: Session,
+    monkeypatch,
+    locale: str,
+    exc: Exception,
+    limit_ok: bool,
+):
+    _enable_pulsarr(monkeypatch)
+    ctx = _make_ctx(db, locale=locale, pulsarr_user_id="7", with_plex_token=True)
+
+    async def _fail_requests(_pid):
+        raise exc
+
+    async def _limits(_pid):
+        if limit_ok:
+            return {
+                "any_exceeded": False,
+                "movie_exceeded": False,
+                "show_exceeded": False,
+                "movie": {"used": 1, "limit": 5, "remaining": 4, "exceeded": False},
+                "show": None,
+            }
+        raise IntegrationError("pulsarr", "HTTP 503: limit endpoint down", status_code=503)
+
+    watchlist_items = [
+        {"rating_key": f"rk-{i}", "title": f"Movie {i}", "year": 2024, "media_type": "movie"}
+        for i in range(16)
+    ]
+
+    async def _get_wl(token: str):
+        assert token == "plex-token-secret"
+        return watchlist_items
+
+    async def _enrich(items):
+        return [
+            {
+                "title": it["title"],
+                "year": it["year"],
+                "media_type": it["media_type"],
+                "rating_key": it["rating_key"],
+                "on_server": False,
+                "status": "watchlisted",
+            }
+            for it in items
+        ]
+
+    monkeypatch.setattr(pulsarr, "get_user_requests", _fail_requests)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", _limits)
+    monkeypatch.setattr(plex_discover, "get_watchlist", _get_wl)
+    monkeypatch.setattr(handlers, "_enrich_watchlist_items", _enrich)
+
+    res = await get_my_requests(ctx)
+    assert res["requests"] == []
+    assert len(res["watchlist"]) == 15
+    assert res["watchlist_total"] == 16
+    assert res["_widgets"][0]["kind"] == "quota_watchlist"
+    if limit_ok:
+        assert res["_widgets"][0]["movie_quota"]["used"] == 1
+    else:
+        assert res["_widgets"][0]["movie_quota"] is None
+    assert "pulsarr" in res["degraded"]
+    assert "secret123" not in str(res)
+    assert "temporarily unavailable" in res["note"].lower()
+    assert "circuit_breaker_open" not in res
+
+
+@pytest.mark.parametrize("locale", ["en", "el"])
+@pytest.mark.parametrize("limit_ok", [True, False])
+async def test_get_my_requests_linked_circuit_breaker_falls_back_to_plex_watchlist(
+    db: Session,
+    monkeypatch,
+    caplog,
+    locale: str,
+    limit_ok: bool,
+):
+    _enable_pulsarr(monkeypatch)
+    ctx = _make_ctx(db, locale=locale, pulsarr_user_id="7", with_plex_token=True)
+
+    async def _breaker_requests(_pid):
+        raise CircuitBreakerOpenError("pulsarr", retry_after=19)
+
+    async def _limits(_pid):
+        if limit_ok:
+            return {
+                "any_exceeded": False,
+                "movie_exceeded": False,
+                "show_exceeded": False,
+                "movie": {"used": 2, "limit": 5, "remaining": 3, "exceeded": False},
+                "show": None,
+            }
+        raise CircuitBreakerOpenError("pulsarr", retry_after=19)
+
+    async def _get_wl(token: str):
+        assert token == "plex-token-secret"
+        return [{"rating_key": "rk-1", "title": "Dune", "year": 2021, "media_type": "movie"}]
+
+    async def _enrich(items):
+        return [
+            {
+                "title": it["title"],
+                "year": it["year"],
+                "media_type": it["media_type"],
+                "rating_key": it["rating_key"],
+                "on_server": False,
+                "status": "watchlisted",
+            }
+            for it in items
+        ]
+
+    monkeypatch.setattr(pulsarr, "get_user_requests", _breaker_requests)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", _limits)
+    monkeypatch.setattr(plex_discover, "get_watchlist", _get_wl)
+    monkeypatch.setattr(handlers, "_enrich_watchlist_items", _enrich)
+
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        res = await get_my_requests(ctx)
+
+    assert res["requests"] == []
+    assert len(res["watchlist"]) == 1
+    assert res["_widgets"][0]["kind"] == "quota_watchlist"
+    if limit_ok:
+        assert res["_widgets"][0]["movie_quota"]["used"] == 2
+    else:
+        assert res["_widgets"][0]["movie_quota"] is None
+    assert res["circuit_breaker_open"] is True
+    assert res["retry_after"] == 19
+    assert "pulsarr" in res["degraded"]
+    assert "19" in res["note"]
+    if locale == "el":
+        assert "το σύστημα αιτημάτων" in res["note"]
+    else:
+        assert "the request system" in res["note"]
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+    assert [r for r in caplog.records if r.levelno == logging.INFO]
+
+
+@pytest.mark.parametrize("locale", ["en", "el"])
+@pytest.mark.parametrize(
+    "watchlist_mode",
+    ["no_token", "empty", "integration_error", "breaker_error"],
+)
+async def test_get_my_requests_linked_circuit_breaker_reraises_without_watchlist(
+    db: Session,
+    monkeypatch,
+    caplog,
+    locale: str,
+    watchlist_mode: str,
+):
+    _enable_pulsarr(monkeypatch)
+    ctx = _make_ctx(
+        db,
+        locale=locale,
+        pulsarr_user_id="7",
+        with_plex_token=watchlist_mode != "no_token",
+    )
+
+    async def _breaker_requests(_pid):
+        raise CircuitBreakerOpenError("pulsarr", retry_after=19)
+
+    async def _breaker_limits(_pid):
+        raise CircuitBreakerOpenError("pulsarr", retry_after=19)
+
+    async def _get_wl(_token: str):
+        if watchlist_mode == "integration_error":
+            raise IntegrationError("plex_discover", "plex.tv down")
+        if watchlist_mode == "breaker_error":
+            raise CircuitBreakerOpenError("plex-discover", retry_after=9)
+        return []
+
+    monkeypatch.setattr(pulsarr, "get_user_requests", _breaker_requests)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", _breaker_limits)
+    monkeypatch.setattr(plex_discover, "get_watchlist", _get_wl)
+
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        with pytest.raises(CircuitBreakerOpenError) as exc_info:
+            await get_my_requests(ctx)
+
+    assert exc_info.value.retry_after == 19
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+    assert [r for r in caplog.records if r.levelno == logging.INFO]
+
+
+async def test_get_my_requests_linked_maintenance_propagates_without_watchlist_fallback(
+    db: Session,
+    monkeypatch,
+):
+    _enable_pulsarr(monkeypatch)
+    ctx = _make_ctx(db, locale="en", pulsarr_user_id="7", with_plex_token=True)
+    watchlist_called = False
+
+    async def _maint_requests(_pid):
+        raise ServiceMaintenanceError("pulsarr")
+
+    async def _maint_limits(_pid):
+        raise ServiceMaintenanceError("pulsarr")
+
+    async def _get_wl(_token: str):
+        nonlocal watchlist_called
+        watchlist_called = True
+        return [{"rating_key": "rk-1", "title": "Dune", "year": 2021, "media_type": "movie"}]
+
+    monkeypatch.setattr(pulsarr, "get_user_requests", _maint_requests)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", _maint_limits)
+    monkeypatch.setattr(plex_discover, "get_watchlist", _get_wl)
+
+    with pytest.raises(ServiceMaintenanceError):
+        await get_my_requests(ctx)
+
+    assert watchlist_called is False
 
 
 async def test_get_my_requests_limit_error_uses_plex_watchlist_fallback_and_handles_error(

@@ -2833,6 +2833,85 @@ def _compact_watchlist_for_model(items: list[dict]) -> list[dict[str, Any]]:
     ]
 
 
+async def _fetch_plex_watchlist_fallback(
+    ctx: ToolContext,
+    token: str | None,
+) -> list[dict]:
+    """Fetch and enrich Plex Watchlist items when Pulsarr is unavailable or unlinked."""
+    if not token:
+        return []
+    try:
+        watchlist_fallback = await plex_discover.get_watchlist(token)
+    except TRANSIENT_SERVICE_ERRORS as wl_exc:
+        log.info(
+            "Plex watchlist fallback skipped for %s: %s",
+            ctx.user.username,
+            wl_exc.public_message,
+        )
+        return []
+    except IntegrationError:
+        return []
+    if not watchlist_fallback:
+        return []
+    return await _enrich_watchlist_items(watchlist_fallback)
+
+
+async def _build_pulsarr_watchlist_fallback(
+    ctx: ToolContext,
+    token: str | None,
+    *,
+    exc: BaseException,
+    sanitized_error: str | None = None,
+    limit_summary: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Build degraded quota_watchlist payload from Plex Watchlist when Pulsarr fails."""
+    enriched = await _fetch_plex_watchlist_fallback(ctx, token)
+    if not enriched:
+        return None
+
+    el = ctx.locale == "el"
+    degraded_reason = (
+        sanitized_error if sanitized_error is not None else sanitize_error_message(exc)
+    )
+    out: dict[str, Any] = {
+        "requests": [],
+        "watchlist": _compact_watchlist_for_model(enriched),
+        "_widgets": [_build_quota_watchlist_widget(limit_summary, enriched)],
+        "degraded": {"pulsarr": degraded_reason},
+    }
+    if isinstance(exc, CircuitBreakerOpenError):
+        retry_s = max(0, int(exc.retry_after))
+        out["circuit_breaker_open"] = True
+        out["retry_after"] = retry_s
+        out["note"] = (
+            f"{_partial_circuit_breaker_note(['το σύστημα αιτημάτων' if el else 'the request system'], retry_s, ctx.locale)} "
+            "Their Plex watchlist items are shown in the interactive card below."
+        )
+    else:
+        out["note"] = (
+            "The request system is temporarily unavailable, so request status "
+            "and quota details could not be loaded. Their Plex watchlist items "
+            "are shown in the interactive card below; inform the user that the "
+            "request system is temporarily unavailable."
+        )
+    if len(enriched) > 15:
+        out["watchlist_total"] = len(enriched)
+    return out
+
+
+def _build_pulsarr_unavailable_error(sanitized_error: str) -> dict[str, Any]:
+    """Build structured degraded error payload when Pulsarr fails and no watchlist loads."""
+    return {
+        "error": "The request system is not responding right now.",
+        "degraded": {"pulsarr": sanitized_error},
+        "note": (
+            "The request system is temporarily unavailable, so request status "
+            "and quota details could not be loaded. Inform the user that the "
+            "request system is temporarily unavailable."
+        ),
+    }
+
+
 async def get_my_requests(ctx: ToolContext) -> dict:
     el = ctx.locale == "el"
     if not pulsarr.configured:
@@ -2861,83 +2940,26 @@ async def get_my_requests(ctx: ToolContext) -> dict:
             ctx.user.username,
             exc.retry_after,
         )
-        watchlist_fallback: list[dict] = []
-        if token:
-            try:
-                watchlist_fallback = await plex_discover.get_watchlist(token)
-            except TRANSIENT_SERVICE_ERRORS as wl_exc:
-                log.info(
-                    "Plex watchlist fallback skipped for %s: %s",
-                    ctx.user.username,
-                    wl_exc.public_message,
-                )
-                watchlist_fallback = []
-            except IntegrationError:
-                watchlist_fallback = []
-        if watchlist_fallback:
-            enriched = await _enrich_watchlist_items(watchlist_fallback)
-            retry_s = max(0, int(exc.retry_after))
-            out_breaker_fb: dict[str, Any] = {
-                "requests": [],
-                "watchlist": _compact_watchlist_for_model(enriched),
-                "_widgets": [_build_quota_watchlist_widget(None, enriched)],
-                "circuit_breaker_open": True,
-                "retry_after": retry_s,
-                "degraded": {"pulsarr": sanitize_error_message(exc)},
-                "note": (
-                    f"{_partial_circuit_breaker_note(['το σύστημα αιτημάτων' if el else 'the request system'], retry_s, ctx.locale)} "
-                    "Their Plex watchlist items are shown in the interactive card below."
-                ),
-            }
-            if len(enriched) > 15:
-                out_breaker_fb["watchlist_total"] = len(enriched)
-            return out_breaker_fb
+        fallback = await _build_pulsarr_watchlist_fallback(ctx, token, exc=exc)
+        if fallback is not None:
+            return fallback
         raise
     except Exception as exc:  # noqa: BLE001
         sanitized_lookup_err = sanitize_error_message(exc)
         log.warning("Pulsarr user lookup failed for %s: %s", ctx.user.username, sanitized_lookup_err)
-        watchlist_fallback: list[dict] = []
-        if token:
-            try:
-                watchlist_fallback = await plex_discover.get_watchlist(token)
-            except IntegrationError:
-                watchlist_fallback = []
-        if watchlist_fallback:
-            enriched = await _enrich_watchlist_items(watchlist_fallback)
-            out_outage_fb: dict[str, Any] = {
-                "requests": [],
-                "watchlist": _compact_watchlist_for_model(enriched),
-                "_widgets": [_build_quota_watchlist_widget(None, enriched)],
-                "degraded": {"pulsarr": sanitized_lookup_err},
-                "note": (
-                    "The request system is temporarily unavailable, so request status "
-                    "and quota details could not be loaded. Their Plex watchlist items "
-                    "are shown in the interactive card below; inform the user that the "
-                    "request system is temporarily unavailable."
-                ),
-            }
-            if len(enriched) > 15:
-                out_outage_fb["watchlist_total"] = len(enriched)
-            return out_outage_fb
-        return {
-            "error": "The request system is not responding right now.",
-            "degraded": {"pulsarr": sanitized_lookup_err},
-            "note": (
-                "The request system is temporarily unavailable, so request status "
-                "and quota details could not be loaded. Inform the user that the "
-                "request system is temporarily unavailable."
-            ),
-        }
+        fallback = await _build_pulsarr_watchlist_fallback(
+            ctx,
+            token,
+            exc=exc,
+            sanitized_error=sanitized_lookup_err,
+        )
+        if fallback is not None:
+            return fallback
+        return _build_pulsarr_unavailable_error(sanitized_lookup_err)
 
     if not pid:
-        watchlist_fallback: list[dict] = []
-        if token:
-            try:
-                watchlist_fallback = await plex_discover.get_watchlist(token)
-            except IntegrationError:
-                watchlist_fallback = []
-        if watchlist_fallback:
-            enriched = await _enrich_watchlist_items(watchlist_fallback)
+        enriched = await _fetch_plex_watchlist_fallback(ctx, token)
+        if enriched:
             out_fb: dict[str, Any] = {
                 "requests": [],
                 "watchlist": _compact_watchlist_for_model(enriched),
@@ -2964,14 +2986,52 @@ async def get_my_requests(ctx: ToolContext) -> dict:
         pulsarr.get_user_limit_summary(pid),
         return_exceptions=True,
     )
-    if isinstance(req_res, TRANSIENT_SERVICE_ERRORS):
+    limit_summary: dict[str, Any] | None = (
+        limit_res if isinstance(limit_res, dict) else None
+    )
+    if isinstance(req_res, ServiceMaintenanceError):
+        raise req_res
+    if isinstance(req_res, CircuitBreakerOpenError):
+        log.info(
+            "Pulsarr requests skipped for %s: circuit breaker open (retry in %ds)",
+            ctx.user.username,
+            req_res.retry_after,
+        )
+        fallback = await _build_pulsarr_watchlist_fallback(
+            ctx,
+            token,
+            exc=req_res,
+            limit_summary=limit_summary,
+        )
+        if fallback is not None:
+            return fallback
         raise req_res
     if isinstance(req_res, IntegrationError):
-        log.warning("Pulsarr requests failed: %s", sanitize_error_message(req_res))
-        return {"error": "The request system is not responding right now."}
+        sanitized_req_err = sanitize_error_message(req_res)
+        log.warning("Pulsarr requests failed: %s", sanitized_req_err)
+        fallback = await _build_pulsarr_watchlist_fallback(
+            ctx,
+            token,
+            exc=req_res,
+            sanitized_error=sanitized_req_err,
+            limit_summary=limit_summary,
+        )
+        if fallback is not None:
+            return fallback
+        return _build_pulsarr_unavailable_error(sanitized_req_err)
     if isinstance(req_res, Exception):
-        log.warning("Pulsarr requests failed unexpectedly: %s", sanitize_error_message(req_res))
-        return {"error": "The request system is not responding right now."}
+        sanitized_req_err = sanitize_error_message(req_res)
+        log.warning("Pulsarr requests failed unexpectedly: %s", sanitized_req_err)
+        fallback = await _build_pulsarr_watchlist_fallback(
+            ctx,
+            token,
+            exc=req_res,
+            sanitized_error=sanitized_req_err,
+            limit_summary=limit_summary,
+        )
+        if fallback is not None:
+            return fallback
+        return _build_pulsarr_unavailable_error(sanitized_req_err)
 
     if isinstance(req_res, dict):
         req_items = req_res.get("items") if isinstance(req_res.get("items"), list) else []
@@ -2982,9 +3042,6 @@ async def get_my_requests(ctx: ToolContext) -> dict:
         req_degraded = False
         req_degraded_reason = None
 
-    limit_summary: dict[str, Any] | None = (
-        limit_res if isinstance(limit_res, dict) else None
-    )
     degraded: dict[str, str] = {}
     limit_maintenance = False
     limit_breaker: CircuitBreakerOpenError | None = None
