@@ -3,6 +3,7 @@ import fs from "node:fs";
 import test from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { I18nextProvider } from "react-i18next";
 import { createServer } from "vite";
 
 // Regression suite for disambiguated Discover search status indexing,
@@ -524,3 +525,113 @@ test("DiscoverCandidateRow stacks action pill below metadata on mobile and align
   assert.ok(i18nSrc.includes('downloading: "Σε λήψη"'));
   assert.ok(i18nSrc.includes('importing: "Εισαγωγή"'));
 });
+
+async function renderDiscover({ lang = "en", props = {} } = {}) {
+  await i18n.changeLanguage(lang);
+  const noop = () => {};
+  return renderToStaticMarkup(
+    React.createElement(
+      I18nextProvider,
+      { i18n },
+      React.createElement(DiscoverSearchSection, {
+        searchType: "all",
+        onSearchTypeChange: noop,
+        searching: false,
+        hasSearched: true,
+        searchError: false,
+        searchMaintenance: false,
+        committedQuery: "dune",
+        candidates: [
+          {
+            rating_key: "rk-unrequested",
+            title: "Dune: Messiah",
+            year: 2026,
+            media_type: "movie",
+            thumb: null,
+            summary: "Upcoming sequel",
+          },
+          {
+            rating_key: "rk-existing",
+            title: "Dune",
+            year: 2021,
+            media_type: "movie",
+            thumb: null,
+            summary: "Already completed",
+          },
+          {
+            rating_key: "rk-session",
+            title: "Dune: Prophecy",
+            year: 2024,
+            media_type: "show",
+            thumb: null,
+            summary: "Requested this session",
+          },
+        ],
+        visibleRequests: [
+          {
+            id: "r-dune-2021",
+            title: "Dune",
+            year: 2021,
+            media_type: "movie",
+            status: "completed",
+          },
+        ],
+        requestingKeys: {},
+        requestedKeys: {
+          "rk-session": { title: "Dune: Prophecy", media_type: "show", year: 2024 },
+        },
+        hiddenWatchlistKeys: new Set(),
+        onRetrySearch: noop,
+        onClearSearch: noop,
+        onRequest: noop,
+        ...props,
+      }),
+    ),
+  );
+}
+
+test("DiscoverSearchSection disables unrequested candidates when canRequest is false while preserving existing badges in EN and EL", async () => {
+  for (const lang of ["en", "el"]) {
+    const t = i18n.getFixedT(lang);
+    const disabledLabel = t("requests.requestsDisabledButton");
+    const requestLabel = t("requests.request");
+    const completedLabel = t("requests.status.completed");
+    const requestedLabel = t("requests.requested");
+
+    const disabledHtml = await renderDiscover({ lang, props: { canRequest: false } });
+    // Unrequested row renders disabled button with neutral contrast token and localized disabled label
+    assert.ok(
+      disabledHtml.includes(`disabled="" class="btn btn-sm shrink-0 disabled:opacity-100 self-start whitespace-nowrap sm:self-center bg-fill-2 text-label-2"><span>${disabledLabel}</span>`),
+      `Expected disabled unrequested button with "${disabledLabel}" in ${lang}`,
+    );
+    assert.ok(
+      !disabledHtml.includes(`<span>${requestLabel}</span>`),
+      `Must not render active "${requestLabel}" label when canRequest is false (${lang})`,
+    );
+    assert.ok(
+      !disabledHtml.includes("btn-tinted"),
+      `Must not render active btn-tinted button when canRequest is false (${lang})`,
+    );
+    // Existing status badge and session-requested badge remain visible
+    assert.ok(
+      disabledHtml.includes(`bg-positive/[0.14] text-positive`) && disabledHtml.includes(`<span>${completedLabel}</span>`),
+      `Must preserve Completed status badge when canRequest is false (${lang})`,
+    );
+    assert.ok(
+      disabledHtml.includes(`<span>${requestedLabel}</span>`),
+      `Must preserve Requested session badge when canRequest is false (${lang})`,
+    );
+
+    // Permitted users (default canRequest=true) still see enabled Request button
+    const enabledHtml = await renderDiscover({ lang });
+    assert.ok(
+      enabledHtml.includes(`class="btn btn-sm shrink-0 disabled:opacity-100 self-start whitespace-nowrap sm:self-center btn-tinted"><span>${requestLabel}</span>`),
+      `Expected enabled Request button when canRequest is true (${lang})`,
+    );
+    assert.ok(
+      !enabledHtml.includes(`<span>${disabledLabel}</span>`),
+      `Must not render "${disabledLabel}" when canRequest is true (${lang})`,
+    );
+  }
+});
+

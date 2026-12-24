@@ -1327,6 +1327,8 @@ export default function RequestsPage() {
   const offlineRef = useRef(offline);
   offlineRef.current = offline;
   const isAdmin = user?.role === "admin";
+  const requestsDisabled = user?.can_request === false;
+  const canRequest = Boolean(user?.can_request);
   const navigate = useNavigate();
   const { openReportIssue } = useReportIssue();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
@@ -2067,6 +2069,7 @@ export default function RequestsPage() {
       keyId?: string,
       requestId?: number,
     ) => {
+      if (!canRequest) return;
       const id = keyId || ratingKey || title;
       if (autoSearchingKeysRef.current[id] || kickstartCooldownKeysRef.current[id]) return;
       setAutoSearchingKeys((prev) => ({ ...prev, [id]: true }));
@@ -2198,11 +2201,12 @@ export default function RequestsPage() {
         setAutoSearchingKeys((prev) => ({ ...prev, [id]: false }));
       }
     },
-    [t, resolveApiMessage, startKickstartCooldown, activatePostKickstartFastPoll, fetchMyRequests, showToast, dismissToast],
+    [canRequest, t, resolveApiMessage, startKickstartCooldown, activatePostKickstartFastPoll, fetchMyRequests, showToast, dismissToast],
   );
 
   const handleCreateRequest = useCallback(
     async (candidate: RequestSearchCandidate) => {
+      if (!canRequest) return;
       setRequestingKeys((prev) => ({ ...prev, [candidate.rating_key]: true }));
       dismissToast();
       try {
@@ -2273,7 +2277,7 @@ export default function RequestsPage() {
         setRequestingKeys((prev) => ({ ...prev, [candidate.rating_key]: false }));
       }
     },
-    [t, resolveApiMessage, fetchMyRequests, showToast, dismissToast],
+    [canRequest, t, resolveApiMessage, fetchMyRequests, showToast, dismissToast],
   );
 
   const handleConfirmCancel = async () => {
@@ -2805,6 +2809,22 @@ export default function RequestsPage() {
       </NavBar>
 
       <div className="mx-auto w-full max-w-3xl px-5 sm:px-6 lg:px-8">
+        {requestsDisabled && (
+          <div
+            role="status"
+            className="mb-4 flex items-start gap-3 rounded-card bg-warning/[0.1] p-3.5 ring-1 ring-inset ring-warning/25 animate-fade-down sm:p-4"
+          >
+            <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+            <div className="min-w-0 flex-1">
+              <p className="text-subhead font-semibold leading-snug text-warning">
+                {t("requests.disabledBannerTitle")}
+              </p>
+              <p className="mt-1 text-footnote leading-relaxed text-label-2">
+                {t("requests.disabledBannerBody")}
+              </p>
+            </div>
+          </div>
+        )}
         {searchActive && (
           offline ? (
             <section className="animate-fade-in">
@@ -2847,6 +2867,7 @@ export default function RequestsPage() {
                 onRetrySearch={() => setSearchNonce((n) => n + 1)}
                 onClearSearch={handleClearSearch}
                 onRequest={handleCreateRequest}
+                canRequest={canRequest}
               />
             </Suspense>
           </ChunkErrorBoundary>
@@ -2990,6 +3011,7 @@ export default function RequestsPage() {
                               ratingKey={rk}
                               lang={lang}
                               offline={offline}
+                              canRequest={canRequest}
                               searchingNow={Boolean(autoSearchingKeys[item.id])}
                               kickstartCooldown={Boolean(kickstartCooldownKeys[item.id])}
                               removingWatchlist={Boolean(rk && inFlightWatchlistKeys.has(rk))}
@@ -3301,6 +3323,7 @@ export const RequestCard = memo(function RequestCard({
   ratingKey,
   lang,
   offline = false,
+  canRequest = true,
   searchingNow,
   kickstartCooldown,
   removingWatchlist,
@@ -3317,6 +3340,7 @@ export const RequestCard = memo(function RequestCard({
   ratingKey: string | null;
   lang: "el" | "en";
   offline?: boolean;
+  canRequest?: boolean;
   searchingNow: boolean;
   kickstartCooldown: boolean;
   removingWatchlist: boolean;
@@ -3369,7 +3393,7 @@ export const RequestCard = memo(function RequestCard({
   const showRemoveWatchlist = Boolean(isCompleted && ratingKey);
   const showCancel = !isCompleted && !isCancelled;
   const needsOwner = Boolean(item.needs_owner);
-  const canSearchNow = canKickstart(item);
+  const canSearchNow = canRequest && canKickstart(item);
   const stuckSummary = t("requests.stuckCardSummary", { title: item.title });
   const hasStuckOverflow =
     showCancel ||

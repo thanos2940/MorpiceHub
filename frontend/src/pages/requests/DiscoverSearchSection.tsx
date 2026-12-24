@@ -41,6 +41,7 @@ export interface DiscoverSearchSectionProps {
   onRetrySearch: () => void;
   onClearSearch: () => void;
   onRequest: (candidate: RequestSearchCandidate) => void;
+  canRequest?: boolean;
 }
 
 const DiscoverCandidateRow = memo(function DiscoverCandidateRow({
@@ -48,16 +49,19 @@ const DiscoverCandidateRow = memo(function DiscoverCandidateRow({
   existingStatus,
   isRequesting,
   isSessionRequested,
+  canRequest = true,
   onRequest,
 }: {
   candidate: RequestSearchCandidate;
   existingStatus: DiscoverRequestStatus | null;
   isRequesting: boolean;
   isSessionRequested: boolean;
+  canRequest?: boolean;
   onRequest: (candidate: RequestSearchCandidate) => void;
 }) {
   const { t } = useTranslation();
   const isRequested = Boolean(existingStatus || isSessionRequested);
+  const isDisabledByPermission = !canRequest && !isRequested;
   const mediaTypeLabel =
     normalizeRequestMediaType(candidate.media_type) === "movie"
       ? t("subtitles.movie")
@@ -67,7 +71,9 @@ const DiscoverCandidateRow = memo(function DiscoverCandidateRow({
     ? badgeConfig.toneClass
     : isSessionRequested
       ? "bg-positive/[0.14] text-positive"
-      : "btn-tinted";
+      : isDisabledByPermission
+        ? "bg-fill-2 text-label-2"
+        : "btn-tinted";
 
   const metadataLine = [candidate.year, mediaTypeLabel].filter(Boolean).join(" · ");
 
@@ -97,7 +103,7 @@ const DiscoverCandidateRow = memo(function DiscoverCandidateRow({
         </div>
         <button
           type="button"
-          disabled={isRequesting || isRequested}
+          disabled={isRequesting || isRequested || isDisabledByPermission}
           onClick={() => void onRequest(candidate)}
           className={[
             "btn btn-sm shrink-0 disabled:opacity-100",
@@ -123,6 +129,8 @@ const DiscoverCandidateRow = memo(function DiscoverCandidateRow({
               <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
               <span>{t("requests.requested")}</span>
             </>
+          ) : isDisabledByPermission ? (
+            <span>{t("requests.requestsDisabledButton")}</span>
           ) : (
             <span>{t("requests.request")}</span>
           )}
@@ -148,6 +156,7 @@ export default function DiscoverSearchSection({
   onRetrySearch,
   onClearSearch,
   onRequest,
+  canRequest = true,
 }: DiscoverSearchSectionProps) {
   const { t } = useTranslation();
 
@@ -225,6 +234,7 @@ export default function DiscoverSearchSection({
                 isSessionRequested={
                   Boolean(requestedKeys[c.rating_key]) && !hiddenWatchlistKeys.has(c.rating_key)
                 }
+                canRequest={canRequest}
                 onRequest={onRequest}
               />
             ))}
