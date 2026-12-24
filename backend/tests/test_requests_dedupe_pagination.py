@@ -485,3 +485,229 @@ def test_completed_audit_on_page_2_surfaces_synthetic_cards_on_page_1_without_pa
     assert p1_48_matches[0]["status"] == "queued"
 
 
+def test_same_title_movie_and_show_stay_isolated_across_audits_downloads_and_watchlist(
+    client: TestClient, paged_user: User, db: Session, monkeypatch
+):
+    """Same-title movies and TV shows must never deduplicate or suppress each other
+    across audit rows, active downloads, or watchlist items.
+    """
+    base_time = datetime(2026, 3, 1, tzinfo=UTC)
+
+    # Two audit rows with the exact same title and no external_id: one movie, one show
+    db.add(
+        RequestAudit(
+            user_id=paged_user.id,
+            media_type="movie",
+            title="Fargo",
+            external_id=None,
+            backend="radarr",
+            result="submitted",
+            detail=json.dumps({"year": 1996}),
+            created_at=base_time,
+        )
+    )
+    db.add(
+        RequestAudit(
+            user_id=paged_user.id,
+            media_type="show",
+            title="Fargo",
+            external_id=None,
+            backend="sonarr",
+            result="submitted",
+            detail=json.dumps({"year": 2014}),
+            created_at=base_time + timedelta(minutes=1),
+        )
+    )
+    # A movie audit for "The Office" while the show is only on the watchlist
+    db.add(
+        RequestAudit(
+            user_id=paged_user.id,
+            media_type="movie",
+            title="The Office",
+            external_id="rk-office-movie",
+            backend="pulsarr",
+            result="submitted",
+            detail=json.dumps({"year": 2001}),
+            created_at=base_time + timedelta(minutes=2),
+        )
+    )
+    db.commit()
+
+    downloads = [
+        {
+            "hash": "hash-fargo-movie",
+            "title": "Fargo (1996)",
+            "clean_title": "Fargo (1996)",
+            "base_title": "Fargo",
+            "media_type": "movie",
+            "progress": 25.0,
+            "state": "downloading",
+            "stuck": False,
+        },
+        {
+            "hash": "hash-fargo-show",
+            "title": "Fargo - S01E01",
+            "clean_title": "Fargo - S01E01",
+            "base_title": "Fargo",
+            "media_type": "show",
+            "season": 1,
+            "progress": 80.0,
+            "state": "downloading",
+            "stuck": False,
+        },
+    ]
+    watchlist = [
+        {
+            "rating_key": "rk-fargo-movie",
+            "title": "Fargo",
+            "year": 1996,
+            "media_type": "movie",
+            "thumb": "/thumb/fargo-movie.jpg",
+        },
+        {
+            "rating_key": "rk-fargo-show",
+            "title": "Fargo",
+            "year": 2014,
+            "media_type": "show",
+            "thumb": "/thumb/fargo-show.jpg",
+        },
+        {
+            "rating_key": "rk-office-show",
+            "title": "The Office",
+            "year": 2005,
+            "media_type": "show",
+            "thumb": "/thumb/office-show.jpg",
+        },
+    ]
+    _configure_hermetic_upstreams(monkeypatch, downloads=downloads, watchlist=watchlist)
+    client.cookies.set(COOKIE_NAME, issue_session(paged_user.id))
+
+    resp = client.get("/api/requests/me")
+    assert resp.status_code == 200
+    items = resp.json()["requests"]
+
+    fargo_movie = next(
+        (r for r in items if r["title"] == "Fargo" and r["media_type"] == "movie"), None
+    )
+    fargo_show = next(
+        (r for r in items if r["title"] == "Fargo" and r["media_type"] == "show"), None
+    )
+    assert fargo_movie is not None
+    assert fargo_show is not None
+    assert fargo_movie["progress"] == 25.0
+    assert fargo_movie["thumb"] == "/thumb/fargo-movie.jpg"
+    assert fargo_show["progress"] == 80.0
+    assert fargo_show["thumb"] == "/thumb/fargo-show.jpg"
+
+    # Watchlist card for "The Office" (show) is NOT suppressed by the movie audit of the same title
+    office_movie = next(
+        (r for r in items if r["title"] == "The Office" and r["media_type"] == "movie"), None
+    )
+    office_show = next(
+        (r for r in items if r["title"] == "The Office" and r["media_type"] == "show"), None
+    )
+    assert office_movie is not None
+    assert office_show is not None
+    assert office_show["id"] == "wl-rk-office-show"
+
+
+def test_multiple_active_tv_episodes_select_worst_for_audit_and_keep_extras_visible(
+    client: TestClient, paged_user: User, db: Session, monkeypatch
+):
+    """When a TV show audit has multiple active episode downloads, the audit card binds
+    the highest-severity stuck download while extra active episodes stay visible with
+    unique synthetic IDs and never duplicate the already-bound episode.
+    """
+    db.add(
+        RequestAudit(
+            user_id=paged_user.id,
+            media_type="show",
+            title="Severance",
+            external_id="rk-severance",
+            backend="pulsarr",
+            result="submitted",
+            detail=json.dumps({"year": 2022}),
+            created_at=datetime(2026, 3, 2, tzinfo=UTC),
+        )
+    )
+    db.commit()
+
+    downloads = [
+        {
+            "hash": "hash-sev-ep1",
+            "title": "Severance - S02E01",
+            "clean_title": "Severance - S02E01",
+            "base_title": "Severance",
+            "media_type": "show",
+            "season": 2,
+            "progress": 55.0,
+            "state": "downloading",
+            "stuck": False,
+        },
+        {
+            "hash": "hash-sev-ep2",
+            "title": "Severance - S02E02",
+            "clean_title": "Severance - S02E02",
+            "base_title": "Severance",
+            "media_type": "show",
+            "season": 2,
+            "progress": 12.0,
+            "state": "downloading",
+            "stuck": True,
+            "stuck_reason": "no_space",
+            "stuck_message": "Not enough disk space",
+        },
+        # Duplicate hash of the stuck episode must NOT produce a duplicate card
+        {
+            "hash": "hash-sev-ep2",
+            "title": "Severance - S02E02",
+            "clean_title": "Severance - S02E02",
+            "base_title": "Severance",
+            "media_type": "show",
+            "season": 2,
+            "progress": 12.0,
+            "state": "downloading",
+            "stuck": True,
+            "stuck_reason": "no_space",
+        },
+        {
+            "hash": "",
+            "title": "Severance - S02E03",
+            "clean_title": "Severance - S02E03",
+            "base_title": "Severance",
+            "media_type": "show",
+            "season": 2,
+            "progress": 77.0,
+            "state": "downloading",
+            "stuck": False,
+        },
+    ]
+    _configure_hermetic_upstreams(monkeypatch, downloads=downloads)
+    client.cookies.set(COOKIE_NAME, issue_session(paged_user.id))
+
+    resp = client.get("/api/requests/me")
+    assert resp.status_code == 200
+    items = resp.json()["requests"]
+
+    # 1 audit card (bound to stuck S02E02) + 2 extra episode cards (S02E01 and S02E03)
+    assert len(items) == 3
+    ids = [r["id"] for r in items]
+    assert len(set(ids)) == 3
+
+    audit_card = next(r for r in items if r["audit_id"] is not None)
+    assert audit_card["title"] == "Severance"
+    assert audit_card["status"] == "stuck"
+    assert audit_card["stuck_reason"] == "no_space"
+    assert audit_card["progress"] == 12.0
+
+    extra_cards = [r for r in items if r["audit_id"] is None]
+    extra_titles = {r["title"] for r in extra_cards}
+    assert extra_titles == {"Severance - S02E01", "Severance - S02E03"}
+    assert "dl-hash-sev-ep1" in {r["id"] for r in extra_cards}
+    assert "dl-hash-sev-ep2" not in {r["id"] for r in extra_cards}
+    ep3_card = next(r for r in extra_cards if r["title"] == "Severance - S02E03")
+    assert ep3_card["id"].startswith("dl-synth-")
+    assert ep3_card["progress"] == 77.0
+
+
+

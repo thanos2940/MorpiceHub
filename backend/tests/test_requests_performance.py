@@ -812,6 +812,21 @@ def test_watchlist_index_lookup_parity():
             f"Parity mismatch for external_id={ext_id!r}, title={title!r}"
         )
 
+    # Media-type isolation and untyped fallback for same-title items
+    mixed_watchlist = [
+        {"rating_key": "201", "title": "Fargo", "year": 1996, "media_type": "movie", "thumb": "/t/fargo-movie"},
+        {"rating_key": "202", "title": "Fargo", "year": 2014, "media_type": "show", "thumb": "/t/fargo-show"},
+        {"rating_key": "203", "title": "Legacy Untitled", "year": 2020, "thumb": "/t/legacy"},
+    ]
+    mixed_index = requests_router._WatchlistIndex(mixed_watchlist)
+    assert mixed_index.find(None, "Fargo", media_type="movie")["rating_key"] == "201"
+    assert mixed_index.find(None, "Fargo", media_type="show")["rating_key"] == "202"
+    assert mixed_index.find(None, "Fargo", media_type="series")["rating_key"] == "202"
+    assert mixed_index.find(None, "Fargo", media_type="tv")["rating_key"] == "202"
+    # Untyped fallback matches either direction
+    assert mixed_index.find(None, "Fargo")["rating_key"] == "201"
+    assert mixed_index.find(None, "Legacy Untitled", media_type="show")["rating_key"] == "203"
+
 
 @pytest.mark.asyncio
 async def test_get_my_requests_releases_db_session_before_upstream_awaits(
@@ -1430,6 +1445,36 @@ def test_download_index_lookup_and_consumption_parity():
 
     assert index.remaining() == linear_unmatched
     assert [d["hash"] for d in index.remaining()] == ["h4", "h9", "h10"]
+
+    # Media-type isolation, untyped fallback, and stuck/severity preference
+    typed_downloads = [
+        {"hash": "m1", "clean_title": "Fargo (1996)", "base_title": "Fargo", "media_type": "movie", "state": "downloading", "progress": 30.0},
+        {"hash": "s1", "clean_title": "Fargo - S01E01", "base_title": "Fargo", "media_type": "show", "state": "downloading", "progress": 40.0},
+        {"hash": "s2", "clean_title": "Fargo - S01E02", "base_title": "Fargo", "media_type": "show", "stuck": True, "stuck_reason": "stalled", "progress": 10.0},
+        {"hash": "s3", "clean_title": "Fargo - S01E03", "base_title": "Fargo", "media_type": "show", "stuck": True, "stuck_reason": "no_space", "progress": 5.0},
+        {"hash": "u1", "clean_title": "Untyped Release", "progress": 50.0},
+    ]
+    typed_index = requests_router._DownloadIndex(typed_downloads)
+
+    # Same-title movie query only matches the movie download, leaving show episodes untouched
+    assert typed_index.has_match("Fargo", media_type="movie") is True
+    assert typed_index.pop_match("Fargo", media_type="movie")["hash"] == "m1"
+    assert typed_index.has_match("Fargo", media_type="movie") is False
+    assert typed_index.has_match("Fargo", media_type="show") is True
+    assert typed_index.has_match("Fargo", media_type="series") is True
+    assert typed_index.has_match("Fargo", media_type="tv") is True
+
+    # Show pop_match prefers highest-severity stuck episode (no_space before stalled before downloading)
+    assert typed_index.pop_match("Fargo", media_type="series")["hash"] == "s3"
+    assert typed_index.pop_match("Fargo", media_type="tv")["hash"] == "s2"
+    assert typed_index.pop_match("Fargo", media_type="show")["hash"] == "s1"
+    assert typed_index.has_match("Fargo", media_type="show") is False
+
+    # Untyped download matches when queried with an explicit media_type or without media_type
+    assert typed_index.has_match("Untyped Release", media_type="movie") is True
+    assert typed_index.has_match("Untyped Release", media_type="show") is True
+    assert typed_index.pop_match("Untyped Release", media_type="show")["hash"] == "u1"
+    assert typed_index.remaining() == []
 
 
 def test_queue_index_lookup_severity_and_single_diagnosis_parity(monkeypatch):
@@ -2089,9 +2134,15 @@ def test_paginated_audit_projections_keyset_tiebreaker_and_cancelled_suppression
             assert all_titles == ref_titles
             assert all_ext_ids == ref_ext_ids
             # Cancelled/rejected newer rows must keep older submitted rows excluded
-            assert requests_router._normalize_title("Superseded Cancelled Film") not in all_titles
+            assert (
+                "movie",
+                requests_router._normalize_title("Superseded Cancelled Film"),
+            ) not in all_titles
             assert "rk-sup-cancel" not in all_ext_ids
-            assert requests_router._normalize_title("Superseded Rejected Film") not in all_titles
+            assert (
+                "movie",
+                requests_router._normalize_title("Superseded Rejected Film"),
+            ) not in all_titles
             assert "rk-sup-reject" not in all_ext_ids
         else:
             assert all_titles == set()

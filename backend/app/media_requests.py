@@ -991,11 +991,40 @@ def _select_best_queue_match(
     )
 
 
+def _normalize_media_type(media_type: str | None) -> str | None:
+    """Normalize media type strings to 'movie', 'show', or None."""
+    norm = (media_type or "").strip().lower()
+    if not norm:
+        return None
+    if norm in {"movie", "film"}:
+        return "movie"
+    if norm in {"show", "series", "tv"}:
+        return "show"
+    return norm
+
+
+def _media_types_compatible(a: str | None, b: str | None) -> bool:
+    """Return True unless both media types are explicit and conflict."""
+    norm_a = _normalize_media_type(a)
+    norm_b = _normalize_media_type(b)
+    return not (norm_a and norm_b and norm_a != norm_b)
+
+
+def _download_match_priority(idx: int, dl: dict[str, Any]) -> tuple[int, int, int]:
+    """Rank candidate downloads so stuck/highest-severity items win, then active, then input order."""
+    if dl.get("stuck") or dl.get("stuck_reason"):
+        return (0, reason_severity(dl.get("stuck_reason")), idx)
+    state = str(dl.get("state") or "").strip().lower()
+    if state in {"downloading", "importing"}:
+        return (1, 0, idx)
+    return (2, 0, idx)
+
+
 class _DownloadIndex:
-    """Index active downloads by normalized match title and title tokens."""
+    """Index active downloads by normalized match title, title tokens, and media type."""
 
     def __init__(self, active_downloads: list[dict[str, Any]] | None) -> None:
-        self._entries: list[tuple[dict[str, Any], str, str]] = []
+        self._entries: list[tuple[dict[str, Any], str, str, str | None]] = []
         self._consumed: set[int] = set()
         self._by_norm_title: dict[str, list[int]] = {}
         self._by_token: dict[str, list[int]] = {}
@@ -1005,7 +1034,9 @@ class _DownloadIndex:
                 dl.get("base_title") or _strip_episode_suffix(dl_raw_name) or dl_raw_name
             )
             norm = _normalize_title(dl_match_name)
-            self._entries.append((dl, dl_match_name, norm))
+            self._entries.append(
+                (dl, dl_match_name, norm, _normalize_media_type(dl.get("media_type")))
+            )
             if norm:
                 self._by_norm_title.setdefault(norm, []).append(idx)
             seen_tokens: set[str] = set()
@@ -1015,10 +1046,10 @@ class _DownloadIndex:
                 seen_tokens.add(tok)
                 self._by_token.setdefault(tok, []).append(idx)
 
-    def _find_match_index(self, title: str) -> int | None:
+    def _matching_indices(self, title: str, media_type: str | None = None) -> list[int]:
         norm = _normalize_title(title)
         if not norm:
-            return None
+            return []
         cand_indices: set[int] = set()
         for idx in self._by_norm_title.get(norm, ()):
             if idx not in self._consumed:
@@ -1027,23 +1058,31 @@ class _DownloadIndex:
             for idx in self._by_token.get(tok, ()):
                 if idx not in self._consumed:
                     cand_indices.add(idx)
+        matches: list[int] = []
         for idx in sorted(cand_indices):
-            _, match_name, dl_norm = self._entries[idx]
+            _, match_name, dl_norm, dl_media_type = self._entries[idx]
+            if not _media_types_compatible(media_type, dl_media_type):
+                continue
             if dl_norm == norm or _matches_title(title, match_name):
-                return idx
-        return None
+                matches.append(idx)
+        return matches
 
-    def has_match(self, title: str) -> bool:
-        return self._find_match_index(title) is not None
+    def _find_match_index(self, title: str, media_type: str | None = None) -> int | None:
+        return min(
+            self._matching_indices(title, media_type),
+            key=lambda idx: _download_match_priority(idx, self._entries[idx][0]),
+            default=None,
+        )
 
-    def find_match(self, title: str) -> dict[str, Any] | None:
-        idx = self._find_match_index(title)
-        if idx is None:
-            return None
-        return self._entries[idx][0]
+    def has_match(self, title: str, *, media_type: str | None = None) -> bool:
+        return bool(self._matching_indices(title, media_type))
 
-    def pop_match(self, title: str) -> dict[str, Any] | None:
-        idx = self._find_match_index(title)
+    def find_match(self, title: str, *, media_type: str | None = None) -> dict[str, Any] | None:
+        idx = self._find_match_index(title, media_type)
+        return None if idx is None else self._entries[idx][0]
+
+    def pop_match(self, title: str, *, media_type: str | None = None) -> dict[str, Any] | None:
+        idx = self._find_match_index(title, media_type)
         if idx is None:
             return None
         self._consumed.add(idx)
@@ -1052,7 +1091,7 @@ class _DownloadIndex:
     def remaining(self) -> list[dict[str, Any]]:
         return [
             dl
-            for idx, (dl, _, _) in enumerate(self._entries)
+            for idx, (dl, _, _, _) in enumerate(self._entries)
             if idx not in self._consumed
         ]
 
@@ -1238,9 +1277,9 @@ async def resolve_media_completion_and_queue_status(
     else:
         if download_index is not None and title:
             matched_dl = (
-                download_index.pop_match(title)
+                download_index.pop_match(title, media_type=media_type)
                 if consume_download
-                else download_index.find_match(title)
+                else download_index.find_match(title, media_type=media_type)
             )
         if matched_dl is not None:
             dl_state = str(matched_dl.get("state") or "").strip().lower()
