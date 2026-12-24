@@ -1218,6 +1218,131 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     }
   });
 
+  it("invalidates affected admin caches on rescueLeavingSoon and cancelRequest without clearing unrelated or static caches", async () => {
+    const seedCaches = () => {
+      apiMod.setApiCache("/requests/me", { requests: [] });
+      apiMod.setApiCache("/requests/me?limit=100", { requests: [] });
+      apiMod.setApiCache("/requests/leaving-soon", { configured: true, items: [] });
+      apiMod.setApiCache("/status/downloads", { downloads: [] });
+      apiMod.setApiCache("/admin/downloads", { downloads: [] });
+      apiMod.setApiCache("/admin/requests", { requests: [] });
+      apiMod.setApiCache("/admin/approvals", { configured: true, approvals: [] });
+      apiMod.setApiCache("/admin/quotas", { configured: true, users: [] });
+      apiMod.setApiCache("/admin/attention", { open_escalations: 1, pending_approvals: 2 });
+      apiMod.setApiCache("/admin/overview", { open_escalations: 0 });
+      apiMod.setApiCache("/admin/shared-mutations", { mutations: [{ id: 1 }] });
+      apiMod.setApiCache("/admin/sessions", { available: true, sessions: [] });
+      apiMod.setApiCache("/subtitles/me", { requests: [] });
+      apiMod.setApiCache("/config", { app_name: "MorpiceHub" });
+      apiMod.setApiCache("/push/key", { public_key: "pk" });
+      apiMod.setApiCache("/guides/plex?locale=en", { slug: "plex" });
+    };
+
+    const assertStaticUntouched = (label) => {
+      assert.ok(apiMod.peekApiCache("/config"), `${label}: /config must stay cached`);
+      assert.ok(apiMod.peekApiCache("/push/key"), `${label}: /push/key must stay cached`);
+      assert.ok(
+        apiMod.peekApiCache("/guides/plex?locale=en"),
+        `${label}: /guides must stay cached`,
+      );
+    };
+
+    globalThis.fetch = async (url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      fetchCalls.push({ url, method });
+      return jsonResponse({
+        ok: true,
+        status: "cancelled",
+        media_server_id: "ms-1",
+        collection_id: 7,
+      });
+    };
+
+    const cases = [
+      {
+        label: "rescueLeavingSoon",
+        run: () =>
+          apiMod.api.rescueLeavingSoon({
+            media_server_id: "ms-1",
+            collection_id: 7,
+            title: "Dune",
+          }),
+        cleared: [
+          "/requests/leaving-soon",
+          "/requests/me",
+          "/requests/me?limit=100",
+          "/admin/shared-mutations",
+        ],
+        retained: [
+          "/status/downloads",
+          "/admin/downloads",
+          "/admin/requests",
+          "/admin/approvals",
+          "/admin/quotas",
+          "/admin/attention",
+          "/admin/overview",
+          "/admin/sessions",
+          "/subtitles/me",
+        ],
+      },
+      {
+        label: "cancelRequest",
+        run: () => apiMod.api.cancelRequest(42),
+        cleared: [
+          "/requests/me",
+          "/requests/me?limit=100",
+          "/status/downloads",
+          "/admin/downloads",
+          "/admin/requests",
+          "/admin/approvals",
+          "/admin/quotas",
+          "/admin/attention",
+          "/admin/overview",
+        ],
+        retained: [
+          "/requests/leaving-soon",
+          "/admin/shared-mutations",
+          "/admin/sessions",
+          "/subtitles/me",
+        ],
+      },
+    ];
+
+    for (const tc of cases) {
+      seedCaches();
+      await tc.run();
+      for (const key of tc.cleared) {
+        assert.equal(
+          apiMod.peekApiCache(key),
+          undefined,
+          `${tc.label} must invalidate ${key}`,
+        );
+      }
+      for (const key of tc.retained) {
+        assert.notEqual(
+          apiMod.peekApiCache(key),
+          undefined,
+          `${tc.label} must not clear unrelated ${key}`,
+        );
+      }
+      assertStaticUntouched(tc.label);
+    }
+
+    // Failed mutations must leave existing admin caches intact.
+    globalThis.fetch = async () => jsonResponse({ detail: "upstream failure" }, 502);
+    seedCaches();
+    await assert.rejects(() =>
+      apiMod.api.rescueLeavingSoon({ media_server_id: "ms-1", collection_id: 7 }),
+    );
+    assert.ok(apiMod.peekApiCache("/admin/shared-mutations"));
+    assert.ok(apiMod.peekApiCache("/requests/leaving-soon"));
+
+    await assert.rejects(() => apiMod.api.cancelRequest(42));
+    assert.ok(apiMod.peekApiCache("/admin/approvals"));
+    assert.ok(apiMod.peekApiCache("/admin/quotas"));
+    assert.ok(apiMod.peekApiCache("/admin/attention"));
+  });
+
   it("detaches pre-mutation in-flight GETs during integration mutations so stale responses cannot overwrite fresh state", async () => {
     const resolvers = {};
     let mutationCallCount = 0;

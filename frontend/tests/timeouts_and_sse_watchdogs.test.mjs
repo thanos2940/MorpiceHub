@@ -142,6 +142,41 @@ describe("aligned frontend timeouts and SSE streamChat watchdogs", () => {
     assert.equal(clock.activeTimers.size, 0, "all request timers must be cleared");
   });
 
+  it("schedules MULTI_HOP_MUTATION_TIMEOUT_MS for multi-hop api.confirm kinds while preserving 30s fallback", async () => {
+    const clock = createFakeClock();
+    globalThis.fetch = async () => jsonResponse({ ok: true, message: "done" });
+
+    await apiMod.api.confirm("tok-req", "rk-1", "request_media");
+    await apiMod.api.confirm("tok-dl", undefined, "download_media");
+    await apiMod.api.confirm("tok-fix", undefined, "admin_fix_stuck_download");
+    // Unmapped kinds and omitted kind keep the 30s confirmation fallback.
+    await apiMod.api.confirm("tok-contact", undefined, "contact_owner");
+    await apiMod.api.confirm("tok-rescue", undefined, "rescue_leaving_soon");
+    await apiMod.api.confirm("tok-none");
+    // Existing dedicated confirmation tiers remain intact.
+    await apiMod.api.confirm("tok-sub", undefined, "request_subtitles");
+    await apiMod.api.confirm("tok-timing", undefined, "fix_subtitle_timing");
+    await apiMod.api.confirm("tok-revert", undefined, "admin_revert_subtitle_timing");
+    await apiMod.api.confirm("tok-invite", undefined, "admin_invite_plex_user");
+
+    assert.deepEqual(
+      clock.scheduled.map((t) => t.ms),
+      [
+        apiMod.MULTI_HOP_MUTATION_TIMEOUT_MS,
+        apiMod.MULTI_HOP_MUTATION_TIMEOUT_MS,
+        apiMod.MULTI_HOP_MUTATION_TIMEOUT_MS,
+        30_000,
+        30_000,
+        30_000,
+        apiMod.SUBTITLE_REQUEST_TIMEOUT_MS,
+        apiMod.SUBTITLE_TIMING_TIMEOUT_MS,
+        apiMod.SUBTITLE_TIMING_TIMEOUT_MS,
+        apiMod.INVITE_USER_TIMEOUT_MS,
+      ],
+    );
+    assert.equal(clock.activeTimers.size, 0, "all confirm timers must be cleared");
+  });
+
   it("keeps lookupSubtitles open past 60s so backend 503 Omnisub errors surface instead of client timeout", async () => {
     const clock = createFakeClock();
     const pendingFetch = createDeferred();

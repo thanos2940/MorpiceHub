@@ -695,6 +695,9 @@ export const CHAT_STREAM_IMAGE_CONNECT_TIMEOUT_MS = 90_000;
 export const CHAT_STREAM_IDLE_TIMEOUT_MS = 30_000;
 
 const CONFIRM_TIMEOUT_BY_KIND: Partial<Record<ConfirmationKind, number>> = {
+  request_media: MULTI_HOP_MUTATION_TIMEOUT_MS,
+  download_media: MULTI_HOP_MUTATION_TIMEOUT_MS,
+  admin_fix_stuck_download: MULTI_HOP_MUTATION_TIMEOUT_MS,
   request_subtitles: SUBTITLE_REQUEST_TIMEOUT_MS,
   fix_subtitle_timing: SUBTITLE_TIMING_TIMEOUT_MS,
   admin_revert_subtitle_timing: SUBTITLE_TIMING_TIMEOUT_MS,
@@ -1244,7 +1247,7 @@ function invalidationTargetsForMutation(path: string, method: string): string[] 
     return ["/requests/me", "/admin/quotas", "/admin/summary", "/admin/overview"];
   }
   if (path === "/requests/leaving-soon/rescue") {
-    return ["/requests/leaving-soon", "/requests/me"];
+    return ["/requests/leaving-soon", "/requests/me", "/admin/shared-mutations"];
   }
   if (path === "/requests/create") {
     return [
@@ -1274,6 +1277,9 @@ function invalidationTargetsForMutation(path: string, method: string): string[] 
       "/admin/downloads",
       "/admin/requests",
       "/admin/summary",
+      "/admin/approvals",
+      "/admin/quotas",
+      "/admin/attention",
       "/admin/overview",
     ];
   }
