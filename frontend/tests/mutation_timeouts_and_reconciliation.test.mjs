@@ -23,6 +23,7 @@ if (!globalThis.document) {
 
 let server;
 let apiMod;
+let offlineStoreMod;
 let chatConfirmMod;
 let adminLocMod;
 let i18n;
@@ -58,6 +59,7 @@ describe("mutation timeout budgets, RequestTimeoutError, and confirmation reconc
       logLevel: "silent",
     });
     apiMod = await server.ssrLoadModule("./src/api.ts");
+    offlineStoreMod = await server.ssrLoadModule("./src/utils/offlineStore.ts");
     chatConfirmMod = await server.ssrLoadModule("./src/utils/chatConfirmation.ts");
     adminLocMod = await server.ssrLoadModule("./src/utils/adminLocalization.ts");
     const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
@@ -767,5 +769,155 @@ describe("mutation timeout budgets, RequestTimeoutError, and confirmation reconc
     assert.match(checkBlock, /if \(convId == null\)/);
     assert.match(checkBlock, /reconcileExhausted:\s*true/);
     assert.match(checkBlock, /reconcilingUnavailable/);
+
+    // 6. reconcileConfirmation bypasses offline cache while openConversation preserves offline reading
+    const reconcileStart = chatSrc.indexOf("const reconcileConfirmation = useCallback(");
+    const reconcileEnd = chatSrc.indexOf("const openConversation = useCallback(", reconcileStart);
+    const reconcileBlock = chatSrc.slice(reconcileStart, reconcileEnd);
+    assert.match(
+      reconcileBlock,
+      /api\.conversation\(conversationId,\s*\{\s*skipOfflineCache:\s*true\s*\}\)/,
+    );
+    assert.match(openBlock, /api\.conversation\(id\)/);
+  });
+
+  it("rejects offline reconciliation polls with NetworkError instead of returning cached live_status idle, then reconciles once online", async () => {
+    const origLocalStorage = globalThis.localStorage;
+    const map = new Map();
+    globalThis.localStorage = {
+      get length() {
+        return map.size;
+      },
+      key(i) {
+        return Array.from(map.keys())[i] ?? null;
+      },
+      getItem(k) {
+        return map.has(k) ? map.get(k) : null;
+      },
+      setItem(k, v) {
+        map.set(String(k), String(v));
+      },
+      removeItem(k) {
+        map.delete(String(k));
+      },
+      clear() {
+        map.clear();
+      },
+    };
+
+    try {
+      offlineStoreMod.saveOfflineUser({
+        id: 1,
+        username: "alex",
+        email: "alex@example.com",
+        avatar_url: null,
+        role: "user",
+        locale: "en",
+        can_request: true,
+      });
+
+      const cachedIdleThread = {
+        id: 88,
+        title: "Andor Subtitles",
+        has_more: false,
+        next_before_id: null,
+        messages: [
+          {
+            id: 501,
+            role: "assistant",
+            content: "Ready to request subtitles.",
+            tools: [],
+            confirmations: [
+              {
+                token: "tok-offline-drop",
+                kind: "request_subtitles",
+                payload: {},
+                state: "pending",
+                outcome: null,
+                live_status: "idle",
+              },
+            ],
+            created_at: "2026-01-01T00:00:00Z",
+          },
+        ],
+      };
+
+      // Initial online thread open populates localStorage with live_status: "idle".
+      globalThis.fetch = async () => jsonResponse(cachedIdleThread);
+      await apiMod.api.conversation(88);
+      assert.equal(
+        offlineStoreMod.readOfflineConversation(88)?.messages?.[0]?.confirmations?.[0]?.live_status,
+        "idle",
+      );
+
+      // Connectivity drops while confirming; reconciliation poll with skipOfflineCache: true must reject.
+      globalThis.fetch = async () => {
+        throw new TypeError("Failed to fetch");
+      };
+      await assert.rejects(
+        () => apiMod.api.conversation(88, { skipOfflineCache: true }),
+        apiMod.NetworkError,
+      );
+
+      // Normal thread open without skipOfflineCache still serves the cached snapshot offline.
+      const offlineOpen = await apiMod.api.conversation(88);
+      assert.equal(offlineOpen.messages[0].confirmations[0].live_status, "idle");
+
+      // Connectivity returns: live response resolves the confirmation and refreshes the offline snapshot.
+      const liveResolvedThread = {
+        ...cachedIdleThread,
+        messages: [
+          {
+            ...cachedIdleThread.messages[0],
+            confirmations: [
+              {
+                token: "tok-offline-drop",
+                kind: "request_subtitles",
+                payload: {},
+                state: "resolved",
+                outcome: "Greek subtitles requested for Andor.",
+              },
+            ],
+          },
+        ],
+      };
+      globalThis.fetch = async () => jsonResponse(liveResolvedThread);
+
+      const liveConversation = await apiMod.api.conversation(88, { skipOfflineCache: true });
+      const tEn = i18n.getFixedT("en");
+      const reconciled = chatConfirmMod.reconcileConfirmationMessages(
+        [
+          {
+            id: "m1",
+            role: "assistant",
+            content: "Ready to request subtitles.",
+            tools: [],
+            confirmations: [
+              {
+                token: "tok-offline-drop",
+                kind: "request_subtitles",
+                state: "reconciling",
+                outcome: tEn("chat.confirm.reconcilingOffline"),
+              },
+            ],
+          },
+        ],
+        "tok-offline-drop",
+        liveConversation.messages,
+        {
+          idleNotice: tEn("chat.confirm.reconcilingIdle"),
+          expiredNotice: tEn("chat.confirm.reconcilingExpired"),
+        },
+      );
+      assert.equal(reconciled.reconciled, true);
+      assert.equal(reconciled.messages[0].confirmations[0].state, "resolved");
+      assert.equal(reconciled.messages[0].errorText, undefined);
+      assert.equal(
+        offlineStoreMod.readOfflineConversation(88)?.messages?.[0]?.confirmations?.[0]?.state,
+        "resolved",
+      );
+    } finally {
+      globalThis.localStorage = origLocalStorage;
+    }
   });
 });

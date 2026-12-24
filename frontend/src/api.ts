@@ -733,6 +733,8 @@ export interface ConversationDetailOptions extends GetRequestOptions {
   limit?: number;
   /** Cursor message id; returns messages with id < beforeId. */
   beforeId?: number;
+  /** When true, skip localStorage offline fallback on NetworkError and rethrow. */
+  skipOfflineCache?: boolean;
 }
 
 export interface ConversationMessage {
@@ -1803,7 +1805,7 @@ export const api = {
         return data;
       },
       (error: unknown) => {
-        if (isLatestPage && error instanceof NetworkError) {
+        if (isLatestPage && !options?.skipOfflineCache && error instanceof NetworkError) {
           const cached = readOfflineConversation<ConversationDetailResponse>(id);
           if (cached !== null) {
             return cached;

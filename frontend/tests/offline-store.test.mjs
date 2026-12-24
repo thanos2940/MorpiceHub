@@ -322,4 +322,93 @@ describe("api.ts offline fallback integration", () => {
       unsubscribe();
     }
   });
+
+  it("bypasses cached conversation on NetworkError when skipOfflineCache is true, while preserving normal fallback and online cache refresh", async () => {
+    storeMod.saveOfflineUser(alice);
+    const events = [];
+    const unsubscribe = apiMod.subscribeApiTransport((ev) => events.push(ev));
+
+    const cachedSnapshot = {
+      id: 42,
+      title: "Confirm Chat",
+      has_more: false,
+      next_before_id: null,
+      messages: [
+        {
+          id: 201,
+          role: "assistant",
+          content: "Confirm subtitle request?",
+          tools: [],
+          confirmations: [
+            {
+              token: "tok-idle-cache",
+              kind: "request_subtitles",
+              payload: {},
+              state: "pending",
+              outcome: null,
+              live_status: "idle",
+            },
+          ],
+          created_at: "2026-01-01T00:00:00Z",
+        },
+      ],
+    };
+
+    try {
+      globalThis.fetch = async () => jsonResponse(cachedSnapshot);
+      await apiMod.api.conversation(42);
+      assert.equal(
+        storeMod.readOfflineConversation(42)?.messages?.[0]?.confirmations?.[0]?.live_status,
+        "idle",
+      );
+
+      // Drop connectivity: skipOfflineCache: true must reject with NetworkError instead of returning cached live_status: "idle".
+      events.length = 0;
+      globalThis.fetch = async () => {
+        throw new TypeError("Failed to fetch");
+      };
+
+      await assert.rejects(
+        () => apiMod.api.conversation(42, { skipOfflineCache: true }),
+        apiMod.NetworkError,
+      );
+      assert.deepEqual(events.at(-1), { type: "offline" });
+
+      // Normal reads (omitted or skipOfflineCache: false) still return the cached snapshot.
+      const defaultFallback = await apiMod.api.conversation(42);
+      assert.equal(defaultFallback.messages[0].confirmations[0].live_status, "idle");
+
+      const explicitFalseFallback = await apiMod.api.conversation(42, { skipOfflineCache: false });
+      assert.equal(explicitFalseFallback.messages[0].confirmations[0].live_status, "idle");
+
+      // Once connectivity returns, skipOfflineCache: true fetches live state and refreshes localStorage.
+      const liveResolvedSnapshot = {
+        ...cachedSnapshot,
+        messages: [
+          {
+            ...cachedSnapshot.messages[0],
+            confirmations: [
+              {
+                token: "tok-idle-cache",
+                kind: "request_subtitles",
+                payload: {},
+                state: "resolved",
+                outcome: "Subtitles requested.",
+              },
+            ],
+          },
+        ],
+      };
+      globalThis.fetch = async () => jsonResponse(liveResolvedSnapshot);
+
+      const live = await apiMod.api.conversation(42, { skipOfflineCache: true });
+      assert.equal(live.messages[0].confirmations[0].state, "resolved");
+      assert.equal(
+        storeMod.readOfflineConversation(42)?.messages?.[0]?.confirmations?.[0]?.state,
+        "resolved",
+      );
+    } finally {
+      unsubscribe();
+    }
+  });
 });
