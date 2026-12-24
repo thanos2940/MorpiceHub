@@ -121,11 +121,14 @@ function prefetchQuotaAlerts() {
 
 const POLL_INTERVAL = 10_000;
 const IDLE_POLL_INTERVAL = 45_000;
+const IDLE_FULL_RECONCILE_MS = 5 * 60_000;
 const KICKSTART_COOLDOWN_MS = 20_000;
 const POST_KICKSTART_FAST_POLL_MS = 30_000;
 const REQUESTS_PAGE_SIZE = 50;
 const REQUESTS_API_MAX_LIMIT = 200;
 const REQUESTS_WINDOW_CONCURRENCY = 3;
+
+const LIVE_HEALTH_SERVICES = new Set(["downloads", "qbittorrent", "radarr", "sonarr"]);
 
 interface MergedWindowCacheEntry {
   pages: MyRequestsPageResponse[];
@@ -141,6 +144,7 @@ export interface MyRequestsPageResponse extends ServiceHealthMeta {
   requests: UserRequestItem[];
   quota?: UserQuotaSummary | null;
   has_more?: boolean;
+  scope?: "full" | "live";
 }
 
 function normalizeMediaKind(mediaType: string | null | undefined): string {
@@ -190,6 +194,184 @@ export function isDownloadsTelemetryDegraded(
       normalized === "sonarr"
     );
   });
+}
+
+export function mergeLiveServiceHealth(
+  prevDegraded: Record<string, string>,
+  prevMaintenance: string[],
+  liveDegraded?: Record<string, string> | null,
+  liveMaintenance?: string[] | null,
+): { degraded: Record<string, string>; maintenance: string[] } {
+  const nextDegraded: Record<string, string> = {};
+  for (const [key, value] of Object.entries(prevDegraded)) {
+    if (!LIVE_HEALTH_SERVICES.has(key.trim().toLowerCase())) {
+      nextDegraded[key] = value;
+    }
+  }
+  if (liveDegraded) {
+    for (const [key, value] of Object.entries(liveDegraded)) {
+      nextDegraded[key] = value;
+    }
+  }
+
+  const preservedMaintenance = prevMaintenance.filter(
+    (svc) => !LIVE_HEALTH_SERVICES.has(String(svc).trim().toLowerCase()),
+  );
+  const nextMaintenance = Array.from(
+    new Set([...preservedMaintenance, ...(liveMaintenance ?? [])]),
+  );
+
+  return { degraded: nextDegraded, maintenance: nextMaintenance };
+}
+
+export interface MergeLiveRequestsResult {
+  items: UserRequestItem[];
+  needsFullReconcile: boolean;
+}
+
+function isTerminalRequestStatus(status: UserRequestItem["status"]): boolean {
+  return status === "completed" || status === "cancelled";
+}
+
+function applyLiveTelemetryToItem(
+  existing: UserRequestItem,
+  live: UserRequestItem,
+): UserRequestItem {
+  const nextStatus = live.status;
+  const nextProgress = live.progress;
+  const nextSpeed = live.download_speed ?? null;
+  const nextEta = live.eta ?? null;
+  const nextStuckReason = live.stuck_reason ?? null;
+  const nextStuckMessage = live.stuck_message ?? null;
+  const nextStuckFor = live.stuck_for_seconds ?? null;
+  const nextStuckDetail = live.stuck_detail ?? null;
+  const nextNeedsOwner = live.needs_owner ?? false;
+  const nextHeldReason = isMovingRequestStatus(nextStatus)
+    ? null
+    : (existing.held_reason ?? live.held_reason ?? null);
+
+  if (
+    existing.status === nextStatus &&
+    existing.progress === nextProgress &&
+    (existing.download_speed ?? null) === nextSpeed &&
+    (existing.eta ?? null) === nextEta &&
+    (existing.stuck_reason ?? null) === nextStuckReason &&
+    (existing.stuck_message ?? null) === nextStuckMessage &&
+    (existing.stuck_for_seconds ?? null) === nextStuckFor &&
+    (existing.stuck_detail ?? null) === nextStuckDetail &&
+    Boolean(existing.needs_owner) === Boolean(nextNeedsOwner) &&
+    (existing.held_reason ?? null) === nextHeldReason
+  ) {
+    return existing;
+  }
+
+  return {
+    ...existing,
+    audit_id: existing.audit_id ?? live.audit_id,
+    rating_key: existing.rating_key ?? live.rating_key,
+    year: existing.year ?? live.year,
+    poster: existing.poster ?? live.poster,
+    thumb: existing.thumb ?? live.thumb,
+    tmdb_id: existing.tmdb_id ?? live.tmdb_id,
+    tvdb_id: existing.tvdb_id ?? live.tvdb_id,
+    has_file: existing.has_file || live.has_file,
+    in_library: existing.in_library || live.in_library,
+    monitored: live.monitored ?? existing.monitored,
+    held_reason: nextHeldReason,
+    plex_url: existing.plex_url ?? live.plex_url,
+    status: nextStatus,
+    progress: nextProgress,
+    download_speed: nextSpeed,
+    eta: nextEta,
+    stuck_reason: nextStuckReason,
+    stuck_message: nextStuckMessage,
+    stuck_for_seconds: nextStuckFor,
+    stuck_detail: nextStuckDetail,
+    needs_owner: nextNeedsOwner,
+  };
+}
+
+/**
+ * Merge a lightweight `scope=live` polling payload into existing Requests state.
+ *
+ * - Active items matching an existing card (by `id` or normalized media identity)
+ *   update progress, speed, ETA, and stuck telemetry in place while preserving
+ *   static catalog metadata (posters, `plex_url`, watchlist/history order).
+ * - Flags `needsFullReconcile` when:
+ *   1. A previously moving item (`downloading`, `importing`, `stuck`) disappears
+ *      from the live payload (while download telemetry is healthy),
+ *   2. A previously moving item transitions to a terminal state, or
+ *   3. A new untracked live item appears that is not yet in `existingRequests`.
+ */
+export function mergeLiveRequests(
+  existingRequests: UserRequestItem[],
+  liveRequests: UserRequestItem[],
+  options?: { downloadsDegraded?: boolean },
+): MergeLiveRequestsResult {
+  const downloadsDegraded = Boolean(options?.downloadsDegraded);
+  const liveById = new Map<string, UserRequestItem>();
+  const liveByIdentity = new Map<string, UserRequestItem>();
+  for (const item of liveRequests) {
+    if (!liveById.has(item.id)) {
+      liveById.set(item.id, item);
+    }
+    for (const key of requestIdentityKeys(item)) {
+      if (!liveByIdentity.has(key)) {
+        liveByIdentity.set(key, item);
+      }
+    }
+  }
+
+  const matchedLive = new Set<UserRequestItem>();
+  let changed = false;
+  let needsFullReconcile = false;
+
+  const updatedExisting = existingRequests.map((existing) => {
+    let matched = liveById.get(existing.id);
+    if (!matched) {
+      for (const key of requestIdentityKeys(existing)) {
+        const byIdentity = liveByIdentity.get(key);
+        if (byIdentity) {
+          matched = byIdentity;
+          break;
+        }
+      }
+    }
+
+    if (matched) {
+      matchedLive.add(matched);
+      if (isMovingRequestStatus(existing.status) && isTerminalRequestStatus(matched.status)) {
+        needsFullReconcile = true;
+      }
+      const next = applyLiveTelemetryToItem(existing, matched);
+      if (next !== existing) {
+        changed = true;
+      }
+      return next;
+    }
+
+    if (!downloadsDegraded && isMovingRequestStatus(existing.status)) {
+      needsFullReconcile = true;
+    }
+    return existing;
+  });
+
+  const untrackedNew: UserRequestItem[] = [];
+  for (const live of liveRequests) {
+    if (!matchedLive.has(live)) {
+      untrackedNew.push(live);
+    }
+  }
+
+  if (untrackedNew.length > 0) {
+    changed = true;
+    needsFullReconcile = true;
+  }
+
+  return {
+    items: changed ? [...untrackedNew, ...updatedExisting] : existingRequests,
+    needsFullReconcile,
+  };
 }
 
 export interface ReconcileRetainedOlderResult {
@@ -1168,6 +1350,17 @@ export default function RequestsPage() {
   const [quota, setQuota] = useState<UserQuotaSummary | null>(
     () => initialCache.requests?.quota ?? null,
   );
+  const requestsRef = useRef<UserRequestItem[]>(requests);
+  requestsRef.current = requests;
+  const quotaRef = useRef<UserQuotaSummary | null>(quota);
+  quotaRef.current = quota;
+  const hasLoadedFullRef = useRef<boolean>(false);
+  const lastFullLoadAtRef = useRef<number>(0);
+  const loadFailedRef = useRef<boolean>(false);
+  const hasMovingRequestRef = useRef<boolean>(
+    requests.some((r) => isMovingRequestStatus(r.status)),
+  );
+  hasMovingRequestRef.current = requests.some((r) => isMovingRequestStatus(r.status));
   const [hasMore, setHasMore] = useState<boolean>(() => Boolean(initialCache.requests?.has_more));
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState(false);
@@ -1299,6 +1492,10 @@ export default function RequestsPage() {
   const [requestsMaintenance, setRequestsMaintenance] = useState<string[]>(
     () => initialCache.requests?.maintenance ?? [],
   );
+  const requestsDegradedRef = useRef<Record<string, string>>(requestsDegraded);
+  requestsDegradedRef.current = requestsDegraded;
+  const requestsMaintenanceRef = useRef<string[]>(requestsMaintenance);
+  requestsMaintenanceRef.current = requestsMaintenance;
   const [leavingDegraded, setLeavingDegraded] = useState<Record<string, string>>(
     () => initialCache.leaving?.degraded ?? {},
   );
@@ -1380,11 +1577,18 @@ export default function RequestsPage() {
         return;
       }
       lastRequestsPayloadRef.current = data;
+      hasLoadedFullRef.current = true;
+      lastFullLoadAtRef.current = Date.now();
+      loadFailedRef.current = false;
+      quotaRef.current = data.quota ?? null;
       setQuota(data.quota ?? null);
+      requestsDegradedRef.current = data.degraded ?? {};
+      requestsMaintenanceRef.current = data.maintenance ?? [];
       setRequestsDegraded(data.degraded ?? {});
       setRequestsMaintenance(data.maintenance ?? []);
       setAlertHint(writeRequestsAlertHint(data.requests, data.quota));
       if (loadedLimitRef.current <= REQUESTS_PAGE_SIZE) {
+        requestsRef.current = data.requests;
         setRequests(data.requests);
         setHasMore(Boolean(data.has_more));
       } else {
@@ -1399,7 +1603,9 @@ export default function RequestsPage() {
           },
         );
         retainedOlderRequestsRef.current = reconciled.items;
-        setRequests(mergeRequestPages(data.requests, retainedOlderRequestsRef.current));
+        const merged = mergeRequestPages(data.requests, retainedOlderRequestsRef.current);
+        requestsRef.current = merged;
+        setRequests(merged);
         if (reconciled.hasDepartedMoving) {
           void refreshRetainedOlderRef.current(data.requests, requestsSeqRef.current);
         }
@@ -1485,17 +1691,76 @@ export default function RequestsPage() {
     const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
     const seq = ++requestsSeqRef.current;
     const targetLimit = force ? loadedLimitRef.current : REQUESTS_PAGE_SIZE;
+    const shouldUseLivePoll =
+      !force &&
+      signal !== undefined &&
+      hasLoadedFullRef.current &&
+      !loadFailedRef.current &&
+      (hasMovingRequestRef.current ||
+        Date.now() - lastFullLoadAtRef.current < IDLE_FULL_RECONCILE_MS);
     try {
+      let reconcileFull = false;
+      if (shouldUseLivePoll) {
+        const liveRes = await api.myRequests({
+          scope: "live",
+          signal,
+          revalidate: "await",
+        });
+        if (signal?.aborted || seq !== requestsSeqRef.current) return;
+        const downloadsDegraded = isDownloadsTelemetryDegraded(
+          liveRes.degraded,
+          liveRes.maintenance,
+        );
+        const merged = mergeLiveRequests(requestsRef.current, liveRes.requests, {
+          downloadsDegraded,
+        });
+        if (merged.items !== requestsRef.current) {
+          requestsRef.current = merged.items;
+          setRequests(merged.items);
+          setAlertHint(writeRequestsAlertHint(merged.items, quotaRef.current));
+        }
+        if (retainedOlderRequestsRef.current.length > 0) {
+          const mergedOlder = mergeLiveRequests(
+            retainedOlderRequestsRef.current,
+            liveRes.requests,
+            { downloadsDegraded },
+          );
+          if (mergedOlder.items !== retainedOlderRequestsRef.current) {
+            retainedOlderRequestsRef.current = mergedOlder.items;
+          }
+        }
+        const nextHealth = mergeLiveServiceHealth(
+          requestsDegradedRef.current,
+          requestsMaintenanceRef.current,
+          liveRes.degraded,
+          liveRes.maintenance,
+        );
+        requestsDegradedRef.current = nextHealth.degraded;
+        requestsMaintenanceRef.current = nextHealth.maintenance;
+        setRequestsDegraded(nextHealth.degraded);
+        setRequestsMaintenance(nextHealth.maintenance);
+        loadFailedRef.current = false;
+        setLoadFailed(false);
+        if (!merged.needsFullReconcile) {
+          return;
+        }
+        reconcileFull = true;
+      }
+
       const res = await fetchRequestsWindow(
         targetLimit,
         force
           ? { force: true }
-          : signal
-            ? { signal, revalidate: "await" }
-            : undefined,
+          : reconcileFull
+            ? { force: true, signal }
+            : signal
+              ? { signal, revalidate: "await" }
+              : undefined,
         (opts) => api.myRequests(opts),
       );
       if (signal?.aborted || seq !== requestsSeqRef.current) return;
+      hasLoadedFullRef.current = true;
+      lastFullLoadAtRef.current = Date.now();
       if (lastRequestsPayloadRef.current === res) return;
       lastRequestsPayloadRef.current = res;
       if (force) {
@@ -1503,6 +1768,7 @@ export default function RequestsPage() {
           loadedLimitRef.current > REQUESTS_PAGE_SIZE
             ? res.requests.slice(REQUESTS_PAGE_SIZE)
             : [];
+        requestsRef.current = res.requests;
         setRequests(res.requests);
         setHasMore(Boolean(res.has_more));
       } else if (loadedLimitRef.current > REQUESTS_PAGE_SIZE) {
@@ -1517,24 +1783,32 @@ export default function RequestsPage() {
           },
         );
         retainedOlderRequestsRef.current = reconciled.items;
-        setRequests(mergeRequestPages(res.requests, retainedOlderRequestsRef.current));
+        const merged = mergeRequestPages(res.requests, retainedOlderRequestsRef.current);
+        requestsRef.current = merged;
+        setRequests(merged);
         if (reconciled.hasDepartedMoving) {
           void refreshRetainedOlderRef.current(res.requests, seq);
         }
       } else {
+        requestsRef.current = res.requests;
         setRequests(res.requests);
         setHasMore(Boolean(res.has_more));
       }
+      quotaRef.current = res.quota ?? null;
       setQuota(res.quota ?? null);
+      requestsDegradedRef.current = res.degraded ?? {};
+      requestsMaintenanceRef.current = res.maintenance ?? [];
       setRequestsDegraded(res.degraded ?? {});
       setRequestsMaintenance(res.maintenance ?? []);
       setAlertHint(writeRequestsAlertHint(res.requests, res.quota));
+      loadFailedRef.current = false;
       setLoadFailed(false);
     } catch (err) {
       if (isAbortError(err) || seq !== requestsSeqRef.current) return;
       lastRequestsPayloadRef.current = null;
       console.warn("Could not fetch user requests:", err);
       // Otherwise a failed load looks exactly like "you have no requests".
+      loadFailedRef.current = true;
       setLoadFailed(true);
     } finally {
       if (!signal?.aborted && seq === requestsSeqRef.current) setLoading(false);
