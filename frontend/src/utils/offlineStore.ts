@@ -16,6 +16,13 @@ export const OFFLINE_STORE_PREFIX = "morpice_offline_v1:";
 export const MAX_CACHED_CONVERSATIONS = 10;
 export const MAX_OFFLINE_API_ENTRIES = 40;
 export const MAX_OFFLINE_ENTRY_BYTES = 256 * 1024;
+/** Maximum age (24 hours) for cached offline API snapshots before expiry. */
+export const MAX_OFFLINE_API_AGE_MS = 24 * 60 * 60 * 1000;
+
+export interface OfflineSnapshot<T> {
+  data: T;
+  savedAt: number;
+}
 
 const USER_KEY = `${OFFLINE_STORE_PREFIX}user`;
 const CONVERSATIONS_KEY = `${OFFLINE_STORE_PREFIX}conversations`;
@@ -58,6 +65,19 @@ interface ApiIndexEntry {
   path: string;
   accessedAt: number;
 }
+
+interface MemoizedApiSnapshot {
+  storage: Storage;
+  raw: string;
+  ownerId: number | null;
+  snapshot: OfflineSnapshot<unknown>;
+}
+
+/**
+ * Memoize parsed API snapshots per storage key + raw JSON + owner so repeated
+ * offline reads return stable object references and avoid redundant JSON.parse.
+ */
+const parsedApiSnapshotCache = new Map<string, MemoizedApiSnapshot>();
 
 function getStorage(): Storage | null {
   try {
@@ -164,6 +184,7 @@ function clearUserScopedEntries(storage: Storage): void {
   }
   for (const key of toRemove) {
     safeRemove(storage, key);
+    parsedApiSnapshotCache.delete(key);
   }
   // Prune non-public entries from API index.
   const index = readApiIndex(storage).filter((entry) =>
@@ -194,6 +215,7 @@ export function clearOfflineStore(): void {
   for (const key of toRemove) {
     safeRemove(storage, key);
   }
+  parsedApiSnapshotCache.clear();
 }
 
 /** Save a minimal `User` snapshot for cold offline shell boot. */
@@ -284,7 +306,9 @@ function evictOldestApiEntry(storage: Storage, entries: ApiIndexEntry[]): ApiInd
   const sorted = [...entries].sort((a, b) => a.accessedAt - b.accessedAt);
   const evicted = sorted.shift();
   if (evicted) {
-    safeRemove(storage, `${API_KEY_PREFIX}${evicted.path}`);
+    const evictedKey = `${API_KEY_PREFIX}${evicted.path}`;
+    safeRemove(storage, evictedKey);
+    parsedApiSnapshotCache.delete(evictedKey);
   }
   return sorted;
 }
@@ -298,10 +322,11 @@ export function saveOfflineApiResponse<T>(path: string, data: T): boolean {
   const ownerId = isPublic ? null : currentOwnerId(storage);
   if (!isPublic && ownerId === null) return false;
 
+  const savedAt = Date.now();
   const envelope: StoredEnvelope<T> = {
     v: 1,
     ownerId,
-    savedAt: Date.now(),
+    savedAt,
     data,
   };
 
@@ -328,33 +353,101 @@ export function saveOfflineApiResponse<T>(path: string, data: T): boolean {
   }
   if (!saved) return false;
 
-  index.push({ path, accessedAt: Date.now() });
+  parsedApiSnapshotCache.delete(key);
+  index.push({ path, accessedAt: savedAt });
   writeApiIndex(storage, index);
   return true;
 }
 
-export function readOfflineApiResponse<T>(path: string): T | null {
+export function readOfflineApiSnapshot<T>(
+  path: string,
+  maxAgeMs: number = MAX_OFFLINE_API_AGE_MS,
+): OfflineSnapshot<T> | null {
   if (!isOfflineEligiblePath(path)) return null;
   const storage = getStorage();
   if (!storage) return null;
 
   const key = `${API_KEY_PREFIX}${path}`;
-  const envelope = readRawJson<StoredEnvelope<T>>(storage, key);
-  if (!envelope || envelope.v !== 1 || !("data" in envelope)) {
-    if (envelope !== null) safeRemove(storage, key);
+  let raw: string | null;
+  try {
+    raw = storage.getItem(key);
+  } catch {
+    return null;
+  }
+  if (!raw) {
+    parsedApiSnapshotCache.delete(key);
     return null;
   }
 
   const isPublic = PUBLIC_API_PATHNAMES.has(extractPathname(path));
+  const now = Date.now();
+
+  const cached = parsedApiSnapshotCache.get(key);
+  if (cached && cached.storage === storage && cached.raw === raw) {
+    if (!isOwnerMatch(storage, cached.ownerId, isPublic)) {
+      return null;
+    }
+    if (now - cached.snapshot.savedAt > maxAgeMs) {
+      safeRemove(storage, key);
+      parsedApiSnapshotCache.delete(key);
+      return null;
+    }
+    return cached.snapshot as OfflineSnapshot<T>;
+  }
+
+  let envelope: StoredEnvelope<T>;
+  try {
+    envelope = JSON.parse(raw) as StoredEnvelope<T>;
+  } catch {
+    safeRemove(storage, key);
+    parsedApiSnapshotCache.delete(key);
+    return null;
+  }
+
+  if (
+    !envelope ||
+    envelope.v !== 1 ||
+    !("data" in envelope) ||
+    typeof envelope.savedAt !== "number" ||
+    !Number.isFinite(envelope.savedAt)
+  ) {
+    safeRemove(storage, key);
+    parsedApiSnapshotCache.delete(key);
+    return null;
+  }
+
   if (!isOwnerMatch(storage, envelope.ownerId, isPublic)) {
     return null;
   }
 
-  return envelope.data;
+  if (now - envelope.savedAt > maxAgeMs) {
+    safeRemove(storage, key);
+    parsedApiSnapshotCache.delete(key);
+    return null;
+  }
+
+  const snapshot: OfflineSnapshot<T> = {
+    data: envelope.data,
+    savedAt: envelope.savedAt,
+  };
+  parsedApiSnapshotCache.set(key, {
+    storage,
+    raw,
+    ownerId: envelope.ownerId,
+    snapshot,
+  });
+  return snapshot;
+}
+
+export function readOfflineApiResponse<T>(
+  path: string,
+  maxAgeMs: number = MAX_OFFLINE_API_AGE_MS,
+): T | null {
+  return readOfflineApiSnapshot<T>(path, maxAgeMs)?.data ?? null;
 }
 
 export function hasOfflineSnapshot(path: string): boolean {
-  return readOfflineApiResponse(path) !== null;
+  return readOfflineApiSnapshot(path) !== null;
 }
 
 // ---------------------------------------------------------------------------

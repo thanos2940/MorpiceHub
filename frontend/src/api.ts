@@ -4,7 +4,7 @@ import type { TFunction } from "i18next";
 import {
   clearOfflineStore,
   isOfflineEligiblePath,
-  readOfflineApiResponse,
+  readOfflineApiSnapshot,
   readOfflineConversation,
   readOfflineConversations,
   removeOfflineConversation,
@@ -1049,6 +1049,38 @@ export type ApiTransportEvent =
 
 type ApiTransportListener = (event: ApiTransportEvent) => void;
 const transportListeners = new Set<ApiTransportListener>();
+let transportOffline = false;
+
+export interface OfflineSnapshotMeta {
+  offline: true;
+  savedAt: number;
+  path: string;
+}
+
+const offlinePayloadMeta = new WeakMap<object, OfflineSnapshotMeta>();
+const lastOfflineSnapshotAtByPath = new Map<string, number>();
+
+/** Returns whether the API transport currently considers the hub unreachable. */
+export function isTransportOffline(): boolean {
+  return transportOffline;
+}
+
+/**
+ * Returns snapshot freshness metadata if `payload` was served from the
+ * persistent offline fallback store, or `null` for live responses.
+ */
+export function getOfflineSnapshotMeta(payload: unknown): OfflineSnapshotMeta | null {
+  if (!payload || typeof payload !== "object") return null;
+  return offlinePayloadMeta.get(payload as object) ?? null;
+}
+
+/**
+ * Returns the `savedAt` timestamp for the most recent offline fallback served
+ * for `path` (or `null` once a live response succeeds or cache is cleared).
+ */
+export function getLastOfflineSnapshotAt(path: string): number | null {
+  return lastOfflineSnapshotAtByPath.get(path) ?? null;
+}
 
 /** Subscribe to transport-level API events (offline, online, reconnect, HTTP 401). */
 export function subscribeApiTransport(listener: ApiTransportListener): () => void {
@@ -1064,6 +1096,11 @@ export function emitConnectivityRecovery(): void {
 }
 
 function emitApiTransport(event: ApiTransportEvent): void {
+  if (event.type === "offline") {
+    transportOffline = true;
+  } else if (event.type === "online" || event.type === "reconnect" || event.type === "unauthorized") {
+    transportOffline = false;
+  }
   for (const listener of Array.from(transportListeners)) {
     try {
       listener(event);
@@ -1079,6 +1116,7 @@ export function clearApiCache(): void {
   const previouslyCached = Array.from(responseCache.keys());
   responseCache.clear();
   inFlight.clear();
+  lastOfflineSnapshotAtByPath.clear();
   clearOfflineStore();
   for (const key of previouslyCached) {
     notifyCacheListeners(key, undefined);
@@ -1479,6 +1517,7 @@ function fetchAndCacheGet<T>(
         if (isOfflineEligiblePath(path) && !isDegradedErrorPayload(path, data)) {
           saveOfflineApiResponse(path, result);
         }
+        lastOfflineSnapshotAtByPath.delete(path);
         return result;
       }
       return data;
@@ -1549,9 +1588,17 @@ async function request<T>(
     if (isOfflineEligiblePath(path)) {
       return pending.catch((error: unknown) => {
         if (error instanceof NetworkError) {
-          const fallback = readOfflineApiResponse<T>(path);
+          const fallback = readOfflineApiSnapshot<T>(path);
           if (fallback !== null) {
-            return fallback;
+            lastOfflineSnapshotAtByPath.set(path, fallback.savedAt);
+            if (fallback.data && typeof fallback.data === "object") {
+              offlinePayloadMeta.set(fallback.data as object, {
+                offline: true,
+                savedAt: fallback.savedAt,
+                path,
+              });
+            }
+            return fallback.data;
           }
         }
         throw error;

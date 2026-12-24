@@ -180,6 +180,7 @@ export function MobileRequestsAlertStrip({
   showStuck,
   lang,
   initialExpanded = false,
+  offline = false,
 }: {
   quota: UserQuotaSummary | null;
   showQuota: boolean;
@@ -188,6 +189,7 @@ export function MobileRequestsAlertStrip({
   showStuck: boolean;
   lang: "el" | "en";
   initialExpanded?: boolean;
+  offline?: boolean;
 }) {
   const { t } = useTranslation();
   const { owner_name: owner } = useAppConfig();
@@ -236,7 +238,7 @@ export function MobileRequestsAlertStrip({
               </p>
             </div>
           </div>
-          <ContactOwnerAction summary={stuckSummary} />
+          <ContactOwnerAction summary={stuckSummary} offline={offline} />
         </div>
 
         {hasQuota && (
@@ -396,6 +398,7 @@ export interface RequestsQuotaAlertsProps {
   stuckSummary: string;
   showStuck: boolean;
   lang: "el" | "en";
+  offline?: boolean;
 }
 
 export default function RequestsQuotaAlerts({
@@ -405,6 +408,7 @@ export default function RequestsQuotaAlerts({
   stuckSummary,
   showStuck,
   lang,
+  offline = false,
 }: RequestsQuotaAlertsProps) {
   return (
     <>
@@ -415,6 +419,7 @@ export default function RequestsQuotaAlerts({
         stuckSummary={stuckSummary}
         showStuck={showStuck}
         lang={lang}
+        offline={offline}
       />
       {showQuota && quota && (
         <div className="hidden sm:block">

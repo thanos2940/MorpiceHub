@@ -19,10 +19,12 @@ import type { ToastData } from "../components/Toast";
 import { useLiveAnnouncer } from "../components/LiveAnnouncer";
 import { MobileChatNoticeSlot } from "../components/MobileChatNoticeSlot";
 import { triggerInPlaceSignIn } from "../components/SessionExpiredBanner";
+import { SnapshotFreshnessNotice } from "../components/SnapshotFreshnessNotice";
 
 import {
   api,
   ApiError,
+  getOfflineSnapshotMeta,
   isAbortError,
   peekApiCache,
   RequestTimeoutError,
@@ -35,12 +37,15 @@ import {
   type ConfirmationPayload,
   type ConversationMessage,
   type DownloadItem,
+  type DownloadTelemetry,
   type PersistedConfirmation,
   type PlaybackCheckupIssue,
   type PlaybackSession,
+  type ServerLoad,
   type StreamChatOptions,
   type UserEscalation,
 } from "../api";
+import { readOfflineApiSnapshot } from "../utils/offlineStore";
 import { useAppConfig } from "../appConfig";
 import { useAuth } from "../auth";
 import { useTransitionFocus } from "../hooks/useTransitionFocus";
@@ -748,16 +753,45 @@ export function useChatTelemetry({
   setAttachedStream,
   userDetachedRef,
   externalStreamHandoffRef,
+  onSnapshotAt,
 }: {
   active: boolean;
   sessionExpired: boolean;
   setAttachedStream: React.Dispatch<React.SetStateAction<PlaybackSession | null>>;
   userDetachedRef: React.MutableRefObject<boolean>;
   externalStreamHandoffRef: React.MutableRefObject<boolean>;
+  onSnapshotAt?: (savedAt: number | null) => void;
 }) {
-  const [activeSession, setActiveSession] = useState<PlaybackSession | null>(null);
-  const [activeDownloads, setActiveDownloads] = useState<DownloadItem[]>([]);
+  const [initialTelemetry] = useState(() => {
+    const isColdOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+    const statusSnap = isColdOffline ? readOfflineApiSnapshot<ServerLoad>("/status/me") : null;
+    const dlSnap = isColdOffline
+      ? readOfflineApiSnapshot<DownloadTelemetry>("/status/downloads")
+      : null;
+    const savedAt =
+      statusSnap?.savedAt && dlSnap?.savedAt
+        ? Math.min(statusSnap.savedAt, dlSnap.savedAt)
+        : (statusSnap?.savedAt ?? dlSnap?.savedAt ?? null);
+    return {
+      session: statusSnap?.data?.sessions?.[0] ?? null,
+      downloads: dlSnap?.data?.downloads ?? [],
+      savedAt,
+    };
+  });
+
+  const [activeSession, setActiveSession] = useState<PlaybackSession | null>(
+    () => initialTelemetry.session,
+  );
+  const [activeDownloads, setActiveDownloads] = useState<DownloadItem[]>(
+    () => initialTelemetry.downloads,
+  );
   const [streamMaintenance, setStreamMaintenance] = useState(false);
+
+  useEffect(() => {
+    if (initialTelemetry.savedAt !== null) {
+      onSnapshotAt?.(initialTelemetry.savedAt);
+    }
+  }, [initialTelemetry.savedAt, onSnapshotAt]);
 
   // Poll for active stream session & active torrent downloads
   const checkTelemetry = useCallback(async (signal?: AbortSignal) => {
@@ -770,7 +804,10 @@ export function useChatTelemetry({
         api.downloads(opts),
       ]);
       if (signal?.aborted) return;
+      let latestTimestamp: number | null = null;
       if (mineRes.status === "fulfilled") {
+        const meta = getOfflineSnapshotMeta(mineRes.value);
+        latestTimestamp = meta?.savedAt ?? Date.now();
         const inMaintenance = Boolean(mineRes.value.maintenance);
         setStreamMaintenance(inMaintenance);
         const sessions = mineRes.value.sessions ?? [];
@@ -792,8 +829,15 @@ export function useChatTelemetry({
         setActiveSession(null);
         setStreamMaintenance(false);
       }
-      if (dlRes.status === "fulfilled" && dlRes.value.downloads?.length > 0) {
-        setActiveDownloads(dlRes.value.downloads);
+      if (dlRes.status === "fulfilled") {
+        const dlMeta = getOfflineSnapshotMeta(dlRes.value);
+        const dlTs = dlMeta?.savedAt ?? Date.now();
+        latestTimestamp = latestTimestamp !== null ? Math.min(latestTimestamp, dlTs) : dlTs;
+        if (dlRes.value.downloads?.length > 0) {
+          setActiveDownloads(dlRes.value.downloads);
+        } else {
+          setActiveDownloads((prev) => (prev.length === 0 ? prev : []));
+        }
       } else if (
         !(
           dlRes.status === "rejected" &&
@@ -802,13 +846,16 @@ export function useChatTelemetry({
       ) {
         setActiveDownloads((prev) => (prev.length === 0 ? prev : []));
       }
+      if (latestTimestamp !== null) {
+        onSnapshotAt?.(latestTimestamp);
+      }
     } catch (err) {
       if (isAbortError(err) || isUnauthorizedError(err) || signal?.aborted) return;
       setActiveSession(null);
       setStreamMaintenance(false);
       setActiveDownloads((prev) => (prev.length === 0 ? prev : []));
     }
-  }, [setAttachedStream, userDetachedRef, externalStreamHandoffRef]);
+  }, [setAttachedStream, userDetachedRef, externalStreamHandoffRef, onSnapshotAt]);
 
   // Backs right off when there is nothing playing and nothing downloading —
   // which, for most people most of the time, is the normal state of the hub.
@@ -935,12 +982,14 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const userDetachedRef = useRef(false);
   const externalStreamHandoffRef = useRef(false);
 
+  const [telemetrySnapshotAt, setTelemetrySnapshotAt] = useState<number | null>(null);
   const { activeSession, activeDownloads, streamMaintenance } = useChatTelemetry({
     active,
     sessionExpired,
     setAttachedStream,
     userDetachedRef,
     externalStreamHandoffRef,
+    onSnapshotAt: setTelemetrySnapshotAt,
   });
 
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -3262,6 +3311,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                       session={activeSession}
                       downloads={activeDownloads}
                       streamMaintenance={streamMaintenance}
+                      offline={offline}
+                      snapshotSavedAt={offline ? telemetrySnapshotAt : null}
                       lang={lang}
                       onAsk={(prompt, stream) => {
                         const streamOverride = resolveStatusCardAskStream(stream);
@@ -4196,12 +4247,16 @@ export function StatusCard({
   session,
   downloads,
   streamMaintenance = false,
+  offline = false,
+  snapshotSavedAt = null,
   lang,
   onAsk,
 }: {
   session: PlaybackSession | null;
   downloads: DownloadItem[];
   streamMaintenance?: boolean;
+  offline?: boolean;
+  snapshotSavedAt?: number | null;
   lang: "el" | "en";
   onAsk: (prompt: string, stream?: PlaybackSession | null) => void;
 }) {
@@ -4233,7 +4288,7 @@ export function StatusCard({
   const leadImporting = Boolean(lead && stuckCount === 0 && isImportingDownloadItem(lead));
   const downloadPromptKey = resolveStatusCardDownloadPromptKey(downloads);
   const leadTime =
-    lead && !lead.stuck && !leadImporting && mediaHelpers
+    !offline && lead && !lead.stuck && !leadImporting && mediaHelpers
       ? mediaHelpers.humanTimeLeft(lead.eta, lang)
       : null;
   const leadTitle = lead
@@ -4245,6 +4300,12 @@ export function StatusCard({
 
   return (
     <div className="overflow-hidden rounded-card bg-surface">
+      {offline && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sep px-4 py-2">
+          <SnapshotFreshnessNotice savedAt={snapshotSavedAt} />
+          <span className="text-caption text-label-3">{t("requests.offlineAction")}</span>
+        </div>
+      )}
       {session && (
         <div className="flex items-center gap-3.5 p-3.5 sm:p-4">
           <span className="relative h-[54px] w-[38px] shrink-0">
@@ -4257,7 +4318,9 @@ export function StatusCard({
             <span
               className={`flex items-center gap-1.5 text-footnote ${struggling ? "text-warning" : "text-positive"}`}
             >
-              <span className="dot-live h-[7px] w-[7px] shrink-0 rounded-full bg-current" />
+              {!offline && (
+                <span className="dot-live h-[7px] w-[7px] shrink-0 rounded-full bg-current" />
+              )}
               {struggling ? t("home.lowQuality") : t("now.playingFine")}
             </span>
             <span className="line-clamp-2 break-words text-callout font-semibold text-label">
@@ -4266,6 +4329,7 @@ export function StatusCard({
           </span>
           <button
             type="button"
+            disabled={offline}
             onClick={() =>
               onAsk(
                 struggling
@@ -4276,7 +4340,7 @@ export function StatusCard({
             }
             className={`btn min-h-[44px] min-w-[44px] shrink-0 px-4 py-2 text-subhead ${struggling ? "btn-filled" : "btn-gray"}`}
           >
-            {struggling && (
+            {struggling && !offline && (
               <span
                 aria-hidden="true"
                 className="sheen pointer-events-none absolute inset-0 rounded-full"
@@ -4302,6 +4366,7 @@ export function StatusCard({
       {lead && (
         <button
           type="button"
+          disabled={offline}
           onClick={() =>
             onAsk(
               downloadPromptKey === "chat.downloadsStuckPrompt"
@@ -4326,7 +4391,7 @@ export function StatusCard({
                     }),
             )
           }
-          className={`row-press flex min-h-[44px] w-full flex-col justify-center gap-1.5 px-4 py-3 text-left sm:pr-5 ${session ? "sm:pl-[68px]" : "sm:pl-5"}`}
+          className={`row-press flex min-h-[44px] w-full flex-col justify-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-60 px-4 py-3 text-left sm:pr-5 ${session ? "sm:pl-[68px]" : "sm:pl-5"}`}
         >
           <span className="flex w-full flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 text-footnote">
             <span
@@ -4347,7 +4412,7 @@ export function StatusCard({
                   : t("now.stuckMany", { count: stuckCount })
                 : leadImporting
                   ? t("requests.importingToLibrary")
-                  : (leadTime ?? `${lead.progress}%`)}
+                  : (leadTime ?? `${Math.round(lead.progress)}%`)}
             </span>
           </span>
           <span

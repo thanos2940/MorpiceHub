@@ -15,6 +15,7 @@ import { InlineErrorBanner } from "../../components/InlineErrorBanner";
 import { Poster } from "../../components/Poster";
 import { ServiceStatusNotice } from "../../components/ServiceStatusNotice";
 import { LeavingSoonCardSkeleton } from "../../components/Skeleton";
+import { SnapshotFreshnessNotice } from "../../components/SnapshotFreshnessNotice";
 
 export interface LeavingSoonTabProps {
   loading: boolean;
@@ -24,6 +25,8 @@ export interface LeavingSoonTabProps {
   maintenanceServices: string | null;
   hasDegraded: boolean;
   rescuingIds: Record<string, boolean>;
+  offline?: boolean;
+  snapshotSavedAt?: number | null;
   onRetry: () => void;
   onRescue: (item: LeavingSoonItem) => void;
   onShowAll: () => void;
@@ -32,10 +35,12 @@ export interface LeavingSoonTabProps {
 const LeavingSoonCard = memo(function LeavingSoonCard({
   item,
   rescuing,
+  offline = false,
   onRescue,
 }: {
   item: LeavingSoonItem;
   rescuing: boolean;
+  offline?: boolean;
   onRescue: (item: LeavingSoonItem) => void;
 }) {
   const { t } = useTranslation();
@@ -74,28 +79,33 @@ const LeavingSoonCard = memo(function LeavingSoonCard({
         </div>
       </div>
 
-      <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-sep pt-3">
-        <button
-          type="button"
-          disabled={rescuing}
-          onClick={() => void onRescue(item)}
-          className="btn btn-sm btn-filled gap-1.5"
-        >
-          {rescuing ? <Spinner className="h-4 w-4" /> : <HeartIcon className="h-4 w-4" />}
-          <span>{rescuing ? t("requests.rescuing") : t("requests.rescue")}</span>
-        </button>
-        {item.plex_url && (
-          <a
-            href={item.plex_url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="btn btn-sm btn-gray gap-1.5"
-          >
-            <PlayIcon className="h-3.5 w-3.5 fill-current" />
-            <span>{t("requests.watchOnPlex")}</span>
-            <ExternalLinkIcon className="h-3.5 w-3.5 opacity-80" />
-          </a>
+      <div className="mt-3 space-y-2 border-t border-sep pt-3">
+        {offline && (
+          <p className="text-footnote text-label-2">{t("requests.offlineAction")}</p>
         )}
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={rescuing || offline}
+            onClick={() => void onRescue(item)}
+            className="btn btn-sm btn-filled gap-1.5"
+          >
+            {rescuing ? <Spinner className="h-4 w-4" /> : <HeartIcon className="h-4 w-4" />}
+            <span>{rescuing ? t("requests.rescuing") : t("requests.rescue")}</span>
+          </button>
+          {item.plex_url && (
+            <a
+              href={item.plex_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn btn-sm btn-gray gap-1.5"
+            >
+              <PlayIcon className="h-3.5 w-3.5 fill-current" />
+              <span>{t("requests.watchOnPlex")}</span>
+              <ExternalLinkIcon className="h-3.5 w-3.5 opacity-80" />
+            </a>
+          )}
+        </div>
       </div>
     </article>
   );
@@ -108,6 +118,8 @@ export default function LeavingSoonTab({
   maintenanceServices,
   hasDegraded,
   rescuingIds,
+  offline = false,
+  snapshotSavedAt = null,
   onRetry,
   onRescue,
   onShowAll,
@@ -121,7 +133,8 @@ export default function LeavingSoonTab({
   if (items.length > 0) {
     return (
       <div className="space-y-4">
-        {!loadFailed && maintenanceServices !== null && (
+        {offline && <SnapshotFreshnessNotice savedAt={snapshotSavedAt} />}
+        {!offline && !loadFailed && maintenanceServices !== null && (
           <ServiceStatusNotice
             kind="maintenance"
             variant="banner"
@@ -147,6 +160,7 @@ export default function LeavingSoonTab({
                 key={key}
                 item={item}
                 rescuing={Boolean(rescuingIds[key])}
+                offline={offline}
                 onRescue={onRescue}
               />
             );

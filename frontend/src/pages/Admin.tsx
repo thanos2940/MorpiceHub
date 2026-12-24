@@ -20,6 +20,7 @@ import { ChunkErrorBoundary, LazySheetSlot, LazyToastSlot, retryableLazy } from 
 
 import {
   api,
+  getOfflineSnapshotMeta,
   isAbortError,
   peekApiCache,
   subscribeApiCache,
@@ -293,7 +294,7 @@ export function hasUnhealthyIntegration(
 
 export default function AdminPage() {
   const { t, i18n } = useTranslation();
-  const { sessionExpired } = useAuth();
+  const { sessionExpired, offline } = useAuth();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
@@ -354,6 +355,9 @@ export default function AdminPage() {
   };
 
   const [overview, setOverview] = useState<AdminOverview | null>(() => initialCache.overview ?? null);
+  const [downloadsUpdatedAt, setDownloadsUpdatedAt] = useState<number | null>(() =>
+    initialCache.downloads ? Date.now() : null,
+  );
 
   useEffect(() => {
     if (!overview || autoRoutedRef.current || userPickedTabRef.current) return;
@@ -644,6 +648,7 @@ export default function AdminPage() {
           const d = await api.adminDownloads(opts);
           if (isStale()) return;
           setDownloads(d);
+          setDownloadsUpdatedAt(getOfflineSnapshotMeta(d)?.savedAt ?? Date.now());
         } else if (targetTab === "streams") {
           const s = await api.adminSessions(opts);
           if (isStale()) return;
@@ -1493,6 +1498,8 @@ export default function AdminPage() {
                     <DownloadsTab
                       downloads={downloads}
                       lang={lang}
+                      offline={offline}
+                      snapshotSavedAt={offline ? downloadsUpdatedAt : null}
                       onRequestConfirm={handleRequestConfirm}
                       onToast={setToast}
                       onRefreshDownloads={handleRefreshDownloads}

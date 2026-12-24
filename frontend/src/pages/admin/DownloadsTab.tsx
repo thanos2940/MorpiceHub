@@ -6,6 +6,7 @@ import { EmptyState } from "../../components/EmptyState";
 import { DownloadIcon, Spinner } from "../../components/Icons";
 import { ProgressBar } from "../../components/Motion";
 import { ServiceStatusNotice } from "../../components/ServiceStatusNotice";
+import { SnapshotFreshnessNotice } from "../../components/SnapshotFreshnessNotice";
 import { useStuckCopy } from "../../components/StuckNotice";
 import type { ToastData } from "../../components/Toast";
 import {
@@ -22,6 +23,8 @@ import type { PendingAdminConfirm } from "./types";
 export interface DownloadsTabProps {
   downloads: DownloadTelemetry | null;
   lang: "el" | "en";
+  offline?: boolean;
+  snapshotSavedAt?: number | null;
   onRequestConfirm: (confirm: PendingAdminConfirm) => void;
   onToast: (toast: ToastData | null) => void;
   onRefreshDownloads: () => Promise<void>;
@@ -30,6 +33,8 @@ export interface DownloadsTabProps {
 export default function DownloadsTab({
   downloads,
   lang,
+  offline = false,
+  snapshotSavedAt = null,
   onRequestConfirm,
   onToast,
   onRefreshDownloads,
@@ -96,7 +101,9 @@ export default function DownloadsTab({
           blurb={t("admin.ops.noDownloadsBlurb")}
         />
       ) : (
-        downloads.downloads.map((item) => {
+        <>
+          {offline && <SnapshotFreshnessNotice savedAt={snapshotSavedAt} />}
+          {downloads.downloads.map((item) => {
           const cleanTitle = getCleanMediaTitle(item);
           const baseKey = getDownloadItemKey(item);
           const blocklisting = isDownloadActionBusy(item, "blocklist_and_research");
@@ -106,6 +113,7 @@ export default function DownloadsTab({
             item,
             lang,
             t,
+            { offline },
           );
           const hasDownloadActions =
             canBlocklistDownload(item) || canResumeDownload(item);
@@ -162,10 +170,13 @@ export default function DownloadsTab({
 
               {hasDownloadActions && (
                 <div className="mt-3 flex flex-col gap-3 border-t border-sep pt-3 sm:flex-row sm:flex-wrap">
+                  {offline && (
+                    <p className="w-full text-footnote text-label-2">{t("requests.offlineAction")}</p>
+                  )}
                   {canBlocklistDownload(item) && (
                     <button
                       type="button"
-                      disabled={itemBusy}
+                      disabled={itemBusy || offline}
                       onClick={() => {
                         onRequestConfirm({
                           kind: "blocklist_download",
@@ -187,7 +198,7 @@ export default function DownloadsTab({
                   {canResumeDownload(item) && (
                     <button
                       type="button"
-                      disabled={itemBusy}
+                      disabled={itemBusy || offline}
                       onClick={() => void handleDownloadAction(item, "resume_torrent")}
                       aria-label={`${t("admin.ops.resumeTorrent")} — ${cleanTitle}`}
                       className="btn btn-tinted w-full justify-center gap-1.5 sm:w-auto"
@@ -200,7 +211,8 @@ export default function DownloadsTab({
               )}
             </article>
           );
-        })
+        })}
+        </>
       )}
     </div>
   );

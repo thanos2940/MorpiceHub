@@ -15,10 +15,12 @@ export function getAdminDownloadDisplay(
   >,
   lang: "el" | "en",
   t: TFunction,
+  options?: { offline?: boolean },
 ) {
+  const offline = Boolean(options?.offline);
   const pct = Math.max(0, Math.min(100, Number(item.progress || 0)));
-  const activeSpeed = getActiveDownloadSpeed(item.download_speed_human);
-  const eta = humanEtaLabel(item.eta_human, lang);
+  const activeSpeed = offline ? null : getActiveDownloadSpeed(item.download_speed_human);
+  const eta = offline ? null : humanEtaLabel(item.eta_human, lang);
   const stateLabel = localizeDownloadState(item.state, t);
   const isImporting =
     !item.stuck &&

@@ -23,6 +23,7 @@ import { UNDO_DELETE_DURATION_MS } from "../utils/undo";
 import {
   api,
   ApiError,
+  getOfflineSnapshotMeta,
   isAbortError,
   NetworkError,
   peekApiCache,
@@ -37,6 +38,7 @@ import {
   type UserQuotaSummary,
   type UserRequestItem,
 } from "../api";
+import { readOfflineApiSnapshot } from "../utils/offlineStore";
 import {
   AlertIcon,
   BookmarkIcon,
@@ -81,6 +83,7 @@ import {
   type MobileAlertStripSkeletonVariant,
 } from "../components/Skeleton";
 import { StuckBanner, StuckReasonBlock } from "../components/StuckNotice";
+import { SnapshotFreshnessNotice } from "../components/SnapshotFreshnessNotice";
 import type { ToastData, ToastDiagnostic } from "../components/Toast";
 
 const NotifyPrompt = lazy(() =>
@@ -1142,25 +1145,65 @@ export default function RequestsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
 
   const [initialCache] = useState(() => ({
-    requests: peekApiCache<
-      {
-        requests: UserRequestItem[];
-        quota?: UserQuotaSummary | null;
-        has_more?: boolean;
-      } & ServiceHealthMeta
-    >("/requests/me"),
-    leaving: peekApiCache<
-      {
+    requests:
+      peekApiCache<
+        {
+          requests: UserRequestItem[];
+          quota?: UserQuotaSummary | null;
+          has_more?: boolean;
+        } & ServiceHealthMeta
+      >("/requests/me") ??
+      (offline
+        ? (readOfflineApiSnapshot<
+            {
+              requests: UserRequestItem[];
+              quota?: UserQuotaSummary | null;
+              has_more?: boolean;
+            } & ServiceHealthMeta
+          >("/requests/me")?.data ?? null)
+        : null),
+    requestsSavedAt: peekApiCache("/requests/me")
+      ? Date.now()
+      : (readOfflineApiSnapshot("/requests/me")?.savedAt ?? null),
+    leaving:
+      peekApiCache<
+        {
+          configured: boolean;
+          items: LeavingSoonItem[];
+        } & ServiceHealthMeta
+      >("/requests/leaving-soon") ??
+      (offline
+        ? (readOfflineApiSnapshot<
+            {
+              configured: boolean;
+              items: LeavingSoonItem[];
+            } & ServiceHealthMeta
+          >("/requests/leaving-soon")?.data ?? null)
+        : null),
+    leavingSavedAt: peekApiCache("/requests/leaving-soon")
+      ? Date.now()
+      : (readOfflineApiSnapshot("/requests/leaving-soon")?.savedAt ?? null),
+    subtitles:
+      peekApiCache<{
         configured: boolean;
-        items: LeavingSoonItem[];
-      } & ServiceHealthMeta
-    >("/requests/leaving-soon"),
-    subtitles: peekApiCache<{
-      configured: boolean;
-      language: string;
-      requests: SubtitleRequestItem[];
-    }>("/subtitles/me"),
+        language: string;
+        requests: SubtitleRequestItem[];
+      }>("/subtitles/me") ??
+      (offline
+        ? (readOfflineApiSnapshot<{
+            configured: boolean;
+            language: string;
+            requests: SubtitleRequestItem[];
+          }>("/subtitles/me")?.data ?? null)
+        : null),
   }));
+
+  const [requestsSnapshotAt, setRequestsSnapshotAt] = useState<number | null>(
+    () => initialCache.requestsSavedAt,
+  );
+  const [leavingSnapshotAt, setLeavingSnapshotAt] = useState<number | null>(
+    () => initialCache.leavingSavedAt,
+  );
 
   const [requests, setRequests] = useState<UserRequestItem[]>(
     () => initialCache.requests?.requests ?? [],
@@ -1464,6 +1507,8 @@ export default function RequestsPage() {
     try {
       const res = await api.leavingSoon(force || signal ? { force, signal } : undefined);
       if (signal?.aborted || seq !== leavingSeqRef.current) return;
+      const snapshotMeta = getOfflineSnapshotMeta(res);
+      setLeavingSnapshotAt(snapshotMeta?.savedAt ?? Date.now());
       setLeavingConfigured(Boolean(res.configured));
       setLeavingItems(res.items ?? []);
       setLeavingDegraded(res.degraded ?? {});
@@ -1494,6 +1539,8 @@ export default function RequestsPage() {
         (opts) => api.myRequests(opts),
       );
       if (signal?.aborted || seq !== requestsSeqRef.current) return;
+      const snapshotMeta = getOfflineSnapshotMeta(res);
+      setRequestsSnapshotAt(snapshotMeta?.savedAt ?? Date.now());
       if (lastRequestsPayloadRef.current === res) return;
       lastRequestsPayloadRef.current = res;
       if (force) {
@@ -2565,7 +2612,7 @@ export default function RequestsPage() {
                     onClick={() => selectTab(tab.key)}
                     className="pill"
                   >
-                    {tab.live && (
+                    {tab.live && !offline && (
                       <span className="relative flex h-2 w-2">
                         <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-accent opacity-70" />
                         <span className="relative inline-flex h-2 w-2 rounded-full bg-accent" />
@@ -2602,6 +2649,7 @@ export default function RequestsPage() {
                       stuckSummary={stuckSummary}
                       showStuck={showMobileStuck}
                       lang={lang}
+                      offline={offline}
                     />
                   </Suspense>
                 </ChunkErrorBoundary>
@@ -2620,6 +2668,8 @@ export default function RequestsPage() {
                       maintenanceServices={hasLeavingMaintenance ? leavingMaintenanceServices : null}
                       hasDegraded={hasLeavingDegraded}
                       rescuingIds={rescuingIds}
+                      offline={offline}
+                      snapshotSavedAt={offline ? leavingSnapshotAt : null}
                       onRetry={() => void fetchLeavingSoon(true)}
                       onRescue={handleRescue}
                       onShowAll={() => selectTab("all")}
@@ -2659,6 +2709,12 @@ export default function RequestsPage() {
                   )}
                   {filteredRequests.length > 0 ? (
                     <>
+                      {offline && (
+                        <SnapshotFreshnessNotice
+                          savedAt={requestsSnapshotAt}
+                          className="mb-3 px-0.5"
+                        />
+                      )}
                       {activeTab !== "completed" && activeTab !== "watchlist" && (
                         <div className="hidden sm:block">
                           <StuckBanner count={stuckRequests.length} summary={stuckSummary} />
@@ -2712,7 +2768,7 @@ export default function RequestsPage() {
                           <button
                             type="button"
                             onClick={() => void handleLoadOlder()}
-                            disabled={loadingMore}
+                            disabled={loadingMore || offline}
                             className="btn btn-gray min-w-[200px]"
                           >
                             {loadingMore ? (
@@ -2811,7 +2867,7 @@ export default function RequestsPage() {
                               <button
                                 type="button"
                                 onClick={() => void handleLoadOlder()}
-                                disabled={loadingMore}
+                                disabled={loadingMore || offline}
                                 className="btn btn-filled min-w-[200px]"
                               >
                                 {loadingMore ? (
@@ -2914,10 +2970,13 @@ export default function RequestsPage() {
                     </span>
                   </Link>
                 )}
+                {offline && (activeSheetShowRemoveWatchlist || activeSheetShowCancel) && (
+                  <p className="px-1 text-footnote text-label-2">{t("requests.offlineAction")}</p>
+                )}
                 {activeSheetShowRemoveWatchlist ? (
                   <button
                     type="button"
-                    disabled={activeSheetRemovingWatchlist}
+                    disabled={activeSheetRemovingWatchlist || offline}
                     onClick={() => {
                       const target = activeSheetItem;
                       const rk = activeSheetRatingKey;
@@ -2936,6 +2995,7 @@ export default function RequestsPage() {
                 ) : activeSheetShowCancel ? (
                   <button
                     type="button"
+                    disabled={offline}
                     onClick={() => {
                       const target = activeSheetItem;
                       closeCardActions();
@@ -3173,7 +3233,7 @@ export const RequestCard = memo(function RequestCard({
   const eta = humanEtaLabel(item.eta, lang);
   const activeSpeed = getActiveDownloadSpeed(item.download_speed);
   const progress = Math.max(0, Math.min(100, Number(item.progress || 0)));
-  const showSyncingHint = isQueued && !item.in_library && !item.held_reason;
+  const showSyncingHint = !offline && isQueued && !item.in_library && !item.held_reason;
   const showSubtitlesAction =
     subtitlesConfigured && (isCompleted || item.has_file === true) && !isCancelled;
   const showPlexLink = Boolean(
@@ -3242,7 +3302,7 @@ export const RequestCard = memo(function RequestCard({
                 isIdle ? "tag-gray" : (STATUS_TAG[item.status] ?? "tag-gray")
               }`}
             >
-              {isActivelyDownloading && (
+              {isActivelyDownloading && !offline && (
                 <span
                   aria-hidden="true"
                   className="dot-live h-1.5 w-1.5 rounded-full bg-current"
@@ -3252,10 +3312,12 @@ export const RequestCard = memo(function RequestCard({
             </span>
             {subBadge === "in_progress" && (
               <span className="tag tag-orange">
-                <span
-                  aria-hidden="true"
-                  className="dot-live h-1.5 w-1.5 rounded-full bg-current"
-                />
+                {!offline && (
+                  <span
+                    aria-hidden="true"
+                    className="dot-live h-1.5 w-1.5 rounded-full bg-current"
+                  />
+                )}
                 {t("requests.subtitlesInProgressBadge")}
               </span>
             )}
@@ -3286,12 +3348,14 @@ export const RequestCard = memo(function RequestCard({
         <div className="mt-4">
           <div className="flex items-baseline justify-between gap-3 text-footnote">
             <span className="min-w-0 break-words leading-snug text-label-2">
-              {isIdle
-                ? t("requests.waitingForDownload")
-                : eta
-                  ? t("now.timeLeft", { time: eta })
-                  : t("requests.status.downloading")}
-              {activeSpeed && (
+              {offline
+                ? t("requests.lastKnownProgress")
+                : isIdle
+                  ? t("requests.waitingForDownload")
+                  : eta
+                    ? t("now.timeLeft", { time: eta })
+                    : t("requests.status.downloading")}
+              {!offline && activeSpeed && (
                 <span className="tabular-nums text-label-3"> · {activeSpeed}</span>
               )}
             </span>
@@ -3301,7 +3365,7 @@ export const RequestCard = memo(function RequestCard({
           </div>
           <AnimatedProgress
             value={isIdle ? 0 : Math.max(2, progress)}
-            active={isActivelyDownloading}
+            active={isActivelyDownloading && !offline}
             className="mt-1.5"
             toneClass="bg-accent"
             ariaLabel={t("chat.widgets.progressLabel", { title: item.title })}
@@ -3380,29 +3444,93 @@ export const RequestCard = memo(function RequestCard({
             hideActions
           />
           {hasStuckActions && (
-            <div className="mt-4 flex flex-wrap items-stretch gap-2 border-t border-sep pt-3">
-              {needsOwner && (
-                <button
-                  type="button"
-                  onClick={() => openReportIssue({ initialSummary: stuckSummary })}
-                  className="btn btn-filled btn-wrap min-w-[180px] flex-1 px-4"
-                >
-                  <SendIcon className="h-4 w-4 shrink-0" />
-                  <span>{t("status.stuck.reportInApp", { owner })}</span>
-                </button>
+            <div className="mt-4 space-y-2 border-t border-sep pt-3">
+              {offline && (needsOwner || canSearchNow) && (
+                <p className="text-footnote text-label-2">{t("requests.offlineAction")}</p>
               )}
-              {!needsOwner && canSearchNow && (
+              <div className="flex flex-wrap items-stretch gap-2">
+                {needsOwner && (
+                  <button
+                    type="button"
+                    disabled={offline}
+                    onClick={() => openReportIssue({ initialSummary: stuckSummary })}
+                    className="btn btn-filled btn-wrap min-w-[180px] flex-1 px-4"
+                  >
+                    <SendIcon className="h-4 w-4 shrink-0" />
+                    <span>{t("status.stuck.reportInApp", { owner })}</span>
+                  </button>
+                )}
+                {!needsOwner && canSearchNow && (
+                  <button
+                    type="button"
+                    disabled={searchingNow || kickstartCooldown || offline}
+                    onClick={() => onSearchNow(item, ratingKey)}
+                    aria-label={`${t("requests.searchNow")} — ${item.title}`}
+                    className="btn btn-filled btn-wrap min-w-[180px] flex-1 px-4"
+                  >
+                    {searchingNow ? (
+                      <Spinner className="h-4 w-4 shrink-0" />
+                    ) : kickstartCooldown ? (
+                      <CheckIcon className="h-4 w-4 shrink-0" />
+                    ) : (
+                      <SearchIcon className="h-4 w-4 shrink-0" />
+                    )}
+                    <span>
+                      {kickstartCooldown ? t("requests.searchDispatched") : t("requests.searchNow")}
+                    </span>
+                  </button>
+                )}
+                {hasStuckOverflow && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenActions?.(item)}
+                    aria-haspopup="dialog"
+                    aria-expanded={actionsOpen}
+                    aria-label={`${t("common.moreActions")} — ${item.title}`}
+                    className="btn btn-gray btn-wrap flex-1 px-4 sm:flex-none"
+                  >
+                    <MoreHorizontalIcon className="h-4 w-4 shrink-0" />
+                    <span>{t("common.moreActions")}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </>
+      )}
+
+      {!isStuck && hasActions && (
+        <div className="mt-3 space-y-2 border-t border-sep pt-3">
+          {offline && (canSearchNow || showAskAssistant || showRemoveWatchlist || showCancel) && (
+            <p className="text-footnote text-label-2">{t("requests.offlineAction")}</p>
+          )}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {showPlexLink && (
+                <a
+                  href={item.plex_url!}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label={`${t("requests.watchOnPlex")} — ${item.title}`}
+                  className="btn btn-sm btn-filled btn-wrap gap-1.5"
+                >
+                  <PlayIcon className="h-3.5 w-3.5 shrink-0 fill-current" />
+                  <span>{t("requests.watchOnPlex")}</span>
+                  <ExternalLinkIcon className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                </a>
+              )}
+              {canSearchNow && (
                 <button
                   type="button"
                   disabled={searchingNow || kickstartCooldown || offline}
                   onClick={() => onSearchNow(item, ratingKey)}
                   aria-label={`${t("requests.searchNow")} — ${item.title}`}
-                  className="btn btn-filled btn-wrap min-w-[180px] flex-1 px-4"
+                  className="btn btn-sm btn-gray btn-wrap"
                 >
                   {searchingNow ? (
                     <Spinner className="h-4 w-4 shrink-0" />
                   ) : kickstartCooldown ? (
-                    <CheckIcon className="h-4 w-4 shrink-0" />
+                    <CheckIcon className="h-4 w-4 shrink-0 text-positive" />
                   ) : (
                     <SearchIcon className="h-4 w-4 shrink-0" />
                   )}
@@ -3411,116 +3539,65 @@ export const RequestCard = memo(function RequestCard({
                   </span>
                 </button>
               )}
-              {hasStuckOverflow && (
+              {showSyncingHint && (
+                <span className="inline-flex items-center gap-1.5 px-1 text-footnote text-label-2">
+                  <ClockIcon className="h-3.5 w-3.5 shrink-0 text-label-3" />
+                  <span>{t("requests.syncingFromWatchlist")}</span>
+                </span>
+              )}
+              {showSubtitlesAction && (
+                <Link
+                  to={subtitlesDeepLink}
+                  aria-label={`${
+                    subBadge != null ? t("requests.openSubtitles") : t("requests.requestSubtitles")
+                  } — ${item.title}`}
+                  className={`btn btn-sm btn-wrap gap-1.5 ${subBadge != null ? "btn-gray" : "btn-tinted"}`}
+                >
+                  <SubtitlesIcon className="h-4 w-4 shrink-0" />
+                  <span>
+                    {subBadge != null ? t("requests.openSubtitles") : t("requests.requestSubtitles")}
+                  </span>
+                  {subBadge != null && <ChevronRight className="h-3.5 w-3.5 shrink-0 text-label-3" />}
+                </Link>
+              )}
+              {showAskAssistant && (
                 <button
                   type="button"
-                  onClick={() => onOpenActions?.(item)}
-                  aria-haspopup="dialog"
-                  aria-expanded={actionsOpen}
-                  aria-label={`${t("common.moreActions")} — ${item.title}`}
-                  className="btn btn-gray btn-wrap flex-1 px-4 sm:flex-none"
+                  disabled={offline}
+                  onClick={() => onAskAssistant(item)}
+                  aria-label={`${t("requests.askAssistant")} — ${item.title}`}
+                  className="btn btn-sm btn-tinted btn-wrap gap-1.5"
                 >
-                  <MoreHorizontalIcon className="h-4 w-4 shrink-0" />
-                  <span>{t("common.moreActions")}</span>
+                  <ChatIcon className="h-4 w-4 shrink-0" />
+                  <span>{t("requests.askAssistant")}</span>
                 </button>
               )}
             </div>
-          )}
-        </>
-      )}
-
-      {!isStuck && hasActions && (
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-sep pt-3">
-          <div className="flex flex-wrap items-center gap-2">
-            {showPlexLink && (
-              <a
-                href={item.plex_url!}
-                target="_blank"
-                rel="noopener noreferrer"
-                aria-label={`${t("requests.watchOnPlex")} — ${item.title}`}
-                className="btn btn-sm btn-filled btn-wrap gap-1.5"
-              >
-                <PlayIcon className="h-3.5 w-3.5 shrink-0 fill-current" />
-                <span>{t("requests.watchOnPlex")}</span>
-                <ExternalLinkIcon className="h-3.5 w-3.5 shrink-0 opacity-80" />
-              </a>
-            )}
-            {canSearchNow && (
+            {showRemoveWatchlist ? (
               <button
                 type="button"
-                disabled={searchingNow || kickstartCooldown || offline}
-                onClick={() => onSearchNow(item, ratingKey)}
-                aria-label={`${t("requests.searchNow")} — ${item.title}`}
-                className="btn btn-sm btn-gray btn-wrap"
+                disabled={removingWatchlist || offline}
+                onClick={() => {
+                  if (ratingKey) onRemoveWatchlist(item, ratingKey);
+                }}
+                aria-label={`${t("requests.removeFromWatchlist")} — ${item.title}`}
+                className="btn btn-sm btn-gray btn-wrap gap-1.5 text-label-2 hover:text-danger-text"
               >
-                {searchingNow ? (
-                  <Spinner className="h-4 w-4 shrink-0" />
-                ) : kickstartCooldown ? (
-                  <CheckIcon className="h-4 w-4 shrink-0 text-positive" />
-                ) : (
-                  <SearchIcon className="h-4 w-4 shrink-0" />
-                )}
-                <span>
-                  {kickstartCooldown ? t("requests.searchDispatched") : t("requests.searchNow")}
-                </span>
+                {removingWatchlist ? <Spinner className="h-3.5 w-3.5 shrink-0" /> : <TrashIcon className="h-3.5 w-3.5 shrink-0" />}
+                <span>{t("requests.removeFromWatchlist")}</span>
               </button>
-            )}
-            {showSyncingHint && (
-              <span className="inline-flex items-center gap-1.5 px-1 text-footnote text-label-2">
-                <ClockIcon className="h-3.5 w-3.5 shrink-0 text-label-3" />
-                <span>{t("requests.syncingFromWatchlist")}</span>
-              </span>
-            )}
-            {showSubtitlesAction && (
-              <Link
-                to={subtitlesDeepLink}
-                aria-label={`${
-                  subBadge != null ? t("requests.openSubtitles") : t("requests.requestSubtitles")
-                } — ${item.title}`}
-                className={`btn btn-sm btn-wrap gap-1.5 ${subBadge != null ? "btn-gray" : "btn-tinted"}`}
-              >
-                <SubtitlesIcon className="h-4 w-4 shrink-0" />
-                <span>
-                  {subBadge != null ? t("requests.openSubtitles") : t("requests.requestSubtitles")}
-                </span>
-                {subBadge != null && <ChevronRight className="h-3.5 w-3.5 shrink-0 text-label-3" />}
-              </Link>
-            )}
-            {showAskAssistant && (
+            ) : showCancel ? (
               <button
                 type="button"
-                onClick={() => onAskAssistant(item)}
-                aria-label={`${t("requests.askAssistant")} — ${item.title}`}
-                className="btn btn-sm btn-tinted btn-wrap gap-1.5"
+                disabled={offline}
+                onClick={() => onCancel(item)}
+                aria-label={`${t("requests.cancelRequest")} — ${item.title}`}
+                className="btn btn-sm btn-wrap -mr-2 px-3 text-danger"
               >
-                <ChatIcon className="h-4 w-4 shrink-0" />
-                <span>{t("requests.askAssistant")}</span>
+                {t("requests.cancelRequest")}
               </button>
-            )}
+            ) : null}
           </div>
-          {showRemoveWatchlist ? (
-            <button
-              type="button"
-              disabled={removingWatchlist || offline}
-              onClick={() => {
-                if (ratingKey) onRemoveWatchlist(item, ratingKey);
-              }}
-              aria-label={`${t("requests.removeFromWatchlist")} — ${item.title}`}
-              className="btn btn-sm btn-gray btn-wrap gap-1.5 text-label-2 hover:text-danger-text"
-            >
-              {removingWatchlist ? <Spinner className="h-3.5 w-3.5 shrink-0" /> : <TrashIcon className="h-3.5 w-3.5 shrink-0" />}
-              <span>{t("requests.removeFromWatchlist")}</span>
-            </button>
-          ) : showCancel ? (
-            <button
-              type="button"
-              onClick={() => onCancel(item)}
-              aria-label={`${t("requests.cancelRequest")} — ${item.title}`}
-              className="btn btn-sm btn-wrap -mr-2 px-3 text-danger"
-            >
-              {t("requests.cancelRequest")}
-            </button>
-          ) : null}
         </div>
       )}
     </article>

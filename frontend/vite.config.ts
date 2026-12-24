@@ -67,6 +67,7 @@ const CORE_SHARED_MODULES = new Set([
   "src/utils/undo.ts",
   "src/hooks/usePresence.ts",
   "src/components/MarkdownTableScroll.tsx",
+  "src/components/SnapshotFreshnessNotice.tsx",
   "src/components/Icons.tsx",
   "src/utils/platform.ts",
   "src/utils/modal.ts",
