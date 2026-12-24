@@ -902,6 +902,17 @@ function writeCacheEntry<T>(path: string, data: T, policy: CachePolicy): T {
         EXACT_CACHE_POLICIES["/admin/attention"],
       );
     }
+    if (ov.services && typeof ov.services === "object" && !Array.isArray(ov.services)) {
+      if (isDegradedErrorPayload("/status/integrations", ov.services)) {
+        responseCache.delete("/status/integrations");
+      } else {
+        writeCacheEntry<Record<string, IntegrationDiagnostic>>(
+          "/status/integrations",
+          ov.services,
+          EXACT_CACHE_POLICIES["/status/integrations"],
+        );
+      }
+    }
   }
   return storedData;
 }
@@ -1688,12 +1699,32 @@ export const api = {
       force || signal || revalidate
         ? { force: force || undefined, signal, revalidate }
         : undefined;
+    const startedEpoch = cacheEpoch;
     return request<Record<string, IntegrationDiagnostic>>(
       force ? "/status/integrations?force=true" : "/status/integrations",
       undefined,
       DEFAULT_TIMEOUT_MS,
       reqOptions,
-    );
+    ).then((data) => {
+      if (
+        force &&
+        startedEpoch === cacheEpoch &&
+        data &&
+        typeof data === "object" &&
+        !Array.isArray(data)
+      ) {
+        if (isDegradedErrorPayload("/status/integrations", data)) {
+          responseCache.delete("/status/integrations");
+        } else {
+          writeCacheEntry<Record<string, IntegrationDiagnostic>>(
+            "/status/integrations",
+            data,
+            EXACT_CACHE_POLICIES["/status/integrations"],
+          );
+        }
+      }
+      return data;
+    });
   },
 
   // --- chat ---------------------------------------------------------------

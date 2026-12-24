@@ -872,10 +872,11 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     assert.equal(initial.plex.detail, "probe-1");
     assert.equal(apiMod.peekApiCache("/status/integrations")?.plex.detail, "probe-1");
 
-    // Forced re-probe invalidates /status/integrations and must NOT cache ?force=true
+    // Forced re-probe invalidates stale entries, seeds plain /status/integrations when healthy,
+    // and must NOT cache the ?force=true URL key itself.
     const forced = await apiMod.api.integrations(true);
     assert.equal(forced.plex.detail, "probe-2");
-    assert.equal(apiMod.peekApiCache("/status/integrations"), undefined);
+    assert.equal(apiMod.peekApiCache("/status/integrations")?.plex.detail, "probe-2");
     assert.equal(apiMod.peekApiCache("/status/integrations?force=true"), undefined);
 
     // Direct setApiCache on force=true, /auth/, and unlisted parameterized paths must be ignored
@@ -889,7 +890,7 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     assert.equal(apiMod.peekApiCache("/chat/conversations/7?limit=10"), undefined);
   });
 
-  it("api.integrations(true) invalidates both /status/integrations and /admin/overview so overview reloads fresh health", async () => {
+  it("api.integrations(true) invalidates /admin/overview, seeds healthy /status/integrations, and /admin/overview evicts stale /status/integrations when degraded", async () => {
     let overviewCalls = 0;
     globalThis.fetch = async (url, init) => {
       fetchCalls.push({ url, method: init?.method ?? "GET" });
@@ -914,19 +915,24 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
       return jsonResponse({});
     };
 
-    // Seed both caches with pre-probe data
+    // Seed /status/integrations with healthy data, then fetch overview with degraded services
     await apiMod.api.integrations(false);
+    assert.equal(apiMod.peekApiCache("/status/integrations")?.plex.detail, "initial");
     const initialOverview = await apiMod.api.adminOverview();
     assert.equal(initialOverview.services.plex.reachable, false);
-    assert.ok(apiMod.peekApiCache("/status/integrations"));
-    assert.ok(apiMod.peekApiCache("/admin/overview"));
-
-    // Forced integration re-probe must invalidate both /status/integrations and /admin/overview
-    await apiMod.api.integrations(true);
     assert.equal(
       apiMod.peekApiCache("/status/integrations"),
       undefined,
-      "api.integrations(true) must invalidate /status/integrations",
+      "degraded overview.services must evict stale /status/integrations cache",
+    );
+    assert.ok(apiMod.peekApiCache("/admin/overview"));
+
+    // Forced integration re-probe must invalidate /admin/overview and seed /status/integrations with fresh healthy probe
+    await apiMod.api.integrations(true);
+    assert.equal(
+      apiMod.peekApiCache("/status/integrations")?.plex.detail,
+      "forced",
+      "healthy api.integrations(true) must seed /status/integrations cache",
     );
     assert.equal(
       apiMod.peekApiCache("/admin/overview"),
@@ -934,13 +940,94 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
       "api.integrations(true) must invalidate /admin/overview",
     );
 
-    // Subsequent adminOverview() hits the network even within the LIVE TTL window
+    // Subsequent adminOverview() hits the network even within the LIVE TTL window and cross-populates healthy services
     const freshOverview = await apiMod.api.adminOverview();
     assert.equal(freshOverview.services.plex.reachable, true);
     assert.equal(overviewCalls, 2);
+    assert.equal(apiMod.peekApiCache("/status/integrations")?.plex.reachable, true);
   });
 
-  it("IntegrationsTab handleForceRefreshIntegrations forces overview reload after api.integrations(true)", () => {
+  it("cross-populates /status/integrations from healthy /admin/overview and evicts stale cache for degraded overview or forced probe", async () => {
+    let overviewServices = {
+      plex: {
+        configured: true,
+        reachable: true,
+        maintenance: false,
+        detail: "ov-healthy",
+        circuit_breaker: { state: "closed", failures: 0, threshold: 3, retry_after_seconds: 0 },
+      },
+    };
+    let forcedPayload = {
+      plex: {
+        configured: true,
+        reachable: false,
+        maintenance: false,
+        detail: "forced-down",
+        circuit_breaker: { state: "open", failures: 3, threshold: 3, retry_after_seconds: 25 },
+      },
+    };
+
+    globalThis.fetch = async (url, init) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      if (url.endsWith("/admin/overview")) {
+        return jsonResponse({
+          open_escalations: 0,
+          unresolved_escalations: 0,
+          pending_approvals: 0,
+          stuck_downloads: 0,
+          active_streams: 0,
+          services: overviewServices,
+          disks: [],
+          arr_health: { radarr: [], sonarr: [] },
+        });
+      }
+      if (url.includes("/status/integrations")) {
+        return jsonResponse(forcedPayload);
+      }
+      return jsonResponse({});
+    };
+
+    // 1. Healthy /admin/overview seeds /status/integrations so a subsequent api.integrations(false) uses cache
+    await apiMod.api.adminOverview();
+    assert.equal(apiMod.peekApiCache("/status/integrations")?.plex.detail, "ov-healthy");
+    const callsAfterOverview = fetchCalls.length;
+    const reused = await apiMod.api.integrations(false);
+    assert.equal(reused.plex.detail, "ov-healthy");
+    assert.equal(
+      fetchCalls.length,
+      callsAfterOverview,
+      "api.integrations(false) within LIVE TTL must reuse /admin/overview cross-populated cache",
+    );
+
+    // 2. Degraded /admin/overview (e.g. open circuit breaker) evicts stale /status/integrations
+    now += 5_000;
+    overviewServices = {
+      plex: {
+        configured: true,
+        reachable: true,
+        maintenance: false,
+        detail: "ov-breaker-open",
+        circuit_breaker: { state: "open", failures: 3, threshold: 3, retry_after_seconds: 20 },
+      },
+    };
+    await apiMod.api.adminOverview({ force: true });
+    assert.equal(
+      apiMod.peekApiCache("/status/integrations"),
+      undefined,
+      "degraded overview.services must clear stale /status/integrations cache",
+    );
+
+    // 3. Degraded api.integrations(true) must not seed /status/integrations
+    const forcedDegraded = await apiMod.api.integrations(true);
+    assert.equal(forcedDegraded.plex.detail, "forced-down");
+    assert.equal(
+      apiMod.peekApiCache("/status/integrations"),
+      undefined,
+      "degraded api.integrations(true) must not cache /status/integrations",
+    );
+  });
+
+  it("IntegrationsTab handleForceRefreshIntegrations patches overview.services without a serial overview reload", () => {
     const __dirname = path.dirname(fileURLToPath(import.meta.url));
     const integrationsSource = fs.readFileSync(
       path.resolve(__dirname, "../src/pages/admin/IntegrationsTab.tsx"),
@@ -961,8 +1048,28 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     );
     assert.match(
       handlerMatch[1],
-      /onReloadOverview\(true\)/,
-      "handleForceRefreshIntegrations must force-reload overview with onReloadOverview(true)",
+      /onSetIntegrations\(fresh\)/,
+      "handleForceRefreshIntegrations must apply fresh diagnostics via onSetIntegrations",
+    );
+    assert.match(
+      handlerMatch[1],
+      /onMarkLoaded\(\)/,
+      "handleForceRefreshIntegrations must mark integrations loaded",
+    );
+    assert.doesNotMatch(
+      handlerMatch[1],
+      /onReloadOverview/,
+      "handleForceRefreshIntegrations must not chain a serial onReloadOverview request",
+    );
+    assert.match(
+      adminSource,
+      /const handleSetIntegrations = useCallback[\s\S]*?setOverview\(\(prev\) => \(prev \? \{ \.\.\.prev, services: next \} : prev\)\)[\s\S]*?else \{\s*void loadOverview\(true\);\s*\}/,
+      "Admin.tsx handleSetIntegrations must patch overview.services in-place and fall back to loadOverview(true) only when overview is null",
+    );
+    assert.match(
+      adminSource,
+      /<IntegrationsTab[\s\S]*?onSetIntegrations=\{handleSetIntegrations\}/,
+      "Admin.tsx must pass handleSetIntegrations to IntegrationsTab",
     );
     assert.match(
       adminSource,

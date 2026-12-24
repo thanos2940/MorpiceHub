@@ -196,8 +196,8 @@ test("Admin.tsx merges server health & load metrics and gates usePolling to live
   );
   assert.match(
     admin,
-    /usePolling\(pollOverview,\s*\{\s*activeMs:\s*OVERVIEW_POLL_MS,\s*enabled:\s*!sessionExpired,\s*\}\)/,
-    "Admin.tsx must poll overview via usePolling on a 60-second cadence and pause on sessionExpired",
+    /usePolling\(pollOverview,\s*\{\s*activeMs:\s*OVERVIEW_POLL_MS,\s*enabled:\s*!sessionExpired && !\(tab === "integrations" && hasActiveIntegrationIssue\),\s*\}\)/,
+    "Admin.tsx must poll overview via usePolling on a 60-second cadence and pause on sessionExpired or active Integrations outages",
   );
 
   // Extract downloads and streams branches inside loadTab and verify neither calls api.adminOverview.
@@ -737,6 +737,38 @@ test("IntegrationsTab ticks open breaker countdown every second, stops at zero/c
       );
       assert.equal(currentIntegrations.radarr.latency_ms, 42);
       assert.equal(overviewReloads, reloadsAfterTest, "stale Force Refresh must not trigger duplicate overview reload");
+
+      // Non-stale Force Refresh updates integrations and marks loaded without calling onReloadOverview
+      let markLoadedCalls = 0;
+      mounted.rerender({
+        ...baseProps(),
+        onMarkLoaded: () => {
+          markLoadedCalls += 1;
+        },
+      });
+      const buttonsAfterRace = findElements(mounted.tree, (el) => el.type === "button");
+      const forceBtnClean = buttonsAfterRace.find((b) => collectText(b).includes("Force refresh"));
+      assert.ok(forceBtnClean, "Force refresh button must remain available after race");
+      const reloadsBeforeCleanForce = overviewReloads;
+      const cleanForcePromise = forceBtnClean.props.onClick();
+      resolveForce({
+        radarr: {
+          configured: true,
+          reachable: true,
+          maintenance: false,
+          latency_ms: 19,
+          checked_at: "2026-12-23T10:03:00Z",
+          circuit_breaker: { state: "closed", failures: 0, threshold: 3, retry_after_seconds: 0 },
+        },
+      });
+      await cleanForcePromise;
+      assert.equal(currentIntegrations.radarr.latency_ms, 19);
+      assert.equal(markLoadedCalls, 1, "clean Force Refresh must call onMarkLoaded");
+      assert.equal(
+        overviewReloads,
+        reloadsBeforeCleanForce,
+        "clean Force Refresh must not trigger a serial onReloadOverview request",
+      );
     } finally {
       apiMod.api.testIntegration = origTest;
       apiMod.api.integrations = origIntegrations;
@@ -771,4 +803,73 @@ test("Admin.tsx subscribes to background SWR cache revalidation for all non-live
     );
   }
 });
+
+test("Admin.tsx coordinates Integrations polling (60 req/hr healthy, 360 req/hr outage) and guards reconnect reloads on document.hidden", () => {
+  const admin = readSrc("pages/Admin.tsx");
+
+  // 1. Integrations state and loadedTabs initialize from overview.services when /status/integrations cache is absent
+  assert.match(
+    admin,
+    /initialCache\.integrations \?\? initialCache\.overview\?\.services \?\? \{\}/,
+    "integrations state must initialize from initialCache.integrations ?? initialCache.overview?.services ?? {}",
+  );
+  assert.match(
+    admin,
+    /if \(initialCache\.integrations \|\| initialCache\.overview\?\.services\) initial\.add\("integrations"\);/,
+    "loadedTabs must include integrations when initialCache.overview?.services is available",
+  );
+
+  // 2. loadOverview and /admin/overview subscriber sync integrations and loadedTabs from ov.services
+  assert.match(
+    admin,
+    /subscribeApiCache<AdminOverview>\("\/admin\/overview",[\s\S]*?setIntegrations\(ov\.services\);[\s\S]*?markTabRevalidated\("integrations"\);/,
+    "/admin/overview cache subscriber must sync integrations and markTabRevalidated('integrations')",
+  );
+  assert.match(
+    admin,
+    /lastOverviewFetchedAtRef\.current = Date\.now\(\);[\s\S]*?setOverview\(ov\);[\s\S]*?setIntegrations\(ov\.services\);/,
+    "loadOverview must record lastOverviewFetchedAtRef and sync integrations from ov.services",
+  );
+
+  // 3. Healthy Integrations tab relies solely on 60s pollOverview; unhealthy switches to 10s pollLiveTab without double-polling overview
+  assert.match(
+    admin,
+    /usePolling\(pollLiveTab,\s*\{\s*activeMs:\s*LIVE_ACTIVE_POLL_MS,\s*idleMs:\s*LIVE_IDLE_POLL_MS,\s*isActive:\s*isLiveActive,\s*enabled:\s*isLiveTab && !sessionExpired && \(tab !== "integrations" \|\| hasActiveIntegrationIssue\),\s*\}\)/,
+    "pollLiveTab must be disabled on healthy Integrations tab and enabled during outages",
+  );
+  assert.match(
+    admin,
+    /if \(current === "integrations"\) \{\s*if \(Date\.now\(\) - lastOverviewFetchedAtRef\.current >= OVERVIEW_POLL_MS\) \{\s*const ok = await loadOverview\(false, signal, "await"\);/,
+    "pollLiveTab must call loadOverview once OVERVIEW_POLL_MS elapses during Integrations outages",
+  );
+  assert.match(
+    admin,
+    /else if \(targetTab === "integrations"\) \{[\s\S]*?setIntegrations\(i\);\s*setOverview\(\(prev\) => \(prev \? \{ \.\.\.prev, services: i \} : prev\)\);/,
+    "loadTab('integrations') must patch overview.services in-place so recovery leaves no stale degraded entries",
+  );
+
+  // 4. Fallback when initial loadOverview fails before visiting Integrations tab
+  assert.match(
+    admin,
+    /if \(tab === "integrations"\) \{[\s\S]*?if \(prev !== null && !loadedTabsRef\.current\.has\("integrations"\)\) \{\s*void loadTab\("integrations"\);\s*\}/,
+    "switching to Integrations after a failed overview must still call loadTab('integrations') once",
+  );
+
+  // 5. Reconnect listener guards on document.hidden and does not duplicate loadOverview()
+  const reconnectMatch = admin.match(
+    /useEffect\(\(\) => \{\s*return subscribeApiTransport\(\(event\) => \{([\s\S]*?)\}\);\s*\}, \[[^\]]*\]\);/,
+  );
+  assert.ok(reconnectMatch, "Admin.tsx must subscribe to subscribeApiTransport reconnect events");
+  assert.match(
+    reconnectMatch[1],
+    /if \(event\.type !== "reconnect" \|\| document\.hidden\) return;/,
+    "Admin.tsx reconnect listener must return early when document.hidden is true",
+  );
+  assert.doesNotMatch(
+    reconnectMatch[1],
+    /loadOverview/,
+    "Admin.tsx reconnect listener must not call loadOverview() because usePolling owns overview reconnects",
+  );
+});
+
 

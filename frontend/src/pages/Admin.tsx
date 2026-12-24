@@ -9,9 +9,11 @@ import {
   useRef,
   useState,
   type ComponentType,
+  type Dispatch,
   type KeyboardEvent,
   type MutableRefObject,
   type ReactNode,
+  type SetStateAction,
 } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useSearchParams } from "react-router-dom";
@@ -354,6 +356,9 @@ export default function AdminPage() {
   };
 
   const [overview, setOverview] = useState<AdminOverview | null>(() => initialCache.overview ?? null);
+  const overviewRef = useRef(overview);
+  overviewRef.current = overview;
+  const lastOverviewFetchedAtRef = useRef(0);
 
   useEffect(() => {
     if (!overview || autoRoutedRef.current || userPickedTabRef.current) return;
@@ -412,7 +417,9 @@ export default function AdminPage() {
 
   const [integrations, setIntegrations] = useState<
     Record<string, IntegrationDiagnostic>
-  >(() => initialCache.integrations ?? {});
+  >(() => initialCache.integrations ?? initialCache.overview?.services ?? {});
+  const integrationsRef = useRef(integrations);
+  integrationsRef.current = integrations;
 
   const [loadedTabs, setLoadedTabs] = useState<Set<Tab>>(() => {
     const initial = new Set<Tab>();
@@ -424,7 +431,7 @@ export default function AdminPage() {
     if (initialCache.mutations) initial.add("mutations");
     if (initialCache.requests) initial.add("requests");
     if (initialCache.users) initial.add("users");
-    if (initialCache.integrations) initial.add("integrations");
+    if (initialCache.integrations || initialCache.overview?.services) initial.add("integrations");
     return initial;
   });
   const loadedTabsRef = useRef(loadedTabs);
@@ -512,7 +519,13 @@ export default function AdminPage() {
 
     const unsubscribers = [
       subscribeApiCache<AdminOverview>("/admin/overview", (ov) => {
-        if (ov) setOverview(ov);
+        if (!ov) return;
+        setOverview(ov);
+        if (ov.services && typeof ov.services === "object" && !Array.isArray(ov.services)) {
+          integrationsRef.current = ov.services;
+          setIntegrations(ov.services);
+          markTabRevalidated("integrations");
+        }
       }),
       subscribeApiCache<{ escalations: AdminEscalation[] }>("/admin/escalations", (data) => {
         if (!data) return;
@@ -567,7 +580,7 @@ export default function AdminPage() {
       force = false,
       signal?: AbortSignal,
       revalidate?: GetRequestOptions["revalidate"],
-    ) => {
+    ): Promise<boolean> => {
       try {
         const opts: GetRequestOptions | undefined =
           force || signal || revalidate
@@ -578,9 +591,27 @@ export default function AdminPage() {
               }
             : undefined;
         const ov = await api.adminOverview(opts);
-        if (!signal?.aborted) setOverview(ov);
+        if (!signal?.aborted) {
+          lastOverviewFetchedAtRef.current = Date.now();
+          setOverview(ov);
+          if (ov.services && typeof ov.services === "object" && !Array.isArray(ov.services)) {
+            integrationsRef.current = ov.services;
+            setIntegrations(ov.services);
+            setLoadedTabs((prev) =>
+              prev.has("integrations") ? prev : new Set([...prev, "integrations"]),
+            );
+            setTabErrors((prev) => {
+              if (!("integrations" in prev)) return prev;
+              const next = { ...prev };
+              delete next.integrations;
+              return next;
+            });
+          }
+        }
+        return true;
       } catch {
         /* Overview bar is supplementary; tab requests surface explicit errors. */
+        return false;
       }
     },
     [],
@@ -690,7 +721,9 @@ export default function AdminPage() {
             ...(revalidate ? { revalidate } : {}),
           });
           if (isStale()) return;
+          integrationsRef.current = i;
           setIntegrations(i);
+          setOverview((prev) => (prev ? { ...prev, services: i } : prev));
         }
         if (isStale()) return;
         setLoadedTabs((prev) => (prev.has(targetTab) ? prev : new Set([...prev, targetTab])));
@@ -732,16 +765,29 @@ export default function AdminPage() {
   const tabRef = useRef(tab);
   tabRef.current = tab;
 
+  const hasActiveIntegrationIssue = useMemo(
+    () => hasUnhealthyIntegration(integrations),
+    [integrations],
+  );
+
   const pollOverview = useCallback(
     async (signal: AbortSignal) => {
-      await loadOverview(false, signal, "await");
+      const ok = await loadOverview(false, signal, "await");
+      if (
+        !ok &&
+        !signal.aborted &&
+        tabRef.current === "integrations" &&
+        !loadedTabsRef.current.has("integrations")
+      ) {
+        await loadTab("integrations", false, signal, false, "await");
+      }
     },
-    [loadOverview],
+    [loadOverview, loadTab],
   );
 
   usePolling(pollOverview, {
     activeMs: OVERVIEW_POLL_MS,
-    enabled: !sessionExpired,
+    enabled: !sessionExpired && !(tab === "integrations" && hasActiveIntegrationIssue),
   });
 
   const prevTabRef = useRef<Tab | null>(null);
@@ -749,6 +795,14 @@ export default function AdminPage() {
     const prev = prevTabRef.current;
     prevTabRef.current = tab;
     if (LIVE_TABS.has(tab)) {
+      if (tab === "integrations") {
+        // Healthy Integrations tabs reuse overview.services; only fetch once
+        // directly if initial loadOverview failed before switching here.
+        if (prev !== null && !loadedTabsRef.current.has("integrations")) {
+          void loadTab("integrations");
+        }
+        return;
+      }
       // Switching directly between two live tabs keeps `usePolling` enabled,
       // so trigger an immediate fetch for the newly selected live tab.
       if (prev !== null && prev !== tab && LIVE_TABS.has(prev)) {
@@ -768,14 +822,15 @@ export default function AdminPage() {
     async (signal: AbortSignal) => {
       const current = tabRef.current;
       if (!LIVE_TABS.has(current)) return;
+      if (current === "integrations") {
+        if (Date.now() - lastOverviewFetchedAtRef.current >= OVERVIEW_POLL_MS) {
+          const ok = await loadOverview(false, signal, "await");
+          if (ok || signal.aborted) return;
+        }
+      }
       await loadTab(current, false, signal, loadedTabsRef.current.has(current), "await");
     },
-    [loadTab],
-  );
-
-  const hasActiveIntegrationIssue = useMemo(
-    () => hasUnhealthyIntegration(integrations),
-    [integrations],
+    [loadOverview, loadTab],
   );
 
   const isLiveActive =
@@ -789,25 +844,25 @@ export default function AdminPage() {
     activeMs: LIVE_ACTIVE_POLL_MS,
     idleMs: LIVE_IDLE_POLL_MS,
     isActive: isLiveActive,
-    enabled: isLiveTab && !sessionExpired,
+    enabled:
+      isLiveTab && !sessionExpired && (tab !== "integrations" || hasActiveIntegrationIssue),
   });
 
   const refreshActiveTab = useCallback(async () => {
     await Promise.all([loadOverview(true), loadTab(tab, true)]);
   }, [loadOverview, loadTab, tab]);
 
-  // Live tabs are pulled forward by usePolling; non-live tabs and the overview
-  // summary reload directly when connectivity recovers.
+  // Overview and live tabs are pulled forward by usePolling (which guards on
+  // document.hidden); non-live tabs reload directly when visible.
   useEffect(() => {
     return subscribeApiTransport((event) => {
-      if (event.type !== "reconnect") return;
-      void loadOverview();
+      if (event.type !== "reconnect" || document.hidden) return;
       const current = tabRef.current;
       if (!LIVE_TABS.has(current)) {
         void loadTab(current);
       }
     });
-  }, [loadOverview, loadTab]);
+  }, [loadTab]);
 
   const handleManualRefresh = async () => {
     if (refreshing) return;
@@ -950,6 +1005,25 @@ export default function AdminPage() {
   const handleUserUpdated = useCallback((updated: AdminUser) => {
     setUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
   }, []);
+
+  const handleSetIntegrations = useCallback<
+    Dispatch<SetStateAction<Record<string, IntegrationDiagnostic>>>
+  >(
+    (nextOrUpdater) => {
+      const next =
+        typeof nextOrUpdater === "function"
+          ? nextOrUpdater(integrationsRef.current)
+          : nextOrUpdater;
+      integrationsRef.current = next;
+      setIntegrations(next);
+      if (overviewRef.current) {
+        setOverview((prev) => (prev ? { ...prev, services: next } : prev));
+      } else {
+        void loadOverview(true);
+      }
+    },
+    [loadOverview],
+  );
 
   const handleMarkIntegrationsLoaded = useCallback(() => {
     setLoadedTabs((prev) => (prev.has("integrations") ? prev : new Set([...prev, "integrations"])));
@@ -1551,7 +1625,7 @@ export default function AdminPage() {
                     <IntegrationsTab
                       integrations={integrations}
                       lang={lang}
-                      onSetIntegrations={setIntegrations}
+                      onSetIntegrations={handleSetIntegrations}
                       onMarkLoaded={handleMarkIntegrationsLoaded}
                       onReloadOverview={handleReloadOverview}
                       onIntegrationActionComplete={onIntegrationActionComplete}
