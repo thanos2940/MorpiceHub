@@ -647,7 +647,7 @@ async def test_pulsarr_quota_fallback_aborts_on_unavailability_and_reraises_when
 
 
 @pytest.mark.asyncio
-async def test_pulsarr_quota_fallback_preserves_partial_results_on_mid_batch_abort(
+async def test_pulsarr_quota_fallback_raises_and_does_not_cache_on_mid_batch_abort(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ):
@@ -659,23 +659,30 @@ async def test_pulsarr_quota_fallback_preserves_partial_results_on_mid_batch_abo
         raise IntegrationError("pulsarr", "HTTP 404: not found", status_code=404)
 
     attempted: list[str] = []
+    fail_on_second = True
 
     async def partial_user(uid: str, include_watchlist: bool = True) -> dict[str, Any]:
         attempted.append(uid)
-        if uid == "1":
-            return {"movie": {"used": 1, "limit": 5}, "any_exceeded": False}
-        raise CircuitBreakerOpenError("pulsarr", retry_after=25)
+        if fail_on_second and uid == "2":
+            raise CircuitBreakerOpenError("pulsarr", retry_after=25)
+        return {"movie": {"used": 1, "limit": 5}, "any_exceeded": False}
 
     monkeypatch.setattr(pulsarr, "post", missing_bulk)
     monkeypatch.setattr(pulsarr, "get_user_limit_summary", partial_user)
 
     with caplog.at_level(logging.DEBUG, logger="app.integrations.pulsarr"):
-        result = await pulsarr.get_bulk_quota_status(["1", "2", "3", "4"])
+        with pytest.raises(CircuitBreakerOpenError):
+            await pulsarr.get_bulk_quota_status(["1", "2", "3", "4"])
 
     assert attempted == ["1", "2"]
-    assert list(result.keys()) == ["1"]
+    assert not pulsarr._get_bulk_quota_status_cached.cache_has(pulsarr, ("1", "2", "3", "4"))
     assert _warnings_and_above(caplog.records) == []
     assert any(r.levelno == logging.DEBUG and "aborted" in r.message for r in caplog.records)
+
+    # Subsequent call after recovery retries and returns the full map (no cached truncation).
+    fail_on_second = False
+    recovered = await pulsarr.get_bulk_quota_status(["1", "2", "3", "4"])
+    assert set(recovered.keys()) == {"1", "2", "3", "4"}
 
 
 def test_outage_tracker_exported_alongside_batch_helper():

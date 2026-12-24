@@ -15,8 +15,11 @@ Verify against your instance's live spec at `<pulsarr>/api/docs`.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
-from contextlib import nullcontext
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
 
 from app.config import settings
@@ -48,9 +51,37 @@ _TMDB_THUMB_BASE = "https://image.tmdb.org/t/p/w342"
 _BULK_FALLBACK_CONCURRENCY = 4
 _BULK_FALLBACK_STATUS_CODES = {404, 405, 501}
 
+# Total monotonic deadline budget for bulk quota fallback fan-out so worst-case
+# latency stays strictly below the frontend's 15s DEFAULT_TIMEOUT_MS window.
+PULSARR_BULK_FALLBACK_DEADLINE_SECONDS = 12.0
+
+_pulsarr_deadline_var: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "_pulsarr_deadline_var", default=None
+)
+
+
+@contextmanager
+def _scoped_pulsarr_deadline(seconds: float | None = None) -> Iterator[float]:
+    """Scope a shared monotonic deadline in `_pulsarr_deadline_var`, inheriting any outer deadline."""
+    existing = _pulsarr_deadline_var.get()
+    if existing is not None:
+        yield existing
+        return
+    budget = PULSARR_BULK_FALLBACK_DEADLINE_SECONDS if seconds is None else seconds
+    deadline = time.monotonic() + budget
+    token = _pulsarr_deadline_var.set(deadline)
+    try:
+        yield deadline
+    finally:
+        _pulsarr_deadline_var.reset(token)
+
 
 class _EmptyBulkQuotaResult(Exception):
     """Internal sentinel preventing async_ttl_cache from caching empty fallback results."""
+
+
+class _BulkQuotaDeadlineExceeded(IntegrationError):
+    """Internal IntegrationError subclass used to abort bulk quota fallback on deadline expiry."""
 
 
 _WATCHLIST_STATUS_ALIASES = {
@@ -131,6 +162,30 @@ class PulsarrClient(ServiceClient):
         if self.api_key:
             headers["X-API-Key"] = self.api_key
         return headers
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict | None = None,
+        json_body: Any = None,
+        json: Any = None,
+        headers: dict[str, str] | None = None,
+        base_url: str | None = None,
+        deadline: float | None = None,
+    ) -> Any:
+        effective_deadline = _pulsarr_deadline_var.get() if deadline is None else deadline
+        return await super().request(
+            method,
+            path,
+            params=params,
+            json_body=json_body,
+            json=json,
+            headers=headers,
+            base_url=base_url,
+            deadline=effective_deadline,
+        )
 
     async def healthcheck(self) -> Any:
         return await self.get("/v1/watchlist-workflow/status")
@@ -367,38 +422,89 @@ class PulsarrClient(ServiceClient):
         self,
         clean_ids: tuple[str, ...],
     ) -> dict[str, dict[str, Any]]:
-        int_ids = [int(uid) for uid in clean_ids if uid.isdigit()]
-        if int_ids:
-            try:
-                payload = await self.post("/v1/quota/users/status/bulk", json={"userIds": int_ids})
-                parsed = self._parse_bulk_quota_response(payload, list(clean_ids))
-                if parsed:
-                    return parsed
-            except IntegrationError as exc:
-                if (
-                    isinstance(exc, (CircuitBreakerOpenError, ServiceMaintenanceError))
-                    or exc.status_code not in _BULK_FALLBACK_STATUS_CODES
-                ):
+        with _scoped_pulsarr_deadline() as deadline:
+            int_ids = [int(uid) for uid in clean_ids if uid.isdigit()]
+            if int_ids:
+                try:
+                    payload = await self.post(
+                        "/v1/quota/users/status/bulk",
+                        json={"userIds": int_ids},
+                    )
+                    parsed = self._parse_bulk_quota_response(payload, list(clean_ids))
+                    if parsed:
+                        return parsed
+                except IntegrationError as exc:
+                    if (
+                        isinstance(exc, (CircuitBreakerOpenError, ServiceMaintenanceError))
+                        or exc.status_code not in _BULK_FALLBACK_STATUS_CODES
+                    ):
+                        raise
+                    log.debug(
+                        "Pulsarr bulk quota endpoint unavailable (%s); falling back per user",
+                        exc,
+                    )
+
+            reason = self.unavailable_reason()
+            if reason == "maintenance":
+                log.debug("Pulsarr quota fallback skipped (maintenance mode)")
+                raise ServiceMaintenanceError(self.name)
+            if reason == "circuit_breaker_open":
+                exc = self._breaker_open_error(self.breaker.retry_after())
+                log.debug("Pulsarr quota fallback skipped (circuit breaker open): %s", exc)
+                raise exc
+
+            async def _fetch_one(uid: str) -> dict[str, Any]:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise _BulkQuotaDeadlineExceeded(
+                        self.name,
+                        "request timed out: quota fallback deadline exceeded",
+                    )
+                try:
+                    result = await asyncio.wait_for(
+                        self.get_user_limit_summary(uid, include_watchlist=False),
+                        timeout=remaining,
+                    )
+                except (CircuitBreakerOpenError, ServiceMaintenanceError):
                     raise
-                log.debug("Pulsarr bulk quota endpoint unavailable (%s); falling back per user", exc)
+                except TimeoutError as exc:
+                    raise _BulkQuotaDeadlineExceeded(
+                        self.name,
+                        "request timed out: quota fallback deadline exceeded",
+                    ) from exc
+                except IntegrationError as exc:
+                    if time.monotonic() >= deadline:
+                        raise _BulkQuotaDeadlineExceeded(
+                            self.name,
+                            "request timed out: quota fallback deadline exceeded",
+                        ) from exc
+                    raise
+                if time.monotonic() >= deadline:
+                    raise _BulkQuotaDeadlineExceeded(
+                        self.name,
+                        "request timed out: quota fallback deadline exceeded",
+                    )
+                return result
 
-        reason = self.unavailable_reason()
-        if reason == "maintenance":
-            log.debug("Pulsarr quota fallback skipped (maintenance mode)")
-            raise ServiceMaintenanceError(self.name)
-        if reason == "circuit_breaker_open":
-            exc = self._breaker_open_error(self.breaker.retry_after())
-            log.debug("Pulsarr quota fallback skipped (circuit breaker open): %s", exc)
-            raise exc
+            outcome = await run_bounded_batch(
+                clean_ids,
+                _fetch_one,
+                concurrency=_BULK_FALLBACK_CONCURRENCY,
+                abort_exceptions=(
+                    CircuitBreakerOpenError,
+                    ServiceMaintenanceError,
+                    _BulkQuotaDeadlineExceeded,
+                ),
+            )
+        if outcome.aborted and outcome.aborted_by is not None:
+            log.debug(
+                "Pulsarr quota fallback aborted after %d/%d user(s): %s",
+                len(outcome.succeeded),
+                len(clean_ids),
+                outcome.aborted_by,
+            )
+            raise outcome.aborted_by
 
-        async def _fetch_one(uid: str) -> dict[str, Any]:
-            return await self.get_user_limit_summary(uid, include_watchlist=False)
-
-        outcome = await run_bounded_batch(
-            clean_ids,
-            _fetch_one,
-            concurrency=_BULK_FALLBACK_CONCURRENCY,
-        )
         out: dict[str, dict[str, Any]] = {}
         first_error: Exception | None = None
         for entry in outcome.items:
@@ -420,15 +526,6 @@ class PulsarrClient(ServiceClient):
                         entry.item,
                         sanitize_error_message(entry.value),
                     )
-        if outcome.aborted:
-            log.debug(
-                "Pulsarr quota fallback aborted after %d/%d user(s): %s",
-                len(out),
-                len(clean_ids),
-                outcome.aborted_by,
-            )
-            if first_error is None and isinstance(outcome.aborted_by, Exception):
-                first_error = outcome.aborted_by
         if not out:
             if first_error is not None:
                 raise first_error

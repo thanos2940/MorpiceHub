@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any
 
+import httpx
 import pytest
 import respx
 from sqlmodel import Session, select
 
 from app.agent import handlers
 from app.agent.handlers import ToolContext
-from app.integrations.base import CircuitBreakerOpenError, ServiceMaintenanceError
+from app.integrations.base import CircuitBreakerOpenError, ServiceClient, ServiceMaintenanceError
 from app.integrations.pulsarr import (
     _BULK_FALLBACK_CONCURRENCY,
+    PULSARR_BULK_FALLBACK_DEADLINE_SECONDS,
     IntegrationError,
     pulsarr,
 )
@@ -555,3 +558,154 @@ def test_http_admin_quotas_endpoint_uses_bulk_cache(
     assert resp2.status_code == 200
     assert resp1.json() == resp2.json()
     assert bulk_route.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_service_client_request_forwards_deadline_to_send(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """ServiceClient.request forwards explicit deadline to _send and rejects expired deadlines."""
+    client = ServiceClient("http://service.test:8080")
+    client.name = "testsvc"
+
+    seen_deadlines: list[float | None] = []
+    real_send = client._send
+
+    async def spy_send(method: str, url: str, *, deadline: float | None = None, **kwargs: Any):
+        seen_deadlines.append(deadline)
+        return await real_send(method, url, deadline=deadline, **kwargs)
+
+    monkeypatch.setattr(client, "_send", spy_send)
+
+    # An already-expired deadline fails immediately with IntegrationError before hitting HTTP.
+    expired = time.monotonic() - 1.0
+    with pytest.raises(IntegrationError, match="deadline exceeded"):
+        await client.request("GET", "/v1/ping", deadline=expired)
+    assert seen_deadlines == [expired]
+
+    # A future deadline is forwarded through to _send on successful requests.
+    future = time.monotonic() + 30.0
+    with respx.mock:
+        route = respx.get("http://service.test:8080/v1/ping").respond(json={"ok": True})
+        data = await client.request("GET", "/v1/ping", deadline=future)
+    assert data == {"ok": True}
+    assert route.call_count == 1
+    assert seen_deadlines == [expired, future]
+
+
+@pytest.mark.asyncio
+async def test_pulsarr_bulk_fallback_enforces_shared_deadline_and_does_not_cache_partial(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Per-user fallback inherits a shared 12s deadline via ContextVar and aborts without caching."""
+    assert PULSARR_BULK_FALLBACK_DEADLINE_SECONDS == 12.0
+    _enable_pulsarr(monkeypatch)
+    monkeypatch.setattr("app.integrations.pulsarr._BULK_FALLBACK_CONCURRENCY", 1)
+    monkeypatch.setattr("app.integrations.pulsarr.PULSARR_BULK_FALLBACK_DEADLINE_SECONDS", 0.08)
+
+    seen_deadlines: list[float | None] = []
+    seen_paths: list[str] = []
+
+    async def fake_send(
+        method: str,
+        url: str,
+        *,
+        deadline: float | None = None,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        seen_deadlines.append(deadline)
+        seen_paths.append(url)
+        if url.endswith("/v1/quota/users/status/bulk"):
+            return httpx.Response(404, text="not found")
+        # User 1 succeeds fast; user 2 exceeds the shared 80ms budget.
+        if "/users/1/" in url:
+            await asyncio.sleep(0.01)
+        else:
+            await asyncio.sleep(0.12)
+        if url.endswith("/pending-held-count"):
+            return httpx.Response(200, json={"movieCount": 0, "showCount": 0})
+        return httpx.Response(
+            200,
+            json={"quotaStatus": {"quotaLimit": 5, "currentUsage": 1, "exceeded": False}},
+        )
+
+    monkeypatch.setattr(pulsarr, "_send", fake_send)
+
+    with pytest.raises(IntegrationError, match="deadline exceeded"):
+        await pulsarr.get_bulk_quota_status(["1", "2", "3", "4"])
+
+    # Nested get_quota_status and get_pending_held_count inherited the exact same monotonic deadline.
+    assert len(seen_deadlines) >= 4
+    assert all(d is not None for d in seen_deadlines)
+    assert len(set(seen_deadlines)) == 1
+    # Users 3 and 4 were skipped once the shared deadline expired.
+    assert not any("/users/3/" in p or "/users/4/" in p for p in seen_paths)
+    # Truncated fallback map must NOT be cached.
+    assert not pulsarr._get_bulk_quota_status_cached.cache_has(pulsarr, ("1", "2", "3", "4"))
+
+
+@pytest.mark.asyncio
+async def test_admin_quotas_propagates_degraded_on_mid_batch_abort_and_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+    db: Session,
+    owner: User,
+):
+    """Mid-batch breaker abort in fallback surfaces degraded['pulsarr'], skips held fan-out, and does not poison cache."""
+    _enable_pulsarr(monkeypatch)
+    monkeypatch.setattr("app.integrations.pulsarr._BULK_FALLBACK_CONCURRENCY", 1)
+    owner.pulsarr_user_id = "1"
+    db.add(owner)
+    db.commit()
+    _seed_linked_users(db, 3, prefix="abort")
+    # Update seeded users to distinct IDs 2, 3, 4 (owner is 1).
+    seeded = db.exec(select(User).where(User.username.like("abort_%")).order_by(User.username)).all()
+    for idx, user in enumerate(seeded, start=2):
+        user.pulsarr_user_id = str(idx)
+        db.add(user)
+    db.commit()
+
+    async def missing_bulk(_path: str, **_kwargs: Any) -> Any:
+        raise IntegrationError("pulsarr", "HTTP 404: not found", status_code=404)
+
+    fail_mid_batch = True
+
+    async def fake_limit(uid: str, include_watchlist: bool = True) -> dict[str, Any]:
+        if fail_mid_batch and uid == "2":
+            raise CircuitBreakerOpenError("pulsarr", retry_after=20)
+        return {
+            "movie": {"used": 1, "limit": 5, "exceeded": False, "pending_held": 0},
+            "show": None,
+            "any_exceeded": False,
+            "movie_exceeded": False,
+            "show_exceeded": False,
+            "pending_items": [],
+            "watchlist_items": [],
+        }
+
+    held_calls = 0
+
+    async def unexpected_held(uid: str) -> dict[str, int]:
+        nonlocal held_calls
+        held_calls += 1
+        return {"movie": 0, "show": 0}
+
+    monkeypatch.setattr(pulsarr, "post", missing_bulk)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", fake_limit)
+    monkeypatch.setattr(pulsarr, "get_pending_held_count", unexpected_held)
+
+    degraded_res = await admin_ops.get_quotas()
+    assert degraded_res["configured"] is True
+    assert "pulsarr" in degraded_res["degraded"]
+    assert degraded_res.get("circuit_breaker_open") is True
+    assert degraded_res.get("retry_after") == 20
+    # bulk_failed short-circuits get_pending_held_count fan-out.
+    assert held_calls == 0
+
+    # Once Pulsarr recovers, the next call succeeds with all 4 users (no 30s stale partial cache).
+    fail_mid_batch = False
+    healthy_res = await admin_ops.get_quotas()
+    assert healthy_res["degraded"] == {}
+    assert "circuit_breaker_open" not in healthy_res
+    assert len(healthy_res["users"]) == 4
+    assert all(u["quota"] is not None for u in healthy_res["users"])
+
