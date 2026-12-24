@@ -282,6 +282,44 @@ def normalise_session(session: dict, *, include_identity: bool) -> dict:
     return data
 
 
+def derive_server_load(activity: dict | None) -> dict:
+    """Compute anonymised server-wide load metrics from a Tautulli activity payload.
+
+    Privacy is enforced here, in code, rather than by asking the model nicely:
+    no username or title is present in the returned structure.
+    """
+    payload = activity if isinstance(activity, dict) else {}
+    sessions = payload.get("sessions") or []
+
+    transcoding = sum(
+        1 for s in sessions
+        if (s.get("transcode_decision") or "").lower() == "transcode"
+    )
+    buffering = sum(1 for s in sessions if (s.get("state") or "").lower() == "buffering")
+    paused = sum(1 for s in sessions if (s.get("state") or "").lower() == "paused")
+
+    total_kbps = _to_int(payload.get("total_bandwidth"))
+
+    return {
+        "stream_count": _to_int(payload.get("stream_count"), len(sessions)),
+        "transcode_count": transcoding,
+        "direct_play_count": _to_int(payload.get("stream_count_direct_play")),
+        "direct_stream_count": _to_int(payload.get("stream_count_direct_stream")),
+        "buffering_count": buffering,
+        "paused_count": paused,
+        "total_bandwidth_mbps": round(total_kbps / 1000, 1),
+        "lan_bandwidth_mbps": round(_to_int(payload.get("lan_bandwidth")) / 1000, 1),
+        "wan_bandwidth_mbps": round(_to_int(payload.get("wan_bandwidth")) / 1000, 1),
+        # A rough load signal so the agent can say "the server is busy"
+        # without inventing a number.
+        "load": (
+            "heavy" if transcoding >= 3 or buffering > 0
+            else "moderate" if len(sessions) >= 4 or transcoding >= 1
+            else "light"
+        ),
+    }
+
+
 class TautulliClient(ServiceClient):
     name = "tautulli"
 
@@ -546,6 +584,35 @@ class TautulliClient(ServiceClient):
             if str(s.get("user_id")) == str(tautulli_user_id)
         ]
 
+    async def get_activity_snapshot(
+        self,
+        *,
+        tautulli_user_id: str | None = None,
+        include_sessions: bool = True,
+        include_identity: bool = True,
+    ) -> dict[str, Any]:
+        """Fetch Tautulli activity once and derive both ``server_load`` and ``sessions``.
+
+        - When ``include_sessions`` is False, ``sessions`` is omitted so
+          non-admin privacy boundaries remain intact.
+        - When ``tautulli_user_id`` is provided, ``sessions`` is filtered to
+          that caller's sessions only.
+        """
+        activity = await self.get_activity() or {}
+        snapshot: dict[str, Any] = {
+            "server_load": derive_server_load(activity),
+        }
+        if include_sessions:
+            raw_sessions = activity.get("sessions") or []
+            if tautulli_user_id is not None:
+                uid = str(tautulli_user_id)
+                raw_sessions = [s for s in raw_sessions if str(s.get("user_id")) == uid]
+            snapshot["sessions"] = [
+                normalise_session(s, include_identity=include_identity)
+                for s in raw_sessions
+            ]
+        return snapshot
+
     async def get_server_load(self) -> dict:
         """Anonymised server-wide load.
 
@@ -554,35 +621,7 @@ class TautulliClient(ServiceClient):
         there is nothing for the agent to leak even if it were coaxed to try.
         """
         activity = await self.get_activity()
-        sessions = activity.get("sessions", [])
-
-        transcoding = sum(
-            1 for s in sessions
-            if (s.get("transcode_decision") or "").lower() == "transcode"
-        )
-        buffering = sum(1 for s in sessions if (s.get("state") or "").lower() == "buffering")
-        paused = sum(1 for s in sessions if (s.get("state") or "").lower() == "paused")
-
-        total_kbps = _to_int(activity.get("total_bandwidth"))
-
-        return {
-            "stream_count": _to_int(activity.get("stream_count"), len(sessions)),
-            "transcode_count": transcoding,
-            "direct_play_count": _to_int(activity.get("stream_count_direct_play")),
-            "direct_stream_count": _to_int(activity.get("stream_count_direct_stream")),
-            "buffering_count": buffering,
-            "paused_count": paused,
-            "total_bandwidth_mbps": round(total_kbps / 1000, 1),
-            "lan_bandwidth_mbps": round(_to_int(activity.get("lan_bandwidth")) / 1000, 1),
-            "wan_bandwidth_mbps": round(_to_int(activity.get("wan_bandwidth")) / 1000, 1),
-            # A rough load signal so the agent can say "the server is busy"
-            # without inventing a number.
-            "load": (
-                "heavy" if transcoding >= 3 or buffering > 0
-                else "moderate" if len(sessions) >= 4 or transcoding >= 1
-                else "light"
-            ),
-        }
+        return derive_server_load(activity)
 
     async def get_user_history(
         self,

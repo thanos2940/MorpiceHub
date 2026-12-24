@@ -19,6 +19,7 @@ from app.async_utils import empty_dict, empty_list
 from app.auth.deps import get_current_user, require_admin
 from app.config import settings
 from app.db import get_session
+from app.errors import extract_degradation_metadata
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
     CircuitBreakerOpenError,
@@ -38,7 +39,7 @@ from app.integrations.omnisub import omnisub
 from app.integrations.plex import plex
 from app.integrations.pulsarr import pulsarr
 from app.integrations.qbittorrent import qbittorrent
-from app.integrations.tautulli import normalise_session, tautulli
+from app.integrations.tautulli import tautulli
 from app.models import Escalation, Role, User, ensure_utc
 
 log = logging.getLogger(__name__)
@@ -172,6 +173,7 @@ async def _unavailable_server_status(
     *,
     is_admin: bool,
     maintenance: bool = False,
+    retry_after: int | None = None,
     arr_health: dict[str, Any] | None = None,
     disks: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -184,6 +186,8 @@ async def _unavailable_server_status(
     }
     if maintenance:
         payload["maintenance"] = True
+    if retry_after is not None:
+        payload["retry_after"] = retry_after
     if is_admin:
         if arr_health is None and disks is None:
             arr_health, disks = await asyncio.gather(
@@ -228,19 +232,22 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
     if not is_admin:
         try:
             load = await tautulli.get_server_load()
-        except ServiceMaintenanceError:
+        except ServiceMaintenanceError as exc:
+            meta = extract_degradation_metadata(exc, service_label="Tautulli")
             return await _unavailable_server_status(
                 "maintenance",
-                "Tautulli is in maintenance mode",
+                meta.reason,
                 is_admin=False,
                 maintenance=True,
             )
         except IntegrationError as exc:
             log_integration_failure(log, "Status unavailable", exc)
+            meta = extract_degradation_metadata(exc, service_label="Tautulli")
             return await _unavailable_server_status(
                 "error",
-                format_service_unavailable_reason("Tautulli", exc),
+                meta.reason,
                 is_admin=False,
+                retry_after=meta.retry_after,
             )
 
         telemetry_state = "degraded" if load.get("load") == "heavy" else "online"
@@ -252,53 +259,46 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
             **load,
         }
 
-    load_res, arr_health_res, disks_res = await asyncio.gather(
-        tautulli.get_server_load(),
+    snapshot_res, arr_health_res, disks_res = await asyncio.gather(
+        tautulli.get_activity_snapshot(include_sessions=True, include_identity=True),
         get_arr_health_summary(),
         asyncio.to_thread(get_disk_metrics),
         return_exceptions=True,
     )
-    if isinstance(load_res, BaseException) and not isinstance(
-        load_res, (ServiceMaintenanceError, IntegrationError)
+    if isinstance(snapshot_res, BaseException) and not isinstance(
+        snapshot_res, (ServiceMaintenanceError, IntegrationError)
     ):
-        raise load_res
+        raise snapshot_res
     if isinstance(arr_health_res, BaseException):
         raise arr_health_res
     if isinstance(disks_res, BaseException):
         raise disks_res
 
-    if isinstance(load_res, ServiceMaintenanceError):
+    if isinstance(snapshot_res, ServiceMaintenanceError):
+        meta = extract_degradation_metadata(snapshot_res, service_label="Tautulli")
         return await _unavailable_server_status(
             "maintenance",
-            "Tautulli is in maintenance mode",
+            meta.reason,
             is_admin=True,
             maintenance=True,
             arr_health=arr_health_res,
             disks=disks_res,
         )
-    if isinstance(load_res, IntegrationError):
-        log_integration_failure(log, "Status unavailable", load_res)
+    if isinstance(snapshot_res, IntegrationError):
+        log_integration_failure(log, "Status unavailable", snapshot_res)
+        meta = extract_degradation_metadata(snapshot_res, service_label="Tautulli")
         return await _unavailable_server_status(
             "error",
-            format_service_unavailable_reason("Tautulli", load_res),
+            meta.reason,
             is_admin=True,
+            retry_after=meta.retry_after,
             arr_health=arr_health_res,
             disks=disks_res,
         )
 
-    load = load_res
+    load = snapshot_res["server_load"]
+    sessions = snapshot_res["sessions"]
     telemetry_state = "degraded" if load.get("load") == "heavy" else "online"
-    sessions: list[dict[str, Any]] = []
-    try:
-        activity = await tautulli.get_activity()
-        sessions = [
-            normalise_session(s, include_identity=True)
-            for s in (activity or {}).get("sessions", [])
-        ]
-    except ServiceMaintenanceError:
-        log.debug("Admin sessions lookup skipped (Tautulli in maintenance mode)")
-    except Exception as exc:  # noqa: BLE001
-        log_integration_failure(log, "Admin sessions lookup skipped", exc)
 
     return {
         "available": True,
@@ -322,15 +322,30 @@ async def my_status(user: User = Depends(get_current_user)) -> dict:
     if not tautulli.configured or not user.tautulli_user_id:
         return {"sessions": [], "available": False}
     if is_service_in_maintenance("tautulli"):
-        return {"sessions": [], "available": False, "maintenance": True}
+        return {
+            "sessions": [],
+            "available": False,
+            "maintenance": True,
+            "reason": "Tautulli is in maintenance mode",
+        }
 
     try:
         sessions = await tautulli.get_user_sessions(user.tautulli_user_id)
-    except ServiceMaintenanceError:
-        return {"sessions": [], "available": False, "maintenance": True}
+    except ServiceMaintenanceError as exc:
+        meta = extract_degradation_metadata(exc, service_label="Tautulli")
+        return {
+            "sessions": [],
+            "available": False,
+            **meta.as_dict(),
+        }
     except IntegrationError as exc:
         log_integration_failure(log, f"Could not read sessions for {user.username}", exc)
-        return {"sessions": [], "available": False}
+        meta = extract_degradation_metadata(exc, service_label="Tautulli")
+        return {
+            "sessions": [],
+            "available": False,
+            **meta.as_dict(),
+        }
 
     return {"available": True, "sessions": sessions}
 

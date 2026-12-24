@@ -126,6 +126,7 @@ export interface ServerLoad {
   telemetry_state?: TelemetryState;
   app_name?: string;
   reason?: string;
+  retry_after?: number;
   stream_count: number;
   transcode_count: number;
   direct_play_count: number;
@@ -1665,7 +1666,13 @@ export const api = {
 
   // --- status -------------------------------------------------------------
   myStatus: (options?: GetRequestOptions) =>
-    request<{ available: boolean; sessions: PlaybackSession[]; maintenance?: boolean }>(
+    request<{
+      available: boolean;
+      sessions: PlaybackSession[];
+      maintenance?: boolean;
+      reason?: string;
+      retry_after?: number;
+    }>(
       "/status/me",
       undefined,
       DEFAULT_TIMEOUT_MS,
@@ -2162,6 +2169,8 @@ export const api = {
 export interface AdminAttention {
   open_escalations: number;
   pending_approvals: number;
+  degraded?: Record<string, string>;
+  maintenance?: string[];
 }
 
 export interface AdminOverview {
@@ -2204,6 +2213,7 @@ export interface AdminApprovalsResponse {
   maintenance?: boolean;
   approvals: AdminApprovalItem[];
   stats: Record<string, unknown>;
+  degraded?: Record<string, string>;
 }
 
 export interface AdminApprovalDecisionResponse {
@@ -2284,7 +2294,13 @@ export interface AdminEscalation {
   status: string;
   admin_reply?: string | null;
   replied_at?: string | null;
-  context: { sessions?: PlaybackSession[]; server_load?: ServerLoad };
+  context: {
+    sessions?: PlaybackSession[];
+    server_load?: ServerLoad;
+    degraded?: Record<string, string>;
+    maintenance?: string[];
+    retry_after?: number;
+  };
   conversation_id?: number | null;
   created_at: string;
 }
@@ -2320,6 +2336,7 @@ export interface PlexLibrarySection {
 export interface PlexLibrariesError {
   error_code: string;
   detail?: string | null;
+  retry_after?: number | null;
 }
 
 export interface PlexLibrariesResponse {

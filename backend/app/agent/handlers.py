@@ -35,6 +35,7 @@ from app.agent.confirmation_contract import (
 )
 from app.agent.log_analysis import extract_relevant_lines
 from app.config import settings
+from app.errors import extract_degradation_metadata
 from app.guides import search_guides as search_guide_docs
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
@@ -42,6 +43,7 @@ from app.integrations.base import (
     CircuitBreakerOpenError,
     IntegrationError,
     ServiceMaintenanceError,
+    is_service_in_maintenance,
     log_integration_failure,
     sanitize_error_message,
 )
@@ -4826,16 +4828,38 @@ async def prepare_contact_owner(ctx: ToolContext, summary: str) -> dict:
     diagnostics: dict[str, Any] = {}
 
     if tautulli.configured and ctx.user.tautulli_user_id:
-        try:
-            diagnostics["sessions"] = await tautulli.get_user_sessions(
-                ctx.user.tautulli_user_id
-            )
-        except IntegrationError:
+        if is_service_in_maintenance("tautulli"):
+            log.debug("prepare_contact_owner skipped Tautulli diagnostics (maintenance mode)")
             diagnostics["sessions"] = []
-        try:
-            diagnostics["server_load"] = await tautulli.get_server_load()
-        except IntegrationError:
-            pass
+            diagnostics["maintenance"] = ["tautulli"]
+        else:
+            try:
+                snapshot = await tautulli.get_activity_snapshot(
+                    tautulli_user_id=ctx.user.tautulli_user_id,
+                    include_sessions=True,
+                    include_identity=True,
+                )
+                diagnostics["sessions"] = snapshot["sessions"]
+                diagnostics["server_load"] = snapshot["server_load"]
+            except ServiceMaintenanceError as exc:
+                log.debug(
+                    "prepare_contact_owner skipped Tautulli diagnostics (maintenance mode): %s",
+                    exc,
+                )
+                diagnostics["sessions"] = []
+                diagnostics["maintenance"] = ["tautulli"]
+            except IntegrationError as exc:
+                log_integration_failure(
+                    log,
+                    "prepare_contact_owner failed to load Tautulli diagnostics",
+                    exc,
+                    service="tautulli",
+                )
+                meta = extract_degradation_metadata(exc, service_label="Tautulli")
+                diagnostics["sessions"] = []
+                diagnostics["degraded"] = {"tautulli": meta.reason}
+                if meta.retry_after is not None:
+                    diagnostics["retry_after"] = meta.retry_after
 
     severity = "ok"
     for session in diagnostics.get("sessions", []):

@@ -13,7 +13,7 @@ from sqlmodel import Session, col, desc, select
 from app import updater
 from app.auth.deps import require_admin
 from app.db import get_session, open_session
-from app.errors import StructuredHTTPException, map_integration_error
+from app.errors import StructuredHTTPException, map_integration_error, retry_after_seconds
 from app.integrations import onboarding
 from app.integrations.base import (
     CircuitBreakerOpenError,
@@ -313,13 +313,22 @@ async def plex_libraries(_: User = Depends(require_admin)) -> dict:
             logger=log,
             log_context="Plex library listing failed",
         )
+        libraries_error: dict[str, Any] = {
+            "error_code": mapped.error_code,
+            "detail": str(mapped.detail),
+        }
+        retry_after = retry_after_seconds(exc)
+        if retry_after is None and mapped.headers and "Retry-After" in mapped.headers:
+            try:
+                retry_after = max(0, int(mapped.headers["Retry-After"]))
+            except (TypeError, ValueError):
+                retry_after = None
+        if retry_after is not None:
+            libraries_error["retry_after"] = retry_after
         return {
             "libraries": [],
             "email_configured": email_configured,
-            "libraries_error": {
-                "error_code": mapped.error_code,
-                "detail": str(mapped.detail),
-            },
+            "libraries_error": libraries_error,
         }
     return {
         "libraries": libraries,
@@ -359,7 +368,7 @@ async def invite_user(
 @router.get("/attention")
 async def admin_attention(
     _: User = Depends(require_admin),
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """Lightweight attention counts for the Admin badge — open escalations and pending approvals."""
     return await admin_ops.get_attention_counts(None)
 

@@ -35,7 +35,7 @@ from app.integrations.base import (
 from app.integrations.omnisub import OmnisubError, omnisub
 from app.integrations.pulsarr import pulsarr
 from app.integrations.qbittorrent import qbittorrent
-from app.integrations.tautulli import normalise_session, tautulli
+from app.integrations.tautulli import tautulli
 from app.models import (
     Escalation,
     EscalationStatus,
@@ -163,7 +163,7 @@ def _count_escalations(session: Session) -> tuple[int, int]:
     return open_count, unresolved_count
 
 
-async def get_attention_counts(session: Session | None) -> dict[str, int]:
+async def get_attention_counts(session: Session | None) -> dict[str, Any]:
     """Return lightweight admin badge counts: open escalations and pending approvals.
 
     With ``session`` None, opens a short-lived SQLite session for the indexed
@@ -179,23 +179,40 @@ async def get_attention_counts(session: Session | None) -> dict[str, int]:
         ensure_maintenance_state_loaded(session=session)
 
     pending_approvals = 0
-    if pulsarr.configured and not is_service_in_maintenance("pulsarr"):
-        try:
-            count = await _fetch_pending_approvals_count()
-            pending_approvals = (
-                count if isinstance(count, int) and not isinstance(count, bool) else 0
-            )
-        except ServiceMaintenanceError:
-            log.debug("Admin attention counts skipped Pulsarr approvals (maintenance mode)")
-        except Exception as exc:
-            log_integration_failure(
-                log, "Admin attention counts failed to load Pulsarr approvals", exc
-            )
+    degraded: dict[str, str] = {}
+    maintenance: list[str] = []
 
-    return {
+    if pulsarr.configured:
+        if is_service_in_maintenance("pulsarr"):
+            log.debug("Admin attention counts skipped Pulsarr approvals (maintenance mode)")
+            maintenance.append("pulsarr")
+        else:
+            try:
+                count = await _fetch_pending_approvals_count()
+                pending_approvals = (
+                    count if isinstance(count, int) and not isinstance(count, bool) else 0
+                )
+            except ServiceMaintenanceError:
+                log.debug("Admin attention counts skipped Pulsarr approvals (maintenance mode)")
+                maintenance.append("pulsarr")
+            except Exception as exc:
+                sanitized = log_integration_failure(
+                    log,
+                    "Admin attention counts failed to load Pulsarr approvals",
+                    exc,
+                    service="pulsarr",
+                )
+                degraded["pulsarr"] = sanitized
+
+    payload: dict[str, Any] = {
         "open_escalations": open_escalations,
         "pending_approvals": pending_approvals,
     }
+    if degraded:
+        payload["degraded"] = degraded
+    if maintenance:
+        payload["maintenance"] = maintenance
+    return payload
 
 
 async def get_server_health(
@@ -383,9 +400,9 @@ async def get_live_sessions() -> dict[str, Any]:
         }
 
     try:
-        activity, load = await asyncio.gather(
-            tautulli.get_activity(),
-            tautulli.get_server_load(),
+        snapshot = await tautulli.get_activity_snapshot(
+            include_sessions=True,
+            include_identity=True,
         )
     except ServiceMaintenanceError:
         return {
@@ -403,11 +420,11 @@ async def get_live_sessions() -> dict[str, Any]:
             error_code="sessions_load_failed",
         ) from exc
 
-    sessions = [
-        normalise_session(s, include_identity=True)
-        for s in (activity or {}).get("sessions", [])
-    ]
-    return {"available": True, "sessions": sessions, "server_load": load}
+    return {
+        "available": True,
+        "sessions": snapshot["sessions"],
+        "server_load": snapshot["server_load"],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -490,8 +507,25 @@ async def get_pulsarr_approvals(
                 error_code="approvals_load_failed",
             ) from approvals_res
 
+        degraded: dict[str, str] = {}
+        if isinstance(stats_res, Exception):
+            sanitized = log_integration_failure(
+                log,
+                "Admin approvals failed to load Pulsarr stats",
+                stats_res,
+                service="pulsarr",
+            )
+            degraded["pulsarr"] = sanitized
+
         stats = stats_res if isinstance(stats_res, dict) else {}
-        return {"configured": True, "approvals": approvals_res or [], "stats": stats}
+        payload: dict[str, Any] = {
+            "configured": True,
+            "approvals": approvals_res or [],
+            "stats": stats,
+        }
+        if degraded:
+            payload["degraded"] = degraded
+        return payload
 
     return await _run_pulsarr_read(_load, _maintenance_response)
 

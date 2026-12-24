@@ -424,7 +424,25 @@ describe("localized circuit breaker and upstream error resolution in EN and EL",
         detail: "Upstream 502 Bad Gateway",
       });
 
-      // resolvePlexLibrariesError resolves both breaker and upstream codes
+      // resolvePlexLibrariesError resolves breaker (with and without retry_after) and upstream codes
+      const plexBreakerWithRetry = resolvePlexLibrariesError(
+        {
+          error_code: "service_temporarily_unavailable",
+          detail: "Plex breaker open",
+          retry_after: 31,
+        },
+        t,
+      );
+      assert.equal(
+        plexBreakerWithRetry.message,
+        t("admin.errors.service_temporarily_unavailable_retry", { seconds: 31 }),
+      );
+      assert.ok(plexBreakerWithRetry.message.includes("31"));
+      assert.deepEqual(plexBreakerWithRetry.diagnostic, {
+        code: "service_temporarily_unavailable",
+        detail: "Plex breaker open",
+      });
+
       const plexBreaker = resolvePlexLibrariesError(
         { error_code: "service_temporarily_unavailable", detail: "Plex breaker open" },
         t,

@@ -597,20 +597,24 @@ def test_escalation_preview_is_read_only_and_returns_live_diagnostics(
 
     monkeypatch.setattr(type(tautulli), "configured", property(lambda self: True))
 
-    async def fake_sessions(_uid):
-        return [
-            {
-                "title": "Dune: Part Two",
-                "player": "Apple TV 4K",
-                "diagnosis": {"severity": "degraded", "is_transcoding": True},
-            }
-        ]
+    async def fake_activity():
+        return {
+            "stream_count": 1,
+            "sessions": [
+                {
+                    "session_key": "s-1",
+                    "user_id": "42",
+                    "title": "Dune: Part Two",
+                    "full_title": "Dune: Part Two",
+                    "player": "Apple TV 4K",
+                    "state": "playing",
+                    "transcode_decision": "transcode",
+                    "video_decision": "transcode",
+                }
+            ],
+        }
 
-    async def fake_load():
-        return {"stream_count": 1}
-
-    monkeypatch.setattr(tautulli, "get_user_sessions", fake_sessions)
-    monkeypatch.setattr(tautulli, "get_server_load", fake_load)
+    monkeypatch.setattr(tautulli, "get_activity", fake_activity)
 
     resp = as_viewer.get("/api/chat/escalation-preview")
     assert resp.status_code == 200
@@ -656,20 +660,24 @@ def test_submit_escalation_standalone_saves_report_without_creating_thread(
 
     monkeypatch.setattr(type(tautulli), "configured", property(lambda self: True))
 
-    async def fake_sessions(_uid):
-        return [
-            {
-                "title": "Interstellar",
-                "player": "Apple TV",
-                "diagnosis": {"severity": "problem", "is_transcoding": True},
-            }
-        ]
+    async def fake_activity():
+        return {
+            "stream_count": 2,
+            "sessions": [
+                {
+                    "session_key": "s-2",
+                    "user_id": "42",
+                    "title": "Interstellar",
+                    "full_title": "Interstellar",
+                    "player": "Apple TV",
+                    "state": "buffering",
+                    "transcode_decision": "transcode",
+                    "video_decision": "transcode",
+                }
+            ],
+        }
 
-    async def fake_load():
-        return {"stream_count": 2}
-
-    monkeypatch.setattr(tautulli, "get_user_sessions", fake_sessions)
-    monkeypatch.setattr(tautulli, "get_server_load", fake_load)
+    monkeypatch.setattr(tautulli, "get_activity", fake_activity)
 
     resp = as_viewer.post(
         "/api/chat/escalate",

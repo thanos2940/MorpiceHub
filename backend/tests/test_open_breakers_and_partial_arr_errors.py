@@ -180,6 +180,9 @@ def test_status_endpoints_open_breaker_zero_warnings_and_reason(
     monkeypatch.setattr(tautulli, "base_url", "http://tautulli:8181")
     monkeypatch.setattr(tautulli, "api_key", "taut-key")
     monkeypatch.setattr(
+        tautulli, "get_activity", AsyncMock(side_effect=CircuitBreakerOpenError("tautulli", 40))
+    )
+    monkeypatch.setattr(
         tautulli, "get_server_load", AsyncMock(side_effect=CircuitBreakerOpenError("tautulli", 40))
     )
     monkeypatch.setattr(
@@ -197,14 +200,22 @@ def test_status_endpoints_open_breaker_zero_warnings_and_reason(
             assert body["available"] is False
             assert body["telemetry_state"] == "error"
             assert body["reason"] == "Tautulli is temporarily unavailable (retry in 40s)"
+            assert body["retry_after"] == 40
 
             r_owner = as_owner.get("/api/status")
             assert r_owner.status_code == 200
-            assert r_owner.json()["reason"] == "Tautulli is temporarily unavailable (retry in 40s)"
+            owner_body = r_owner.json()
+            assert owner_body["reason"] == "Tautulli is temporarily unavailable (retry in 40s)"
+            assert owner_body["retry_after"] == 40
 
             r_me = as_viewer.get("/api/status/me")
             assert r_me.status_code == 200
-            assert r_me.json() == {"sessions": [], "available": False}
+            assert r_me.json() == {
+                "sessions": [],
+                "available": False,
+                "reason": "Tautulli is temporarily unavailable (retry in 40s)",
+                "retry_after": 40,
+            }
 
             r_checkup = as_viewer.get("/api/status/playback-checkup")
             assert r_checkup.status_code == 200
