@@ -486,4 +486,100 @@ test("Watchlist syncing hint renders on unheld queued cards outside the library 
   }
 });
 
+test("RequestCard hides Search Now when canRequest is false on stuck and queued cards while keeping other actions", async () => {
+  for (const lang of ["en", "el"]) {
+    const searchNowLabel = i18n.getFixedT(lang)("requests.searchNow");
+    const moreActionsLabel = i18n.getFixedT(lang)("common.moreActions");
+    const askAssistantLabel = i18n.getFixedT(lang)("requests.askAssistant");
+    const cancelLabel = i18n.getFixedT(lang)("requests.cancelRequest");
+
+    // Soft-stuck card with canRequest=false hides promoted Search Now and keeps More actions
+    const stuckHtml = await renderCard(
+      {
+        status: "stuck",
+        needs_owner: false,
+        in_library: true,
+        stuck_reason: "STALLED",
+      },
+      { lang, props: { canRequest: false } },
+    );
+    assert.ok(!stuckHtml.includes(searchNowLabel), `Stuck card (${lang}) must hide Search Now when canRequest is false`);
+    assert.ok(!stuckHtml.includes("btn-filled"), `Stuck card (${lang}) must not render filled primary CTA when canRequest is false`);
+    assert.ok(stuckHtml.includes(moreActionsLabel), `Stuck card (${lang}) must keep More actions when canRequest is false`);
+
+    // Queued card in library with canRequest=false hides Search Now and keeps Ask Assistant + Cancel
+    const queuedDisabledHtml = await renderCard(
+      {
+        status: "queued",
+        progress: 0,
+        in_library: true,
+        held_reason: null,
+        stuck_reason: null,
+        stuck_message: null,
+      },
+      { lang, props: { canRequest: false } },
+    );
+    assert.ok(!queuedDisabledHtml.includes(searchNowLabel), `Queued card (${lang}) must hide Search Now when canRequest is false`);
+    assert.ok(queuedDisabledHtml.includes(askAssistantLabel), `Queued card (${lang}) must keep Ask Assistant when canRequest is false`);
+    assert.ok(queuedDisabledHtml.includes(cancelLabel), `Queued card (${lang}) must keep Cancel when canRequest is false`);
+
+    // Queued card in library with default canRequest=true still shows Search Now
+    const queuedEnabledHtml = await renderCard(
+      {
+        status: "queued",
+        progress: 0,
+        in_library: true,
+        held_reason: null,
+        stuck_reason: null,
+        stuck_message: null,
+      },
+      { lang },
+    );
+    assert.ok(queuedEnabledHtml.includes(searchNowLabel), `Queued card (${lang}) must show Search Now when canRequest is true`);
+  }
+});
+
+test("RequestsPage gates mutations and renders status banner when user.can_request is false without admin bypass", () => {
+  const src = fs.readFileSync("./src/pages/Requests.tsx", "utf-8").replace(/\r\n/g, "\n");
+
+  assert.ok(
+    src.includes("const requestsDisabled = user?.can_request === false;"),
+    "Must derive requestsDisabled strictly from user?.can_request === false so auth hydration does not flash the banner",
+  );
+  assert.ok(
+    src.includes("const canRequest = Boolean(user?.can_request);"),
+    "Must derive canRequest from Boolean(user?.can_request) without an admin bypass",
+  );
+  assert.ok(
+    src.includes('role="status"') && src.includes('t("requests.disabledBannerTitle")') && src.includes('t("requests.disabledBannerBody")'),
+    "Must render a role=\"status\" banner with localized disabled title and body",
+  );
+  assert.match(
+    src,
+    /const handleAutoSearch = useCallback\([\s\S]*?if \(!canRequest\) return;/,
+    "handleAutoSearch must guard early on !canRequest",
+  );
+  assert.match(
+    src,
+    /const handleCreateRequest = useCallback\([\s\S]*?if \(!canRequest\) return;/,
+    "handleCreateRequest must guard early on !canRequest",
+  );
+  assert.ok(
+    src.includes("canRequest={canRequest}"),
+    "RequestsPage must pass canRequest to DiscoverSearchSection and RequestCard",
+  );
+
+  for (const lang of ["en", "el"]) {
+    for (const key of [
+      "requests.disabledBannerTitle",
+      "requests.disabledBannerBody",
+      "requests.requestsDisabledButton",
+    ]) {
+      const value = i18n.getFixedT(lang)(key);
+      assert.ok(typeof value === "string" && value.trim().length > 0 && value !== key, `Missing ${lang}:${key}`);
+    }
+  }
+});
+
+
 

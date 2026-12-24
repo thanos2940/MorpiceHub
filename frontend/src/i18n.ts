@@ -1189,6 +1189,9 @@ export const en = {
       search_dispatched: "Search command dispatched.",
       already_in_library: "This title is already in the library.",
     },
+    disabledBannerTitle: "Requests disabled for your account",
+    disabledBannerBody: "New requests and manual searches are turned off. You can still view your history, cancel pending items, or manage your watchlist.",
+    requestsDisabledButton: "Requests disabled",
     errors: {
       requests_disabled: "Request permissions have been disabled for your account.",
       plex_token_missing: "Your Plex session needs to be refreshed. Please sign in again.",
@@ -2578,6 +2581,9 @@ export const el: typeof en = {
       search_dispatched: "Στάλθηκε εντολή αναζήτησης.",
       already_in_library: "Αυτός ο τίτλος υπάρχει ήδη στη βιβλιοθήκη.",
     },
+    disabledBannerTitle: "Τα αιτήματα είναι απενεργοποιημένα για τον λογαριασμό σου",
+    disabledBannerBody: "Τα νέα αιτήματα και οι χειροκίνητες αναζητήσεις είναι απενεργοποιημένα. Μπορείς ακόμα να βλέπεις το ιστορικό σου, να ακυρώνεις εκκρεμή αιτήματα ή να διαχειρίζεσαι το Watchlist σου.",
+    requestsDisabledButton: "Αιτήματα ανενεργά",
     errors: {
       requests_disabled: "Τα αιτήματα έχουν απενεργοποιηθεί για τον λογαριασμό σου.",
       plex_token_missing: "Η σύνδεσή σου με το Plex χρειάζεται ανανέωση. Συνδέσου ξανά.",
