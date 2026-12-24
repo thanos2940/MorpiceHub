@@ -4763,4 +4763,585 @@ def test_cancel_wl_with_audit_fallback_but_no_downloads_preserves_error_and_audi
     assert audit.result == "submitted"
 
 
+def test_cancel_dl_hash_radarr_removes_watchlist_and_prevents_reappearance(
+    client: TestClient, linked_viewer: User, monkeypatch
+):
+    """Cancelling a Radarr-backed dl-<hash> card populates rating_key on /me, removes the
+    matching Plex Watchlist item, and prevents a queued wl- card from reappearing on refresh."""
+    from app.integrations.downloads import get_filtered_download_telemetry
+
+    monkeypatch.setattr(
+        "app.routers.requests.get_filtered_download_telemetry",
+        get_filtered_download_telemetry,
+    )
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "test-key")
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+
+    queue_records = [
+        {
+            "id": 701,
+            "downloadId": "abc123hash",
+            "title": "Dune.Part.Two.2024.2160p",
+            "status": "downloading",
+            "trackedDownloadStatus": "ok",
+            "trackedDownloadState": "downloading",
+            "size": 1000,
+            "sizeleft": 400,
+            "movie": {"id": 12, "title": "Dune: Part Two", "year": 2024, "tags": [10]},
+        }
+    ]
+    watchlist_state = [
+        {
+            "rating_key": "rk-dune-2",
+            "title": "Dune: Part Two",
+            "year": 2024,
+            "media_type": "movie",
+        }
+    ]
+    removed_watchlist_calls: list[tuple[str, str]] = []
+
+    async def fake_radarr_queue():
+        return list(queue_records)
+
+    async def fake_radarr_tags(username: str):
+        return {10} if username == linked_viewer.username.lower() else set()
+
+    async def fake_delete(queue_id: int, remove_from_client: bool = True, blocklist: bool = False):
+        queue_records[:] = [r for r in queue_records if r["id"] != queue_id]
+        return True
+
+    async def fake_get_watchlist(_token: str, *, limit: int = 50):
+        return list(watchlist_state)
+
+    async def fake_remove_from_watchlist(rating_key: str, token: str):
+        removed_watchlist_calls.append((rating_key, token))
+        watchlist_state[:] = [w for w in watchlist_state if w["rating_key"] != rating_key]
+        return True
+
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_radarr_tags)
+    monkeypatch.setattr(radarr, "delete_queue_item", fake_delete)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_get_watchlist)
+    monkeypatch.setattr(plex_discover, "remove_from_watchlist", fake_remove_from_watchlist)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    me_before = client.get("/api/requests/me")
+    assert me_before.status_code == 200
+    rows_before = me_before.json()["requests"]
+    assert len(rows_before) == 1
+    assert rows_before[0]["id"] == "dl-abc123hash"
+    assert rows_before[0]["rating_key"] == "rk-dune-2"
+
+    cancel_resp = client.post("/api/requests/dl-abc123hash/cancel")
+    assert cancel_resp.status_code == 200
+    body = cancel_resp.json()
+    assert body["ok"] is True
+    assert body["status"] == "cancelled"
+    assert body["partial_failure"] is False
+    assert body["message_key"] == "requests.cancelSuccess"
+    assert removed_watchlist_calls == [("rk-dune-2", "user-token-abc")]
+
+    me_after = client.get("/api/requests/me")
+    assert me_after.status_code == 200
+    assert me_after.json()["requests"] == []
+
+
+@pytest.mark.parametrize("backend_kind", ["sonarr", "qbittorrent"])
+def test_cancel_dl_hash_sonarr_and_qbittorrent_remove_watchlist(
+    client: TestClient, linked_viewer: User, monkeypatch, backend_kind: str
+):
+    """Cancelling a Sonarr-backed or direct qBittorrent-backed dl-<hash> card removes the
+    matching Plex Watchlist entry."""
+    removed_watchlist_keys: list[str] = []
+    watchlist_state = [
+        {
+            "rating_key": "rk-sev-show",
+            "title": "Severance",
+            "year": 2022,
+            "media_type": "show",
+        }
+    ]
+
+    async def fake_get_watchlist(_token: str, *, limit: int = 50):
+        return list(watchlist_state)
+
+    async def fake_remove_from_watchlist(rating_key: str, _token: str):
+        removed_watchlist_keys.append(rating_key)
+        watchlist_state[:] = [w for w in watchlist_state if w["rating_key"] != rating_key]
+        return True
+
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_get_watchlist)
+    monkeypatch.setattr(plex_discover, "remove_from_watchlist", fake_remove_from_watchlist)
+    monkeypatch.setattr(radarr, "base_url", None)
+
+    if backend_kind == "sonarr":
+        monkeypatch.setattr(sonarr, "base_url", "http://sonarr-test:8989")
+        monkeypatch.setattr(sonarr, "api_key", "test-key")
+        monkeypatch.setattr(qbittorrent, "base_url", None)
+
+        async def fake_sonarr_queue():
+            return [
+                {
+                    "id": 801,
+                    "downloadId": "sevhash999",
+                    "title": "Severance.S02E01.1080p",
+                    "series": {"id": 9, "title": "Severance", "tags": [15]},
+                }
+            ]
+
+        async def fake_sonarr_tags(username: str):
+            return {15} if username == linked_viewer.username.lower() else set()
+
+        async def fake_sonarr_delete(queue_id: int, remove_from_client: bool = True, blocklist: bool = False):
+            return queue_id == 801
+
+        monkeypatch.setattr(sonarr, "get_queue", fake_sonarr_queue)
+        monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_sonarr_tags)
+        monkeypatch.setattr(sonarr, "delete_queue_item", fake_sonarr_delete)
+    else:
+        monkeypatch.setattr(sonarr, "base_url", None)
+        monkeypatch.setattr(qbittorrent, "base_url", "http://qbittorrent-test:8080")
+
+        async def fake_dl_telemetry(_user):
+            return {
+                "available": True,
+                "downloads": [
+                    {
+                        "hash": "sevhash999",
+                        "name": "Severance - S02E01",
+                        "clean_title": "Severance - S02E01",
+                        "base_title": "Severance",
+                        "media_type": "show",
+                    }
+                ],
+            }
+
+        async def fake_qb_delete(torrent_hash: str, delete_files: bool = True):
+            return torrent_hash == "sevhash999" and delete_files
+
+        monkeypatch.setattr("app.routers.requests.get_filtered_download_telemetry", fake_dl_telemetry)
+        monkeypatch.setattr(qbittorrent, "delete_torrent", fake_qb_delete)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post("/api/requests/dl-sevhash999/cancel")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["partial_failure"] is False
+    assert body["message_key"] == "requests.cancelSuccess"
+    assert removed_watchlist_keys == ["rk-sev-show"]
+
+
+def test_cancel_dl_synth_removes_watchlist_and_prevents_reappearance(
+    client: TestClient, linked_viewer: User, monkeypatch
+):
+    """Cancelling a dl-synth-* card populates rating_key on /me, deletes the Arr queue record,
+    removes the matching Plex Watchlist item, and prevents a queued wl- card on follow-up /me."""
+    from app.integrations.downloads import get_filtered_download_telemetry
+
+    monkeypatch.setattr(
+        "app.routers.requests.get_filtered_download_telemetry",
+        get_filtered_download_telemetry,
+    )
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "test-key")
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+
+    queue_records = [
+        {
+            "id": 711,
+            "downloadId": "",
+            "title": "Arrival.2016.2160p",
+            "status": "downloading",
+            "trackedDownloadStatus": "ok",
+            "trackedDownloadState": "downloading",
+            "size": 1000,
+            "sizeleft": 500,
+            "movie": {"id": 22, "title": "Arrival", "year": 2016, "tags": [10]},
+        }
+    ]
+    watchlist_state = [
+        {
+            "rating_key": "rk-arrival-2016",
+            "title": "Arrival",
+            "year": 2016,
+            "media_type": "movie",
+        }
+    ]
+    removed_watchlist_calls: list[tuple[str, str]] = []
+
+    async def fake_radarr_queue():
+        return list(queue_records)
+
+    async def fake_radarr_tags(username: str):
+        return {10} if username == linked_viewer.username.lower() else set()
+
+    async def fake_delete(queue_id: int, remove_from_client: bool = True, blocklist: bool = False):
+        queue_records[:] = [r for r in queue_records if r["id"] != queue_id]
+        return True
+
+    async def fake_get_watchlist(_token: str, *, limit: int = 50):
+        return list(watchlist_state)
+
+    async def fake_remove_from_watchlist(rating_key: str, token: str):
+        removed_watchlist_calls.append((rating_key, token))
+        watchlist_state[:] = [w for w in watchlist_state if w["rating_key"] != rating_key]
+        return True
+
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_radarr_tags)
+    monkeypatch.setattr(radarr, "delete_queue_item", fake_delete)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_get_watchlist)
+    monkeypatch.setattr(plex_discover, "remove_from_watchlist", fake_remove_from_watchlist)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    me_before = client.get("/api/requests/me")
+    assert me_before.status_code == 200
+    rows_before = me_before.json()["requests"]
+    assert len(rows_before) == 1
+    synth_id = rows_before[0]["id"]
+    assert synth_id.startswith("dl-synth-")
+    assert rows_before[0]["rating_key"] == "rk-arrival-2016"
+
+    cancel_resp = client.post(f"/api/requests/{synth_id}/cancel")
+    assert cancel_resp.status_code == 200
+    body = cancel_resp.json()
+    assert body["ok"] is True
+    assert body["partial_failure"] is False
+    assert body["message_key"] == "requests.cancelSuccess"
+    assert removed_watchlist_calls == [("rk-arrival-2016", "user-token-abc")]
+
+    me_after = client.get("/api/requests/me")
+    assert me_after.status_code == 200
+    assert me_after.json()["requests"] == []
+
+
+def test_cancel_dl_and_dl_synth_watchlist_media_type_collision_safety(
+    client: TestClient, linked_viewer: User, monkeypatch
+):
+    """When a user has both a movie and a show with the same title on Plex Watchlist,
+    Loop 2 rating_key resolution and dl-/dl-synth- cancellation only match the same media_type."""
+    from app.integrations.downloads import get_filtered_download_telemetry
+
+    monkeypatch.setattr(
+        "app.routers.requests.get_filtered_download_telemetry",
+        get_filtered_download_telemetry,
+    )
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "test-key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr-test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "test-key")
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+
+    # Put the show FIRST in watchlist order to verify _WatchlistIndex doesn't shadow the movie.
+    watchlist_state = [
+        {"rating_key": "rk-fargo-show", "title": "Fargo", "year": 2014, "media_type": "show"},
+        {"rating_key": "rk-fargo-movie", "title": "Fargo", "year": 1996, "media_type": "movie"},
+    ]
+    radarr_queue = [
+        {
+            "id": 721,
+            "downloadId": "fargomoviehash",
+            "title": "Fargo.1996.1080p",
+            "status": "downloading",
+            "trackedDownloadStatus": "ok",
+            "trackedDownloadState": "downloading",
+            "size": 1000,
+            "sizeleft": 300,
+            "movie": {"id": 31, "title": "Fargo", "year": 1996, "tags": [10]},
+        }
+    ]
+    sonarr_queue: list[dict] = []
+    removed_keys: list[str] = []
+
+    async def fake_radarr_queue():
+        return list(radarr_queue)
+
+    async def fake_sonarr_queue():
+        return list(sonarr_queue)
+
+    async def fake_tags(username: str):
+        return {10} if username == linked_viewer.username.lower() else set()
+
+    async def fake_radarr_delete(queue_id: int, remove_from_client: bool = True, blocklist: bool = False):
+        radarr_queue[:] = [r for r in radarr_queue if r["id"] != queue_id]
+        return True
+
+    async def fake_sonarr_delete(queue_id: int, remove_from_client: bool = True, blocklist: bool = False):
+        sonarr_queue[:] = [r for r in sonarr_queue if r["id"] != queue_id]
+        return True
+
+    async def fake_get_watchlist(_token: str, *, limit: int = 50):
+        return list(watchlist_state)
+
+    async def fake_remove_from_watchlist(rating_key: str, _token: str):
+        removed_keys.append(rating_key)
+        watchlist_state[:] = [w for w in watchlist_state if w["rating_key"] != rating_key]
+        return True
+
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_tags)
+    monkeypatch.setattr(radarr, "delete_queue_item", fake_radarr_delete)
+    monkeypatch.setattr(sonarr, "get_queue", fake_sonarr_queue)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_tags)
+    monkeypatch.setattr(sonarr, "delete_queue_item", fake_sonarr_delete)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_get_watchlist)
+    monkeypatch.setattr(plex_discover, "remove_from_watchlist", fake_remove_from_watchlist)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+
+    # 1. Movie dl-<hash> card gets the movie rating_key and removes only rk-fargo-movie.
+    me_movie = client.get("/api/requests/me")
+    assert me_movie.status_code == 200
+    movie_row = next(r for r in me_movie.json()["requests"] if r["id"] == "dl-fargomoviehash")
+    assert movie_row["rating_key"] == "rk-fargo-movie"
+
+    resp_movie = client.post("/api/requests/dl-fargomoviehash/cancel")
+    assert resp_movie.status_code == 200
+    assert removed_keys == ["rk-fargo-movie"]
+    assert [w["rating_key"] for w in watchlist_state] == ["rk-fargo-show"]
+
+    # 2. Now put both back and test a hashless Sonarr show (dl-synth-*) removes only rk-fargo-show.
+    watchlist_state[:] = [
+        {"rating_key": "rk-fargo-movie", "title": "Fargo", "year": 1996, "media_type": "movie"},
+        {"rating_key": "rk-fargo-show", "title": "Fargo", "year": 2014, "media_type": "show"},
+    ]
+    sonarr_queue.append(
+        {
+            "id": 722,
+            "downloadId": "",
+            "title": "Fargo.S01E01.1080p",
+            "status": "downloading",
+            "trackedDownloadStatus": "ok",
+            "trackedDownloadState": "downloading",
+            "size": 1000,
+            "sizeleft": 400,
+            "series": {"id": 32, "title": "Fargo", "year": 2014, "tags": [10]},
+            "episode": {"seasonNumber": 1, "episodeNumber": 1},
+        }
+    )
+    removed_keys.clear()
+
+    me_show = client.get("/api/requests/me")
+    assert me_show.status_code == 200
+    show_row = next(r for r in me_show.json()["requests"] if str(r["id"]).startswith("dl-synth-"))
+    assert show_row["rating_key"] == "rk-fargo-show"
+
+    resp_show = client.post(f"/api/requests/{show_row['id']}/cancel")
+    assert resp_show.status_code == 200
+    assert removed_keys == ["rk-fargo-show"]
+    assert [w["rating_key"] for w in watchlist_state] == ["rk-fargo-movie"]
+
+
+@pytest.mark.parametrize("branch", ["dl-", "dl-synth-"])
+@pytest.mark.parametrize("fail_stage", ["remove", "lookup"])
+@pytest.mark.parametrize("error_kind", ["integration", "maintenance"])
+def test_cancel_dl_and_dl_synth_watchlist_partial_failure_and_maintenance(
+    client: TestClient,
+    linked_viewer: User,
+    monkeypatch,
+    branch: str,
+    fail_stage: str,
+    error_kind: str,
+):
+    """When Plex Watchlist lookup or removal fails or enters maintenance after active download
+    deletion, both dl- and dl-synth- return HTTP 200 with partial_failure or maintenance_services."""
+    from app.integrations.downloads import get_filtered_download_telemetry
+
+    monkeypatch.setattr(
+        "app.routers.requests.get_filtered_download_telemetry",
+        get_filtered_download_telemetry,
+    )
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "test-key")
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+
+    dl_id = "hash-partial-1" if branch == "dl-" else ""
+    record = {
+        "id": 731,
+        "downloadId": dl_id,
+        "title": "Oppenheimer.2023.2160p",
+        "status": "downloading",
+        "trackedDownloadStatus": "ok",
+        "trackedDownloadState": "downloading",
+        "size": 1000,
+        "sizeleft": 400,
+        "movie": {"id": 44, "title": "Oppenheimer", "year": 2023, "tags": [10]},
+    }
+    deleted_ids: list[int] = []
+
+    async def fake_radarr_queue():
+        return [record]
+
+    async def fake_radarr_tags(username: str):
+        return {10} if username == linked_viewer.username.lower() else set()
+
+    async def fake_delete(queue_id: int, remove_from_client: bool = True, blocklist: bool = False):
+        deleted_ids.append(queue_id)
+        return True
+
+    def make_exc() -> Exception:
+        if error_kind == "maintenance":
+            return ServiceMaintenanceError("plex-discover")
+        return IntegrationError("plex-discover", "upstream 502", status_code=502)
+
+    async def fake_get_watchlist(_token: str, *, limit: int = 50):
+        if fail_stage == "lookup":
+            raise make_exc()
+        return [
+            {
+                "rating_key": "rk-oppenheimer",
+                "title": "Oppenheimer",
+                "year": 2023,
+                "media_type": "movie",
+            }
+        ]
+
+    async def fake_remove_from_watchlist(_rk: str, _token: str):
+        if fail_stage == "remove":
+            raise make_exc()
+        return True
+
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_radarr_tags)
+    monkeypatch.setattr(radarr, "delete_queue_item", fake_delete)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_get_watchlist)
+    monkeypatch.setattr(plex_discover, "remove_from_watchlist", fake_remove_from_watchlist)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    if branch == "dl-":
+        target_id = "dl-hash-partial-1"
+    else:
+        # Temporarily return empty watchlist during /me so /me succeeds even when lookup fails.
+        async def empty_wl(_token: str, *, limit: int = 50):
+            return []
+
+        monkeypatch.setattr(plex_discover, "get_watchlist", empty_wl)
+        me_resp = client.get("/api/requests/me")
+        assert me_resp.status_code == 200
+        target_id = me_resp.json()["requests"][0]["id"]
+        assert target_id.startswith("dl-synth-")
+        monkeypatch.setattr(plex_discover, "get_watchlist", fake_get_watchlist)
+
+    resp = client.post(f"/api/requests/{target_id}/cancel")
+    assert resp.status_code == 200
+    assert deleted_ids == [731]
+
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["id"] == target_id
+    assert body["status"] == "cancelled"
+    if error_kind == "integration":
+        assert body["partial_failure"] is True
+        assert body["failed_services"] == ["plex_watchlist"]
+        assert body["message_key"] == "requests.cancelPartialWarning"
+    else:
+        assert body["partial_failure"] is False
+        assert body["warning"] is None
+        assert body["maintenance_services"] == ["plex_watchlist"]
+        assert "failed_services" not in body
+        assert body["message_key"] == "requests.cancelMaintenanceNote"
+
+
+@pytest.mark.parametrize("branch", ["dl-", "dl-synth-"])
+def test_cancel_dl_and_dl_synth_admin_ownership_scoping(
+    client: TestClient, owner: User, db: Session, monkeypatch, branch: str
+):
+    """Admin cancelling another user's download must NOT mutate the admin's own Plex Watchlist,
+    whereas admin cancelling their own tagged download DOES remove the item from their watchlist."""
+    from app.integrations.downloads import get_filtered_download_telemetry
+
+    owner.plex_token_encrypted = encrypt_token("owner-plex-token")
+    db.add(owner)
+    db.commit()
+    db.refresh(owner)
+
+    monkeypatch.setattr(
+        "app.routers.requests.get_filtered_download_telemetry",
+        get_filtered_download_telemetry,
+    )
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "test-key")
+    monkeypatch.setattr(sonarr, "base_url", None)
+    monkeypatch.setattr(qbittorrent, "base_url", None)
+
+    admin_tag_id = 10
+    other_user_tag_id = 20
+
+    current_record: dict = {
+        "id": 741,
+        "downloadId": "otheruserhash" if branch == "dl-" else "",
+        "title": "Interstellar.2014.2160p",
+        "status": "downloading",
+        "trackedDownloadStatus": "ok",
+        "trackedDownloadState": "downloading",
+        "size": 1000,
+        "sizeleft": 400,
+        "movie": {"id": 55, "title": "Interstellar", "year": 2014, "tags": [other_user_tag_id]},
+    }
+    deleted_ids: list[int] = []
+    removed_watchlist_calls: list[tuple[str, str]] = []
+
+    async def fake_radarr_queue():
+        return [current_record]
+
+    async def fake_radarr_tags(username: str):
+        return {admin_tag_id} if username == owner.username.lower() else {other_user_tag_id}
+
+    async def fake_delete(queue_id: int, remove_from_client: bool = True, blocklist: bool = False):
+        deleted_ids.append(queue_id)
+        return True
+
+    async def fake_get_watchlist(_token: str, *, limit: int = 50):
+        return [
+            {
+                "rating_key": "rk-admin-interstellar",
+                "title": "Interstellar",
+                "year": 2014,
+                "media_type": "movie",
+            }
+        ]
+
+    async def fake_remove_from_watchlist(rating_key: str, token: str):
+        removed_watchlist_calls.append((rating_key, token))
+        return True
+
+    monkeypatch.setattr(radarr, "get_queue", fake_radarr_queue)
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_radarr_tags)
+    monkeypatch.setattr(radarr, "delete_queue_item", fake_delete)
+    monkeypatch.setattr(plex_discover, "get_watchlist", fake_get_watchlist)
+    monkeypatch.setattr(plex_discover, "remove_from_watchlist", fake_remove_from_watchlist)
+
+    client.cookies.set(COOKIE_NAME, issue_session(owner.id))
+
+    if branch == "dl-":
+        target_id = "dl-otheruserhash"
+    else:
+        me_resp = client.get("/api/requests/me")
+        assert me_resp.status_code == 200
+        target_id = me_resp.json()["requests"][0]["id"]
+        assert target_id.startswith("dl-synth-")
+
+    # 1. Admin cancels ANOTHER user's download -> download deleted, admin watchlist untouched.
+    resp_other = client.post(f"/api/requests/{target_id}/cancel")
+    assert resp_other.status_code == 200
+    assert resp_other.json()["ok"] is True
+    assert deleted_ids == [741]
+    assert removed_watchlist_calls == []
+
+    # 2. Admin cancels THEIR OWN tagged download -> download deleted AND admin watchlist cleaned.
+    deleted_ids.clear()
+    current_record["movie"]["tags"] = [admin_tag_id]
+    resp_own = client.post(f"/api/requests/{target_id}/cancel")
+    assert resp_own.status_code == 200
+    assert resp_own.json()["ok"] is True
+    assert deleted_ids == [741]
+    assert removed_watchlist_calls == [("rk-admin-interstellar", "owner-plex-token")]
+
+
+
 
