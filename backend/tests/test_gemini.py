@@ -1403,3 +1403,98 @@ async def test_sse_error_all_models_exhausted_records_single_breaker_failure(
     assert events[-1].text == expected_error
     assert breaker.failures == 1
 
+
+async def test_gemini_aclose_closes_pool_and_resets_state(gemini_client):
+    """aclose() closes the active httpx pool, clears cached refs, and is idempotent."""
+    await gemini_client._get_sdk_client()
+    pool = gemini_client._httpx_client
+    assert pool is not None
+    assert not pool.is_closed
+    assert gemini_client._sdk_client is not None
+    assert gemini_client._sdk_key is not None
+    assert gemini_client._loop is not None
+
+    await gemini_client.aclose()
+    assert pool.is_closed
+    assert gemini_client._httpx_client is None
+    assert gemini_client._sdk_client is None
+    assert gemini_client._sdk_key is None
+    assert gemini_client._loop is None
+
+    # Second call is a safe no-op.
+    await gemini_client.aclose()
+    assert gemini_client._httpx_client is None
+
+    # Subsequent use allocates a fresh open pool.
+    await gemini_client._get_sdk_client()
+    new_pool = gemini_client._httpx_client
+    assert new_pool is not None
+    assert new_pool is not pool
+    assert not new_pool.is_closed
+    await gemini_client.aclose()
+    assert new_pool.is_closed
+
+
+async def test_gemini_aclose_noop_before_first_request():
+    """Calling aclose() before any Gemini request is a safe no-op."""
+    client = GeminiClient()
+    await client.aclose()
+    assert client._httpx_client is None
+    assert client._sdk_client is None
+    assert client._sdk_key is None
+    assert client._loop is None
+
+
+async def test_gemini_aclose_skips_client_owned_by_different_loop(gemini_client):
+    """If _httpx_client belongs to another event loop, skip awaiting it but clear refs."""
+    close_calls = 0
+
+    class _FakePool:
+        is_closed = False
+
+        async def aclose(self) -> None:
+            nonlocal close_calls
+            close_calls += 1
+
+    gemini_client._httpx_client = _FakePool()  # type: ignore[assignment]
+    gemini_client._loop = object()  # type: ignore[assignment]
+    gemini_client._sdk_client = object()  # type: ignore[assignment]
+    gemini_client._sdk_key = ("key", "https://example.com", "v1")
+
+    await gemini_client.aclose()
+
+    assert close_calls == 0
+    assert gemini_client._httpx_client is None
+    assert gemini_client._sdk_client is None
+    assert gemini_client._sdk_key is None
+    assert gemini_client._loop is None
+
+
+async def test_gemini_aclose_suppresses_close_exception_and_resets_state(gemini_client):
+    """Errors from _httpx_client.aclose() are suppressed and cached refs are still cleared."""
+    import asyncio
+
+    close_calls = 0
+
+    class _FailingPool:
+        is_closed = False
+
+        async def aclose(self) -> None:
+            nonlocal close_calls
+            close_calls += 1
+            raise RuntimeError("pool close error")
+
+    gemini_client._httpx_client = _FailingPool()  # type: ignore[assignment]
+    gemini_client._loop = asyncio.get_running_loop()
+    gemini_client._sdk_client = object()  # type: ignore[assignment]
+    gemini_client._sdk_key = ("key", "https://example.com", "v1")
+
+    await gemini_client.aclose()
+
+    assert close_calls == 1
+    assert gemini_client._httpx_client is None
+    assert gemini_client._sdk_client is None
+    assert gemini_client._sdk_key is None
+    assert gemini_client._loop is None
+
+
