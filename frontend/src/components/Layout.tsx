@@ -29,21 +29,16 @@ import { usePolling } from "../hooks/usePolling";
 import { announceTabReselect } from "../hooks/useTabReselect";
 import {
   TabSwipeLeadingContext,
-  useTabSwipe,
   type TabSwipeLeadingHandler,
-} from "../hooks/useTabSwipe";
+} from "../hooks/tabSwipeShared";
 import { setOwnerNameVariable } from "../i18n";
 import { isIOS } from "../utils/platform";
 import { clearPushSyncFingerprint, syncPush } from "../utils/push";
+import { retryableLazy as lazy } from "../utils/retryableLazy";
 import { scrollElementTo } from "../utils/scroll";
 import { Ambient } from "./Ambient";
 import { Avatar } from "./Avatar";
-import {
-  ChunkErrorBoundary,
-  ChunkOverlayLoading,
-  SilentToastAnnouncer,
-  retryableLazy as lazy,
-} from "./ChunkErrorBoundary";
+import ErrorBoundary from "./ErrorBoundary";
 import { BookIcon, BookmarkIcon, ChatIcon, ShieldIcon, SubtitlesIcon } from "./Icons";
 import type { ReportIssueContext, ReportIssueResult } from "./ReportIssueSheet";
 import { SidebarSlotProvider } from "./SidebarSlot";
@@ -51,10 +46,7 @@ import { SkipToContentLink } from "./SkipToContentLink";
 import { StatusBannerSlot, useActiveStatusBanner } from "./StatusBannerSlot";
 import type { ToastData } from "./Toast";
 
-const ReportIssueSheet = lazy(() => import("./ReportIssueSheet"));
-const LazyToast = lazy(() =>
-  import("./Toast").then((m) => ({ default: m.Toast })),
-);
+const LayoutReportHost = lazy(() => import("./LayoutReportHost"));
 
 export interface OpenReportIssueOptions {
   initialSummary?: string;
@@ -110,6 +102,7 @@ export default function Layout({
   const [hasShownReportToast, setHasShownReportToast] = useState(false);
 
   const openReportIssue = useCallback((options: OpenReportIssueOptions = {}) => {
+    LayoutReportHost.reset();
     setReportOptions(options);
     setReportRequestKey((k) => k + 1);
     setHasOpenedReport(true);
@@ -120,8 +113,13 @@ export default function Layout({
     setReportOpen(false);
   }, []);
 
+  const closeReportToast = useCallback(() => {
+    setReportToast(null);
+  }, []);
+
   const handleReportSubmitted = useCallback(
     (result: ReportIssueResult) => {
+      LayoutReportHost.reset();
       setReportOpen(false);
       const message =
         result.message ||
@@ -292,15 +290,78 @@ export default function Layout({
     // The routes are fixed; only their labels follow the language.
     [],
   );
-  useTabSwipe({
-    mainRef,
-    pillRef: mobilePillRef,
+  const swipeStateRef = useRef({
     routes: swipeRoutes,
     index: swipeRoutes.indexOf(location.pathname),
     navigate,
-    leading: swipeLeadingRef,
     prefetch: prefetchRoute,
   });
+  swipeStateRef.current = {
+    routes: swipeRoutes,
+    index: swipeRoutes.indexOf(location.pathname),
+    navigate,
+    prefetch: prefetchRoute,
+  };
+  const swipeEnabled = swipeStateRef.current.index >= 0;
+
+  useEffect(() => {
+    const main = mainRef.current;
+    if (!swipeEnabled || !main || typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const narrow = window.matchMedia("(max-width: 1023px)");
+    let cancelled = false;
+    let loading = false;
+    let detach: (() => void) | null = null;
+
+    const loadAndAttach = () => {
+      if (cancelled || loading || detach || !narrow.matches) return;
+      loading = true;
+      void import("../hooks/useTabSwipe")
+        .then(({ attachTabSwipe }) => {
+          loading = false;
+          if (cancelled || !narrow.matches || detach) return;
+          detach = attachTabSwipe({
+            main,
+            getPill: () => mobilePillRef.current,
+            getState: () => swipeStateRef.current,
+            leading: swipeLeadingRef,
+          });
+        })
+        .catch(() => {
+          loading = false;
+        });
+    };
+
+    const onMediaChange = () => {
+      if (narrow.matches) {
+        loadAndAttach();
+      } else if (detach) {
+        detach();
+        detach = null;
+      }
+    };
+
+    if (narrow.matches) {
+      loadAndAttach();
+    }
+    if (typeof narrow.addEventListener === "function") {
+      narrow.addEventListener("change", onMediaChange);
+    } else if (typeof narrow.addListener === "function") {
+      narrow.addListener(onMediaChange);
+    }
+
+    return () => {
+      cancelled = true;
+      if (typeof narrow.removeEventListener === "function") {
+        narrow.removeEventListener("change", onMediaChange);
+      } else if (typeof narrow.removeListener === "function") {
+        narrow.removeListener(onMediaChange);
+      }
+      detach?.();
+      detach = null;
+    };
+  }, [swipeEnabled]);
 
   // Tapping the tab you are already on goes back to the top of it, as on
   // iOS. From a screen deeper in the section (a guide, Server under Profile)
@@ -523,45 +584,27 @@ export default function Layout({
         </nav>
       </div>
 
-      {hasOpenedReport && (
-        <ChunkErrorBoundary
-          variant="overlay"
-          active={reportOpen}
-          resetKey={`${reportOpen}-${reportRequestKey}`}
-          onRetry={ReportIssueSheet.reset}
-          onDismiss={closeReportIssue}
-        >
-          <Suspense fallback={reportOpen ? <ChunkOverlayLoading /> : null}>
-            <ReportIssueSheet
-              open={reportOpen}
-              onClose={closeReportIssue}
-              onSubmitted={handleReportSubmitted}
-              username={user?.username || ""}
-              ownerName={ownerName}
-              conversationId={reportOptions.conversationId ?? null}
-              initialSummary={reportOptions.initialSummary ?? ""}
-              fallbackSession={reportOptions.fallbackSession ?? null}
-              context={reportOptions.context ?? null}
-              description={reportOptions.description}
-              placeholder={reportOptions.placeholder}
-              onSubmit={reportOptions.onSubmit}
-              requestKey={reportRequestKey}
-            />
-          </Suspense>
-        </ChunkErrorBoundary>
-      )}
-
-      {hasShownReportToast && (
-        <ChunkErrorBoundary
-          variant="silent"
-          resetKey={reportToast?.id ?? "none"}
-          onRetry={LazyToast.reset}
-          fallback={<SilentToastAnnouncer toast={reportToast} />}
+      {(hasOpenedReport || hasShownReportToast) && (
+        <ErrorBoundary
+          resetKey={`${reportOpen}-${reportRequestKey}-${reportToast?.id ?? "none"}`}
+          onRetry={LayoutReportHost.reset}
         >
           <Suspense fallback={null}>
-            <LazyToast toast={reportToast} onClose={() => setReportToast(null)} />
+            <LayoutReportHost
+              hasOpenedReport={hasOpenedReport}
+              reportOpen={reportOpen}
+              reportRequestKey={reportRequestKey}
+              reportOptions={reportOptions}
+              username={user?.username || ""}
+              ownerName={ownerName}
+              closeReportIssue={closeReportIssue}
+              handleReportSubmitted={handleReportSubmitted}
+              hasShownReportToast={hasShownReportToast}
+              reportToast={reportToast}
+              onCloseReportToast={closeReportToast}
+            />
           </Suspense>
-        </ChunkErrorBoundary>
+        </ErrorBoundary>
       )}
     </div>
   );

@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const appSrc = fs.readFileSync(path.join(root, "src/App.tsx"), "utf8");
+const layoutSrc = fs.readFileSync(path.join(root, "src/components/Layout.tsx"), "utf8");
 const chatSrc = fs.readFileSync(path.join(root, "src/pages/Chat.tsx"), "utf8");
 const chatWidgetsSrc = fs.readFileSync(path.join(root, "src/components/ChatWidgets.tsx"), "utf8");
 const guidesSrc = fs.readFileSync(path.join(root, "src/pages/Guides.tsx"), "utf8");
@@ -54,6 +55,25 @@ checkNoStaticImport(appSrc, "src/App.tsx", "\\./pages/Chat", "ChatPage (./pages/
 checkNoStaticImport(appSrc, "src/App.tsx", "\\./pages/Login", "LoginPage (./pages/Login)");
 checkHasLazyImport(appSrc, "src/App.tsx", "\\./pages/Chat", "ChatPage (./pages/Chat)");
 checkHasLazyImport(appSrc, "src/App.tsx", "\\./pages/Login", "LoginPage (./pages/Login)");
+
+checkNoStaticImport(
+  layoutSrc,
+  "src/components/Layout.tsx",
+  "\\./ChunkErrorBoundary",
+  "ChunkErrorBoundary (./ChunkErrorBoundary)",
+);
+checkNoStaticImport(
+  layoutSrc,
+  "src/components/Layout.tsx",
+  "\\.\\./hooks/useTabSwipe",
+  "useTabSwipe (../hooks/useTabSwipe)",
+);
+checkHasLazyImport(
+  layoutSrc,
+  "src/components/Layout.tsx",
+  "\\./LayoutReportHost",
+  "LayoutReportHost (./LayoutReportHost)",
+);
 
 checkNoStaticImport(
   chatSrc,
@@ -445,6 +465,11 @@ if (!fs.existsSync(assetsDir)) {
     failures.push(`Monolithic ui-shared chunk must not be emitted (${legacyUiShared})`);
   }
 
+  const legacyCoreShared = files.find((f) => /^core-shared-[^.]+\.js$/.test(f));
+  if (legacyCoreShared) {
+    failures.push(`Legacy core-shared chunk must not be emitted (${legacyCoreShared})`);
+  }
+
   const uiDomainChunks = [
     "ui-primitives",
     "ui-notifications",
@@ -456,6 +481,8 @@ if (!fs.existsSync(assetsDir)) {
 
   const requiredAsyncChunks = [
     ...lazyRouteChunks,
+    "lazy-shared",
+    "useTabSwipe",
     "Markdown",
     "ChatWidgets",
     "AdminChatWidgets",
@@ -486,6 +513,24 @@ if (!fs.existsSync(assetsDir)) {
     const entryCode = fs.readFileSync(path.join(assetsDir, entryChunk), "utf8");
     for (const [name, chunkFile] of Object.entries(foundChunks)) {
       checkNoStaticChunkEdge(`Entry chunk ${entryChunk}`, entryCode, name, chunkFile);
+    }
+  }
+
+  const distIndexHtmlPath = path.join(root, "dist/index.html");
+  if (!fs.existsSync(distIndexHtmlPath)) {
+    failures.push("dist/index.html not found — run `vite build` first");
+  } else {
+    const distIndexHtml = fs.readFileSync(distIndexHtmlPath, "utf8");
+    const linkTagRe = /<link\b[^>]*>/gi;
+    let linkMatch;
+    while ((linkMatch = linkTagRe.exec(distIndexHtml)) !== null) {
+      const tag = linkMatch[0];
+      if (!/\brel=["']modulepreload["']/i.test(tag)) continue;
+      const hrefMatch = /\bhref=["']([^"']+)["']/i.exec(tag);
+      const href = hrefMatch?.[1] ?? "";
+      if (/(?:^|\/)(?:core-shared|lazy-shared|useTabSwipe|LayoutReportHost)-[^./]+\.js$/.test(href)) {
+        failures.push(`dist/index.html must not eagerly modulepreload ${href}`);
+      }
     }
   }
 
@@ -720,5 +765,5 @@ if (failures.length > 0) {
 }
 
 console.log(
-  "Chunk split verification passed: Chat, Login, Markdown (<=25 kB raw), ChatWidgets (<=38 kB raw), AdminChatWidgets, ChatConfirmationCards, ui-primitives (<=10 kB), ui-notifications (<=10 kB), ui-sheet (<=12 kB), Toast (<=13 kB), PWAInstallPrompt (<=4 kB), PWAInstallModal (<=4 kB), media-shared, Admin + 8 lazy tabs, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks, and all lazy routes stay within 6 non-vendor chunks.",
+  "Chunk split verification passed: Chat, Login, lazy-shared, useTabSwipe, Markdown (<=25 kB raw), ChatWidgets (<=38 kB raw), AdminChatWidgets, ChatConfirmationCards, ui-primitives (<=10 kB), ui-notifications (<=10 kB), ui-sheet (<=12 kB), Toast (<=13 kB), PWAInstallPrompt (<=4 kB), PWAInstallModal (<=4 kB), media-shared, Admin + 8 lazy tabs, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks, dist/index.html preloads no lazy-shared/core-shared chunk, and all lazy routes stay within 6 non-vendor chunks.",
 );

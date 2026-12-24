@@ -12,6 +12,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const frontendDir = path.resolve(__dirname, "..");
 
 const layoutSrc = fs.readFileSync(path.join(frontendDir, "src/components/Layout.tsx"), "utf8");
+const layoutReportHostSrc = fs.readFileSync(
+  path.join(frontendDir, "src/components/LayoutReportHost.tsx"),
+  "utf8",
+);
 const chatSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Chat.tsx"), "utf8");
 const requestsSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Requests.tsx"), "utf8");
 const guidesSrc =
@@ -27,11 +31,12 @@ const apiSrc = fs.readFileSync(path.join(frontendDir, "src/api.ts"), "utf8");
 const i18nSrc = fs.readFileSync(path.join(frontendDir, "src/i18n.ts"), "utf8");
 
 test("Layout.tsx provides global useReportIssue hook with lazy-loaded ReportIssueSheet and Toast", () => {
-  assert.match(layoutSrc, /const ReportIssueSheet = lazy\(\(\) => import\("\.\/ReportIssueSheet"\)\)/);
-  assert.match(layoutSrc, /const LazyToast = lazy\(/);
+  assert.match(layoutSrc, /const LayoutReportHost = lazy\(\(\) => import\("\.\/LayoutReportHost"\)\)/);
   assert.match(layoutSrc, /export function useReportIssue\(/);
-  assert.match(layoutSrc, /<ReportIssueSheet[\s\S]*onSubmitted=\{handleReportSubmitted\}/);
-  assert.match(layoutSrc, /<LazyToast toast=\{reportToast\}/);
+  assert.match(layoutReportHostSrc, /const ReportIssueSheet = lazy\(\(\) => import\("\.\/ReportIssueSheet"\)\)/);
+  assert.match(layoutReportHostSrc, /const LazyToast = lazy\(/);
+  assert.match(layoutReportHostSrc, /<ReportIssueSheet[\s\S]*onSubmitted=\{handleReportSubmitted\}/);
+  assert.match(layoutReportHostSrc, /<LazyToast toast=\{reportToast\}/);
 });
 
 test("Chat.tsx routes escalation chips and widgets to global report sheet without location.state.escalate", () => {

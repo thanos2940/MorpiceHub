@@ -1,6 +1,4 @@
 import {
-  createContext,
-  useContext,
   useEffect,
   useRef,
   type MutableRefObject,
@@ -17,56 +15,35 @@ import {
 import { haptic } from "../utils/haptics";
 import { isModalOpen } from "../utils/platform";
 import { prefersReducedMotion } from "../utils/scroll";
+import {
+  TAB_SWIPE_COMMIT_FRACTION,
+  TAB_SWIPE_COMMIT_VELOCITY,
+  TAB_SWIPE_EASE,
+  TabSwipeLeadingContext,
+  tabSwipeCommits,
+  useTabSwipeLeading,
+  type TabSwipeLeadingHandler,
+  type TabSwipeLeadingRegistry,
+} from "./tabSwipeShared";
 
-/** A quarter of the screen commits, as does a quick flick past 40 px. */
-export const TAB_SWIPE_COMMIT_FRACTION = 0.25;
-export const TAB_SWIPE_COMMIT_VELOCITY = 0.45; // px per ms
+export {
+  TAB_SWIPE_COMMIT_FRACTION,
+  TAB_SWIPE_COMMIT_VELOCITY,
+  TAB_SWIPE_EASE,
+  TabSwipeLeadingContext,
+  tabSwipeCommits,
+  useTabSwipeLeading,
+  type TabSwipeLeadingHandler,
+  type TabSwipeLeadingRegistry,
+};
+
 /** Movement before the gesture picks a direction; vertical wins ties. */
 export const TAB_SWIPE_LOCK_PX = 10;
 /** Starts this close to a screen edge belong to the system back gesture. */
 export const TAB_SWIPE_EDGE_PX = 20;
 /** Past the last tab the page only gives a little, so the end is felt. */
 const RUBBER_BAND = 0.3;
-/** The prototype's pager curve: quick off the mark, long soft landing. */
-export const TAB_SWIPE_EASE = "cubic-bezier(0.22, 0.9, 0.24, 1)";
 const SETTLE_MS = 380;
-
-/**
- * What swiping right on the first tab does instead of moving to a tab that
- * isn't there. The chat registers one that pulls out its History drawer.
- */
-export interface TabSwipeLeadingHandler {
-  start: () => void;
-  move: (dx: number) => void;
-  end: (commit: boolean) => void;
-}
-
-export interface TabSwipeLeadingRegistry {
-  current: TabSwipeLeadingHandler | null;
-}
-
-export const TabSwipeLeadingContext = createContext<TabSwipeLeadingRegistry | null>(null);
-
-/** Registers the first tab's swipe-right handler while `handler` is set. */
-export function useTabSwipeLeading(handler: TabSwipeLeadingHandler | null): void {
-  const registry = useContext(TabSwipeLeadingContext);
-  const handlerRef = useRef(handler);
-  handlerRef.current = handler;
-  const enabled = Boolean(handler);
-
-  useEffect(() => {
-    if (!registry || !enabled) return;
-    const proxy: TabSwipeLeadingHandler = {
-      start: () => handlerRef.current?.start(),
-      move: (dx) => handlerRef.current?.move(dx),
-      end: (commit) => handlerRef.current?.end(commit),
-    };
-    registry.current = proxy;
-    return () => {
-      if (registry.current === proxy) registry.current = null;
-    };
-  }, [registry, enabled]);
-}
 
 /**
  * Text fields, sliders, an open swipe row and anything that scrolls sideways
@@ -106,16 +83,6 @@ export function hasActiveTextSelection(): boolean {
     return selection.rangeCount > 0;
   }
   return selection.toString().length > 0;
-}
-
-/** Whether a release at `dx` after `ms` milliseconds moves on. */
-export function tabSwipeCommits(dx: number, ms: number, width: number): boolean {
-  const distance = Math.abs(dx);
-  const velocity = distance / Math.max(1, ms);
-  return (
-    distance > width * TAB_SWIPE_COMMIT_FRACTION ||
-    (distance > 40 && velocity > TAB_SWIPE_COMMIT_VELOCITY)
-  );
 }
 
 export interface TabSwipeState {

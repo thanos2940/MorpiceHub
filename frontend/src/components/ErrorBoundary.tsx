@@ -9,6 +9,8 @@ interface Props {
   children: ReactNode;
   /** Changing this clears the error — used to recover on navigation. */
   resetKey?: string;
+  /** Optional callback invoked before resetting error state on Retry. */
+  onRetry?: () => void;
 }
 
 interface State {
@@ -73,6 +75,7 @@ export default class ErrorBoundary extends Component<Props, State> {
     // Navigating away from a broken page should give the user a working app
     // again rather than a sticky error screen.
     if (this.state.error && prev.resetKey !== this.props.resetKey) {
+      this.props.onRetry?.();
       this.setState({ error: null });
     }
   }
@@ -112,7 +115,10 @@ export default class ErrorBoundary extends Component<Props, State> {
           <div className="mt-8 flex w-full flex-col gap-2.5">
             <button
               type="button"
-              onClick={() => this.setState({ error: null })}
+              onClick={() => {
+                this.props.onRetry?.();
+                this.setState({ error: null });
+              }}
               className="btn btn-lg btn-filled w-full"
             >
               {retry}
