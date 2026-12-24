@@ -5,17 +5,21 @@ import { useTranslation } from "react-i18next";
 import {
   claimGestureLock,
   getGestureLock,
+  PULL_AXIS_LOCK_PX,
   releaseGestureLock,
   resetGestureLock,
+  resolvePullAxis,
+  type PullAxis,
 } from "../utils/gestureLock";
 import { haptic } from "../utils/haptics";
 import { isModalOpen, isTouchDevice } from "../utils/platform";
 import { ArrowDownIcon, Spinner } from "./Icons";
 
+export { PULL_AXIS_LOCK_PX, resolvePullAxis, type PullAxis };
+
 const THRESHOLD = 64; // px of (damped) pull that arms a refresh
 const MAX_PULL = 110;
 const MIN_SPIN_MS = 600; // long enough to register as "it did something"
-const PULL_LOCK_PX = 10; // movement before claiming vertical ownership
 
 type PullPhase = "idle" | "armed" | "refreshing";
 
@@ -36,7 +40,7 @@ export function attachPullToRefresh({
 }: AttachPullToRefreshOptions): () => void {
   let startX: number | null = null;
   let startY: number | null = null;
-  let locked = false;
+  let axis: PullAxis = "rejected";
   let armed = false;
   let current = 0;
   let busy = false;
@@ -67,9 +71,8 @@ export function attachPullToRefresh({
   };
 
   const resetPull = () => {
-    startX = null;
-    startY = null;
-    locked = false;
+    startX = startY = null;
+    axis = "rejected";
     armed = false;
     current = 0;
     if (rafId !== null) {
@@ -81,35 +84,39 @@ export function attachPullToRefresh({
   };
 
   const onStart = (event: TouchEvent) => {
+    resetGestureLock();
     if (event.touches.length !== 1) {
-      resetGestureLock();
-      if (startY !== null || locked || armed || current > 0) {
-        resetPull();
-      }
+      if (startY !== null || axis === "vertical" || armed || current > 0) resetPull();
       return;
     }
-    resetGestureLock();
-    startX = null;
-    startY = null;
-    locked = false;
-    if (busy || scroller.scrollTop > 0) return;
-    if (isModalOpen()) return;
-    startX = event.touches[0].clientX;
-    startY = event.touches[0].clientY;
+    startX = startY = null;
+    axis = "rejected";
+    if (busy || scroller.scrollTop > 0 || isModalOpen()) return;
+    const touch = event.touches[0];
+    startX = touch.clientX;
+    startY = touch.clientY;
+    axis = "pending";
     armed = false;
   };
 
   const onMove = (event: TouchEvent) => {
-    if (startY === null || startX === null) return;
+    if (startX === null || startY === null || axis === "rejected") return;
     if (event.defaultPrevented || getGestureLock() === "horizontal") {
-      if (locked) releaseGestureLock("vertical");
-      resetPull();
-      return;
+      if (axis === "vertical") releaseGestureLock("vertical");
+      return resetPull();
     }
     const touch = event.touches[0];
     if (!touch) return;
     const dx = touch.clientX - startX;
     const dy = touch.clientY - startY;
+
+    if (axis === "pending") {
+      if (scroller.scrollTop > 0) return resetPull();
+      axis = resolvePullAxis(axis, dx, dy);
+      if (axis === "pending") return;
+      if (axis === "rejected" || !claimGestureLock("vertical")) return resetPull();
+    }
+
     if (scroller.scrollTop > 0 || dy <= 0) {
       if (current) {
         current = 0;
@@ -120,18 +127,6 @@ export function attachPullToRefresh({
         setPhase("idle");
       }
       return;
-    }
-    if (!locked) {
-      if (Math.abs(dx) < PULL_LOCK_PX && dy < PULL_LOCK_PX) return;
-      if (dy <= Math.abs(dx)) {
-        resetPull();
-        return;
-      }
-      if (!claimGestureLock("vertical")) {
-        resetPull();
-        return;
-      }
-      locked = true;
     }
     current = Math.min(MAX_PULL, dy * 0.5);
     scheduleVisual(false);
@@ -148,9 +143,9 @@ export function attachPullToRefresh({
   const onEnd = async () => {
     releaseGestureLock("vertical");
     if (startY === null) return;
-    startX = null;
-    startY = null;
-    locked = false;
+    startX = startY = null;
+    axis = "rejected";
+    if (!armed && current === 0 && rafId === null) return;
     if (armed) {
       armed = false;
       busy = true;
@@ -177,7 +172,7 @@ export function attachPullToRefresh({
 
   const onCancel = () => {
     releaseGestureLock("vertical");
-    if (startY === null && !locked && !armed && current === 0) return;
+    if (startY === null && axis !== "vertical" && !armed && current === 0) return;
     resetPull();
   };
 

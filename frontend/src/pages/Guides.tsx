@@ -285,7 +285,7 @@ export default function GuidesPage() {
       warmGuideContent(wizardSelectedGuide.id, lang);
     };
     return (
-      <div ref={rootRef} className={`${pageClass} animate-push-in`}>
+      <div ref={rootRef} data-no-tab-swipe="" className={`${pageClass} animate-push-in`}>
         <NavBar
           title={wizardSelectedGuide.title[lang]}
           large

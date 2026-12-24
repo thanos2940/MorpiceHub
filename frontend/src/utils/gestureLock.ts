@@ -7,6 +7,21 @@
  * multi-touch start, and unmount so gestures can never become stuck.
  */
 export type GestureAxis = "horizontal" | "vertical";
+export const PULL_AXIS_LOCK_PX = 10; // movement before committing to vertical pull vs rejecting
+export type PullAxis = "pending" | "vertical" | "rejected";
+
+/**
+ * Decides whether a touch starting at the top of a list is a downward pull or
+ * should be rejected (horizontal swipe / diagonal tie / upward scroll).
+ */
+export function resolvePullAxis(axis: PullAxis, dx: number, dy: number): PullAxis {
+  if (axis !== "pending") return axis;
+  const absX = Math.abs(dx);
+  const absY = Math.abs(dy);
+  if (absX < PULL_AXIS_LOCK_PX && absY < PULL_AXIS_LOCK_PX) return "pending";
+  if (dy <= 0 || absX >= absY) return "rejected";
+  return "vertical";
+}
 
 let activeAxis: GestureAxis | null = null;
 

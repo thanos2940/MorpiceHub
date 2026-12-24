@@ -2741,7 +2741,7 @@ export default function RequestsPage() {
   const pullRefreshes = isTouchDevice();
 
   return (
-    <div className="pb-tabbar">
+    <div className="pb-tabbar" data-no-tab-swipe={searchActive ? "" : undefined}>
       <PullToRefresh onRefresh={() => refreshAll(true)} />
       <NavBar
         title={t("requests.title")}
