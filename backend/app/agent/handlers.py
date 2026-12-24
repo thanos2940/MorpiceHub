@@ -3573,6 +3573,174 @@ def _my_recent_requests(ctx: ToolContext, item: dict) -> list[dict]:
     return entries
 
 
+def _subtitle_service_label(service: str, locale: str) -> str:
+    en_label, el_label, _ = _MAINTENANCE_SERVICE_LABELS.get(
+        service,
+        ("This service", "Αυτή η υπηρεσία", False),
+    )
+    return el_label if locale == "el" else en_label
+
+
+def _subtitle_outage_service_key(services: list[str]) -> str:
+    unique = list(dict.fromkeys(s for s in services if s))
+    if len(unique) == 1 and unique[0] in ("radarr", "sonarr"):
+        return unique[0]
+    return "media"
+
+
+def _build_subtitle_library_unavailable_result(
+    service: str,
+    title: str,
+    locale: str = "en",
+) -> dict[str, Any]:
+    en_label, el_label, is_plural = _MAINTENANCE_SERVICE_LABELS.get(
+        service,
+        ("This service", "Αυτή η υπηρεσία", False),
+    )
+    if locale == "el":
+        adj = "διαθέσιμες" if is_plural else "διαθέσιμη"
+        error = (
+            f"{el_label} δεν είναι προσωρινά {adj}, οπότε δεν ήταν δυνατό να ελεγχθεί "
+            f"η βιβλιοθήκη για «{title}». Δοκίμασε ξανά σε λίγο."
+        )
+    else:
+        verb = "are" if is_plural else "is"
+        error = (
+            f"{en_label} {verb} temporarily unavailable, so the library could not be checked "
+            f"for '{title}'. Please try again shortly."
+        )
+    return {
+        "retryable": True,
+        "error": error,
+        "note": (
+            "The library could not be checked right now because a media service is unavailable. "
+            "Explain this plainly in the user's language and ask them to try again shortly. "
+            "Do NOT say the title is missing from the server, do NOT offer to request the title, "
+            "and do NOT call check_subtitles or request_subtitles again in this turn."
+        ),
+    }
+
+
+async def _resolve_subtitle_library_titles(
+    ctx: ToolContext,
+    title: str,
+    media_type: str | None = None,
+    year: int | None = None,
+) -> tuple[list[dict], dict[str, Any] | None, Callable[[dict[str, Any]], dict[str, Any]]]:
+    """Resolve subtitle library candidates while classifying full and partial Arr outages."""
+    if subtitles.find_library_titles is not subtitles._default_find_library_titles:
+        patched_items = await subtitles._call_patched_find_library_titles(
+            title, media_type, year=year
+        )
+        result = subtitles.LibraryTitleSearchResult(
+            items=patched_items, degraded={}, maintenance=[]
+        )
+    else:
+        result = await subtitles.find_library_titles_with_status(title, media_type, year=year)
+    items = result.items
+    maintenance_services = list(
+        dict.fromkeys(s.strip().lower() for s in result.maintenance if s and s.strip())
+    )
+    breaker_map = {
+        s.strip().lower(): max(0, int(retry_after))
+        for s, retry_after in result.circuit_breaker.items()
+        if s and s.strip()
+    }
+    generic_degraded_services = list(
+        dict.fromkeys(
+            s.strip().lower()
+            for s in result.degraded
+            if s and s.strip() and s.strip().lower() not in breaker_map
+        )
+    )
+
+    def _noop(payload: dict[str, Any]) -> dict[str, Any]:
+        return payload
+
+    if not items:
+        if maintenance_services and not breaker_map and not generic_degraded_services:
+            service_key = _subtitle_outage_service_key(maintenance_services)
+            log.info(
+                "Subtitle library lookup skipped for %r: %s in maintenance mode",
+                title,
+                ", ".join(maintenance_services),
+            )
+            return [], build_maintenance_tool_result(service_key, ctx.locale), _noop
+        if breaker_map:
+            failed_services = [
+                *sorted(breaker_map),
+                *maintenance_services,
+                *generic_degraded_services,
+            ]
+            service_key = _subtitle_outage_service_key(failed_services)
+            max_retry = max(breaker_map.values())
+            log.info(
+                "Subtitle library lookup skipped for %r: circuit breaker open (%s, retry in %ds)",
+                title,
+                ", ".join(sorted(breaker_map)),
+                max_retry,
+            )
+            return [], build_circuit_breaker_tool_result(service_key, max_retry, ctx.locale), _noop
+        if generic_degraded_services:
+            failed_services = [*generic_degraded_services, *maintenance_services]
+            service_key = _subtitle_outage_service_key(failed_services)
+            unavail = _build_subtitle_library_unavailable_result(service_key, title, ctx.locale)
+            if maintenance_services:
+                maint_labels = [
+                    _subtitle_service_label(svc, ctx.locale) for svc in maintenance_services
+                ]
+                unavail["maintenance"] = True
+                unavail["maintenance_note"] = _partial_maintenance_note(maint_labels, ctx.locale)
+            return [], unavail, _noop
+        return [], None, _noop
+
+    if maintenance_services:
+        log.info(
+            "Subtitle library lookup partial maintenance for %r: %s",
+            title,
+            ", ".join(maintenance_services),
+        )
+    if breaker_map:
+        max_retry = max(breaker_map.values())
+        log.info(
+            "Subtitle library lookup partial circuit breaker for %r: %s (retry in %ds)",
+            title,
+            ", ".join(sorted(breaker_map)),
+            max_retry,
+        )
+
+    def _attach_partial(payload: dict[str, Any]) -> dict[str, Any]:
+        if maintenance_services:
+            maint_labels = [
+                _subtitle_service_label(svc, ctx.locale) for svc in maintenance_services
+            ]
+            payload["maintenance"] = True
+            payload["maintenance_note"] = _partial_maintenance_note(maint_labels, ctx.locale)
+        if breaker_map:
+            breaker_labels = [
+                _subtitle_service_label(svc, ctx.locale) for svc in sorted(breaker_map)
+            ]
+            max_retry = max(breaker_map.values())
+            payload["circuit_breaker_open"] = True
+            payload["retry_after"] = max_retry
+            payload["circuit_breaker_note"] = _partial_circuit_breaker_note(
+                breaker_labels, max_retry, ctx.locale
+            )
+        if generic_degraded_services:
+            degraded_labels = [
+                _subtitle_service_label(svc, ctx.locale) for svc in generic_degraded_services
+            ]
+            joined = ", ".join(degraded_labels)
+            payload["partial"] = (
+                f"Δεν ήταν δυνατός ο έλεγχος: {joined}."
+                if ctx.locale == "el"
+                else f"Could not check {joined}."
+            )
+        return payload
+
+    return items, None, _attach_partial
+
+
 async def check_subtitles(
     ctx: ToolContext,
     title: str,
@@ -3587,7 +3755,11 @@ async def check_subtitles(
     if not title or not title.strip():
         return {"error": "No title was provided."}
 
-    items = await subtitles.find_library_titles(title, media_type, year)
+    items, lookup_error, attach_partial = await _resolve_subtitle_library_titles(
+        ctx, title, media_type, year
+    )
+    if lookup_error is not None:
+        return lookup_error
     if not items:
         el = ctx.locale == "el"
         return {
@@ -3756,7 +3928,7 @@ async def check_subtitles(
                 ),
             )
         ]
-    return payload
+    return attach_partial(payload)
 
 
 def _download_service_labels(service: str) -> tuple[str, str, str, str, str]:
@@ -4729,7 +4901,11 @@ async def prepare_request_subtitles(
     if not omnisub.configured:
         return _SUBTITLES_OFF
 
-    items = await subtitles.find_library_titles(title, media_type, year)
+    items, lookup_error, attach_partial = await _resolve_subtitle_library_titles(
+        ctx, title, media_type, year
+    )
+    if lookup_error is not None:
+        return lookup_error
     if not items:
         return {
             "error": (
@@ -4759,9 +4935,10 @@ async def prepare_request_subtitles(
         if len(downloaded) == 1:
             season = downloaded[0]["season"]
         else:
-            return await _prepare_whole_show(
+            whole = await _prepare_whole_show(
                 item, card_item, retranslate, sent_note, confirm_label, locale=ctx.locale
             )
+            return whole if "error" in whole else attach_partial(whole)
 
     try:
         result = await subtitles.lookup(item, season, episodes or None)
@@ -4780,35 +4957,39 @@ async def prepare_request_subtitles(
         gaps = [e for e in rows if e.get("state") == "requestable"]
         if not redo:
             ep_summary = _summarize_subtitle_rows(_subtitle_rows(result))
-            return {
-                "nothing_to_redo": True,
-                "title": item["title"],
-                **ep_summary,
-                "note": (
-                    "None of these can be translated again — explain why from each "
-                    "episode's status (no English subtitle to start from, or no Greek yet: "
-                    "then a normal request fits). Do not say a request was made."
-                ),
-            }
+            return attach_partial(
+                {
+                    "nothing_to_redo": True,
+                    "title": item["title"],
+                    **ep_summary,
+                    "note": (
+                        "None of these can be translated again — explain why from each "
+                        "episode's status (no English subtitle to start from, or no Greek yet: "
+                        "then a normal request fits). Do not say a request was made."
+                    ),
+                }
+            )
         chosen = redo + gaps
         numbers = sorted(e["episode"] for e in chosen if e.get("episode") is not None)
         skipped = Counter(e.get("state") for e in rows if e not in chosen)
-        return {
-            "confirmation": {
-                **base,
-                "episodes": numbers or None,
-                "retranslate": True,
-                "skipped": dict(skipped),
-                "redo": len(redo),
-                "gaps": len(gaps),
-                "replaces_other": sum(1 for e in redo if e.get("origin") == "other"),
-                "beside_embedded": sum(1 for e in redo if e.get("origin") == "embedded"),
-            },
-            "confirm_button_label": confirm_label,
-            "will_retranslate": len(redo),
-            "will_also_fill": len(gaps),
-            "note": sent_note,
-        }
+        return attach_partial(
+            {
+                "confirmation": {
+                    **base,
+                    "episodes": numbers or None,
+                    "retranslate": True,
+                    "skipped": dict(skipped),
+                    "redo": len(redo),
+                    "gaps": len(gaps),
+                    "replaces_other": sum(1 for e in redo if e.get("origin") == "other"),
+                    "beside_embedded": sum(1 for e in redo if e.get("origin") == "embedded"),
+                },
+                "confirm_button_label": confirm_label,
+                "will_retranslate": len(redo),
+                "will_also_fill": len(gaps),
+                "note": sent_note,
+            }
+        )
 
     requestable = [e for e in rows if e.get("state") == "requestable"]
     if not requestable:
@@ -4833,16 +5014,18 @@ async def prepare_request_subtitles(
                 "(request_subtitles with retranslate=true). If the problem is timing, "
                 "walk them through the subtitle offset instead. Do not say a request was made."
             )
-        return out
+        return attach_partial(out)
 
     skipped = Counter(e.get("state") for e in rows if e.get("state") != "requestable")
     numbers = [e["episode"] for e in requestable if e.get("episode") is not None]
-    return {
-        "confirmation": {**base, "episodes": numbers or None, "skipped": dict(skipped)},
-        "confirm_button_label": confirm_label,
-        "will_request": len(requestable),
-        "note": sent_note,
-    }
+    return attach_partial(
+        {
+            "confirmation": {**base, "episodes": numbers or None, "skipped": dict(skipped)},
+            "confirm_button_label": confirm_label,
+            "will_request": len(requestable),
+            "note": sent_note,
+        }
+    )
 
 
 async def _prepare_whole_show(
@@ -4917,12 +5100,18 @@ async def prepare_fix_subtitle_timing(
     if not 50 <= amount <= 60_000:
         return {"error": "Ask how far off they were — between 0.05 and 60 seconds."}
 
-    items = await subtitles.find_library_titles(title, media_type, year)
+    items, lookup_error, attach_partial = await _resolve_subtitle_library_titles(
+        ctx, title, media_type, year
+    )
+    if lookup_error is not None:
+        return lookup_error
     if not items:
         return {"error": f"'{title}' is not on the server."}
     item = items[0]
     if item["media_type"] == "show" and (season is None or episode is None):
-        return {"error": "Ask which season and episode — a timing fix is for one episode at a time."}
+        return attach_partial(
+            {"error": "Ask which season and episode — a timing fix is for one episode at a time."}
+        )
 
     try:
         result = await subtitles.lookup(item, season, [episode] if item["media_type"] == "show" else None)
@@ -4930,29 +5119,33 @@ async def prepare_fix_subtitle_timing(
         return _subtitle_error(exc, ctx.locale)
     entry = next(iter(result.get("episodes") or []), None)
     if not entry or entry.get("state") != "available" or str(entry.get("detail") or "").startswith("embedded_"):
-        return {
-            "error": (
-                "There is no Greek subtitle file next to this video to move (subtitles inside "
-                "the video file can't be shifted). The player's offset still works for them."
-            )
-        }
+        return attach_partial(
+            {
+                "error": (
+                    "There is no Greek subtitle file next to this video to move (subtitles inside "
+                    "the video file can't be shifted). The player's offset still works for them."
+                )
+            }
+        )
 
     confirm_label = "Διόρθωση για όλους" if ctx.locale == "el" else "Fix for everyone"
-    return {
-        "confirmation": {
-            "kind": "fix_subtitle_timing",
-            "item": {k: item.get(k) for k in ("media_type", "title", "year", "tmdb_id", "tvdb_id", "poster")},
-            "season": season if item["media_type"] == "show" else None,
-            "episode": episode if item["media_type"] == "show" else None,
-            "direction": direction,
-            "amount_ms": amount,
-        },
-        "confirm_button_label": confirm_label,
-        "note": _confirm_note(
-            confirm_label,
-            "After confirming, the subtitles move for everyone, so they should set the player's offset back to 0.",
-        ),
-    }
+    return attach_partial(
+        {
+            "confirmation": {
+                "kind": "fix_subtitle_timing",
+                "item": {k: item.get(k) for k in ("media_type", "title", "year", "tmdb_id", "tvdb_id", "poster")},
+                "season": season if item["media_type"] == "show" else None,
+                "episode": episode if item["media_type"] == "show" else None,
+                "direction": direction,
+                "amount_ms": amount,
+            },
+            "confirm_button_label": confirm_label,
+            "note": _confirm_note(
+                confirm_label,
+                "After confirming, the subtitles move for everyone, so they should set the player's offset back to 0.",
+            ),
+        }
+    )
 
 
 # --------------------------------------------------------------------------

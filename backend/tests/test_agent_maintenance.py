@@ -12,7 +12,12 @@ from app.agent.handlers import ToolContext
 from app.agent.loop import _dispatch, execute_confirmation, pending
 from app.agent.prompt import build_system_instruction
 from app.integrations.arr import radarr, sonarr
-from app.integrations.base import IntegrationError, ServiceMaintenanceError
+from app.integrations.base import (
+    CircuitBreakerOpenError,
+    IntegrationError,
+    ServiceMaintenanceError,
+    set_service_maintenance,
+)
 from app.integrations.maintainerr import maintainerr
 from app.integrations.omnisub import OmnisubMaintenanceError, omnisub
 from app.integrations.plex import plex
@@ -634,3 +639,379 @@ def test_system_prompt_instructs_no_owner_escalation_on_maintenance(viewer: User
     instruction = build_system_instruction(viewer)
     assert "`maintenance: true`" in instruction
     assert "planned maintenance" in instruction.lower()
+
+
+# ---------------------------------------------------------------------------
+# 7. Subtitle library lookup outages (Radarr/Sonarr maintenance, circuit
+#    breaker, generic degraded, and partial single-Arr outages — EN + EL)
+# ---------------------------------------------------------------------------
+
+
+def _assert_no_internal_service_names(text: str) -> None:
+    lower = text.lower()
+    for internal in INTERNAL_SERVICE_NAMES:
+        assert internal not in lower, f"Leaked internal service name {internal!r} in {text!r}"
+
+
+def _assert_plain_circuit_breaker_text(text: str, retry_after: int, locale: str) -> None:
+    _assert_no_internal_service_names(text)
+    if locale == "el":
+        assert f"{retry_after} δευτερόλεπτα" in text
+    else:
+        assert f"{retry_after}s" in text
+
+
+@pytest.mark.asyncio
+async def test_find_library_titles_with_status_records_circuit_breaker_max_retry(
+    monkeypatch,
+    caplog,
+):
+    _configure_client(monkeypatch, radarr, "http://radarr.test")
+    _configure_client(monkeypatch, sonarr, "http://sonarr.test")
+    monkeypatch.setattr(
+        radarr,
+        "get_library_movies",
+        AsyncMock(side_effect=CircuitBreakerOpenError("radarr", 42)),
+    )
+    monkeypatch.setattr(
+        sonarr,
+        "get_library_series",
+        AsyncMock(
+            return_value=[
+                {
+                    "id": 10,
+                    "tvdbId": 371980,
+                    "title": "Severance",
+                    "year": 2022,
+                    "statistics": {"episodeFileCount": 9},
+                    "seasons": [{"seasonNumber": 1, "statistics": {"episodeFileCount": 9}}],
+                }
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        sonarr,
+        "lookup",
+        AsyncMock(side_effect=CircuitBreakerOpenError("sonarr", 19)),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="app.subtitles"):
+        # Query misses local title "Severance" so Sonarr runs external fallback and hits breaker.
+        result = await subtitles.find_library_titles_with_status("Unmatched Localized Title")
+
+    assert result.items == []
+    assert result.maintenance == []
+    assert result.circuit_breaker == {"radarr": 42, "sonarr": 19}
+    assert "radarr" in result.degraded
+    assert "sonarr" in result.degraded
+    assert _warnings_or_higher(caplog.records) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("check_subtitles", {"title": "Arrival", "media_type": "movie"}),
+        ("request_subtitles", {"title": "Arrival", "media_type": "movie"}),
+        (
+            "fix_subtitle_timing",
+            {"title": "Arrival", "media_type": "movie", "direction": "early", "amount_ms": 500},
+        ),
+    ],
+)
+@pytest.mark.parametrize("service_name", ["radarr", "sonarr"])
+async def test_subtitle_handlers_arr_planned_maintenance_en_el(
+    viewer: User,
+    db,
+    monkeypatch,
+    caplog,
+    locale: str,
+    tool_name: str,
+    arguments: dict,
+    service_name: str,
+):
+    ctx = _make_ctx(viewer, db, locale=locale)
+    _configure_client(monkeypatch, omnisub, "http://omnisub.test")
+    _configure_client(monkeypatch, radarr, "http://radarr.test")
+    _configure_client(monkeypatch, sonarr, "http://sonarr.test")
+
+    call_args = dict(arguments)
+    call_args["media_type"] = "movie" if service_name == "radarr" else "show"
+    if tool_name == "fix_subtitle_timing" and service_name == "sonarr":
+        call_args["season"] = 1
+        call_args["episode"] = 1
+
+    set_service_maintenance(service_name, True)
+    with caplog.at_level(logging.INFO, logger="app"):
+        result = await _dispatch(ctx, tool_name, call_args)
+
+    assert result["maintenance"] is True
+    assert result["retryable"] is True
+    assert "_options" not in result
+    assert "found" not in result
+    assert "not on the server" not in result["error"].lower()
+    _assert_plain_maintenance_text(result["error"], locale)
+    assert "do not offer to notify" in result["note"].lower()
+    assert _warnings_or_higher(caplog.records) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("check_subtitles", {"title": "Arrival"}),
+        ("request_subtitles", {"title": "Arrival"}),
+        (
+            "fix_subtitle_timing",
+            {"title": "Arrival", "direction": "late", "amount_ms": 400},
+        ),
+    ],
+)
+async def test_subtitle_handlers_both_arr_maintenance_uses_media_label(
+    viewer: User,
+    db,
+    monkeypatch,
+    caplog,
+    locale: str,
+    tool_name: str,
+    arguments: dict,
+):
+    ctx = _make_ctx(viewer, db, locale=locale)
+    _configure_client(monkeypatch, omnisub, "http://omnisub.test")
+    _configure_client(monkeypatch, radarr, "http://radarr.test")
+    _configure_client(monkeypatch, sonarr, "http://sonarr.test")
+    set_service_maintenance("radarr", True)
+    set_service_maintenance("sonarr", True)
+
+    with caplog.at_level(logging.INFO, logger="app"):
+        result = await _dispatch(ctx, tool_name, arguments)
+
+    assert result["maintenance"] is True
+    assert "_options" not in result
+    _assert_plain_maintenance_text(result["error"], locale)
+    if locale == "el":
+        assert "υπηρεσίες πολυμέσων" in result["error"].lower()
+    else:
+        assert "media services" in result["error"].lower()
+    assert _warnings_or_higher(caplog.records) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("check_subtitles", {"title": "Arrival"}),
+        ("request_subtitles", {"title": "Arrival"}),
+        (
+            "fix_subtitle_timing",
+            {"title": "Arrival", "direction": "early", "amount_ms": 500},
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("radarr_retry", "sonarr_retry", "expected_retry"),
+    [
+        (37, None, 37),
+        (None, 53, 53),
+        (18, 64, 64),
+    ],
+)
+async def test_subtitle_handlers_arr_circuit_breaker_reports_exact_retry_after(
+    viewer: User,
+    db,
+    monkeypatch,
+    caplog,
+    locale: str,
+    tool_name: str,
+    arguments: dict,
+    radarr_retry: int | None,
+    sonarr_retry: int | None,
+    expected_retry: int,
+):
+    ctx = _make_ctx(viewer, db, locale=locale)
+    _configure_client(monkeypatch, omnisub, "http://omnisub.test")
+    _configure_client(monkeypatch, radarr, "http://radarr.test")
+    _configure_client(monkeypatch, sonarr, "http://sonarr.test")
+
+    if radarr_retry is not None:
+        monkeypatch.setattr(
+            radarr,
+            "get_library_movies",
+            AsyncMock(side_effect=CircuitBreakerOpenError("radarr", radarr_retry)),
+        )
+    else:
+        monkeypatch.setattr(radarr, "get_library_movies", AsyncMock(return_value=[]))
+
+    if sonarr_retry is not None:
+        monkeypatch.setattr(
+            sonarr,
+            "get_library_series",
+            AsyncMock(side_effect=CircuitBreakerOpenError("sonarr", sonarr_retry)),
+        )
+    else:
+        monkeypatch.setattr(sonarr, "get_library_series", AsyncMock(return_value=[]))
+
+    with caplog.at_level(logging.INFO, logger="app"):
+        result = await _dispatch(ctx, tool_name, arguments)
+
+    assert result["circuit_breaker_open"] is True
+    assert result["retryable"] is True
+    assert result["retry_after"] == expected_retry
+    assert "_options" not in result
+    assert "found" not in result
+    _assert_plain_circuit_breaker_text(result["error"], expected_retry, locale)
+    assert _warnings_or_higher(caplog.records) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("check_subtitles", {"title": "Arrival", "media_type": "movie"}),
+        ("request_subtitles", {"title": "Arrival", "media_type": "movie"}),
+        (
+            "fix_subtitle_timing",
+            {"title": "Arrival", "media_type": "movie", "direction": "early", "amount_ms": 500},
+        ),
+    ],
+)
+async def test_subtitle_handlers_arr_generic_degraded_forbids_request_offer(
+    viewer: User,
+    db,
+    monkeypatch,
+    locale: str,
+    tool_name: str,
+    arguments: dict,
+):
+    ctx = _make_ctx(viewer, db, locale=locale)
+    _configure_client(monkeypatch, omnisub, "http://omnisub.test")
+    _configure_client(monkeypatch, radarr, "http://radarr.test")
+    _configure_client(monkeypatch, sonarr, "http://sonarr.test")
+    monkeypatch.setattr(
+        radarr,
+        "get_library_movies",
+        AsyncMock(side_effect=IntegrationError("radarr", "HTTP 503: upstream down", status_code=503)),
+    )
+
+    result = await _dispatch(ctx, tool_name, arguments)
+
+    assert "error" in result
+    assert result.get("retryable") is True
+    assert "found" not in result
+    assert "not on the server" not in result["error"].lower()
+    _assert_no_internal_service_names(result["error"])
+    assert "do not offer to request" in result["note"].lower()
+    assert "do not say the title is missing" in result["note"].lower()
+    if locale == "el":
+        assert "δεν ήταν δυνατό να ελεγχθεί" in result["error"]
+    else:
+        assert "could not be checked" in result["error"].lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+@pytest.mark.parametrize("outage_kind", ["maintenance", "circuit_breaker", "degraded"])
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("check_subtitles", {"title": "Severance", "season": 1}),
+        ("request_subtitles", {"title": "Severance", "season": 1}),
+        (
+            "fix_subtitle_timing",
+            {"title": "Severance", "direction": "early", "amount_ms": 500, "season": 1, "episode": 1},
+        ),
+    ],
+)
+async def test_subtitle_handlers_partial_single_arr_outage_attaches_localized_note(
+    viewer: User,
+    db,
+    monkeypatch,
+    caplog,
+    locale: str,
+    outage_kind: str,
+    tool_name: str,
+    arguments: dict,
+):
+    ctx = _make_ctx(viewer, db, locale=locale)
+    _configure_client(monkeypatch, omnisub, "http://omnisub.test")
+    _configure_client(monkeypatch, radarr, "http://radarr.test")
+    _configure_client(monkeypatch, sonarr, "http://sonarr.test")
+
+    if outage_kind == "maintenance":
+        set_service_maintenance("radarr", True)
+    elif outage_kind == "circuit_breaker":
+        monkeypatch.setattr(
+            radarr,
+            "get_library_movies",
+            AsyncMock(side_effect=CircuitBreakerOpenError("radarr", 45)),
+        )
+    else:
+        monkeypatch.setattr(
+            radarr,
+            "get_library_movies",
+            AsyncMock(side_effect=IntegrationError("radarr", "HTTP 502: bad gateway", status_code=502)),
+        )
+
+    monkeypatch.setattr(
+        sonarr,
+        "get_library_series",
+        AsyncMock(
+            return_value=[
+                {
+                    "id": 10,
+                    "tvdbId": 371980,
+                    "title": "Severance",
+                    "year": 2022,
+                    "statistics": {"episodeFileCount": 9},
+                    "seasons": [{"seasonNumber": 1, "statistics": {"episodeFileCount": 9}}],
+                }
+            ]
+        ),
+    )
+
+    if tool_name == "fix_subtitle_timing":
+        lookup_payload = {
+            "language": "el",
+            "episodes": [{"episode": 1, "state": "available", "origin": "ai", "detail": "srt"}],
+            "summary": {"available": 1},
+        }
+    else:
+        lookup_payload = {
+            "language": "el",
+            "episodes": [{"episode": 1, "state": "requestable", "origin": "english", "detail": ""}],
+            "summary": {"requestable": 1},
+        }
+    monkeypatch.setattr(subtitles, "lookup", AsyncMock(return_value=lookup_payload))
+
+    with caplog.at_level(logging.INFO, logger="app"):
+        result = await _dispatch(ctx, tool_name, arguments)
+
+    if tool_name == "check_subtitles":
+        assert result["found"] is True
+        assert result["title"] == "Severance"
+    else:
+        assert result["confirmation"]["item"]["title"] == "Severance"
+
+    if outage_kind == "maintenance":
+        assert result["maintenance"] is True
+        _assert_plain_maintenance_text(result["maintenance_note"], locale)
+        assert "_options" not in result
+        assert _warnings_or_higher(caplog.records) == []
+    elif outage_kind == "circuit_breaker":
+        assert result["circuit_breaker_open"] is True
+        assert result["retry_after"] == 45
+        _assert_plain_circuit_breaker_text(result["circuit_breaker_note"], 45, locale)
+        assert "_options" not in result
+        assert _warnings_or_higher(caplog.records) == []
+    else:
+        assert "partial" in result
+        _assert_no_internal_service_names(result["partial"])
+        if locale == "el":
+            assert "διαχείριση ταινιών" in result["partial"].lower()
+        else:
+            assert "movie manager" in result["partial"].lower()
+
