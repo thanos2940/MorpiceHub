@@ -889,6 +889,99 @@ async def test_poll_once_holds_zero_pool_connections_during_omnisub_plex_and_pus
 
 
 @pytest.mark.asyncio
+async def test_subtitle_list_and_detail_routes_hold_zero_pool_connections_during_push_awaits(
+    viewer, db, monkeypatch
+):
+    """GET /api/subtitles/me and GET /api/subtitles/{request_id} must hold 0 pooled
+    SQLite connections while Web Push HTTP POSTs await and must commit notified_at
+    before push delivery begins."""
+    viewer_id = viewer.id
+    assert viewer_id is not None
+
+    sub = PushSubscription(
+        user_id=viewer_id,
+        endpoint="https://fcm.googleapis.com/fcm/send/route-push-1",
+        p256dh="BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM",
+        auth="tBHItJI5svbpez7KI4CCXg",
+    )
+    stale_time = utcnow() - timedelta(seconds=60)
+    req_me = SubtitleRequest(
+        user_id=viewer_id,
+        omnisub_id="od-route-me-done",
+        media_type="movie",
+        title="Arrival",
+        year=2016,
+        tmdb_id=329865,
+        status="translating",
+        updated_at=stale_time,
+        episodes_json=json.dumps([{"episode_name": "Arrival", "state": "translating"}]),
+    )
+    req_detail = SubtitleRequest(
+        user_id=viewer_id,
+        omnisub_id="od-route-detail-done",
+        media_type="movie",
+        title="Dune",
+        year=2021,
+        tmdb_id=438631,
+        status="translating",
+        episodes_json=json.dumps([{"episode_name": "Dune", "state": "translating"}]),
+    )
+    db.add_all([sub, req_me, req_detail])
+    db.commit()
+    me_id = req_me.id
+    detail_id = req_detail.id
+    db.close()
+    assert app_engine.pool.checkedout() == 0
+
+    monkeypatch.setattr(omnisub, "base_url", "http://omnisub.local")
+    monkeypatch.setattr(plex, "base_url", None)
+
+    push_checkedout: list[int] = []
+    delivered_tags: list[str | None] = []
+    notified_before_deliver: dict[str, bool] = {}
+
+    async def fake_get_request(omnisub_id: str) -> dict:
+        return {
+            "id": omnisub_id,
+            "status": "completed",
+            "episodes": [{"episode_name": omnisub_id, "state": "completed"}],
+        }
+
+    async def fake_deliver(subscription: PushSubscription, message: dict) -> tuple[int, str]:
+        await asyncio.sleep(0.01)
+        push_checkedout.append(app_engine.pool.checkedout())
+        tag = message.get("tag")
+        delivered_tags.append(tag)
+        with Session(app_engine, expire_on_commit=False) as verify_s:
+            for label, rid in (("me", me_id), ("detail", detail_id)):
+                if tag == f"subs-{rid}":
+                    r = verify_s.get(SubtitleRequest, rid)
+                    notified_before_deliver[label] = r is not None and r.notified_at is not None
+        return 201, ""
+
+    monkeypatch.setattr(omnisub, "get_request", fake_get_request)
+    monkeypatch.setattr(push_module, "_deliver", fake_deliver)
+
+    cookie = issue_session(viewer_id)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://testserver",
+        cookies={COOKIE_NAME: cookie},
+    ) as client:
+        r_me = await client.get("/api/subtitles/me")
+        assert r_me.status_code == 200, r_me.text
+
+        r_detail = await client.get(f"/api/subtitles/{detail_id}")
+        assert r_detail.status_code == 200, r_detail.text
+
+    assert push_checkedout == [0, 0]
+    assert set(delivered_tags) == {f"subs-{me_id}", f"subs-{detail_id}"}
+    assert notified_before_deliver == {"me": True, "detail": True}
+    assert app_engine.pool.checkedout() == 0
+
+
+@pytest.mark.asyncio
 async def test_subtitle_routes_hold_zero_pool_connections_during_network_awaits(
     viewer, db, monkeypatch
 ):

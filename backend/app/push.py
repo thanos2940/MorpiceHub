@@ -294,18 +294,21 @@ async def notify_user(
     body: str,
     url: str = "/",
     tag: str | None = None,
+    *,
+    subscriptions: list[PushSubscription] | None = None,
 ) -> int:
     """Send one notification to every device the user subscribed. Returns how
     many push services accepted it. Never raises."""
     message = {"title": title, "body": body, "url": url, "tag": tag}
     delivered = 0
     try:
-        with Session(engine, expire_on_commit=False) as session:
-            subscriptions = list(
-                session.exec(
-                    select(PushSubscription).where(PushSubscription.user_id == user_id)
-                ).all()
-            )
+        if subscriptions is None:
+            with Session(engine, expire_on_commit=False) as session:
+                subscriptions = list(
+                    session.exec(
+                        select(PushSubscription).where(PushSubscription.user_id == user_id)
+                    ).all()
+                )
         if not subscriptions:
             return 0
 
@@ -531,6 +534,8 @@ async def notify_subtitles(
     *,
     done: int = 0,
     total: int = 0,
+    locale: str | None = None,
+    subscriptions: list[PushSubscription] | None = None,
 ) -> None:
     """One subtitle notification. `kind`: completed | redo | partial | failed | progress.
 
@@ -542,13 +547,33 @@ async def notify_subtitles(
            "failed": "subs_failed", "progress": "subs_progress"}.get(kind)
     if key is None:
         return
-    with Session(engine) as session:
-        if not _has_subscriptions(session, user_id):
+    if subscriptions is not None:
+        if not subscriptions:
             return
-        copy = _copy(session, user_id)
+        if locale is not None:
+            copy = _copy_for_locale(locale)
+        else:
+            with Session(engine) as session:
+                copy = _copy(session, user_id)
+    else:
+        with Session(engine) as session:
+            if not _has_subscriptions(session, user_id):
+                return
+            copy = _copy_for_locale(locale) if locale is not None else _copy(session, user_id)
     title_key = f"{key}_title" if f"{key}_title" in copy else "subs_title"
     body = _fmt(copy[f"{key}_body"], title=title, scope=scope, done=str(done), total=str(total))
-    await notify_user(user_id, copy[title_key], body, "/subtitles", f"subs-{request_id}")
+    await notify_user(
+        user_id,
+        copy[title_key],
+        body,
+        "/subtitles",
+        f"subs-{request_id}",
+        subscriptions=subscriptions,
+    )
+
+
+_default_locale_of = locale_of
+_default_notify_subtitles = notify_subtitles
 
 
 async def notify_escalation(

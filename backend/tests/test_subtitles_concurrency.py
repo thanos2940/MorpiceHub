@@ -650,3 +650,377 @@ async def test_cancel_request_propagates_non_404_error_without_committing(
     for r in rows:
         db.refresh(r)
         assert r.status == "queued"
+
+
+# --------------------------------------------------------------------------
+# 5. Batched notification commits & concurrent Web Push dispatch
+# --------------------------------------------------------------------------
+
+
+async def test_refresh_many_multiseason_batch_completing_together_commits_once_and_notifies_once(
+    viewer, db, monkeypatch
+):
+    from app import push
+
+    monkeypatch.setattr(omnisub, "base_url", "http://omnisub:8000")
+    monkeypatch.setattr(plex, "base_url", None)
+
+    rows = []
+    for i in range(5):
+        row = SubtitleRequest(
+            user_id=viewer.id,
+            omnisub_id=f"od-batch-done-{i}",
+            media_type="show",
+            title="Severance",
+            year=2022,
+            tvdb_id=371980,
+            season=i + 1,
+            batch_id="batch-done-all",
+            status="translating",
+            episodes_json=json.dumps([_ep(i + 1, 1, "translating")]),
+        )
+        db.add(row)
+        rows.append(row)
+    db.commit()
+    for r in rows:
+        db.refresh(r)
+
+    async def fake_get(omnisub_id: str) -> dict:
+        idx = int(omnisub_id.rsplit("-", 1)[1])
+        return {
+            "id": omnisub_id,
+            "status": "completed",
+            "episodes": [_ep(idx + 1, 1, "completed")],
+        }
+
+    notified: list[dict] = []
+
+    async def fake_notify(user_id, kind, title, scope, request_id, *, done=0, total=0):
+        notified.append(
+            {
+                "user_id": user_id,
+                "kind": kind,
+                "title": title,
+                "scope": scope,
+                "request_id": request_id,
+                "done": done,
+                "total": total,
+            }
+        )
+
+    monkeypatch.setattr(omnisub, "get_request", fake_get)
+    monkeypatch.setattr(push, "notify_subtitles", fake_notify)
+    monkeypatch.setattr(push, "locale_of", lambda _: "en")
+
+    commits = _count_commits(monkeypatch)
+    await subtitles.refresh_many(db, rows)
+
+    assert len(notified) == 1
+    assert notified[0] == {
+        "user_id": viewer.id,
+        "kind": "completed",
+        "title": "Severance",
+        "scope": " (whole show)",
+        "request_id": rows[0].id,
+        "done": 5,
+        "total": 5,
+    }
+    # 1 commit for Omnisub status updates + 1 commit for batch notification timestamps.
+    assert commits[0] == 2
+    for r in rows:
+        db.refresh(r)
+        assert r.notified_at is not None
+
+
+async def test_refresh_many_dispatches_multiple_notifications_concurrently_with_constant_commits(
+    viewer, db, monkeypatch
+):
+    """Benchmark regression test: N slow push deliveries run concurrently up to
+    _NOTIFY_PUSH_CONCURRENCY in significantly less than N * delay, using a constant
+    count of SQLite commits (1 refresh commit + 1 notification timestamp commit)."""
+    from app import push
+
+    monkeypatch.setattr(omnisub, "base_url", "http://omnisub:8000")
+    monkeypatch.setattr(plex, "base_url", None)
+
+    num_completed = 6
+    num_quota = 4
+    total_notifs = num_completed + num_quota
+    delay = 0.05
+
+    rows = []
+    for i in range(num_completed):
+        row = SubtitleRequest(
+            user_id=viewer.id,
+            omnisub_id=f"od-conc-done-{i}",
+            media_type="movie",
+            title=f"Movie {i}",
+            year=2020 + i,
+            tmdb_id=1000 + i,
+            status="translating",
+            episodes_json=json.dumps([{"episode_name": f"Movie {i}", "state": "translating"}]),
+        )
+        db.add(row)
+        rows.append(row)
+    for i in range(num_quota):
+        row = SubtitleRequest(
+            user_id=viewer.id,
+            omnisub_id=f"od-conc-quota-{i}",
+            media_type="show",
+            title=f"Show {i}",
+            year=2020 + i,
+            tvdb_id=2000 + i,
+            season=1,
+            status="in_progress",
+            episodes_json=json.dumps([_ep(1, 1, "completed"), _ep(1, 2, "queued")]),
+        )
+        db.add(row)
+        rows.append(row)
+    db.commit()
+    for r in rows:
+        db.refresh(r)
+
+    async def fake_get(omnisub_id: str) -> dict:
+        if omnisub_id.startswith("od-conc-done-"):
+            idx = int(omnisub_id.rsplit("-", 1)[1])
+            return {
+                "id": omnisub_id,
+                "status": "completed",
+                "episodes": [{"episode_name": f"Movie {idx}", "state": "completed"}],
+            }
+        return {
+            "id": omnisub_id,
+            "status": "in_progress",
+            "throughput": {"reason": "quota", "paused_until": None},
+            "episodes": [_ep(1, 1, "completed"), _ep(1, 2, "queued")],
+        }
+
+    in_flight = 0
+    peak_in_flight = 0
+    delivered: list[tuple[str, str]] = []
+
+    async def slow_notify(user_id, kind, title, scope, request_id, *, done=0, total=0):
+        nonlocal in_flight, peak_in_flight
+        in_flight += 1
+        peak_in_flight = max(peak_in_flight, in_flight)
+        try:
+            await asyncio.sleep(delay)
+            delivered.append((title, kind))
+        finally:
+            in_flight -= 1
+
+    monkeypatch.setattr(omnisub, "get_request", fake_get)
+    monkeypatch.setattr(push, "notify_subtitles", slow_notify)
+    monkeypatch.setattr(push, "locale_of", lambda _: "en")
+
+    commits = _count_commits(monkeypatch)
+    t0 = time.monotonic()
+    await subtitles.refresh_many(db, rows)
+    elapsed = time.monotonic() - t0
+
+    assert len(delivered) == total_notifs
+    assert sum(1 for _, kind in delivered if kind == "completed") == num_completed
+    assert sum(1 for _, kind in delivered if kind == "progress") == num_quota
+    assert peak_in_flight >= 2, "Web Push notifications must run concurrently"
+    assert peak_in_flight <= subtitles._NOTIFY_PUSH_CONCURRENCY
+    # 1 commit for refresh_many + 1 single batch commit for all notification timestamps.
+    assert commits[0] == 2, f"Expected 2 constant commits, got {commits[0]}"
+    # Sequential baseline: 10 * 0.05s = 0.50s; concurrency=6 takes ~0.10s.
+    assert elapsed < total_notifs * delay * 0.65, f"Expected parallel speedup, took {elapsed:.3f}s"
+
+
+async def test_refresh_many_isolates_per_notification_failures(viewer, db, monkeypatch):
+    from app import push
+
+    monkeypatch.setattr(omnisub, "base_url", "http://omnisub:8000")
+    monkeypatch.setattr(plex, "base_url", None)
+
+    rows = []
+    for i in range(4):
+        row = SubtitleRequest(
+            user_id=viewer.id,
+            omnisub_id=f"od-iso-{i}",
+            media_type="movie",
+            title=f"Film {i}",
+            year=2022,
+            tmdb_id=3000 + i,
+            status="translating",
+            episodes_json=json.dumps([{"episode_name": f"Film {i}", "state": "translating"}]),
+        )
+        db.add(row)
+        rows.append(row)
+    db.commit()
+    for r in rows:
+        db.refresh(r)
+
+    async def fake_get(omnisub_id: str) -> dict:
+        idx = int(omnisub_id.rsplit("-", 1)[1])
+        return {
+            "id": omnisub_id,
+            "status": "completed",
+            "episodes": [{"episode_name": f"Film {idx}", "state": "completed"}],
+        }
+
+    delivered: list[str] = []
+
+    async def flaky_notify(user_id, kind, title, scope, request_id, *, done=0, total=0):
+        await asyncio.sleep(0.01)
+        if title == "Film 1":
+            raise RuntimeError("push provider failure")
+        delivered.append(title)
+
+    monkeypatch.setattr(omnisub, "get_request", fake_get)
+    monkeypatch.setattr(push, "notify_subtitles", flaky_notify)
+    monkeypatch.setattr(push, "locale_of", lambda _: "en")
+
+    await subtitles.refresh_many(db, rows)
+
+    assert sorted(delivered) == ["Film 0", "Film 2", "Film 3"]
+    for r in rows:
+        db.refresh(r)
+        assert r.notified_at is not None
+
+
+async def test_refresh_many_prefetches_locales_and_subscriptions_with_real_push(
+    viewer, owner, db, monkeypatch
+):
+    """End-to-end with real push.notify_subtitles & push.locale_of (only push._deliver
+    mocked): bulk-prefetches User.locale and PushSubscription in one DB phase, holds
+    zero SQLite connections during HTTP delivery, and delivers concurrently."""
+    from sqlalchemy import event
+
+    from app import push
+    from app.db import engine as app_engine
+    from app.models import PushSubscription, User
+
+    monkeypatch.setattr(omnisub, "base_url", "http://omnisub:8000")
+    monkeypatch.setattr(plex, "base_url", None)
+
+    unsubscribed = User(
+        plex_uuid="uuid-unsub",
+        plex_user_id="9999",
+        username="unsub",
+        locale="en",
+    )
+    db.add(unsubscribed)
+    db.commit()
+    db.refresh(unsubscribed)
+
+    viewer_id = viewer.id
+    owner_id = owner.id
+    unsub_id = unsubscribed.id
+
+    db.add_all(
+        [
+            PushSubscription(
+                user_id=viewer_id,
+                endpoint="https://fcm.googleapis.com/fcm/send/pref-viewer",
+                p256dh="BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM",
+                auth="tBHItJI5svbpez7KI4CCXg",
+            ),
+            PushSubscription(
+                user_id=owner_id,
+                endpoint="https://fcm.googleapis.com/fcm/send/pref-owner",
+                p256dh="BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM",
+                auth="tBHItJI5svbpez7KI4CCXg",
+            ),
+        ]
+    )
+
+    req_el = SubtitleRequest(
+        user_id=viewer_id,
+        omnisub_id="od-pref-el",
+        media_type="movie",
+        title="Arrival",
+        year=2016,
+        tmdb_id=329865,
+        status="translating",
+        episodes_json=json.dumps([{"episode_name": "Arrival", "state": "translating"}]),
+    )
+    req_en = SubtitleRequest(
+        user_id=owner_id,
+        omnisub_id="od-pref-en",
+        media_type="movie",
+        title="Dune",
+        year=2021,
+        tmdb_id=438631,
+        status="translating",
+        episodes_json=json.dumps([{"episode_name": "Dune", "state": "translating"}]),
+    )
+    req_unsub = SubtitleRequest(
+        user_id=unsub_id,
+        omnisub_id="od-pref-unsub",
+        media_type="movie",
+        title="Tenet",
+        year=2020,
+        tmdb_id=577922,
+        status="translating",
+        episodes_json=json.dumps([{"episode_name": "Tenet", "state": "translating"}]),
+    )
+    db.add_all([req_el, req_en, req_unsub])
+    db.commit()
+    el_id, en_id, unsub_req_id = req_el.id, req_en.id, req_unsub.id
+    db.close()
+
+    async def fake_get(omnisub_id: str) -> dict:
+        return {
+            "id": omnisub_id,
+            "status": "completed",
+            "episodes": [{"episode_name": omnisub_id, "state": "completed"}],
+        }
+
+    in_flight = 0
+    peak_in_flight = 0
+    checkedout_samples: list[int] = []
+    messages: dict[str, dict] = {}
+    select_counts = {"user": 0, "pushsubscription": 0}
+
+    def _on_sql(_conn, _cursor, statement: str, _params, _context, _executemany) -> None:
+        low = statement.lower()
+        if low.lstrip().startswith("select"):
+            if f"from {User.__tablename__}" in low or f'from "{User.__tablename__}"' in low:
+                select_counts["user"] += 1
+            if (
+                f"from {PushSubscription.__tablename__}" in low
+                or f'from "{PushSubscription.__tablename__}"' in low
+            ):
+                select_counts["pushsubscription"] += 1
+
+    async def fake_deliver(subscription: PushSubscription, message: dict) -> tuple[int, str]:
+        nonlocal in_flight, peak_in_flight
+        in_flight += 1
+        peak_in_flight = max(peak_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.04)
+            checkedout_samples.append(app_engine.pool.checkedout())
+            messages[message["tag"]] = message
+            return 201, ""
+        finally:
+            in_flight -= 1
+
+    monkeypatch.setattr(omnisub, "get_request", fake_get)
+    monkeypatch.setattr(push, "_deliver", fake_deliver)
+
+    with Session(app_engine, expire_on_commit=False) as s:
+        active = list(s.exec(select(SubtitleRequest)).all())
+
+    event.listen(app_engine, "before_cursor_execute", _on_sql)
+    try:
+        await subtitles.refresh_many(None, active)
+    finally:
+        event.remove(app_engine, "before_cursor_execute", _on_sql)
+
+    assert checkedout_samples == [0, 0]
+    assert peak_in_flight == 2
+    assert set(messages.keys()) == {f"subs-{el_id}", f"subs-{en_id}"}
+    assert f"subs-{unsub_req_id}" not in messages
+    # Greek locale for viewer, English locale for owner.
+    assert "ελληνικοί υπότιτλοι" in messages[f"subs-{el_id}"]["title"].lower()
+    assert "greek subtitles" in messages[f"subs-{en_id}"]["title"].lower()
+    # User table queried once in bulk (not per notification).
+    assert select_counts["user"] == 1
+    # PushSubscription queried once in bulk during prefetch, plus 2 post-delivery
+    # last_success_at writes (1 per delivered user, 0 for unsubscribed user).
+    assert select_counts["pushsubscription"] == 3
+    assert app_engine.pool.checkedout() == 0
+

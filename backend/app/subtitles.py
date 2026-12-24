@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlmodel import Session, col, select
+from sqlmodel import Session, col, or_, select
 
 from app.config import settings
 from app.db import engine
@@ -50,7 +50,7 @@ from app.integrations.base import (
 )
 from app.integrations.omnisub import OmnisubError, omnisub
 from app.integrations.plex import plex
-from app.models import Role, SubtitleRequest, User, ensure_utc, utcnow
+from app.models import PushSubscription, Role, SubtitleRequest, User, ensure_utc, utcnow
 from app.resilience import OutageTracker, run_adaptive_poll_loop, run_bounded_batch
 
 log = logging.getLogger(__name__)
@@ -88,6 +88,7 @@ _PROGRESS_PUSH_EVERY = timedelta(hours=20)
 _OMNISUB_READ_CONCURRENCY = 5
 _OMNISUB_SUBMIT_CONCURRENCY = 4
 _PLEX_REFRESH_CONCURRENCY = 5
+_NOTIFY_PUSH_CONCURRENCY = 6
 
 
 class SubtitleError(Exception):
@@ -994,10 +995,8 @@ async def refresh_many(session: Session | None, rows: list[SubtitleRequest]) -> 
 
     if plex_pending:
         await _refresh_plex_many(session, plex_pending)
-    for row in notify_pending:
-        await _notify(session, row)
-    for row in progress_pending:
-        await _maybe_progress_push(session, row)
+    if notify_pending or progress_pending:
+        await _notify_many(session, notify_pending, progress_pending)
     return updated_rows
 
 
@@ -1036,74 +1035,250 @@ def _counts(rows: list[SubtitleRequest]) -> tuple[int, int]:
     return done, len(episodes)
 
 
-async def _notify(session: Session | None, row: SubtitleRequest) -> None:
-    """Tell the requester, once the request — or its whole batch — has finished."""
+@dataclass(frozen=True)
+class _PreparedSubtitleNotification:
+    user_id: int
+    kind: str
+    title: str
+    request_id: int | None
+    done: int
+    total: int
+    lead_snapshot: SubtitleRequest
+
+
+def _batch_dedupe_key(row: SubtitleRequest) -> tuple[str, Any]:
+    if row.batch_id:
+        return ("batch", row.batch_id)
+    if row.id is not None:
+        return ("row", row.id)
+    return ("obj", id(row))
+
+
+def _dedupe_by_batch(rows: list[SubtitleRequest]) -> list[SubtitleRequest]:
+    seen: set[tuple[str, Any]] = set()
+    unique: list[SubtitleRequest] = []
+    for row in rows:
+        key = _batch_dedupe_key(row)
+        if key not in seen:
+            seen.add(key)
+            unique.append(row)
+    return unique
+
+
+def _lead_snapshot(lead: SubtitleRequest) -> SubtitleRequest:
+    """Detached copy of the fields push_scope reads, safe after session close/commit."""
+    return SubtitleRequest(
+        user_id=lead.user_id,
+        omnisub_id=lead.omnisub_id,
+        media_type=lead.media_type,
+        title=lead.title,
+        season=lead.season,
+        batch_id=lead.batch_id,
+        episodes_json=lead.episodes_json,
+    )
+
+
+async def _notify_many(
+    session: Session | None,
+    notify_pending: list[SubtitleRequest],
+    progress_pending: list[SubtitleRequest],
+) -> None:
+    """Evaluate completion and quota-progress notifications in one SQLite
+    transaction, commit all timestamp updates together, and dispatch Web Push
+    notifications concurrently with bounded concurrency."""
+    quota_progress = [
+        row for row in progress_pending if _throughput(row).get("reason") == "quota"
+    ]
+    notify_candidates = _dedupe_by_batch(notify_pending)
+    progress_candidates = _dedupe_by_batch(quota_progress)
+    if not notify_candidates and not progress_candidates:
+        return
+
+    prepared: list[_PreparedSubtitleNotification] = []
+    user_locales: dict[int, str | None] = {}
+    subscriptions_by_user: dict[int, list[PushSubscription]] = {}
+
+    all_candidates = [*notify_candidates, *progress_candidates]
+    batch_ids = list({r.batch_id for r in all_candidates if r.batch_id})
+    standalone_ids = list({r.id for r in all_candidates if not r.batch_id and r.id is not None})
+
     with _session_scope(session) as db:
-        current = db.get(SubtitleRequest, row.id) if row.id is not None else row
-        if current is None:
-            return
-        rows = batch_rows(db, current)
-        status = rollup([r.status for r in rows])
-        if status in ACTIVE_REQUEST_STATUSES or status == "cancelled":
-            return  # still going, or user-cancelled
-        if any(r.notified_at is not None for r in rows):
-            return  # already notified for this request/batch
+        by_batch: dict[str, list[SubtitleRequest]] = {}
+        by_id: dict[int, SubtitleRequest] = {}
+
+        if batch_ids or standalone_ids:
+            conditions = []
+            if batch_ids:
+                conditions.append(col(SubtitleRequest.batch_id).in_(batch_ids))
+            if standalone_ids:
+                conditions.append(col(SubtitleRequest.id).in_(standalone_ids))
+            where_clause = or_(*conditions) if len(conditions) > 1 else conditions[0]
+            loaded = list(
+                db.exec(
+                    select(SubtitleRequest)
+                    .where(where_clause)
+                    .order_by(col(SubtitleRequest.id))
+                ).all()
+            )
+            for r in loaded:
+                if r.id is not None:
+                    by_id[r.id] = r
+                if r.batch_id:
+                    by_batch.setdefault(r.batch_id, []).append(r)
+
+        def _resolve_rows(candidate: SubtitleRequest) -> list[SubtitleRequest]:
+            if candidate.id is not None:
+                if candidate.id not in by_id:
+                    return []
+                current = by_id[candidate.id]
+                if current.batch_id:
+                    return by_batch.get(current.batch_id, [current])
+                return [current]
+            if candidate.batch_id:
+                return by_batch.get(candidate.batch_id, [candidate])
+            return [candidate]
 
         now = utcnow()
-        for r in rows:
-            r.notified_at = now
-            db.add(r)
-        db.commit()
+        dirty = False
 
-        done, total = _counts(rows)
-        if status == "completed":
-            kind = "redo" if rows[0].retranslate else "completed"
-        elif status == "partial":
-            kind = "partial"
-        else:
-            kind = "failed"
-        lead = rows[0]
-        lead_user_id = lead.user_id
-        lead_title = lead.title
-        lead_id = lead.id
-        rows_snapshot = list(rows)
+        for candidate in notify_candidates:
+            rows = _resolve_rows(candidate)
+            if not rows:
+                continue
+            status = rollup([r.status for r in rows])
+            if status in ACTIVE_REQUEST_STATUSES or status == "cancelled":
+                continue  # still going, or user-cancelled
+            if any(r.notified_at is not None for r in rows):
+                continue  # already notified for this request/batch
+
+            for r in rows:
+                r.notified_at = now
+                db.add(r)
+            dirty = True
+
+            done, total = _counts(rows)
+            if status == "completed":
+                kind = "redo" if rows[0].retranslate else "completed"
+            elif status == "partial":
+                kind = "partial"
+            else:
+                kind = "failed"
+            lead = rows[0]
+            prepared.append(
+                _PreparedSubtitleNotification(
+                    user_id=lead.user_id,
+                    kind=kind,
+                    title=lead.title,
+                    request_id=lead.id,
+                    done=done,
+                    total=total,
+                    lead_snapshot=_lead_snapshot(lead),
+                )
+            )
+
+        for candidate in progress_candidates:
+            rows = _resolve_rows(candidate)
+            if not rows:
+                continue
+            lead = rows[0]
+            done, total = _counts(rows)
+            if not done or done >= total:
+                continue
+            last = lead.last_progress_push_at
+            if last and now - ensure_utc(last) < _PROGRESS_PUSH_EVERY:
+                continue
+            lead.last_progress_push_at = now
+            db.add(lead)
+            dirty = True
+            prepared.append(
+                _PreparedSubtitleNotification(
+                    user_id=lead.user_id,
+                    kind="progress",
+                    title=lead.title,
+                    request_id=lead.id,
+                    done=done,
+                    total=total,
+                    lead_snapshot=_lead_snapshot(lead),
+                )
+            )
+
+        if dirty:
+            db.commit()
+
+        if prepared:
+            user_ids = list({item.user_id for item in prepared})
+            user_locales = {
+                u.id: u.locale
+                for u in db.exec(select(User).where(col(User.id).in_(user_ids))).all()
+                if u.id is not None
+            }
+            for sub in db.exec(
+                select(PushSubscription).where(col(PushSubscription.user_id).in_(user_ids))
+            ).all():
+                subscriptions_by_user.setdefault(sub.user_id, []).append(sub)
+
+    if not prepared:
+        return
 
     # Imported here to keep this module importable without the push
     # machinery (and its key file) in tests that never notify.
     from app import push
 
-    scope = push_scope(rows_snapshot, push.locale_of(lead_user_id))
-    await push.notify_subtitles(lead_user_id, kind, lead_title, scope, lead_id, done=done, total=total)
+    use_prefetched_locale = push.locale_of is push._default_locale_of
+    use_prefetched_push = push.notify_subtitles is push._default_notify_subtitles
+    notify_sem = asyncio.Semaphore(_NOTIFY_PUSH_CONCURRENCY)
+
+    async def _send_one(item: _PreparedSubtitleNotification) -> None:
+        async with notify_sem:
+            try:
+                locale = (
+                    (user_locales.get(item.user_id) or settings.default_locale)
+                    if use_prefetched_locale
+                    else push.locale_of(item.user_id)
+                )
+                scope = push_scope([item.lead_snapshot], locale)
+                if use_prefetched_push:
+                    await push.notify_subtitles(
+                        item.user_id,
+                        item.kind,
+                        item.title,
+                        scope,
+                        item.request_id,
+                        done=item.done,
+                        total=item.total,
+                        locale=locale,
+                        subscriptions=subscriptions_by_user.get(item.user_id, []),
+                    )
+                else:
+                    await push.notify_subtitles(
+                        item.user_id,
+                        item.kind,
+                        item.title,
+                        scope,
+                        item.request_id,
+                        done=item.done,
+                        total=item.total,
+                    )
+            except Exception as exc:  # noqa: BLE001 - isolate per notification
+                log.warning(
+                    "Subtitle notification failed for request %s (user %s, kind=%s): %s",
+                    item.request_id,
+                    item.user_id,
+                    item.kind,
+                    exc,
+                )
+
+    await asyncio.gather(*(_send_one(item) for item in prepared))
+
+
+async def _notify(session: Session | None, row: SubtitleRequest) -> None:
+    """Tell the requester, once the request — or its whole batch — has finished."""
+    await _notify_many(session, [row], [])
 
 
 async def _maybe_progress_push(session: Session | None, row: SubtitleRequest) -> None:
     """While the daily quota holds the rest back, say once a day how far it got."""
-    if _throughput(row).get("reason") != "quota":
-        return
-    with _session_scope(session) as db:
-        current = db.get(SubtitleRequest, row.id) if row.id is not None else row
-        if current is None:
-            return
-        rows = batch_rows(db, current)
-        lead = rows[0]
-        done, total = _counts(rows)
-        if not done or done >= total:
-            return
-        last = lead.last_progress_push_at
-        if last and utcnow() - ensure_utc(last) < _PROGRESS_PUSH_EVERY:
-            return
-        lead.last_progress_push_at = utcnow()
-        db.add(lead)
-        db.commit()
-        lead_user_id = lead.user_id
-        lead_title = lead.title
-        lead_id = lead.id
-        rows_snapshot = list(rows)
-
-    from app import push
-
-    scope = push_scope(rows_snapshot, push.locale_of(lead_user_id))
-    await push.notify_subtitles(lead_user_id, "progress", lead_title, scope, lead_id, done=done, total=total)
+    await _notify_many(session, [], [row])
 
 
 async def _refresh_plex_many(
