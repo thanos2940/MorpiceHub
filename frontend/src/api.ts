@@ -1817,11 +1817,18 @@ export const api = {
     }),
 
   // --- requests -----------------------------------------------------------
-  myRequests: (options?: GetRequestOptions & { limit?: number; offset?: number }) => {
-    const { limit, offset, ...reqOptions } = options ?? {};
+  myRequests: (
+    options?: GetRequestOptions & {
+      limit?: number;
+      offset?: number;
+      scope?: "full" | "live";
+    },
+  ) => {
+    const { limit, offset, scope, ...reqOptions } = options ?? {};
     const qs = new URLSearchParams();
     if (limit != null) qs.set("limit", String(limit));
     if (offset != null && offset > 0) qs.set("offset", String(offset));
+    if (scope === "live") qs.set("scope", "live");
     const suffix = qs.toString();
     const path = suffix ? `/requests/me?${suffix}` : "/requests/me";
     return request<
@@ -1829,6 +1836,7 @@ export const api = {
         requests: UserRequestItem[];
         quota?: UserQuotaSummary | null;
         has_more?: boolean;
+        scope?: "full" | "live";
       } & ServiceHealthMeta
     >(
       path,
