@@ -804,6 +804,52 @@ const EXACT_CACHE_POLICIES: Record<string, CachePolicy> = {
   "/push/key": STATIC,
 };
 
+/**
+ * Per-endpoint cache policies for opt-in read-only POST query endpoints.
+ * Keys are deterministic query-encoded cache keys built by exported key helpers.
+ */
+const POST_CACHE_POLICIES: Record<string, CachePolicy> = {
+  "/subtitles/lookup": { ttlMs: 60_000, staleMs: 300_000 },
+  "/requests/search": { ttlMs: 60_000, staleMs: 300_000 },
+};
+
+/** Build a deterministic cache key for `POST /requests/search` queries. */
+export function searchMediaCacheKey(query: string, media_type?: string | null): string {
+  const params = new URLSearchParams();
+  params.set("q", query.trim().toLowerCase());
+  const normalizedType = media_type?.trim().toLowerCase();
+  if (normalizedType && normalizedType !== "all") {
+    params.set("type", normalizedType);
+  }
+  return `/requests/search?${params.toString()}`;
+}
+
+/** Build a deterministic cache key for `POST /subtitles/lookup` queries. */
+export function subtitleLookupCacheKey(target: SubtitleTarget): string {
+  const params = new URLSearchParams();
+  params.set("media_type", target.media_type);
+  params.set("title", target.title.trim().toLowerCase());
+  if (target.year != null) params.set("year", String(target.year));
+  if (target.tmdb_id != null) params.set("tmdb_id", String(target.tmdb_id));
+  if (target.tvdb_id != null) params.set("tvdb_id", String(target.tvdb_id));
+  if (target.season != null) params.set("season", String(target.season));
+  if (target.episodes && target.episodes.length > 0) {
+    const sortedEpisodes = [...target.episodes].sort((a, b) => a - b);
+    params.set("episodes", sortedEpisodes.join(","));
+  }
+  return `/subtitles/lookup?${params.toString()}`;
+}
+
+function normalizeRequestOptions(
+  signalOrOptions?: AbortSignal | GetRequestOptions,
+): GetRequestOptions | undefined {
+  if (!signalOrOptions) return undefined;
+  if (signalOrOptions instanceof AbortSignal) {
+    return { signal: signalOrOptions };
+  }
+  return signalOrOptions;
+}
+
 interface InFlightEntry<T = unknown> {
   promise: Promise<T>;
   controller: AbortController;
@@ -833,6 +879,15 @@ function getCachePolicy(path: string): CachePolicy | null {
     return EXACT_CACHE_POLICIES[pathname];
   }
   if (pathname.startsWith("/guides")) return STATIC;
+  return null;
+}
+
+function getPostCachePolicy(path: string): CachePolicy | null {
+  const queryIndex = path.indexOf("?");
+  const pathname = queryIndex === -1 ? path : path.slice(0, queryIndex);
+  if (Object.prototype.hasOwnProperty.call(POST_CACHE_POLICIES, pathname)) {
+    return POST_CACHE_POLICIES[pathname];
+  }
   return null;
 }
 
@@ -957,6 +1012,9 @@ function isDegradedErrorPayload(path: string, data: unknown): boolean {
     }
   }
   if (hasNonEmptyRecord(record.degraded)) {
+    return true;
+  }
+  if (Array.isArray(record.maintenance) && record.maintenance.length > 0) {
     return true;
   }
   const arrHealth = record.arr_health;
@@ -1098,6 +1156,7 @@ const INTEGRATION_SERVICE_INVALIDATION_TARGETS: Record<string, readonly string[]
     "/requests/me",
     "/requests/upcoming",
     "/requests/leaving-soon",
+    "/requests/search",
   ],
   tautulli: [
     "/admin/sessions",
@@ -1132,6 +1191,7 @@ const INTEGRATION_SERVICE_INVALIDATION_TARGETS: Record<string, readonly string[]
     "/subtitles/me",
     "/subtitles/recent",
     "/subtitles/unseen",
+    "/subtitles/lookup",
   ],
   maintainerr: [
     "/requests/leaving-soon",
@@ -1249,10 +1309,10 @@ function invalidationTargetsForMutation(path: string, method: string): string[] 
   }
 
   if (path === "/subtitles/request") {
-    return ["/subtitles/me", "/subtitles/unseen", "/subtitles/recent"];
+    return ["/subtitles/me", "/subtitles/unseen", "/subtitles/recent", "/subtitles/lookup"];
   }
   if (path.startsWith("/subtitles/") && path.endsWith("/cancel")) {
-    return ["/subtitles/me", "/subtitles/unseen"];
+    return ["/subtitles/me", "/subtitles/unseen", "/subtitles/lookup"];
   }
   if (path.startsWith("/subtitles/") && path.endsWith("/escalate")) {
     return [
@@ -1402,10 +1462,18 @@ function attachCallerToInFlight<T>(
 
   return new Promise<T>((resolve, reject) => {
     let settled = false;
+    let listenerAttached = false;
+
+    const detachAbortListener = () => {
+      if (!listenerAttached) return;
+      listenerAttached = false;
+      callerSignal.removeEventListener("abort", onAbort);
+    };
 
     const onAbort = () => {
       if (settled) return;
       settled = true;
+      detachAbortListener();
       entry.activeCallers -= 1;
       if (entry.activeCallers <= 0) {
         if (inFlight.get(path) === entry) {
@@ -1422,17 +1490,18 @@ function attachCallerToInFlight<T>(
     }
 
     callerSignal.addEventListener("abort", onAbort, { once: true });
+    listenerAttached = true;
 
     entry.promise.then(
       (data) => {
-        callerSignal.removeEventListener("abort", onAbort);
+        detachAbortListener();
         if (!settled) {
           settled = true;
           resolve(data);
         }
       },
       (err) => {
-        callerSignal.removeEventListener("abort", onAbort);
+        detachAbortListener();
         if (!settled) {
           settled = true;
           reject(err);
@@ -1442,8 +1511,9 @@ function attachCallerToInFlight<T>(
   });
 }
 
-function fetchAndCacheGet<T>(
+function fetchAndCache<T>(
   path: string,
+  cacheKey: string,
   init: RequestInit | undefined,
   timeoutMs: number,
   policy: CachePolicy | null,
@@ -1467,30 +1537,30 @@ function fetchAndCacheGet<T>(
 
   entry.promise = rawRequest<T>(path, fetchInit, timeoutMs)
     .then((data) => {
-      if (startedEpoch === cacheEpoch && inFlight.get(path) === entry) {
+      if (startedEpoch === cacheEpoch && inFlight.get(cacheKey) === entry) {
         let result = data;
         if (policy) {
-          if (isDegradedErrorPayload(path, data)) {
-            responseCache.delete(path);
+          if (isDegradedErrorPayload(cacheKey, data)) {
+            responseCache.delete(cacheKey);
           } else {
-            result = writeCacheEntry(path, data, policy);
+            result = writeCacheEntry(cacheKey, data, policy);
           }
         }
-        if (isOfflineEligiblePath(path) && !isDegradedErrorPayload(path, data)) {
-          saveOfflineApiResponse(path, result);
+        if (isOfflineEligiblePath(cacheKey) && !isDegradedErrorPayload(cacheKey, data)) {
+          saveOfflineApiResponse(cacheKey, result);
         }
         return result;
       }
       return data;
     })
     .finally(() => {
-      if (inFlight.get(path) === entry) {
-        inFlight.delete(path);
+      if (inFlight.get(cacheKey) === entry) {
+        inFlight.delete(cacheKey);
       }
     });
 
-  inFlight.set(path, entry);
-  return attachCallerToInFlight(path, entry, callerSignal);
+  inFlight.set(cacheKey, entry);
+  return attachCallerToInFlight(cacheKey, entry, callerSignal);
 }
 
 async function request<T>(
@@ -1498,6 +1568,7 @@ async function request<T>(
   init?: RequestInit,
   timeoutMs: number = DEFAULT_TIMEOUT_MS,
   options?: GetRequestOptions,
+  cacheKey?: string,
 ): Promise<T> {
   const method = (init?.method ?? "GET").toUpperCase();
   const callerSignal = options?.signal ?? init?.signal ?? undefined;
@@ -1506,47 +1577,53 @@ async function request<T>(
     throw new RequestAbortedError();
   }
 
-  if (method === "GET") {
+  const postPolicy =
+    method === "POST" && cacheKey !== undefined ? getPostCachePolicy(path) : null;
+
+  if (method === "GET" || postPolicy !== null) {
     const force = Boolean(options?.force);
     const revalidate = options?.revalidate ?? "background";
-    const policy = getCachePolicy(path);
+    const effectiveKey = method === "GET" ? path : cacheKey!;
+    const policy = method === "GET" ? getCachePolicy(path) : postPolicy;
 
     if (!force && policy) {
-      const entry = responseCache.get(path);
+      const entry = responseCache.get(effectiveKey);
       if (entry) {
         const age = Date.now() - entry.fetchedAt;
         if (age < entry.ttlMs) {
           // Fresh hit: refresh LRU recency and return immediately with zero network call.
-          responseCache.delete(path);
-          responseCache.set(path, entry);
+          responseCache.delete(effectiveKey);
+          responseCache.set(effectiveKey, entry);
           return entry.data as T;
         }
         if (age < entry.staleMs) {
           if (revalidate === "background") {
             // Stale hit: return cached data immediately and revalidate in background.
-            responseCache.delete(path);
-            responseCache.set(path, entry);
-            if (!inFlight.has(path)) {
-              void fetchAndCacheGet<T>(path, init, timeoutMs, policy).catch(() => undefined);
+            responseCache.delete(effectiveKey);
+            responseCache.set(effectiveKey, entry);
+            if (!inFlight.has(effectiveKey)) {
+              void fetchAndCache<T>(path, effectiveKey, init, timeoutMs, policy).catch(
+                () => undefined,
+              );
             }
             return entry.data as T;
           }
           // `revalidate: "await"`: keep the stale cache entry intact (so peekApiCache
           // and concurrent background callers still see it while revalidating) and
-          // fall through to `inFlight` coalescing + `fetchAndCacheGet` with `callerSignal`.
+          // fall through to `inFlight` coalescing + `fetchAndCache` with `callerSignal`.
         } else {
-          responseCache.delete(path);
+          responseCache.delete(effectiveKey);
         }
       }
     }
 
-    const existing = inFlight.get(path);
+    const existing = inFlight.get(effectiveKey);
     const pending =
       existing && (!force || (existing.forced && existing.epoch === cacheEpoch))
-        ? attachCallerToInFlight(path, existing as InFlightEntry<T>, callerSignal)
-        : fetchAndCacheGet<T>(path, init, timeoutMs, policy, callerSignal, force);
+        ? attachCallerToInFlight(effectiveKey, existing as InFlightEntry<T>, callerSignal)
+        : fetchAndCache<T>(path, effectiveKey, init, timeoutMs, policy, callerSignal, force);
 
-    if (isOfflineEligiblePath(path)) {
+    if (method === "GET" && isOfflineEligiblePath(path)) {
       return pending.catch((error: unknown) => {
         if (error instanceof NetworkError) {
           const fallback = readOfflineApiResponse<T>(path);
@@ -1871,16 +1948,25 @@ export const api = {
       "/requests/leaving-soon/rescue",
       { method: "POST", body: JSON.stringify(payload) },
     ),
-  searchMedia: (query: string, media_type?: string, signal?: AbortSignal) =>
+  searchMedia: (
+    query: string,
+    media_type?: string,
+    signalOrOptions?: AbortSignal | GetRequestOptions,
+  ) =>
     request<{
       candidates: RequestSearchCandidate[];
       degraded?: Record<string, string>;
       maintenance?: string[];
-    }>("/requests/search", {
-      method: "POST",
-      body: JSON.stringify({ query, media_type: media_type ?? null }),
-      signal,
-    }),
+    }>(
+      "/requests/search",
+      {
+        method: "POST",
+        body: JSON.stringify({ query, media_type: media_type ?? null }),
+      },
+      DEFAULT_TIMEOUT_MS,
+      normalizeRequestOptions(signalOrOptions),
+      searchMediaCacheKey(query, media_type),
+    ),
   createRequest: (payload: {
     rating_key: string;
     title: string;
@@ -1960,11 +2046,16 @@ export const api = {
       signal,
     }),
   // Omnisub may probe the video files over the network before answering (60s backend limit + 10s headroom).
-  lookupSubtitles: (target: SubtitleTarget, signal?: AbortSignal) =>
+  lookupSubtitles: (
+    target: SubtitleTarget,
+    signalOrOptions?: AbortSignal | GetRequestOptions,
+  ) =>
     request<SubtitleLookup>(
       "/subtitles/lookup",
-      { method: "POST", body: JSON.stringify(target), signal },
+      { method: "POST", body: JSON.stringify(target) },
       SUBTITLE_LOOKUP_TIMEOUT_MS,
+      normalizeRequestOptions(signalOrOptions),
+      subtitleLookupCacheKey(target),
     ),
   // Syncs and probes the requested episodes before answering (120s backend limit + 10s headroom).
   requestSubtitles: (target: SubtitleTarget) =>

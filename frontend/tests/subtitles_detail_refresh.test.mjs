@@ -33,10 +33,14 @@ const apiMod = await server.ssrLoadModule("/src/api.ts");
 const subtitlesMod = await server.ssrLoadModule("/src/pages/Subtitles.tsx");
 
 const i18n = i18nMod.default;
-const { api, isAbortError } = apiMod;
+const { api, clearApiCache, isAbortError, peekApiCache, subtitleLookupCacheKey } = apiMod;
 const { resolveSubtitleErrorMessage } = subtitlesMod;
 
 const REAL_FETCH = globalThis.fetch;
+
+test.beforeEach(() => {
+  clearApiCache();
+});
 
 test.after(async () => {
   globalThis.fetch = REAL_FETCH;
@@ -129,31 +133,42 @@ function createDetailRefreshController(t) {
   const fetchLookup = async (target, targetScope, options) => {
     if (target.media_type === "show" && targetScope == null) return;
     const preserveExisting = options?.preserveExisting === true;
-    const showSkeleton = !preserveExisting || lookupRef.current === null;
+    const force = options?.force === true;
+    const lookupTarget = {
+      media_type: target.media_type,
+      title: target.title,
+      year: target.year,
+      tmdb_id: target.tmdb_id,
+      tvdb_id: target.tvdb_id,
+      season: target.media_type === "show" && targetScope !== "all" ? targetScope : null,
+    };
+    const cached = !force ? peekApiCache(subtitleLookupCacheKey(lookupTarget)) : undefined;
+    const hasCached = cached !== undefined;
+    const showSkeleton = !hasCached && (!preserveExisting || lookupRef.current === null);
     lookupAbortRef.current?.abort();
     const controller = new AbortController();
     lookupAbortRef.current = controller;
     const seq = ++lookupSeqRef.current;
-    if (showSkeleton) {
-      state.lookupLoading = true;
+    if (hasCached) {
+      lookupRef.current = cached;
+      state.lookup = cached;
+      state.lookupLoading = false;
+    } else {
+      if (showSkeleton) {
+        state.lookupLoading = true;
+      }
+      if (!preserveExisting) {
+        lookupRef.current = null;
+        state.lookup = null;
+      }
     }
     state.lookupError = null;
-    if (!preserveExisting) {
-      lookupRef.current = null;
-      state.lookup = null;
-    }
     try {
-      const res = await api.lookupSubtitles(
-        {
-          media_type: target.media_type,
-          title: target.title,
-          year: target.year,
-          tmdb_id: target.tmdb_id,
-          tvdb_id: target.tvdb_id,
-          season: target.media_type === "show" && targetScope !== "all" ? targetScope : null,
-        },
-        controller.signal,
-      );
+      const res = await api.lookupSubtitles(lookupTarget, {
+        signal: controller.signal,
+        force,
+        revalidate: "await",
+      });
       if (seq === lookupSeqRef.current && !controller.signal.aborted) {
         lookupRef.current = res;
         state.lookup = res;
@@ -175,7 +190,7 @@ function createDetailRefreshController(t) {
   const refreshActiveView = async () => {
     if (state.selected && (state.selected.media_type !== "show" || state.scope != null)) {
       await Promise.all([
-        fetchLookup(state.selected, state.scope, { preserveExisting: true }),
+        fetchLookup(state.selected, state.scope, { preserveExisting: true, force: true }),
         fetchMine(true),
       ]);
       return;
@@ -237,8 +252,18 @@ test("Subtitles.tsx wires fetchLookup, refreshActiveView, handleManualRefresh, P
   );
   assert.match(
     src,
-    /const refreshActiveView = useCallback\(async \(\) => \{[\s\S]*?Promise\.all\(\[\s*fetchLookup\(selected,\s*scope,\s*\{\s*preserveExisting:\s*true\s*\}\),\s*fetchMine\(true\),\s*\]\)/,
-    "Subtitles.tsx must define refreshActiveView awaiting fetchLookup(preserveExisting: true) and fetchMine(true) in parallel when selected",
+    /const refreshActiveView = useCallback\(async \(\) => \{[\s\S]*?Promise\.all\(\[\s*fetchLookup\(selected,\s*scope,\s*\{\s*preserveExisting:\s*true,\s*force:\s*true\s*\}\),\s*fetchMine\(true\),\s*\]\)/,
+    "Subtitles.tsx must define refreshActiveView awaiting fetchLookup(preserveExisting: true, force: true) and fetchMine(true) in parallel when selected",
+  );
+  assert.match(
+    src,
+    /peekApiCache<SubtitleLookup>\(subtitleLookupCacheKey\(lookupTarget\)\)/,
+    "Subtitles.tsx fetchLookup must check peekApiCache(subtitleLookupCacheKey(lookupTarget)) before showing skeleton",
+  );
+  assert.match(
+    src,
+    /onRetryLookup=\{\(\) => \{[\s\S]*?fetchLookup\(selected,\s*scope,\s*\{\s*preserveExisting:\s*true,\s*force:\s*true\s*\}\)/,
+    "Subtitles.tsx onRetryLookup must pass force: true to bypass cache",
   );
   assert.match(
     src,
@@ -466,4 +491,83 @@ test("in-place refresh error preserves loaded rows and shows skeleton when retry
   assert.deepEqual(ctrl.state.lookup, loadedMovie, "loaded rows must remain mounted on refresh error");
   assert.equal(ctrl.state.lookupError, t("common.offlineBanner"));
   assert.equal(ctrl.state.refreshing, false);
+});
+
+test("toggling seasons in Subtitles.tsx reuses cached lookups with zero duplicate fetches while explicit refresh bypasses cache", async () => {
+  await i18n.changeLanguage("en");
+  const t = i18n.t.bind(i18n);
+  const harness = createDeferredFetchHarness();
+  globalThis.fetch = harness.fetchMock;
+
+  const ctrl = createDetailRefreshController(t);
+  const show = {
+    media_type: "show",
+    title: "Severance",
+    year: 2022,
+    tmdb_id: 95396,
+    tvdb_id: 371980,
+  };
+  ctrl.state.selected = show;
+  ctrl.state.scope = 1;
+
+  const s1Payload = {
+    media_type: "show",
+    title: "Severance",
+    episodes: [{ season: 1, episode: 1, state: "requestable" }],
+    seasons: [],
+  };
+  const s2Payload = {
+    media_type: "show",
+    title: "Severance",
+    episodes: [{ season: 2, episode: 1, state: "available" }],
+    seasons: [],
+  };
+
+  // Cold Season 1 lookup -> 1 network request
+  const pS1 = ctrl.fetchLookup(show, 1);
+  assert.equal(ctrl.state.lookupLoading, true);
+  assert.equal(harness.calls.length, 1);
+  harness.calls[0].resolve(s1Payload);
+  await pS1;
+  assert.equal(ctrl.state.lookupLoading, false);
+  assert.deepEqual(ctrl.state.lookup, s1Payload);
+
+  // Switch to Season 2 (cold) -> 2 network requests total
+  const pS2 = ctrl.pickScope(2);
+  assert.equal(ctrl.state.lookupLoading, true);
+  assert.equal(harness.calls.length, 2);
+  harness.calls[1].resolve(s2Payload);
+  await pS2;
+  assert.equal(ctrl.state.lookupLoading, false);
+  assert.deepEqual(ctrl.state.lookup, s2Payload);
+
+  // Revisit Season 1 -> immediate hydration from cache, no skeleton, 0 new network calls
+  const pS1Again = ctrl.pickScope(1);
+  assert.equal(ctrl.state.lookupLoading, false, "cached season revisit must not flash skeleton");
+  assert.deepEqual(ctrl.state.lookup, s1Payload, "cached season revisit must hydrate immediately");
+  await pS1Again;
+  assert.equal(harness.calls.length, 2, "revisiting Season 1 within TTL must issue 0 network requests");
+
+  // Revisit Season 2 -> immediate hydration from cache, 0 new network calls
+  const pS2Again = ctrl.pickScope(2);
+  assert.equal(ctrl.state.lookupLoading, false);
+  assert.deepEqual(ctrl.state.lookup, s2Payload);
+  await pS2Again;
+  assert.equal(harness.calls.length, 2, "revisiting Season 2 within TTL must issue 0 network requests");
+
+  // Explicit manual refresh must bypass cache with force: true and hit network
+  const refreshP = ctrl.handleManualRefresh();
+  await flushMicrotasks();
+  const forcedLookup = harness.calls.find((c, idx) => idx >= 2 && c.url.endsWith("/subtitles/lookup"));
+  const forcedMine = harness.calls.find((c, idx) => idx >= 2 && c.url.endsWith("/subtitles/me"));
+  assert.ok(forcedLookup, "manual refresh must bypass POST cache and refetch /subtitles/lookup");
+  assert.ok(forcedMine, "manual refresh must refetch /subtitles/me");
+  const updatedS2 = {
+    ...s2Payload,
+    episodes: [{ season: 2, episode: 1, state: "in_progress" }],
+  };
+  forcedLookup.resolve(updatedS2);
+  forcedMine.resolve({ configured: true, requests: [] });
+  await refreshP;
+  assert.deepEqual(ctrl.state.lookup, updatedS2);
 });

@@ -2504,3 +2504,285 @@ describe("Mobile Profile tab badge decoupling and CountBadge rendering", () => {
     assert.match(desktopDefault, /shadow-\[0_0_0_2px_var\(--color-surface-pill\)\]/);
   });
 });
+
+describe("read-only POST query caching (/subtitles/lookup and /requests/search)", () => {
+  let fetchCalls;
+  let now;
+
+  beforeEach(() => {
+    apiMod.clearApiCache();
+    fetchCalls = [];
+    now = 1_700_000_000_000;
+    Date.now = () => now;
+    mockDocument.hidden = false;
+    mockDocument.visibilityState = "visible";
+  });
+
+  after(() => {
+    Date.now = REAL_DATE_NOW;
+  });
+
+  it("caches fresh /subtitles/lookup and /requests/search responses with deterministic keys, supports force bypass, and expires after stale window", async () => {
+    let lookupSeq = 0;
+    let searchSeq = 0;
+    globalThis.fetch = async (url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      fetchCalls.push({ url, method, body });
+      if (url.endsWith("/subtitles/lookup")) {
+        lookupSeq += 1;
+        return jsonResponse({
+          title: body.title,
+          year: body.year ?? null,
+          language: "el",
+          seasons: [],
+          summary: { requestable: lookupSeq },
+          episodes: [{ season: body.season ?? null, episode: 1, title: `v${lookupSeq}`, state: "requestable", detail: null, progress: null }],
+        });
+      }
+      if (url.endsWith("/requests/search")) {
+        searchSeq += 1;
+        return jsonResponse({
+          candidates: [{ rating_key: `rk-${searchSeq}`, title: `${body.query} (${body.media_type ?? "all"}) v${searchSeq}`, media_type: body.media_type ?? "movie" }],
+          degraded: {},
+          maintenance: [],
+        });
+      }
+      return jsonResponse({ ok: true });
+    };
+
+    const target = {
+      media_type: "show",
+      title: "Severance",
+      year: 2022,
+      tmdb_id: 95396,
+      tvdb_id: 371980,
+      season: 1,
+    };
+    const lookupKey = apiMod.subtitleLookupCacheKey(target);
+    assert.equal(
+      lookupKey,
+      apiMod.subtitleLookupCacheKey({ ...target, title: "  SEVERANCE  ", episodes: null }),
+      "subtitleLookupCacheKey must normalize title casing/whitespace and omit nullish fields",
+    );
+
+    // Cold fetch + fresh hit within 60s TTL -> 1 fetch
+    const l1 = await apiMod.api.lookupSubtitles(target);
+    assert.equal(l1.episodes[0].title, "v1");
+    assert.deepEqual(apiMod.peekApiCache(lookupKey), l1);
+    now += 30_000;
+    const l2 = await apiMod.api.lookupSubtitles(target);
+    assert.equal(l2.episodes[0].title, "v1");
+    assert.equal(fetchCalls.length, 1, "fresh /subtitles/lookup cache hit must not call fetch");
+
+    // Forced bypass -> 2nd fetch and updates cache
+    const lForced = await apiMod.api.lookupSubtitles(target, { force: true, revalidate: "await" });
+    assert.equal(lForced.episodes[0].title, "v2");
+    assert.equal(fetchCalls.length, 2);
+    assert.equal(apiMod.peekApiCache(lookupKey)?.episodes[0].title, "v2");
+
+    // Stale hit (60s < age < 300s) with revalidate: "await" -> fetches v3
+    now += 90_000;
+    const lStale = await apiMod.api.lookupSubtitles(target, { revalidate: "await" });
+    assert.equal(lStale.episodes[0].title, "v3");
+    assert.equal(fetchCalls.length, 3);
+
+    // Expired beyond 300s staleMs -> peek returns undefined
+    now += 310_000;
+    assert.equal(apiMod.peekApiCache(lookupKey), undefined);
+
+    // /requests/search deterministic key + fresh hit
+    const searchKeyAll = apiMod.searchMediaCacheKey("  Dune ", undefined);
+    assert.equal(searchKeyAll, apiMod.searchMediaCacheKey("dune", "all"));
+    const s1 = await apiMod.api.searchMedia("Dune", undefined);
+    assert.equal(s1.candidates[0].rating_key, "rk-1");
+    assert.deepEqual(apiMod.peekApiCache(searchKeyAll), s1);
+    now += 20_000;
+    const s2 = await apiMod.api.searchMedia("dune", undefined);
+    assert.equal(s2.candidates[0].rating_key, "rk-1");
+    assert.equal(fetchCalls.filter((c) => c.url.endsWith("/requests/search")).length, 1);
+
+    // Forced search retry bypasses cache
+    const sForced = await apiMod.api.searchMedia("Dune", undefined, { force: true });
+    assert.equal(sForced.candidates[0].rating_key, "rk-2");
+    assert.equal(fetchCalls.filter((c) => c.url.endsWith("/requests/search")).length, 2);
+  });
+
+  it("coalesces concurrent in-flight POST queries and detaches aborting caller without canceling another active caller", async () => {
+    let resolveFetch;
+    let fetchSignal;
+    globalThis.fetch = (url, init) => {
+      fetchSignal = init?.signal;
+      fetchCalls.push({ url, method: (init?.method ?? "GET").toUpperCase() });
+      return new Promise((resolve) => {
+        resolveFetch = resolve;
+      });
+    };
+
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+
+    const p1 = apiMod.api.searchMedia("Dune", "movie", { signal: c1.signal });
+    const p2 = apiMod.api.searchMedia("dune", "movie", { signal: c2.signal });
+    assert.equal(fetchCalls.length, 1, "concurrent /requests/search calls must coalesce into one fetch");
+
+    // Abort caller 1 while caller 2 remains active
+    c1.abort();
+    await assert.rejects(() => p1, apiMod.RequestAbortedError);
+    assert.equal(fetchSignal.aborted, false, "aborting one caller must not abort shared POST fetch while another caller is active");
+
+    const payload = { candidates: [{ rating_key: "rk-dune", title: "Dune", media_type: "movie" }], degraded: {}, maintenance: [] };
+    resolveFetch(jsonResponse(payload));
+    const r2 = await p2;
+    assert.deepEqual(r2, payload);
+    assert.deepEqual(apiMod.peekApiCache(apiMod.searchMediaCacheKey("Dune", "movie")), payload);
+  });
+
+  it("does not cache POST query responses with non-empty degraded or maintenance fields", async () => {
+    let attempt = 0;
+    globalThis.fetch = async (url, init) => {
+      attempt += 1;
+      fetchCalls.push({ url, method: (init?.method ?? "GET").toUpperCase() });
+      if (attempt === 1) {
+        return jsonResponse({ candidates: [], degraded: { plex_discover: "HTTP 502" }, maintenance: [] });
+      }
+      if (attempt === 2) {
+        return jsonResponse({ candidates: [], degraded: {}, maintenance: ["plex_discover"] });
+      }
+      return jsonResponse({ candidates: [{ rating_key: "rk-ok", title: "Dune", media_type: "movie" }], degraded: {}, maintenance: [] });
+    };
+
+    const key = apiMod.searchMediaCacheKey("Dune", "movie");
+
+    const degradedRes = await apiMod.api.searchMedia("Dune", "movie");
+    assert.deepEqual(degradedRes.degraded, { plex_discover: "HTTP 502" });
+    assert.equal(apiMod.peekApiCache(key), undefined, "degraded search response must not be cached");
+
+    const maintRes = await apiMod.api.searchMedia("Dune", "movie");
+    assert.deepEqual(maintRes.maintenance, ["plex_discover"]);
+    assert.equal(apiMod.peekApiCache(key), undefined, "maintenance search response must not be cached");
+
+    const healthyRes = await apiMod.api.searchMedia("Dune", "movie");
+    assert.equal(healthyRes.candidates[0].rating_key, "rk-ok");
+    assert.deepEqual(apiMod.peekApiCache(key), healthyRes, "healthy response must be cached");
+    assert.equal(fetchCalls.length, 3);
+  });
+
+  it("invalidates cached POST entries on /subtitles/request, /subtitles/:id/cancel, integration mutations, and /auth/logout", async () => {
+    globalThis.fetch = async (url, init) => {
+      fetchCalls.push({ url, method: (init?.method ?? "GET").toUpperCase() });
+      if (url.endsWith("/subtitles/lookup")) {
+        return jsonResponse({ title: "Severance", year: 2022, language: "el", seasons: [], summary: {}, episodes: [] });
+      }
+      if (url.endsWith("/requests/search")) {
+        return jsonResponse({ candidates: [{ rating_key: "rk-1", title: "Dune", media_type: "movie" }], degraded: {}, maintenance: [] });
+      }
+      return jsonResponse({ ok: true, status: "ok" });
+    };
+
+    const target = { media_type: "show", title: "Severance", year: 2022, season: 1 };
+    const lookupKey = apiMod.subtitleLookupCacheKey(target);
+    const searchKey = apiMod.searchMediaCacheKey("Dune", undefined);
+
+    // 1. /subtitles/request invalidates /subtitles/lookup but preserves /requests/search
+    await apiMod.api.lookupSubtitles(target);
+    await apiMod.api.searchMedia("Dune");
+    assert.ok(apiMod.peekApiCache(lookupKey));
+    assert.ok(apiMod.peekApiCache(searchKey));
+
+    await apiMod.api.requestSubtitles(target);
+    assert.equal(apiMod.peekApiCache(lookupKey), undefined, "/subtitles/request must invalidate /subtitles/lookup");
+    assert.ok(apiMod.peekApiCache(searchKey), "/subtitles/request must not invalidate /requests/search");
+
+    // 2. /subtitles/:id/cancel invalidates /subtitles/lookup
+    await apiMod.api.lookupSubtitles(target);
+    assert.ok(apiMod.peekApiCache(lookupKey));
+    await apiMod.api.cancelSubtitles(42);
+    assert.equal(apiMod.peekApiCache(lookupKey), undefined, "/subtitles/:id/cancel must invalidate /subtitles/lookup");
+
+    // 3. Integration mutations for omnisub and plex invalidate their respective POST query caches
+    await apiMod.api.lookupSubtitles(target);
+    await apiMod.api.setIntegrationMaintenance("omnisub", true);
+    assert.equal(apiMod.peekApiCache(lookupKey), undefined, "omnisub mutation must invalidate /subtitles/lookup");
+
+    await apiMod.api.setIntegrationMaintenance("plex", true);
+    assert.equal(apiMod.peekApiCache(searchKey), undefined, "plex mutation must invalidate /requests/search");
+
+    // 4. /auth/logout clears all cached POST entries
+    await apiMod.api.lookupSubtitles(target);
+    await apiMod.api.searchMedia("Dune");
+    assert.ok(apiMod.peekApiCache(lookupKey));
+    assert.ok(apiMod.peekApiCache(searchKey));
+    await apiMod.api.logout();
+    assert.equal(apiMod.peekApiCache(lookupKey), undefined, "/auth/logout must clear cached /subtitles/lookup");
+    assert.equal(apiMod.peekApiCache(searchKey), undefined, "/auth/logout must clear cached /requests/search");
+  });
+
+  it("toggling media filters in Requests.tsx Discover search issues zero duplicate fetches on revisit and forces bypass on retry", async () => {
+    const requestsSrc = fs.readFileSync(
+      path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/pages/Requests.tsx"),
+      "utf8",
+    );
+    assert.match(
+      requestsSrc,
+      /peekApiCache<[\s\S]*?>\(searchMediaCacheKey\(trimmed,\s*effectiveType\)\)/,
+      "Requests.tsx must check peekApiCache(searchMediaCacheKey(...)) before setting searching to true",
+    );
+    assert.match(
+      requestsSrc,
+      /api\s*\.searchMedia\(trimmed,\s*effectiveType,\s*\{\s*signal:\s*controller\.signal,\s*force:\s*isForcedRetry,\s*revalidate:\s*"await",\s*\}\)/,
+      "Requests.tsx must pass force: isForcedRetry and revalidate: 'await' to api.searchMedia",
+    );
+
+    let seq = 0;
+    globalThis.fetch = async (url, init) => {
+      seq += 1;
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      fetchCalls.push({ url, method: (init?.method ?? "GET").toUpperCase(), body });
+      return jsonResponse({
+        candidates: [{ rating_key: `rk-${body.media_type ?? "all"}-${seq}`, title: body.query, media_type: body.media_type ?? "movie" }],
+        degraded: {},
+        maintenance: [],
+      });
+    };
+
+    const runDiscoverSearch = async (query, searchType, force = false) => {
+      const effectiveType = searchType === "all" ? undefined : searchType;
+      const cached = !force ? apiMod.peekApiCache(apiMod.searchMediaCacheKey(query, effectiveType)) : undefined;
+      const searchingStarted = !cached;
+      const res = await apiMod.api.searchMedia(query, effectiveType, { force, revalidate: "await" });
+      return { searchingStarted, res };
+    };
+
+    // Initial toggle across all 3 filters -> 3 network fetches
+    const rAll = await runDiscoverSearch("Dune", "all");
+    assert.equal(rAll.searchingStarted, true);
+    const rMovie = await runDiscoverSearch("Dune", "movie");
+    assert.equal(rMovie.searchingStarted, true);
+    const rShow = await runDiscoverSearch("Dune", "show");
+    assert.equal(rShow.searchingStarted, true);
+    assert.equal(fetchCalls.length, 3);
+
+    // Revisit all -> movie -> show -> 0 duplicate fetches and searching stays false
+    const rAllAgain = await runDiscoverSearch("Dune", "all");
+    assert.equal(rAllAgain.searchingStarted, false);
+    assert.deepEqual(rAllAgain.res, rAll.res);
+
+    const rMovieAgain = await runDiscoverSearch("Dune", "movie");
+    assert.equal(rMovieAgain.searchingStarted, false);
+    assert.deepEqual(rMovieAgain.res, rMovie.res);
+
+    const rShowAgain = await runDiscoverSearch("Dune", "show");
+    assert.equal(rShowAgain.searchingStarted, false);
+    assert.deepEqual(rShowAgain.res, rShow.res);
+
+    assert.equal(fetchCalls.length, 3, "revisiting cached media filters must incur zero duplicate fetches");
+
+    // Explicit retry (force: true) bypasses cache -> 4th fetch
+    const rRetry = await runDiscoverSearch("Dune", "movie", true);
+    assert.equal(rRetry.searchingStarted, true);
+    assert.equal(fetchCalls.length, 4);
+    assert.notEqual(rRetry.res.candidates[0].rating_key, rMovie.res.candidates[0].rating_key);
+  });
+});
+
