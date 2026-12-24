@@ -6,6 +6,7 @@ watcher relies on is patched.
 
 import asyncio
 import json
+import threading
 from datetime import timedelta
 
 import httpx
@@ -479,6 +480,10 @@ async def test_no_open_sessions_during_network_awaits(
     db.add(ReadyWatch(audit_id=a2.id, state="waiting"))
     db.commit()
 
+    # Only a session opened on the event loop thread can be held across an await.
+    # Ones run through `run_db` live and die on a worker thread, so another
+    # notification's network call may overlap them without holding them open.
+    loop_thread = threading.get_ident()
     active_sessions = 0
     observed_during_io: list[tuple[str, int]] = []
     real_session = push.Session
@@ -486,7 +491,8 @@ async def test_no_open_sessions_during_network_awaits(
     class TrackingSession(real_session):
         def __enter__(self):
             nonlocal active_sessions
-            active_sessions += 1
+            self._on_loop = threading.get_ident() == loop_thread
+            active_sessions += self._on_loop
             return super().__enter__()
 
         def __exit__(self, *args):
@@ -494,7 +500,7 @@ async def test_no_open_sessions_during_network_awaits(
             try:
                 return super().__exit__(*args)
             finally:
-                active_sessions -= 1
+                active_sessions -= self._on_loop
 
     async def fake_index():
         observed_during_io.append(("build_availability_index", active_sessions))
