@@ -556,9 +556,9 @@ async def _execute_arr_blocklist_and_research(
     """Delete secondary season-pack queue items, then blocklist & research primary."""
     try:
         # Delete any secondary records sharing a season pack first, then blocklist & research once.
-        for extra_qid in qids[1:]:
-            await client.delete_queue_item(
-                extra_qid, remove_from_client=True, blocklist=True
+        if len(qids) > 1:
+            await client.delete_queue_items(
+                qids[1:], remove_from_client=True, blocklist=True
             )
         res = await client.blocklist_and_research(
             qids[0],
