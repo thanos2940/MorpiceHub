@@ -11,6 +11,7 @@
  */
 
 import type { User } from "../api";
+import type { SupportedLocale } from "../i18n";
 
 export const OFFLINE_STORE_PREFIX = "morpice_offline_v1:";
 export const MAX_CACHED_CONVERSATIONS = 10;
@@ -18,6 +19,7 @@ export const MAX_OFFLINE_API_ENTRIES = 40;
 export const MAX_OFFLINE_ENTRY_BYTES = 256 * 1024;
 
 const USER_KEY = `${OFFLINE_STORE_PREFIX}user`;
+const PENDING_LOCALE_KEY = `${OFFLINE_STORE_PREFIX}pending_locale`;
 const CONVERSATIONS_KEY = `${OFFLINE_STORE_PREFIX}conversations`;
 const CONV_KEY_PREFIX = `${OFFLINE_STORE_PREFIX}conv:`;
 const CONV_INDEX_KEY = `${OFFLINE_STORE_PREFIX}conv_index`;
@@ -238,6 +240,67 @@ export function clearOfflineUser(): void {
   const storage = getStorage();
   if (!storage) return;
   safeRemove(storage, USER_KEY);
+}
+
+/** Narrow unknown input to one of the two supported hub locales (`el` or `en`). */
+export function isSupportedLocale(value: unknown): value is SupportedLocale {
+  return value === "en" || value === "el";
+}
+
+/**
+ * Persist a user-scoped pending locale change made while offline (or when a
+ * network error prevented syncing). Stored under `OFFLINE_STORE_PREFIX` so
+ * `clearOfflineStore()` and account switches clear stale entries automatically.
+ */
+export function savePendingLocale(userId: number, locale: string): boolean {
+  if (typeof userId !== "number" || !Number.isFinite(userId)) return false;
+  if (!isSupportedLocale(locale)) return false;
+  const storage = getStorage();
+  if (!storage) return false;
+
+  const envelope: StoredEnvelope<SupportedLocale> = {
+    v: 1,
+    ownerId: userId,
+    savedAt: Date.now(),
+    data: locale,
+  };
+
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(envelope);
+  } catch {
+    return false;
+  }
+  return trySetItem(storage, PENDING_LOCALE_KEY, serialized);
+}
+
+/**
+ * Read a valid owner-scoped pending locale change, or `null` if missing,
+ * corrupt, invalid, or belonging to a different user.
+ */
+export function readPendingLocale(userId?: number): SupportedLocale | null {
+  const storage = getStorage();
+  if (!storage) return null;
+
+  const envelope = readRawJson<StoredEnvelope<unknown>>(storage, PENDING_LOCALE_KEY);
+  if (!envelope || envelope.v !== 1 || !isSupportedLocale(envelope.data)) {
+    if (envelope !== null) safeRemove(storage, PENDING_LOCALE_KEY);
+    return null;
+  }
+
+  const expectedOwner =
+    typeof userId === "number" && Number.isFinite(userId) ? userId : currentOwnerId(storage);
+  if (expectedOwner === null || envelope.ownerId !== expectedOwner) {
+    return null;
+  }
+
+  return envelope.data;
+}
+
+export function clearPendingLocale(): void {
+  const storage = getStorage();
+  if (!storage) return;
+  safeRemove(storage, PENDING_LOCALE_KEY);
 }
 
 function currentOwnerId(storage: Storage): number | null {

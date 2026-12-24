@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
@@ -34,14 +34,12 @@ const ConfirmSheet = lazy(() =>
  */
 export default function AccountPage() {
   const { t, i18n } = useTranslation();
-  const { user, offline, signOut, setLocale } = useAuth();
+  const { user, signOut, setLocale, pendingLocaleSync, localeSyncFailed } = useAuth();
   const { isStandalone } = usePWAInstall();
   const [showInstall, setShowInstall] = useState(false);
   const [hasOpenedInstall, setHasOpenedInstall] = useState(false);
   const [confirmSignOut, setConfirmSignOut] = useState(false);
   const [hasOpenedSignOut, setHasOpenedSignOut] = useState(false);
-  const [localeSyncFailed, setLocaleSyncFailed] = useState(false);
-  const localeReqRef = useRef(0);
 
   useEffect(() => {
     if (showInstall) setHasOpenedInstall(true);
@@ -83,22 +81,16 @@ export default function AccountPage() {
             label={t("account.language")}
             value={language}
             onChange={(code) => {
-              const reqId = ++localeReqRef.current;
-              setLocaleSyncFailed(false);
-              void setLocale(code).then((saved) => {
-                if (reqId === localeReqRef.current && !saved) {
-                  setLocaleSyncFailed(true);
-                }
-              });
+              void setLocale(code);
             }}
             options={[
               { value: "el", label: "Ελληνικά" },
               { value: "en", label: "English" },
             ]}
           />
-          {(offline || localeSyncFailed) && (
+          {(pendingLocaleSync || localeSyncFailed) && (
             <p className="group-footer" aria-live="polite">
-              {offline ? t("account.languageOffline") : t("account.languageSyncFailed")}
+              {pendingLocaleSync ? t("account.languageOffline") : t("account.languageSyncFailed")}
             </p>
           )}
         </section>
