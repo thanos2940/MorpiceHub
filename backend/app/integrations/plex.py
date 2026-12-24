@@ -27,6 +27,7 @@ from app.integrations.base import (
     async_ttl_cache,
     format_transport_error,
     is_service_in_maintenance,
+    log_integration_failure,
 )
 from app.resilience import run_bounded_batch
 
@@ -314,7 +315,12 @@ class PlexClient(ServiceClient):
             payload = await self.get("/identity")
             return ((payload or {}).get("MediaContainer") or {}).get("machineIdentifier")
         except Exception as exc:  # noqa: BLE001
-            log.warning("Could not read Plex machine identifier: %s", exc)
+            log_integration_failure(
+                log,
+                "Could not read Plex machine identifier",
+                exc,
+                service=self.name,
+            )
             return None
 
     def build_plex_web_url(self, rating_key: str | None) -> str | None:

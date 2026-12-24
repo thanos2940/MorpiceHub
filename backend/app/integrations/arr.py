@@ -30,6 +30,7 @@ from app.integrations.base import (
     ServiceMaintenanceError,
     async_ttl_cache,
     log_integration_failure,
+    scoped_request_deadline,
 )
 from app.integrations.download_health import (
     diagnose,
@@ -44,6 +45,14 @@ log = logging.getLogger(__name__)
 
 ARR_TAG_SYNC_CONCURRENCY = 5
 ARR_QUEUE_DELETE_CONCURRENCY = 5
+
+# Shared monotonic deadline budgets for multi-step Arr workflows:
+# - _add_or_search stays inside frontend's 45s MULTI_HOP_MUTATION_TIMEOUT_MS
+# - blocklist_and_research stays inside frontend's 30s CONFIRM_DEFAULT_TIMEOUT_MS
+# - ensure_library_searchable_tags bounds housekeeping_loop library tag passes
+ARR_ADD_OR_SEARCH_DEADLINE_SECONDS = 35.0
+ARR_BLOCKLIST_DEADLINE_SECONDS = 25.0
+ARR_TAG_SYNC_DEADLINE_SECONDS = 60.0
 
 
 class _TagSyncCount(int):
@@ -371,35 +380,38 @@ class ArrClient(ServiceClient):
         if reason == "circuit_breaker_open":
             raise self._breaker_open_error(self.breaker.retry_after())
 
-        cat_tags = await self.get_category_tag_ids()
-        if not cat_tags:
-            return 0
-        items = await self.get_library_items()
-        candidates = [
-            item
-            for item in (items or [])
-            if isinstance(item, dict) and self._should_ensure_searchable_tag(item)
-        ]
-        if not candidates:
-            return 0
+        with scoped_request_deadline(ARR_TAG_SYNC_DEADLINE_SECONDS) as deadline:
+            cat_tags = await self.get_category_tag_ids()
+            if not cat_tags:
+                return 0
+            items = await self.get_library_items()
+            candidates = [
+                item
+                for item in (items or [])
+                if isinstance(item, dict) and self._should_ensure_searchable_tag(item)
+            ]
+            if not candidates:
+                return 0
 
-        async def _tag_one(item: dict[str, Any]) -> int:
-            changed = await self.ensure_searchable_tag(
-                item,
-                media_type=self.media_type,
-                update_remote=True,
-                clear_caches=False,
-                category_tag_ids=cat_tags,
+            async def _tag_one(item: dict[str, Any]) -> int:
+                changed = await self.ensure_searchable_tag(
+                    item,
+                    media_type=self.media_type,
+                    update_remote=True,
+                    clear_caches=False,
+                    category_tag_ids=cat_tags,
+                )
+                return 1 if changed else 0
+
+            outcome = await run_bounded_batch(
+                candidates,
+                _tag_one,
+                concurrency=ARR_TAG_SYNC_CONCURRENCY,
+                deadline=deadline,
             )
-            return 1 if changed else 0
 
-        outcome = await run_bounded_batch(
-            candidates,
-            _tag_one,
-            concurrency=ARR_TAG_SYNC_CONCURRENCY,
-        )
         for entry in outcome.errors:
-            log.warning(
+            log.debug(
                 "[%s] Failed to ensure searchable tag for %r (%s): %s",
                 self.name,
                 entry.item.get("title"),
@@ -412,8 +424,22 @@ class ArrClient(ServiceClient):
             self._clear_library_caches()
         if outcome.aborted and outcome.aborted_by is not None:
             raise outcome.aborted_by
+        if outcome.skipped_count > 0:
+            log.debug(
+                "[%s] Searchable tag sync stopped at deadline (%d item(s) updated, %d skipped)",
+                self.name,
+                updated,
+                outcome.skipped_count,
+            )
         if outcome.has_errors:
             first_error = outcome.errors[0].error
+            if first_error is not None:
+                log_integration_failure(
+                    log,
+                    f"Failed to ensure searchable tags for {len(outcome.errors)} item(s)",
+                    first_error,
+                    service=self.name,
+                )
             if updated == 0 and first_error is not None:
                 raise first_error
             return _TagSyncCount(
@@ -605,44 +631,45 @@ class ArrClient(ServiceClient):
         target_id = item_id if item_id is not None else (movie_id if movie_id is not None else series_id)
         ep_ids = [int(eid) for eid in (episode_ids or []) if eid is not None]
 
-        if target_id is None and not ep_ids:
-            try:
-                for record in await self.get_queue():
-                    if record.get("id") == queue_id:
-                        if self.media_type == "movie":
-                            target_id = record.get("movieId") or (record.get("movie") or {}).get("id")
-                        else:
-                            target_id = record.get("seriesId") or (record.get("series") or {}).get("id")
-                            ep = record.get("episode") or {}
-                            ep_id = record.get("episodeId") or ep.get("id")
-                            if ep_id is not None:
-                                ep_ids = [int(ep_id)]
-                        break
-            except Exception as exc:  # noqa: BLE001 - delete still proceeds
-                log_integration_failure(
-                    log,
-                    "Queue lookup before blocklist failed",
-                    exc,
-                    service=self.name,
-                )
-                if isinstance(exc, TRANSIENT_SERVICE_ERRORS):
-                    raise
+        with scoped_request_deadline(ARR_BLOCKLIST_DEADLINE_SECONDS):
+            if target_id is None and not ep_ids:
+                try:
+                    for record in await self.get_queue():
+                        if record.get("id") == queue_id:
+                            if self.media_type == "movie":
+                                target_id = record.get("movieId") or (record.get("movie") or {}).get("id")
+                            else:
+                                target_id = record.get("seriesId") or (record.get("series") or {}).get("id")
+                                ep = record.get("episode") or {}
+                                ep_id = record.get("episodeId") or ep.get("id")
+                                if ep_id is not None:
+                                    ep_ids = [int(ep_id)]
+                            break
+                except Exception as exc:  # noqa: BLE001 - delete still proceeds
+                    log_integration_failure(
+                        log,
+                        "Queue lookup before blocklist failed",
+                        exc,
+                        service=self.name,
+                    )
+                    if isinstance(exc, TRANSIENT_SERVICE_ERRORS):
+                        raise
 
-        deleted = await self.delete_queue_item(
-            queue_id, remove_from_client=True, blocklist=True
-        )
-        if not deleted:
-            return {
-                "ok": False,
-                "deleted": False,
-                "searched": False,
-                "queue_id": queue_id,
-                "item_id": target_id,
-            }
+            deleted = await self.delete_queue_item(
+                queue_id, remove_from_client=True, blocklist=True
+            )
+            if not deleted:
+                return {
+                    "ok": False,
+                    "deleted": False,
+                    "searched": False,
+                    "queue_id": queue_id,
+                    "item_id": target_id,
+                }
 
-        cmd: dict | None = None
-        if target_id is not None or ep_ids:
-            cmd = await self._trigger_research(target_id, ep_ids)
+            cmd: dict | None = None
+            if target_id is not None or ep_ids:
+                cmd = await self._trigger_research(target_id, ep_ids)
 
         return {
             "ok": True,
@@ -721,6 +748,32 @@ class ArrClient(ServiceClient):
         if not self.configured:
             raise IntegrationError(self.name, "Media search service is not configured on this server.")
 
+        with scoped_request_deadline(ARR_ADD_OR_SEARCH_DEADLINE_SECONDS):
+            return await self._add_or_search_scoped(
+                term=term,
+                external_id=external_id,
+                year=year,
+                quality_profile_id=quality_profile_id,
+                root_folder_path=root_folder_path,
+                monitored=monitored,
+                search_now=search_now,
+                allow_add=allow_add,
+                **scope,
+            )
+
+    async def _add_or_search_scoped(
+        self,
+        *,
+        term: str | None = None,
+        external_id: int | None = None,
+        year: int | None = None,
+        quality_profile_id: int | None = None,
+        root_folder_path: str | None = None,
+        monitored: bool = True,
+        search_now: bool = True,
+        allow_add: bool = False,
+        **scope: Any,
+    ) -> dict[str, Any]:
         library_item = None
         candidate = None
 
