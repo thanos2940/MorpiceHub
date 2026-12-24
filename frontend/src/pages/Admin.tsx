@@ -33,6 +33,7 @@ import {
   type AdminQuotasResponse,
   type AdminRequest,
   type AdminSessionsResponse,
+  type AdminSummary,
   type AdminUser,
   type DownloadTelemetry,
   type GetRequestOptions,
@@ -76,6 +77,7 @@ import {
   type ResolvedAdminError,
 } from "../utils/adminLocalization";
 import {
+  COMPOSITE_DEGRADED_GROUPS,
   formatDegradedSourceName,
   isCompositeDegradedKeyInMaintenance,
 } from "../utils/maintenanceDegraded";
@@ -132,6 +134,7 @@ const INTEGRATION_DEPENDENT_TABS: Record<string, readonly Tab[]> = {
 };
 const LIVE_ACTIVE_POLL_MS = 10_000;
 const LIVE_IDLE_POLL_MS = 45_000;
+const SUMMARY_POLL_MS = 60_000;
 const OVERVIEW_POLL_MS = 60_000;
 
 // Lazy-load all 8 non-default admin tabs so default /admin (escalations) loads
@@ -299,6 +302,7 @@ export default function AdminPage() {
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
 
   const [initialCache] = useState(() => ({
+    summary: peekApiCache<AdminSummary>("/admin/summary"),
     overview: peekApiCache<AdminOverview>("/admin/overview"),
     attention: peekApiCache<AdminAttention>("/admin/attention"),
     escalations: peekApiCache<{ escalations: AdminEscalation[] }>("/admin/escalations"),
@@ -322,7 +326,9 @@ export default function AdminPage() {
     if (initialTabParam && VALID_TABS.includes(initialTabParam)) {
       return initialTabParam;
     }
-    return shouldAutoRouteToApprovals(initialCache.overview ?? initialCache.attention)
+    return shouldAutoRouteToApprovals(
+      initialCache.summary ?? initialCache.overview ?? initialCache.attention,
+    )
       ? "approvals"
       : "escalations";
   });
@@ -353,12 +359,14 @@ export default function AdminPage() {
     setSearchParams({ tab: next }, { replace: true });
   };
 
+  const [summary, setSummary] = useState<AdminSummary | null>(() => initialCache.summary ?? null);
   const [overview, setOverview] = useState<AdminOverview | null>(() => initialCache.overview ?? null);
+  const shellSummary = summary ?? overview;
 
   useEffect(() => {
-    if (!overview || autoRoutedRef.current || userPickedTabRef.current) return;
+    if (!shellSummary || autoRoutedRef.current || userPickedTabRef.current) return;
     autoRoutedRef.current = true;
-    if (shouldAutoRouteToApprovals(overview)) {
+    if (shouldAutoRouteToApprovals(shellSummary)) {
       prefetchAdminTab("approvals");
       setTab("approvals");
       setSearchParams(
@@ -370,7 +378,7 @@ export default function AdminPage() {
         { replace: true },
       );
     }
-  }, [overview, setSearchParams]);
+  }, [shellSummary, setSearchParams]);
   const [escalations, setEscalations] = useState<AdminEscalation[]>(
     () => initialCache.escalations?.escalations ?? [],
   );
@@ -511,6 +519,9 @@ export default function AdminPage() {
     };
 
     const unsubscribers = [
+      subscribeApiCache<AdminSummary>("/admin/summary", (s) => {
+        if (s) setSummary(s);
+      }),
       subscribeApiCache<AdminOverview>("/admin/overview", (ov) => {
         if (ov) setOverview(ov);
       }),
@@ -562,6 +573,30 @@ export default function AdminPage() {
     };
   }, [applyLibrariesResponse]);
 
+  const loadSummary = useCallback(
+    async (
+      force = false,
+      signal?: AbortSignal,
+      revalidate?: GetRequestOptions["revalidate"],
+    ) => {
+      try {
+        const opts: GetRequestOptions | undefined =
+          force || signal || revalidate
+            ? {
+                ...(force ? { force: true } : {}),
+                ...(signal ? { signal } : {}),
+                ...(revalidate ? { revalidate } : {}),
+              }
+            : undefined;
+        const s = await api.adminSummary(opts);
+        if (!signal?.aborted) setSummary(s);
+      } catch {
+        /* Summary bar is supplementary; tab requests surface explicit errors. */
+      }
+    },
+    [],
+  );
+
   const loadOverview = useCallback(
     async (
       force = false,
@@ -580,7 +615,7 @@ export default function AdminPage() {
         const ov = await api.adminOverview(opts);
         if (!signal?.aborted) setOverview(ov);
       } catch {
-        /* Overview bar is supplementary; tab requests surface explicit errors. */
+        /* Overview diagnostics are supplementary; StreamsTab surfaces session errors. */
       }
     },
     [],
@@ -732,6 +767,18 @@ export default function AdminPage() {
   const tabRef = useRef(tab);
   tabRef.current = tab;
 
+  const pollSummary = useCallback(
+    async (signal: AbortSignal) => {
+      await loadSummary(false, signal, "await");
+    },
+    [loadSummary],
+  );
+
+  usePolling(pollSummary, {
+    activeMs: SUMMARY_POLL_MS,
+    enabled: !sessionExpired,
+  });
+
   const pollOverview = useCallback(
     async (signal: AbortSignal) => {
       await loadOverview(false, signal, "await");
@@ -741,7 +788,7 @@ export default function AdminPage() {
 
   usePolling(pollOverview, {
     activeMs: OVERVIEW_POLL_MS,
-    enabled: !sessionExpired,
+    enabled: tab === "streams" && !sessionExpired,
   });
 
   const prevTabRef = useRef<Tab | null>(null);
@@ -793,21 +840,28 @@ export default function AdminPage() {
   });
 
   const refreshActiveTab = useCallback(async () => {
-    await Promise.all([loadOverview(true), loadTab(tab, true)]);
-  }, [loadOverview, loadTab, tab]);
+    const tasks: Promise<unknown>[] = [loadSummary(true), loadTab(tab, true)];
+    if (tab === "streams") {
+      tasks.push(loadOverview(true));
+    }
+    await Promise.all(tasks);
+  }, [loadSummary, loadOverview, loadTab, tab]);
 
-  // Live tabs are pulled forward by usePolling; non-live tabs and the overview
-  // summary reload directly when connectivity recovers.
+  // Live tabs are pulled forward by usePolling; non-live tabs and the summary
+  // reload directly when connectivity recovers.
   useEffect(() => {
     return subscribeApiTransport((event) => {
       if (event.type !== "reconnect") return;
-      void loadOverview();
+      void loadSummary();
       const current = tabRef.current;
+      if (current === "streams") {
+        void loadOverview();
+      }
       if (!LIVE_TABS.has(current)) {
         void loadTab(current);
       }
     });
-  }, [loadOverview, loadTab]);
+  }, [loadSummary, loadOverview, loadTab]);
 
   const handleManualRefresh = async () => {
     if (refreshing) return;
@@ -840,9 +894,9 @@ export default function AdminPage() {
       if (normalized === "plex") {
         setLibrariesError(null);
       }
-      void loadOverview(true);
+      void loadSummary(true);
     },
-    [loadOverview],
+    [loadSummary],
   );
 
   const updateEscalation = useCallback(
@@ -874,7 +928,7 @@ export default function AdminPage() {
               : t("admin.escalationAcknowledgedToast"),
           message: replyText || `#${id}`,
         });
-        void loadOverview();
+        void loadSummary();
         return true;
       } catch (err) {
         const resolved = resolveAdminError(err, t, t("admin.escalationUpdateFailed"));
@@ -890,7 +944,7 @@ export default function AdminPage() {
         setSavingId((cur) => (cur === id ? null : cur));
       }
     },
-    [t, loadOverview],
+    [t, loadSummary],
   );
 
   const handleUpdateEscalation = useCallback(
@@ -922,9 +976,9 @@ export default function AdminPage() {
 
   const handleReloadOverview = useCallback(
     (force = false) => {
-      void loadOverview(force);
+      void loadSummary(force);
     },
-    [loadOverview],
+    [loadSummary],
   );
 
   const handleRemoveApproval = useCallback((id: string) => {
@@ -932,8 +986,8 @@ export default function AdminPage() {
   }, []);
 
   const handleRefreshDownloads = useCallback(async () => {
-    await Promise.all([loadTab("downloads", true), loadOverview()]);
-  }, [loadTab, loadOverview]);
+    await Promise.all([loadTab("downloads", true), loadSummary()]);
+  }, [loadTab, loadSummary]);
 
   const handleRetryStreams = useCallback(() => {
     void loadTab("streams", true);
@@ -1014,12 +1068,25 @@ export default function AdminPage() {
     downloadsDegraded,
     streamsDegraded,
   } = useMemo(() => {
-    const degradedMap = overview
+    const maintenanceMap = summary?.maintenance;
+    const isDegradedKeyInMaintenance = (key: string): boolean => {
+      if (maintenanceMap) {
+        if (maintenanceMap[key]) return true;
+        const group = COMPOSITE_DEGRADED_GROUPS[key];
+        if (group && group.every((svc) => Boolean(maintenanceMap[svc]))) {
+          return true;
+        }
+      }
+      if (overview?.services) {
+        if (overview.services[key]?.maintenance) return true;
+        if (isCompositeDegradedKeyInMaintenance(key, overview.services)) return true;
+      }
+      return false;
+    };
+    const degradedMap = shellSummary
       ? Object.fromEntries(
-          Object.entries(overview.degraded ?? {}).filter(
-            ([key]) =>
-              !overview.services?.[key]?.maintenance &&
-              !isCompositeDegradedKeyInMaintenance(key, overview.services),
+          Object.entries(shellSummary.degraded ?? {}).filter(
+            ([key]) => !isDegradedKeyInMaintenance(key),
           ),
         )
       : {};
@@ -1039,7 +1106,7 @@ export default function AdminPage() {
         "qbittorrent" in degradedMap,
       streamsDegraded: "tautulli" in degradedMap,
     };
-  }, [overview, t]);
+  }, [shellSummary, summary, overview, t]);
 
   const adminDegradedBanner = useMemo(() => {
     if (tab === "integrations") return null;
@@ -1104,13 +1171,13 @@ export default function AdminPage() {
           {
             key: "escalations",
             label: t("admin.escalations"),
-            count: overview?.open_escalations,
+            count: shellSummary?.open_escalations,
             tone: "warning",
           },
           {
             key: "approvals",
             label: t("admin.ops.approvalsTab"),
-            count: overview?.pending_approvals,
+            count: shellSummary?.pending_approvals,
             degraded: approvalsDegraded,
             tone: "accent",
           },
@@ -1124,14 +1191,14 @@ export default function AdminPage() {
           {
             key: "streams",
             label: t("admin.ops.serverStreamsTab"),
-            count: overview?.active_streams,
+            count: shellSummary?.active_streams,
             degraded: streamsDegraded,
             tone: "neutral",
           },
           {
             key: "downloads",
             label: t("admin.ops.downloadsTab"),
-            count: overview?.stuck_downloads,
+            count: shellSummary?.stuck_downloads,
             degraded: downloadsDegraded,
             tone: "danger",
           },

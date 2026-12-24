@@ -196,8 +196,18 @@ test("Admin.tsx merges server health & load metrics and gates usePolling to live
   );
   assert.match(
     admin,
-    /usePolling\(pollOverview,\s*\{\s*activeMs:\s*OVERVIEW_POLL_MS,\s*enabled:\s*!sessionExpired,\s*\}\)/,
-    "Admin.tsx must poll overview via usePolling on a 60-second cadence and pause on sessionExpired",
+    /const SUMMARY_POLL_MS = 60_000;/,
+    "Admin.tsx must define a 60-second summary polling interval",
+  );
+  assert.match(
+    admin,
+    /usePolling\(pollSummary,\s*\{\s*activeMs:\s*SUMMARY_POLL_MS,\s*enabled:\s*!sessionExpired,\s*\}\)/,
+    "Admin.tsx must poll lightweight summary via usePolling on a 60-second cadence and pause on sessionExpired",
+  );
+  assert.match(
+    admin,
+    /usePolling\(pollOverview,\s*\{\s*activeMs:\s*OVERVIEW_POLL_MS,\s*enabled:\s*tab === "streams" && !sessionExpired,\s*\}\)/,
+    "Admin.tsx must gate full overview polling strictly to StreamsTab and pause on sessionExpired",
   );
 
   // Extract downloads and streams branches inside loadTab and verify neither calls api.adminOverview.
@@ -752,6 +762,7 @@ test("IntegrationsTab ticks open breaker countdown every second, stops at zero/c
 test("Admin.tsx subscribes to background SWR cache revalidation for all non-live Admin tabs", () => {
   const admin = readSrc("pages/Admin.tsx");
   const expectedSubscriptions = [
+    ["/admin/summary", "setSummary"],
     ["/admin/overview", "setOverview"],
     ["/admin/escalations", "setEscalations"],
     ["/admin/approvals", "setApprovals"],
@@ -768,6 +779,40 @@ test("Admin.tsx subscribes to background SWR cache revalidation for all non-live
       admin,
       new RegExp(`subscribeApiCache<[\\s\\S]*?>\\("${escaped}",[\\s\\S]*?${setter}`),
       `Admin.tsx must subscribe to ${endpoint} and update state via ${setter}`,
+    );
+  }
+});
+
+test("non-Streams Admin tabs and handlers never invoke api.adminOverview or loadOverview", () => {
+  const admin = readSrc("pages/Admin.tsx");
+  const app = readSrc("App.tsx");
+
+  // App.tsx /admin boot prefetch must call api.adminSummary, never api.adminOverview.
+  assert.doesNotMatch(
+    app,
+    /api\.adminOverview/,
+    "App.tsx must not call api.adminOverview on /admin boot",
+  );
+  assert.match(
+    app,
+    /else if \(key === "admin"\) \{\s*tasks\.push\(api\.adminSummary\(\)\.catch/,
+    "App.tsx must prefetch api.adminSummary() on /admin boot",
+  );
+
+  // Every direct call to loadOverview in Admin.tsx must be gated to StreamsTab.
+  const nonStreamsHandlers = [
+    ["onIntegrationActionComplete", /const onIntegrationActionComplete = useCallback\(([\s\S]*?)\n  \);/],
+    ["updateEscalation", /const updateEscalation = useCallback\(([\s\S]*?)\n  \);/],
+    ["handleReloadOverview", /const handleReloadOverview = useCallback\(([\s\S]*?)\n  \);/],
+    ["handleRefreshDownloads", /const handleRefreshDownloads = useCallback\(([\s\S]*?)\n  \);/],
+  ];
+  for (const [name, pattern] of nonStreamsHandlers) {
+    const match = admin.match(pattern);
+    assert.ok(match, `Admin.tsx must define ${name}`);
+    assert.doesNotMatch(
+      match[1],
+      /loadOverview|api\.adminOverview/,
+      `${name} must use loadSummary and must not call loadOverview or api.adminOverview`,
     );
   }
 });

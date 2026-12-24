@@ -181,7 +181,8 @@ test("Admin.tsx excludes paused services from degraded banner and online failure
     path.join(frontendRoot, "src/pages/admin/IntegrationsTab.tsx"),
     "utf8",
   );
-  assert.match(adminSrc, /!overview\.services\?\.\[key\]\?\.maintenance/);
+  assert.match(adminSrc, /if \(maintenanceMap\[key\]\) return true;/);
+  assert.match(adminSrc, /if \(overview\.services\[key\]\?\.maintenance\) return true;/);
   assert.match(integrationsSrc, /const pausedCount = configuredEntries\.filter\(\(\[, s\]\) => Boolean\(s\.maintenance\)\)\.length/);
   assert.match(integrationsSrc, /const activeConfiguredCount = configuredEntries\.length - pausedCount/);
   assert.match(integrationsSrc, /admin\.integrationDiag\.summaryOnlineWithPaused/);

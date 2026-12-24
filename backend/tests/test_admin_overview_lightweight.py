@@ -810,3 +810,174 @@ def test_admin_attention_triggers_zero_heavy_overview_probes(
     assert arr_health_mock.await_count == 0
     assert disk_calls == 0
 
+
+def test_admin_summary_requires_admin(as_viewer: TestClient):
+    resp = as_viewer.get("/api/admin/summary")
+    assert resp.status_code == 403
+
+
+def test_admin_summary_skips_health_probes_disks_and_unresolved_count_and_closes_session(
+    as_owner: TestClient,
+    db: Session,
+    viewer: User,
+    monkeypatch,
+):
+    from app.integrations.base import set_service_maintenance
+    from app.integrations.tautulli import tautulli
+    from app.routers.status import INTEGRATION_CLIENTS
+
+    db.add_all(
+        [
+            Escalation(user_id=viewer.id, summary="open one", status=EscalationStatus.OPEN),
+            Escalation(
+                user_id=viewer.id,
+                summary="acknowledged one",
+                status=EscalationStatus.ACKNOWLEDGED,
+            ),
+            Escalation(user_id=viewer.id, summary="resolved one", status=EscalationStatus.RESOLVED),
+        ]
+    )
+    db.commit()
+
+    set_service_maintenance("radarr", True, session=db)
+
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test:3003")
+    monkeypatch.setattr(pulsarr, "api_key", "pulsarr-key")
+    monkeypatch.setattr(tautulli, "base_url", "http://tautulli.test:8181")
+    monkeypatch.setattr(tautulli, "api_key", "tautulli-key")
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "sonarr-key")
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb.test:8080")
+
+    executed_sql: list[str] = []
+
+    def _capture_sql(_conn, _cursor, statement, _parameters, _context, _executemany):
+        executed_sql.append(statement)
+
+    active_sessions = 0
+    sessions_during_upstream: list[int] = []
+    real_session_cls = Session
+
+    class _TrackingSession(real_session_cls):
+        def __enter__(self):
+            nonlocal active_sessions
+            active_sessions += 1
+            return super().__enter__()
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            nonlocal active_sessions
+            try:
+                return super().__exit__(exc_type, exc_val, exc_tb)
+            finally:
+                active_sessions -= 1
+
+    async def _pulsarr_stats():
+        sessions_during_upstream.append(active_sessions)
+        return {"pending": 3}
+
+    async def _downloads_summary():
+        sessions_during_upstream.append(active_sessions)
+        return {"stuck_count": 2, "needs_owner_count": 1, "degraded": {}}
+
+    async def _tautulli_activity():
+        sessions_during_upstream.append(active_sessions)
+        return {"sessions": [{"session_id": "s1"}, {"session_id": "s2"}]}
+
+    probe_mock = AsyncMock(side_effect=AssertionError("_probe_integrations must not be called"))
+    arr_health_mock = AsyncMock(
+        side_effect=AssertionError("get_arr_health_summary must not be called")
+    )
+    disk_calls = 0
+
+    def _fail_disks():
+        nonlocal disk_calls
+        disk_calls += 1
+        raise AssertionError("get_disk_metrics must not be called")
+
+    monkeypatch.setattr("app.services.admin_ops.Session", _TrackingSession)
+    monkeypatch.setattr(pulsarr, "get_approval_stats", _pulsarr_stats)
+    monkeypatch.setattr(
+        "app.integrations.downloads.get_admin_stuck_downloads_summary",
+        _downloads_summary,
+    )
+    monkeypatch.setattr(tautulli, "get_activity", _tautulli_activity)
+    monkeypatch.setattr("app.routers.status._probe_integrations", probe_mock)
+    monkeypatch.setattr("app.routers.admin._probe_integrations", probe_mock)
+    monkeypatch.setattr("app.routers.status.get_arr_health_summary", arr_health_mock)
+    monkeypatch.setattr("app.routers.admin.get_arr_health_summary", arr_health_mock)
+    monkeypatch.setattr("app.routers.status.get_disk_metrics", _fail_disks)
+
+    event.listen(engine, "before_cursor_execute", _capture_sql)
+    try:
+        resp = as_owner.get("/api/admin/summary")
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture_sql)
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert set(data.keys()) == {
+        "open_escalations",
+        "pending_approvals",
+        "stuck_downloads",
+        "active_streams",
+        "degraded",
+        "maintenance",
+    }
+    assert data["open_escalations"] == 1
+    assert data["pending_approvals"] == 3
+    assert data["stuck_downloads"] == 2
+    assert data["active_streams"] == 2
+    assert data["degraded"] == {}
+    assert set(data["maintenance"].keys()) == set(INTEGRATION_CLIENTS.keys())
+    assert data["maintenance"]["radarr"] is True
+    assert data["maintenance"]["sonarr"] is False
+
+    escalation_queries = [q.lower() for q in executed_sql if "escalations" in q.lower()]
+    assert len(escalation_queries) == 1, "summary must run only 1 COUNT(*) query (skip unresolved_escalations)"
+    assert "count(" in escalation_queries[0]
+    assert sessions_during_upstream == [0, 0, 0], "SQLite session must close before upstream awaits"
+    assert probe_mock.await_count == 0
+    assert arr_health_mock.await_count == 0
+    assert disk_calls == 0
+
+
+def test_admin_summary_skips_maintenance_services_and_reports_degraded_keys(
+    as_owner: TestClient,
+    db: Session,
+    monkeypatch,
+):
+    from app.integrations.base import set_service_maintenance
+    from app.integrations.tautulli import tautulli
+
+    set_service_maintenance("pulsarr", True, session=db)
+    set_service_maintenance("tautulli", True, session=db)
+
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test:3003")
+    monkeypatch.setattr(pulsarr, "api_key", "pulsarr-key")
+    monkeypatch.setattr(tautulli, "base_url", "http://tautulli.test:8181")
+    monkeypatch.setattr(tautulli, "api_key", "tautulli-key")
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb.test:8080")
+
+    pulsarr_mock = AsyncMock(side_effect=AssertionError("pulsarr should be skipped in maintenance"))
+    tautulli_mock = AsyncMock(side_effect=AssertionError("tautulli should be skipped in maintenance"))
+    monkeypatch.setattr(pulsarr, "get_approval_stats", pulsarr_mock)
+    monkeypatch.setattr(tautulli, "get_activity", tautulli_mock)
+    monkeypatch.setattr(
+        "app.integrations.downloads.get_admin_stuck_downloads_summary",
+        AsyncMock(side_effect=IntegrationError("qbittorrent", "qBittorrent unreachable")),
+    )
+
+    resp = as_owner.get("/api/admin/summary")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["pending_approvals"] == 0
+    assert data["active_streams"] == 0
+    assert data["maintenance"]["pulsarr"] is True
+    assert data["maintenance"]["tautulli"] is True
+    assert "qbittorrent" in data["degraded"]
+    assert pulsarr_mock.await_count == 0
+    assert tautulli_mock.await_count == 0
+
+

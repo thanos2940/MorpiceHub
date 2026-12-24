@@ -137,7 +137,7 @@ export function prefetchBootData(
       } else if (key === "subtitles") {
         tasks.push(api.mySubtitles().catch(() => undefined));
       } else if (key === "admin") {
-        tasks.push(api.adminOverview().catch(() => undefined));
+        tasks.push(api.adminSummary().catch(() => undefined));
       }
     }
   }
