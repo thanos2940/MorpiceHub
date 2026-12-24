@@ -29,7 +29,7 @@ import logging
 import re
 import unicodedata
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -162,20 +162,34 @@ def _show_item(candidate: dict, library: dict) -> dict:
 
 
 _YEAR_IN_QUERY_RE = re.compile(r"\s*[\(\[]\s*((?:19|20)\d{2})\s*[\)\]]\s*")
+_NON_WORD_RE = re.compile(r"[^\w]+")
 
 
-def _local_match_rank(record: dict, wanted: str) -> int | None:
-    """Return local match priority (0=exact title, 1=exact alias/original, 2=partial) or None."""
-    if not wanted:
-        return None
+def _record_has_file(record: dict, id_field: str) -> bool:
+    """Return whether a raw Radarr/Sonarr record has a downloaded file.
+
+    Kept aligned with `_movie_item` (`hasFile`) and `_show_item`
+    (`statistics.episodeFileCount`).
+    """
+    if id_field == "tmdbId":
+        return bool(record.get("hasFile"))
+    if id_field == "tvdbId":
+        stats = record.get("statistics")
+        return bool(stats.get("episodeFileCount")) if isinstance(stats, dict) else False
+    return False
+
+
+def _extract_normalized_titles(record: dict) -> tuple[str, tuple[str, ...]]:
+    """Return `(primary, aliases)` normalized titles for a Radarr/Sonarr record."""
     primary = _normalise(record.get("title"))
-    if primary and primary == wanted:
-        return 0
+    aliases: list[str] = []
+    seen: set[str] = {primary} if primary else set()
 
-    others: list[str] = []
     original = _normalise(record.get("originalTitle"))
-    if original:
-        others.append(original)
+    if original and original not in seen:
+        seen.add(original)
+        aliases.append(original)
+
     for alt in record.get("alternateTitles") or []:
         alt_title = (
             alt.get("title")
@@ -185,16 +199,96 @@ def _local_match_rank(record: dict, wanted: str) -> int | None:
             else None
         )
         alt_norm = _normalise(alt_title)
-        if alt_norm:
-            others.append(alt_norm)
+        if alt_norm and alt_norm not in seen:
+            seen.add(alt_norm)
+            aliases.append(alt_norm)
 
-    if any(name == wanted for name in others):
+    return primary, tuple(aliases)
+
+
+def _local_match_rank(record: dict, wanted: str) -> int | None:
+    """Return local match priority (0=exact title, 1=exact alias/original, 2=partial) or None."""
+    if not wanted:
+        return None
+    primary, aliases = _extract_normalized_titles(record)
+    if primary and primary == wanted:
+        return 0
+    if wanted in aliases:
         return 1
-
-    all_names = ([primary] if primary else []) + others
+    all_names = (primary, *aliases) if primary else aliases
     if any(wanted in name or name in wanted for name in all_names):
         return 2
     return None
+
+
+@dataclass(slots=True, frozen=True)
+class _IndexedLibraryEntry:
+    idx: int
+    year: Any
+    record: dict
+    all_names: tuple[str, ...]
+
+
+@dataclass(slots=True, frozen=True)
+class _LocalLibraryIndex:
+    entries: tuple[_IndexedLibraryEntry, ...]
+    downloaded_by_id: dict[Any, dict]
+    by_primary: dict[str, tuple[_IndexedLibraryEntry, ...]]
+    by_alias: dict[str, tuple[_IndexedLibraryEntry, ...]]
+
+
+# Derived search indexes keyed by id_field ("tmdbId" / "tvdbId") and validated
+# against the exact list object identity returned by Radarr/Sonarr's TTL_QUERY
+# cache. Callers must not mutate cached Arr list objects in place.
+_local_library_index_cache: dict[str, tuple[list[dict], _LocalLibraryIndex]] = {}
+
+
+def _clear_local_library_index_cache() -> None:
+    _local_library_index_cache.clear()
+
+
+def _build_local_library_index(id_field: str, library_rows: list[dict]) -> _LocalLibraryIndex:
+    entries: list[_IndexedLibraryEntry] = []
+    downloaded_by_id: dict[Any, dict] = {}
+    by_primary_lists: dict[str, list[_IndexedLibraryEntry]] = defaultdict(list)
+    by_alias_lists: dict[str, list[_IndexedLibraryEntry]] = defaultdict(list)
+
+    for idx, record in enumerate(library_rows):
+        if not isinstance(record, dict):
+            continue
+        ext_id = record.get(id_field)
+        if not ext_id or not _record_has_file(record, id_field):
+            continue
+        downloaded_by_id[ext_id] = record
+        primary, aliases = _extract_normalized_titles(record)
+        all_names = (primary, *aliases) if primary else aliases
+        entry = _IndexedLibraryEntry(
+            idx=idx,
+            year=record.get("year"),
+            record=record,
+            all_names=all_names,
+        )
+        entries.append(entry)
+        if primary:
+            by_primary_lists[primary].append(entry)
+        for alias in aliases:
+            by_alias_lists[alias].append(entry)
+
+    return _LocalLibraryIndex(
+        entries=tuple(entries),
+        downloaded_by_id=downloaded_by_id,
+        by_primary={k: tuple(v) for k, v in by_primary_lists.items()},
+        by_alias={k: tuple(v) for k, v in by_alias_lists.items()},
+    )
+
+
+def _get_local_library_index(id_field: str, library_rows: list[dict]) -> _LocalLibraryIndex:
+    cached = _local_library_index_cache.get(id_field)
+    if cached is not None and cached[0] is library_rows:
+        return cached[1]
+    index = _build_local_library_index(id_field, library_rows)
+    _local_library_index_cache[id_field] = (library_rows, index)
+    return index
 
 
 async def _fetch_local_library(client, id_field: str) -> list[dict]:
@@ -218,29 +312,43 @@ async def _local_library_search(
     """Search the cached local Arr library and index downloaded records by external ID."""
     wanted = _normalise(query)
     library_rows = await _fetch_local_library(client, id_field)
+    index = _get_local_library_index(id_field, library_rows)
 
-    downloaded_by_id: dict[Any, dict] = {}
-    ranked_matches: list[tuple[int, bool, int, dict]] = []
-    for idx, record in enumerate(library_rows):
-        if not isinstance(record, dict):
-            continue
-        ext_id = record.get(id_field)
-        if not ext_id:
-            continue
-        item = build(record, record)
-        if not item.get("has_file"):
-            continue
-        downloaded_by_id[ext_id] = record
-        rank = _local_match_rank(record, wanted)
-        if rank is not None:
-            year_mismatch = (item.get("year") != year) if year else False
-            ranked_matches.append((rank, year_mismatch, idx, item))
+    if not wanted or limit <= 0:
+        return [], index.downloaded_by_id
 
-    if not ranked_matches or limit <= 0:
-        return [], downloaded_by_id
+    ranked_matches: list[tuple[int, bool, int, _IndexedLibraryEntry]] = []
+    matched_indices: set[int] = set()
+
+    for entry in index.by_primary.get(wanted, ()):
+        matched_indices.add(entry.idx)
+        year_mismatch = (entry.year != year) if year else False
+        ranked_matches.append((0, year_mismatch, entry.idx, entry))
+
+    if len(ranked_matches) < limit:
+        for entry in index.by_alias.get(wanted, ()):
+            if entry.idx in matched_indices:
+                continue
+            matched_indices.add(entry.idx)
+            year_mismatch = (entry.year != year) if year else False
+            ranked_matches.append((1, year_mismatch, entry.idx, entry))
+
+    if len(ranked_matches) < limit:
+        for entry in index.entries:
+            if entry.idx in matched_indices:
+                continue
+            if any(wanted in name or name in wanted for name in entry.all_names):
+                year_mismatch = (entry.year != year) if year else False
+                ranked_matches.append((2, year_mismatch, entry.idx, entry))
+
+    if not ranked_matches:
+        return [], index.downloaded_by_id
 
     ranked_matches.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
-    return [entry[3] for entry in ranked_matches[:limit]], downloaded_by_id
+    return (
+        [build(entry[3].record, entry[3].record) for entry in ranked_matches[:limit]],
+        index.downloaded_by_id,
+    )
 
 
 async def _external_library_fallback(
@@ -503,9 +611,12 @@ def _find_duplicate(
 
 
 def _normalise(value: str | None) -> str:
-    text = unicodedata.normalize("NFKD", value or "").lower()
-    text = "".join(ch for ch in text if not unicodedata.combining(ch))
-    return re.sub(r"[^\w]+", " ", text).strip()
+    if not value:
+        return ""
+    text = unicodedata.normalize("NFKD", value).lower()
+    if not text.isascii():
+        text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return _NON_WORD_RE.sub(" ", text).strip()
 
 
 async def _plex_key(item: dict, *, propagate_unavailable: bool = False) -> str | None:
