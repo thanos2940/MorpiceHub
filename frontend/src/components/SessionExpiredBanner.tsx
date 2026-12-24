@@ -56,6 +56,12 @@ export function SessionExpiredBanner() {
     }
   }, [sessionExpired, user, reset]);
 
+  useEffect(() => {
+    if (!offline && phase === "offline") {
+      reset();
+    }
+  }, [offline, phase, reset]);
+
   const handleRetry = useCallback(async () => {
     if (retrying) return;
     setRetrying(true);
@@ -82,9 +88,10 @@ export function SessionExpiredBanner() {
 
   const isVisible = Boolean(user && sessionExpired);
 
-  const message = offline
-    ? t("common.offlineBanner")
-    : phase === "waiting"
+  const message =
+    offline || phase === "offline"
+      ? t("common.offlineBanner")
+      : phase === "waiting"
       ? t("login.connecting")
       : phase === "denied"
         ? t("login.denied")
