@@ -27,6 +27,12 @@ import httpx
 from sqlmodel import Session, col, desc, select
 
 from app import subtitles
+from app.agent.confirmation_contract import (
+    confirm_error,
+    confirm_permanent_error,
+    confirm_retryable_error,
+    is_admin_ops_error_retryable,
+)
 from app.agent.log_analysis import extract_relevant_lines
 from app.config import settings
 from app.guides import search_guides as search_guide_docs
@@ -3789,14 +3795,11 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
 
         blocked = outcome.get("blocked_reason")
         if blocked == "requests_disabled":
-            return {
-                "ok": False,
-                "message": (
-                    f"Τα αιτήματα είναι απενεργοποιημένα για τον λογαριασμό σου. Μίλα με τον {settings.owner_display_name}."
-                    if el
-                    else f"Media requests are disabled on your account. Contact {settings.owner_display_name}."
-                ),
-            }
+            return confirm_permanent_error(
+                f"Τα αιτήματα είναι απενεργοποιημένα για τον λογαριασμό σου. Μίλα με τον {settings.owner_display_name}."
+                if el
+                else f"Media requests are disabled on your account. Contact {settings.owner_display_name}."
+            )
         if blocked == "not_configured":
             service_label = service.title()
             return _download_failure(
@@ -3808,6 +3811,7 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
                     if el
                     else f"{service_label} is not configured on this server."
                 ),
+                retryable=False,
             )
 
         res = outcome["res"]
@@ -3854,6 +3858,8 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
             "monitored": monitored_val,
             "error_diagnosis": err_diag,
         }
+        if not is_ok:
+            out["retryable"] = not bool(res.get("not_in_library"))
         if res.get("warning"):
             out["warning"] = res["warning"]
         if res.get("diagnostic"):
@@ -3884,24 +3890,21 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
         log.warning("download_media failed for %s: %s", title, sanitize_error_message(exc))
         err_msg = exc.public_message
         service_label = service.title()
-        return {
-            "ok": False,
-            "title": title,
-            "media_type": resolved_type,
-            "service": service,
-            "error": err_msg,
-            "error_diagnosis": f"Service error ({service_label}): {err_msg}",
-            "message": (
-                f"Δεν μπόρεσα να ξεκινήσω αναζήτηση για το «{title}» γιατί το {service_label} επέστρεψε σφάλμα. Δοκίμασε ξανά σε λίγο."
-                if el
-                else f"Could not start a search for {title} because {service_label} returned an error. Please try again shortly."
-            ),
-            "created_new": False,
-            "already_present": False,
-            "search_fired": False,
-            "command_name": None,
-            "monitored": False,
-        }
+        return confirm_retryable_error(
+            f"Δεν μπόρεσα να ξεκινήσω αναζήτηση για το «{title}» γιατί το {service_label} επέστρεψε σφάλμα. Δοκίμασε ξανά σε λίγο."
+            if el
+            else f"Could not start a search for {title} because {service_label} returned an error. Please try again shortly.",
+            title=title,
+            media_type=resolved_type,
+            service=service,
+            error=err_msg,
+            error_diagnosis=f"Service error ({service_label}): {err_msg}",
+            created_new=False,
+            already_present=False,
+            search_fired=False,
+            command_name=None,
+            monitored=False,
+        )
     except Exception as exc:
         log.warning("download_media failed for %s: %s", title, sanitize_error_message(exc))
         service_label = service.title()
@@ -3926,20 +3929,19 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
                 if el
                 else f"Could not start a search for {title} due to an unexpected {service_label} error. Please try again shortly."
             )
-        return {
-            "ok": False,
-            "title": title,
-            "media_type": resolved_type,
-            "service": service,
-            "error": err_msg,
-            "error_diagnosis": f"Service error ({service_label}): {err_msg}",
-            "message": user_msg,
-            "created_new": False,
-            "already_present": False,
-            "search_fired": False,
-            "command_name": None,
-            "monitored": False,
-        }
+        return confirm_retryable_error(
+            user_msg,
+            title=title,
+            media_type=resolved_type,
+            service=service,
+            error=err_msg,
+            error_diagnosis=f"Service error ({service_label}): {err_msg}",
+            created_new=False,
+            already_present=False,
+            search_fired=False,
+            command_name=None,
+            monitored=False,
+        )
 
 
 # --------------------------------------------------------------------------
@@ -3952,6 +3954,7 @@ def _download_failure(
     error: str,
     *,
     message: str | None = None,
+    retryable: bool | None = None,
 ) -> dict:
     """The structured failure shape the chat and the UI both read."""
     out: dict[str, Any] = {
@@ -3968,6 +3971,12 @@ def _download_failure(
     }
     if message is not None:
         out["message"] = message
+    if retryable is not None:
+        if not isinstance(retryable, bool):
+            raise TypeError(
+                f"_download_failure requires bool retryable, got {type(retryable).__name__}"
+            )
+        out["retryable"] = retryable
     return out
 
 
@@ -4850,37 +4859,28 @@ async def execute_request_media(ctx: ToolContext, choice: dict) -> dict:
     el = ctx.locale == "el"
     if ctx.user.role != Role.ADMIN and not getattr(ctx.user, "can_request", True):
         owner = settings.owner_display_name
-        return {
-            "ok": False,
-            "message": (
-                f"Τα αιτήματα είναι απενεργοποιημένα για τον λογαριασμό σου. Μίλα με τον {owner}."
-                if el
-                else f"Media requests are disabled on your account. Contact {owner}."
-            ),
-        }
+        return confirm_permanent_error(
+            f"Τα αιτήματα είναι απενεργοποιημένα για τον λογαριασμό σου. Μίλα με τον {owner}."
+            if el
+            else f"Media requests are disabled on your account. Contact {owner}."
+        )
 
     token = ctx.plex_token()
     if not token:
-        return {
-            "ok": False,
-            "message": (
-                "Ο λογαριασμός σου στο Plex δεν είναι πια συνδεδεμένος. Κάνε ξανά σύνδεση."
-                if el
-                else "Your Plex account is no longer linked. Please sign in again."
-            ),
-        }
+        return confirm_permanent_error(
+            "Ο λογαριασμός σου στο Plex δεν είναι πια συνδεδεμένος. Κάνε ξανά σύνδεση."
+            if el
+            else "Your Plex account is no longer linked. Please sign in again."
+        )
 
     rating_key = str(choice.get("rating_key") or "")
     title = str(choice.get("title") or "Unknown")
     if not rating_key:
-        return {
-            "ok": False,
-            "message": (
-                "Αυτή η επιλογή δεν ήταν έγκυρη."
-                if el
-                else "That selection was not valid."
-            ),
-        }
+        return confirm_permanent_error(
+            "Αυτή η επιλογή δεν ήταν έγκυρη."
+            if el
+            else "That selection was not valid."
+        )
 
     outcome = await submit_watchlist_request(
         ctx.user,
@@ -4898,14 +4898,11 @@ async def execute_request_media(ctx: ToolContext, choice: dict) -> dict:
     )
 
     if not outcome["ok"]:
-        return {
-            "ok": False,
-            "message": (
-                f"Δεν μπόρεσα να προσθέσω το «{title}» στη watchlist σου. Δοκίμασε ξανά."
-                if el
-                else f"Could not add {title} to your watchlist. Please try again."
-            ),
-        }
+        return confirm_retryable_error(
+            f"Δεν μπόρεσα να προσθέσω το «{title}» στη watchlist σου. Δοκίμασε ξανά."
+            if el
+            else f"Could not add {title} to your watchlist. Please try again."
+        )
 
     if outcome["result"] == "completed":
         return {
@@ -4963,26 +4960,20 @@ async def execute_remove_from_watchlist(ctx: ToolContext, payload: dict) -> dict
     el = ctx.locale == "el"
     token = ctx.plex_token()
     if not token:
-        return {
-            "ok": False,
-            "message": (
-                "Ο λογαριασμός σου στο Plex δεν είναι πια συνδεδεμένος. Κάνε ξανά σύνδεση."
-                if el
-                else "Your Plex account is no longer linked. Please sign in again."
-            ),
-        }
+        return confirm_permanent_error(
+            "Ο λογαριασμός σου στο Plex δεν είναι πια συνδεδεμένος. Κάνε ξανά σύνδεση."
+            if el
+            else "Your Plex account is no longer linked. Please sign in again."
+        )
 
     rating_key = str(payload.get("rating_key") or "")
     title = str(payload.get("title") or "Unknown")
     if not rating_key:
-        return {
-            "ok": False,
-            "message": (
-                "Αυτή η επιλογή δεν ήταν έγκυρη."
-                if el
-                else "That selection was not valid."
-            ),
-        }
+        return confirm_permanent_error(
+            "Αυτή η επιλογή δεν ήταν έγκυρη."
+            if el
+            else "That selection was not valid."
+        )
 
     try:
         await remove_watchlist_request(
@@ -4999,14 +4990,11 @@ async def execute_remove_from_watchlist(ctx: ToolContext, payload: dict) -> dict
         raise
     except IntegrationError as exc:
         log.warning("Watchlist remove failed for %s: %s", title, exc)
-        return {
-            "ok": False,
-            "message": (
-                f"Δεν μπόρεσα να αφαιρέσω το «{title}» από τη watchlist σου. Δοκίμασε ξανά."
-                if el
-                else f"Could not remove {title} from your watchlist. Please try again."
-            ),
-        }
+        return confirm_retryable_error(
+            f"Δεν μπόρεσα να αφαιρέσω το «{title}» από τη watchlist σου. Δοκίμασε ξανά."
+            if el
+            else f"Could not remove {title} from your watchlist. Please try again."
+        )
 
     return {
         "ok": True,
@@ -5028,14 +5016,11 @@ async def execute_rescue_leaving_soon(ctx: ToolContext, payload: dict) -> dict:
     media_type = payload.get("media_type")
 
     if not ms_id or not coll_id:
-        return {
-            "ok": False,
-            "message": (
-                "Αυτή η επιλογή δεν ήταν έγκυρη."
-                if el
-                else "That selection was not valid."
-            ),
-        }
+        return confirm_permanent_error(
+            "Αυτή η επιλογή δεν ήταν έγκυρη."
+            if el
+            else "That selection was not valid."
+        )
 
     try:
         await maintainerr.rescue_item(ms_id, int(coll_id))
@@ -5043,14 +5028,11 @@ async def execute_rescue_leaving_soon(ctx: ToolContext, payload: dict) -> dict:
         raise
     except IntegrationError as exc:
         log.warning("Maintainerr rescue failed for %s: %s", title, exc)
-        return {
-            "ok": False,
-            "message": (
-                f"Δεν μπόρεσα να σώσω το «{title}» αυτή τη στιγμή. Δοκίμασε ξανά."
-                if el
-                else f"Could not rescue {title} right now. Please try again."
-            ),
-        }
+        return confirm_retryable_error(
+            f"Δεν μπόρεσα να σώσω το «{title}» αυτή τη στιγμή. Δοκίμασε ξανά."
+            if el
+            else f"Could not rescue {title} right now. Please try again."
+        )
 
     meta_json = json.dumps(
         {"media_server_id": ms_id, "collection_id": int(coll_id)},
@@ -5083,22 +5065,16 @@ async def execute_request_subtitles(ctx: ToolContext, payload: dict) -> dict:
     """File the confirmed subtitle request (a season, episodes, a movie or a whole show)."""
     item = payload.get("item") or {}
     retranslate = bool(payload.get("retranslate"))
-    try:
-        if payload.get("whole_show"):
-            rows, responses = await subtitles.submit_show(None, ctx.user, item, retranslate)
-            message = subtitles.show_outcome_message(rows, responses, ctx.locale)
-        else:
-            row, response = await subtitles.submit(
-                None, ctx.user, item, payload.get("season"), payload.get("episodes"), retranslate,
-            )
-            message = subtitles.outcome_message(row, response, ctx.locale)
-    except subtitles.SubtitleError as exc:
-        return {"ok": False, "message": subtitles.error_message(exc.code, ctx.locale, exc.extra)}
-    except TRANSIENT_SERVICE_ERRORS:
-        raise
-    except OmnisubError as exc:
-        log.warning("Subtitle request failed for %s: %s", ctx.user.username, exc)
-        return {"ok": False, "message": subtitles.error_message(exc.code, ctx.locale, exc.extra)}
+    # Domain exceptions (SubtitleError, OmnisubError, transient service errors)
+    # propagate to execute_confirmation's centralized classifier.
+    if payload.get("whole_show"):
+        rows, responses = await subtitles.submit_show(None, ctx.user, item, retranslate)
+        message = subtitles.show_outcome_message(rows, responses, ctx.locale)
+    else:
+        row, response = await subtitles.submit(
+            None, ctx.user, item, payload.get("season"), payload.get("episodes"), retranslate,
+        )
+        message = subtitles.outcome_message(row, response, ctx.locale)
 
     from app import push
 
@@ -5112,13 +5088,9 @@ async def execute_fix_subtitle_timing(ctx: ToolContext, payload: dict) -> dict:
     amount = int(payload.get("amount_ms") or 0)
     # Subtitles that came early are shown later, and the other way round.
     offset = amount if payload.get("direction") == "early" else -amount
-    try:
-        await subtitles.shift_timing(item, payload.get("season"), payload.get("episode"), offset)
-    except TRANSIENT_SERVICE_ERRORS:
-        raise
-    except OmnisubError as exc:
-        log.warning("Timing fix failed for %s: %s", ctx.user.username, exc)
-        return {"ok": False, "message": subtitles.error_message(exc.code, ctx.locale, exc.extra)}
+    # Domain exceptions (SubtitleError, OmnisubError, transient service errors)
+    # propagate to execute_confirmation's centralized classifier.
+    await subtitles.shift_timing(item, payload.get("season"), payload.get("episode"), offset)
 
     when = "αργότερα" if offset > 0 else "νωρίτερα"
     when_en = "later" if offset > 0 else "earlier"
@@ -5400,6 +5372,7 @@ def _admin_exec_error(
     locale: str,
     error_code: str,
     *,
+    retryable: bool = False,
     error_params: dict[str, Any] | None = None,
     message: str | None = None,
 ) -> dict[str, Any]:
@@ -5408,14 +5381,10 @@ def _admin_exec_error(
         ("Something went wrong. Please try again.", "Κάτι πήγε στραβά. Δοκίμασε ξανά."),
     )
     resolved_msg = message or (el_msg if locale == "el" else en_msg)
-    out: dict[str, Any] = {
-        "ok": False,
-        "error_code": error_code,
-        "message": resolved_msg,
-    }
+    extra: dict[str, Any] = {"error_code": error_code}
     if error_params:
-        out["error_params"] = error_params
-    return out
+        extra["error_params"] = error_params
+    return confirm_error(resolved_msg, retryable=retryable, **extra)
 
 
 def _admin_ops_exec_error(locale: str, exc: AdminOpsError) -> dict[str, Any]:
@@ -5423,22 +5392,25 @@ def _admin_ops_exec_error(locale: str, exc: AdminOpsError) -> dict[str, Any]:
     mapped = build_integration_exec_error(exc, locale, error_code=exc.error_code)
     if mapped is not None:
         return mapped
+    retryable = is_admin_ops_error_retryable(exc)
     if exc.error_code:
-        return _admin_exec_error(locale, exc.error_code, error_params=exc.error_params or None)
-    return {"ok": False, "message": exc.public_message}
+        return _admin_exec_error(
+            locale,
+            exc.error_code,
+            retryable=retryable,
+            error_params=exc.error_params or None,
+        )
+    return confirm_error(exc.public_message, retryable=retryable)
 
 
 def _admin_denied_execute(locale: str = "en") -> dict[str, Any]:
-    return {
-        "ok": False,
-        "error": "Admin access required.",
-        "error_code": "admin_required",
-        "message": (
-            "Απαιτούνται δικαιώματα διαχειριστή."
-            if locale == "el"
-            else "Admin access required."
-        ),
-    }
+    return confirm_permanent_error(
+        "Απαιτούνται δικαιώματα διαχειριστή."
+        if locale == "el"
+        else "Admin access required.",
+        error="Admin access required.",
+        error_code="admin_required",
+    )
 
 
 async def admin_get_live_sessions(ctx: ToolContext) -> dict:
@@ -6607,7 +6579,10 @@ async def execute_admin_revert_subtitle_timing(
         if mapped is not None:
             return mapped
         if exc.code and exc.code != "omnisub_unconfigured":
-            return {"ok": False, "message": subtitles.error_message(exc.code, ctx.locale, exc.extra)}
+            return confirm_error(
+                subtitles.error_message(exc.code, ctx.locale, exc.extra),
+                retryable=is_admin_ops_error_retryable(exc),
+            )
         return _admin_ops_exec_error(ctx.locale, exc)
 
     revert_offset = res["offset_ms"]

@@ -21,6 +21,12 @@ from typing import Any, Literal
 
 from sqlmodel import Session, col, func, select
 
+from app import subtitles
+from app.agent.confirmation_contract import (
+    confirm_error,
+    confirm_permanent_error,
+    is_omnisub_error_retryable,
+)
 from app.agent.gemini import (
     HEALTHY_INTERACTION_STATUSES,
     InteractionResult,
@@ -32,6 +38,7 @@ from app.agent.handlers import (
     PREPARE_HANDLERS,
     READ_HANDLERS,
     ToolContext,
+    _admin_ops_exec_error,
     build_circuit_breaker_tool_result,
     build_maintenance_tool_result,
     format_circuit_breaker_message,
@@ -41,6 +48,7 @@ from app.agent.prompt import build_system_instruction
 from app.agent.tools import WRITE_TOOLS, get_tools_for_user, tool_names
 from app.config import settings
 from app.integrations.base import CircuitBreakerOpenError, ServiceMaintenanceError
+from app.integrations.omnisub import OmnisubError
 from app.models import (
     Conversation,
     Message,
@@ -51,6 +59,7 @@ from app.models import (
     ensure_utc,
     utcnow,
 )
+from app.services.admin_ops import AdminOpsError
 
 log = logging.getLogger(__name__)
 
@@ -1638,6 +1647,62 @@ async def execute_confirmation(
         if isinstance(kind, str) and kind:
             out_breaker["_confirmation_kind"] = kind
         return out_breaker
+    except subtitles.SubtitleError as exc:
+        pending.consume(token)
+        out_sub: dict[str, Any] = confirm_permanent_error(
+            subtitles.error_message(exc.code, ctx.locale, exc.extra),
+            conversation_id=conversation_id,
+        )
+        if isinstance(kind, str) and kind:
+            out_sub["_confirmation_kind"] = kind
+        return out_sub
+    except OmnisubError as exc:
+        log.warning("Confirmed %s failed for %s: %s", kind, ctx.user.username, exc)
+        retryable = is_omnisub_error_retryable(exc)
+        if retryable is False:
+            pending.consume(token)
+        else:
+            pending.release(token)
+        out_omni: dict[str, Any] = confirm_error(
+            subtitles.error_message(exc.code, ctx.locale, exc.extra),
+            retryable=retryable,
+            conversation_id=conversation_id,
+        )
+        if isinstance(kind, str) and kind:
+            out_omni["_confirmation_kind"] = kind
+        return out_omni
+    except AdminOpsError as exc:
+        if isinstance(exc.cause, ServiceMaintenanceError):
+            log.info(
+                "Confirmed %s deferred for %s: %s in maintenance mode",
+                kind,
+                ctx.user.username,
+                exc.cause.service,
+            )
+        elif isinstance(exc.cause, CircuitBreakerOpenError):
+            log.info(
+                "Confirmed %s deferred for %s: %s circuit breaker open (retry in %ds)",
+                kind,
+                ctx.user.username,
+                exc.cause.service,
+                exc.cause.retry_after,
+            )
+        elif exc.cause is not None:
+            log.warning(
+                "Confirmed %s failed for %s: %s",
+                kind,
+                ctx.user.username,
+                exc.cause,
+            )
+        out_admin = _admin_ops_exec_error(ctx.locale, exc)
+        if out_admin.get("retryable") is False:
+            pending.consume(token)
+        else:
+            pending.release(token)
+        out_admin["conversation_id"] = conversation_id
+        if isinstance(kind, str) and kind:
+            out_admin["_confirmation_kind"] = kind
+        return out_admin
     except Exception:  # a failed action must stay retryable
         log.exception("Confirmed %s failed for %s", kind, ctx.user.username)
         pending.release(token)
@@ -1656,11 +1721,21 @@ async def execute_confirmation(
 
     if result.get("ok"):
         pending.consume(token)
-    elif result.get("retryable") is False:
-        pending.consume(token)
     else:
-        pending.release(token)
-        result.setdefault("retryable", True)
+        retryable = result.get("retryable")
+        if not isinstance(retryable, bool):
+            log.warning(
+                "Confirmation handler %r returned ok=False without an explicit bool "
+                "retryable (got %r); defaulting to retryable=True",
+                kind,
+                retryable,
+            )
+            retryable = True
+            result["retryable"] = True
+        if retryable is False:
+            pending.consume(token)
+        else:
+            pending.release(token)
 
     result["conversation_id"] = conversation_id
     if isinstance(kind, str) and kind:

@@ -943,32 +943,100 @@ async def test_non_retryable_confirm_failure_queues_failed_delta_for_next_turn(
     assert body_unavail["retryable"] is False
     assert "_confirmation_kind" not in body_unavail
 
-    # 3. Handler-returned non-retryable failure
-    async def terminal_handler(_ctx, _arg):
-        return {
-            "ok": False,
-            "retryable": False,
-            "message": "Already processed elsewhere.",
-        }
-
-    monkeypatch.setitem(loop_module.EXECUTE_HANDLERS, "contact_owner", terminal_handler)
-    handler_tok = loop_module.pending.add(
+    # 3. Real production handler: execute_request_media with unlinked Plex account
+    #    Persist a pending confirmation card so we verify reload-safe card closure
+    #    and failure receipt Message persistence alongside Gemini delta queueing.
+    req_tok = loop_module.pending.add(
         viewer.id or 1,
         conv.id or 0,
-        {"kind": "contact_owner", "summary": "Duplicate report"},
+        {
+            "kind": "request_media",
+            "candidates": [
+                {
+                    "title": "Dune: Part Two",
+                    "year": 2024,
+                    "media_type": "movie",
+                    "rating_key": "rk-2024",
+                }
+            ],
+        },
     )
-    resp_handler = as_viewer.post("/api/chat/confirm", json={"token": handler_tok})
-    assert resp_handler.status_code == 200
-    body_handler = resp_handler.json()
-    assert body_handler["ok"] is False
-    assert body_handler["retryable"] is False
-    assert "_confirmation_kind" not in body_handler
+    card_msg = Message(
+        conversation_id=conv.id or 0,
+        role=MessageRole.ASSISTANT,
+        content="Confirm requesting Dune: Part Two?",
+        confirmations_json=json.dumps(
+            [
+                {
+                    "token": req_tok,
+                    "kind": "request_media",
+                    "state": "pending",
+                }
+            ]
+        ),
+    )
+    db.add(card_msg)
+    db.commit()
+    db.refresh(card_msg)
+
+    resp_req = as_viewer.post(
+        "/api/chat/confirm",
+        json={"token": req_tok, "rating_key": "rk-2024"},
+    )
+    assert resp_req.status_code == 200
+    body_req = resp_req.json()
+    assert body_req["ok"] is False
+    assert body_req["retryable"] is False
+    assert "no longer linked" in body_req["message"]
+    assert "_confirmation_kind" not in body_req
+
+    # 4. Real production handler: execute_request_subtitles raising SubtitleError
+    from app import subtitles as subtitles_mod
+
+    async def _raise_nothing_to_do(*_args, **_kwargs):
+        raise subtitles_mod.SubtitleError("nothing_to_do")
+
+    monkeypatch.setattr(subtitles_mod, "submit", _raise_nothing_to_do)
+    sub_tok = loop_module.pending.add(
+        viewer.id or 1,
+        conv.id or 0,
+        {
+            "kind": "request_subtitles",
+            "item": {"title": "Arrival", "media_type": "movie", "tmdb_id": 329865},
+            "season": None,
+            "episodes": None,
+        },
+    )
+    resp_sub = as_viewer.post("/api/chat/confirm", json={"token": sub_tok})
+    assert resp_sub.status_code == 200
+    body_sub = resp_sub.json()
+    assert body_sub["ok"] is False
+    assert body_sub["retryable"] is False
+    assert "_confirmation_kind" not in body_sub
 
     db.expire_all()
     reloaded = db.get(Conversation, conv.id)
     assert reloaded is not None
+
+    # Card synced to cancelled in DB so reload cannot re-click it
+    reloaded_card_msg = db.get(Message, card_msg.id)
+    assert reloaded_card_msg is not None
+    card_confirmations = json.loads(reloaded_card_msg.confirmations_json or "[]")
+    assert card_confirmations[0]["state"] == "cancelled"
+    assert "no longer linked" in (card_confirmations[0].get("outcome") or "")
+
+    # Failure receipt Message persisted for each terminal failure
+    assistant_msgs = [
+        m.content
+        for m in db.exec(
+            select(Message).where(Message.conversation_id == conv.id)
+        ).all()
+        if m.role == MessageRole.ASSISTANT
+    ]
+    assert any("no longer linked" in content for content in assistant_msgs)
+
     deltas = loop_module.load_pending_confirmation_deltas(reloaded)
-    assert len(deltas) == 3
+    assert len(deltas) == 4
     assert deltas[0]["status"] == "failed"
     assert deltas[0]["kind"] == "admin_invite_plex_user"
     assert "Admin privileges" in deltas[0]["outcome"]
@@ -976,8 +1044,11 @@ async def test_non_retryable_confirm_failure_queues_failed_delta_for_next_turn(
     assert deltas[1]["kind"] == "legacy_removed_action"
     assert "no longer available" in deltas[1]["outcome"]
     assert deltas[2]["status"] == "failed"
-    assert deltas[2]["kind"] == "contact_owner"
-    assert deltas[2]["outcome"] == "Already processed elsewhere."
+    assert deltas[2]["kind"] == "request_media"
+    assert "no longer linked" in deltas[2]["outcome"]
+    assert deltas[3]["status"] == "failed"
+    assert deltas[3]["kind"] == "request_subtitles"
+    assert deltas[3]["outcome"] == body_sub["message"]
 
     # Verify the queued failure deltas reach the next Gemini turn and clear afterwards.
     seen_inputs: list[str] = []
@@ -1003,7 +1074,8 @@ async def test_non_retryable_confirm_failure_queues_failed_delta_for_next_turn(
     assert "[Recent Confirmation Outcomes]" in seen_inputs[0]
     assert "failed (admin_invite_plex_user): Admin privileges" in seen_inputs[0]
     assert "failed (legacy_removed_action): That action is no longer available." in seen_inputs[0]
-    assert "failed (contact_owner): Already processed elsewhere." in seen_inputs[0]
+    assert "failed (request_media): Your Plex account is no longer linked." in seen_inputs[0]
+    assert f"failed (request_subtitles): {body_sub['message']}" in seen_inputs[0]
 
     db.expire_all()
     final_conv = db.get(Conversation, conv.id)
