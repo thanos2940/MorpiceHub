@@ -56,7 +56,6 @@ export default function IntegrationsTab({
       if (refreshSeq !== actionSeqRef.current) return;
       onSetIntegrations(fresh);
       onMarkLoaded();
-      onReloadOverview(true);
     } catch (err) {
       if (refreshSeq !== actionSeqRef.current) return;
       const resolved = resolveAdminError(err, t, t("admin.loadError"));
