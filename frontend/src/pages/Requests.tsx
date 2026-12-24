@@ -2557,6 +2557,7 @@ export default function RequestsPage() {
     maintenance: requestsMaintenance,
     degraded: requestsDegraded,
   });
+  const hasRenderedItems = requests.length > 0 || filteredRequests.length > 0;
   const hasLeavingDegraded = Object.keys(leavingDegraded).length > 0;
   const hasLeavingMaintenance = leavingMaintenance.length > 0;
   const requestsDegradedServices = useMemo(
@@ -2906,14 +2907,14 @@ export default function RequestsPage() {
                 <RequestCardSkeleton variant="compact" />
               ) : (
                 <>
-                  {!offline && loadFailed && requests.length > 0 && (
+                  {!offline && loadFailed && hasRenderedItems && (
                     <InlineErrorBanner
                       message={t("requests.loadFailed")}
                       onRetry={() => void fetchMyRequests(true)}
                       className="mb-4"
                     />
                   )}
-                  {!offline && !loadFailed && hasRequestsMaintenance && requests.length > 0 && (
+                  {!offline && !loadFailed && hasRequestsMaintenance && hasRenderedItems && (
                     <ServiceStatusNotice
                       kind="maintenance"
                       variant="banner"
@@ -2924,7 +2925,7 @@ export default function RequestsPage() {
                       className="mb-4"
                     />
                   )}
-                  {!offline && !loadFailed && hasRequestsDegraded && requests.length > 0 && (
+                  {!offline && !loadFailed && hasRequestsDegraded && hasRenderedItems && (
                     <InlineErrorBanner
                       message={t("requests.degradedWarning", {
                         services: requestsDegradedServices,

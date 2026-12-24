@@ -115,26 +115,40 @@ test("formatDegradedServices hides internal service names for non-admins and pre
   assert.equal(adminEn, "Radarr, qBittorrent, Pulsarr, Custom_svc");
 });
 
-test("Requests gates degraded banner on populated lists and uses degraded ServiceStatusNotice when empty", () => {
+test("Requests gates top banners on rendered items and renders degraded ServiceStatusNotice when empty", () => {
   const requestsSrc = readFileSync(path.join(SRC_DIR, "pages/Requests.tsx"), "utf8");
 
-  // Keeps the amber InlineErrorBanner for partial degradation above populated request lists
+  // Computes hasRenderedItems across both requests and watchlist/filtered items
   assert.match(
     requestsSrc,
-    /!loadFailed && hasRequestsDegraded && requests\.length > 0 && \(\s*<InlineErrorBanner[\s\S]*?requests\.degradedWarning[\s\S]*?\/>/,
+    /const hasRenderedItems = requests\.length > 0 \|\| filteredRequests\.length > 0;/,
   );
 
-  // Renders a degraded ServiceStatusNotice when requests are empty during partial degradation
+  // Gates loadFailed, maintenance, and degraded top banners on hasRenderedItems so watchlist items show banners and empty states do not duplicate them
   assert.match(
     requestsSrc,
-    /requests\.length === 0 && requestsEmptyState === "degraded" \? \(\s*<ServiceStatusNotice\s+kind="degraded"\s+variant="empty"\s+framed=\{false\}[\s\S]*?requests\.degradedTitle[\s\S]*?requests\.degradedWarning[\s\S]*?onRetry=\{\(\) => void fetchMyRequests\(true\)\}/,
+    /\{!offline && loadFailed && hasRenderedItems && \(\s*<InlineErrorBanner[\s\S]*?requests\.loadFailed[\s\S]*?\/>/,
+  );
+  assert.match(
+    requestsSrc,
+    /\{!offline && !loadFailed && hasRequestsMaintenance && hasRenderedItems && \(\s*<ServiceStatusNotice[\s\S]*?kind="maintenance"[\s\S]*?variant="banner"[\s\S]*?requests\.maintenanceWarning[\s\S]*?\/>/,
+  );
+  assert.match(
+    requestsSrc,
+    /\{!offline && !loadFailed && hasRequestsDegraded && hasRenderedItems && \(\s*<InlineErrorBanner[\s\S]*?requests\.degradedWarning[\s\S]*?\/>/,
   );
 
-  // Does not suppress EmptyState with a null branch when requests are empty during partial degradation
-  assert.doesNotMatch(
+  // Empty-state cascade preserves error > maintenance > degraded > empty precedence
+  assert.match(
     requestsSrc,
-    /hasRequestsDegraded\s*&&\s*requests\.length\s*===\s*0\s*\?\s*null\s*:/,
+    /requestsEmptyState === "maintenance" \?\s*\(\s*<ServiceStatusNotice[\s\S]*?kind="maintenance"[\s\S]*?variant="empty"[\s\S]*?\)\s*:\s*!offline && requests\.length === 0 && requestsEmptyState === "degraded" \?\s*\(\s*<ServiceStatusNotice[\s\S]*?kind="degraded"[\s\S]*?variant="empty"[\s\S]*?framed=\{false\}[\s\S]*?title=\{t\("requests\.degradedTitle"\)\}[\s\S]*?requests\.degradedWarning[\s\S]*?onRetry=\{\(\) => void fetchMyRequests\(true\)\}[\s\S]*?\/>/,
   );
+
+  // Localized degraded title exists in both EN and EL
+  const tEn = i18n.getFixedT("en");
+  const tEl = i18n.getFixedT("el");
+  assert.notEqual(tEn("requests.degradedTitle"), "requests.degradedTitle");
+  assert.notEqual(tEl("requests.degradedTitle"), "requests.degradedTitle");
 
   // Degraded empty Leaving Soon branch renders an amber EmptyState with retry and All tab recovery actions
   const leavingSoonSrc = readFileSync(path.join(SRC_DIR, "pages/requests/LeavingSoonTab.tsx"), "utf8");
