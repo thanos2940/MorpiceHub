@@ -606,32 +606,57 @@ async def notify_admins(
     try:
         fmt_values: dict[str, Any] = {**(template_args or {}), **fmt_kwargs}
         with Session(engine) as session:
-            admin_ids = list(
-                session.exec(select(User.id).where(User.role == Role.ADMIN)).all()
+            admin_rows = list(
+                session.exec(
+                    select(User.id, User.locale).where(User.role == Role.ADMIN)
+                ).all()
             )
-            payloads: list[tuple[int, str, str]] = []
-            for admin_id in admin_ids:
-                if admin_id is None:
-                    continue
-                if template_key:
-                    copy = _copy(session, admin_id)
-                    title_tpl = copy.get(f"{template_key}_title") or copy.get(template_key)
-                    resolved_title = (
-                        _fmt(title_tpl, **fmt_values) if title_tpl is not None else title
-                    )
-                    if body:
-                        resolved_body = body
-                    else:
-                        body_tpl = copy.get(f"{template_key}_body")
-                        resolved_body = (
-                            _fmt(body_tpl, **fmt_values) if body_tpl is not None else ""
-                        )
-                else:
-                    resolved_title = title
+        payloads: list[tuple[int, str, str]] = []
+        for admin_id, admin_locale in admin_rows:
+            if admin_id is None:
+                continue
+            if template_key:
+                copy = _copy_for_locale(admin_locale)
+                title_tpl = copy.get(f"{template_key}_title") or copy.get(template_key)
+                resolved_title = (
+                    _fmt(title_tpl, **fmt_values) if title_tpl is not None else title
+                )
+                if body:
                     resolved_body = body
-                payloads.append((admin_id, resolved_title, resolved_body))
-        for admin_id, resolved_title, resolved_body in payloads:
-            delivered += await notify_user(admin_id, resolved_title, resolved_body, url, tag)
+                else:
+                    body_tpl = copy.get(f"{template_key}_body")
+                    resolved_body = (
+                        _fmt(body_tpl, **fmt_values) if body_tpl is not None else ""
+                    )
+            else:
+                resolved_title = title
+                resolved_body = body
+            payloads.append((admin_id, resolved_title, resolved_body))
+        if payloads:
+            notify_sem = asyncio.Semaphore(_CHECK_CONCURRENCY)
+
+            async def _deliver_admin(
+                admin_id: int, resolved_title: str, resolved_body: str
+            ) -> int:
+                async with notify_sem:
+                    return await notify_user(
+                        admin_id, resolved_title, resolved_body, url, tag
+                    )
+
+            results = await asyncio.gather(
+                *(
+                    _deliver_admin(admin_id, resolved_title, resolved_body)
+                    for admin_id, resolved_title, resolved_body in payloads
+                ),
+                return_exceptions=True,
+            )
+            for (admin_id, _resolved_title, _resolved_body), res in zip(
+                payloads, results, strict=True
+            ):
+                if isinstance(res, Exception):
+                    log.warning("Could not notify admin %s: %s", admin_id, res)
+                else:
+                    delivered += int(res)
     except Exception:  # best-effort notifications
         log.exception("Could not notify admins")
     return delivered
@@ -641,14 +666,21 @@ async def notify_user_stuck_download(
     user_id: int,
     title: str,
     reason: str,
+    locale: str | None = None,
 ) -> int:
     """Notify a user via Web Push when one of their tracked downloads becomes stuck."""
     try:
-        with Session(engine) as session:
-            user = session.get(User, user_id)
-            locale = (user.locale if user else None) or settings.default_locale
-            copy = _COPY.get(locale, _COPY["el"])
-        reason_map = _STUCK_REASONS.get(locale, _STUCK_REASONS["el"])
+        if locale is None:
+            with Session(engine) as session:
+                user = session.get(User, user_id)
+                resolved_locale = (user.locale if user else None) or settings.default_locale
+        else:
+            resolved_locale = locale or settings.default_locale
+        copy = _copy_for_locale(resolved_locale)
+        reason_map = _STUCK_REASONS.get(
+            resolved_locale,
+            _STUCK_REASONS.get(settings.default_locale, _STUCK_REASONS["el"]),
+        )
         reason_tpl = reason_map.get(reason)
         reason_text = _fmt(reason_tpl) if reason_tpl else (reason or _fmt(reason_map["unknown"]))
         body = _fmt(copy["dl_stuck_body"], title=title, reason_text=reason_text)

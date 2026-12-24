@@ -993,9 +993,20 @@ async def test_get_filtered_download_telemetry_logs_circuit_breaker_at_debug(
 
 @pytest.mark.asyncio
 async def test_watchdog_stuck_downloads_preserves_user_dedup_on_tag_lookup_failure_and_skip(
+    db: Session,
     viewer: User,
     monkeypatch: pytest.MonkeyPatch,
 ):
+    db.add(
+        PushSubscription(
+            user_id=viewer.id,
+            endpoint=f"https://fcm.googleapis.com/fcm/send/viewer-{viewer.id}",
+            p256dh="pub",
+            auth="auth",
+        )
+    )
+    db.commit()
+
     monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
     monkeypatch.setattr(radarr, "api_key", "rad-key")
     monkeypatch.setattr(sonarr, "base_url", None)
@@ -1015,7 +1026,9 @@ async def test_watchdog_stuck_downloads_preserves_user_dedup_on_tag_lookup_failu
 
     user_pushes: list[tuple[int, str, str]] = []
 
-    async def fake_user_push(user_id: int, title: str, reason: str) -> int:
+    async def fake_user_push(
+        user_id: int, title: str, reason: str, locale: str | None = None
+    ) -> int:
         user_pushes.append((user_id, title, reason))
         return 1
 
