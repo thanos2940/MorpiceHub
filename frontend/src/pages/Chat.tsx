@@ -20,10 +20,10 @@ import {
   type NavigationType,
 } from "react-router-dom";
 
-import type { ToastData } from "../components/Toast";
 import { useLiveAnnouncer } from "../components/LiveAnnouncer";
 import { MobileChatNoticeSlot } from "../components/MobileChatNoticeSlot";
 import { triggerInPlaceSignIn } from "../components/SessionExpiredBanner";
+import { useToast } from "../components/ToastProvider";
 
 import {
   api,
@@ -103,9 +103,6 @@ const ChatWidgets = retryableLazy(() =>
   import("../components/ChatWidgets").then((m) => ({ default: m.ChatWidgets })),
 );
 const ConfirmationCard = retryableLazy(() => import("../components/ChatConfirmationCards"));
-const LazyToast = retryableLazy(() =>
-  import("../components/Toast").then((m) => ({ default: m.Toast })),
-);
 const InlineErrorBanner = retryableLazy(() =>
   import("../components/InlineErrorBanner").then((m) => ({ default: m.InlineErrorBanner })),
 );
@@ -126,7 +123,6 @@ const warmChatHistorySheet = () =>
   void import("../components/ChatHistorySheet").catch(() => undefined);
 import {
   ChunkErrorBoundary,
-  SilentToastAnnouncer,
   retryableLazy,
 } from "../components/ChunkErrorBoundary";
 import type { Confirmation } from "../components/ChatConfirmationCards";
@@ -941,20 +937,13 @@ const ChatPage = memo(function ChatPage({
   const [showPWABanner, setShowPWABanner] = useState(false);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const [atTop, setAtTop] = useState(true);
-  const [toast, setToast] = useState<ToastData | null>(null);
-  const toastRef = useRef<ToastData | null>(toast);
-  toastRef.current = toast;
-  const [hasShownToast, setHasShownToast] = useState(false);
+  const { showToast, dismissToast } = useToast();
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
   const pendingDoneAnnounceIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     setShowPWABanner(evaluatePWAInstallBanner());
   }, []);
-
-  useEffect(() => {
-    if (toast) setHasShownToast(true);
-  }, [toast]);
 
   const hasWarmedHistorySheetRef = useRef(false);
   useEffect(() => {
@@ -2468,6 +2457,7 @@ const ChatPage = memo(function ChatPage({
   type PendingConversationDelete = {
     item: ChatHistoryItem;
     index: number;
+    toastId: string;
     wasActive: boolean;
     previousMessages: ChatMessage[];
     previousConversationId: number | null;
@@ -2487,15 +2477,16 @@ const ChatPage = memo(function ChatPage({
 
   const handleConversationDeleteError = useCallback(
     (pending: PendingConversationDelete) => {
-      if (!mountedRef.current) return;
-      setHistory((prev) => {
-        if (prev.some((c) => c.id === pending.item.id)) return prev;
-        const next = [...prev];
-        next.splice(Math.min(pending.index, next.length), 0, pending.item);
-        return next;
-      });
+      if (mountedRef.current) {
+        setHistory((prev) => {
+          if (prev.some((c) => c.id === pending.item.id)) return prev;
+          const next = [...prev];
+          next.splice(Math.min(pending.index, next.length), 0, pending.item);
+          return next;
+        });
+      }
       if (!hasPendingConversationDeleteRef.current()) {
-        setToast({
+        showToast({
           id: `delete-chat-${pending.item.id}-${Date.now()}`,
           type: "error",
           title: t("chat.deleteFailedTitle"),
@@ -2503,51 +2494,54 @@ const ChatPage = memo(function ChatPage({
         });
       }
     },
-    [t],
+    [showToast, t],
   );
 
   const handleConversationDeleteUndo = useCallback(
     (pending: PendingConversationDelete) => {
-      setHistory((prev) => {
-        if (prev.some((c) => c.id === pending.item.id)) return prev;
-        const next = [...prev];
-        next.splice(Math.min(pending.index, next.length), 0, pending.item);
-        return next;
-      });
-      if (
-        pending.wasActive &&
-        conversationIdRef.current === null &&
-        messagesRef.current.length === 0
-      ) {
-        conversationIdRef.current = pending.previousConversationId;
-        setConversationId(pending.previousConversationId);
-        setHasMoreMessages(pending.previousHasMoreMessages);
-        setNextBeforeId(pending.previousNextBeforeId);
-        setLoadEarlierError(false);
-        setMessages(pending.previousMessages);
-        if (pending.previousConversationId !== null) {
-          syncChatUrl(pending.previousConversationId, { replace: true });
+      if (mountedRef.current) {
+        setHistory((prev) => {
+          if (prev.some((c) => c.id === pending.item.id)) return prev;
+          const next = [...prev];
+          next.splice(Math.min(pending.index, next.length), 0, pending.item);
+          return next;
+        });
+        if (
+          pending.wasActive &&
+          conversationIdRef.current === null &&
+          messagesRef.current.length === 0
+        ) {
+          conversationIdRef.current = pending.previousConversationId;
+          setConversationId(pending.previousConversationId);
+          setHasMoreMessages(pending.previousHasMoreMessages);
+          setNextBeforeId(pending.previousNextBeforeId);
+          setLoadEarlierError(false);
+          setMessages(pending.previousMessages);
+          if (pending.previousConversationId !== null) {
+            syncChatUrl(pending.previousConversationId, { replace: true });
+          }
         }
       }
-      setToast(null);
+      dismissToast(pending.toastId);
     },
-    [syncChatUrl],
+    [dismissToast, syncChatUrl],
   );
 
-  const handleConversationDeleteFlush = useCallback((toastId: string) => {
-    setToast((cur) => (cur?.id === toastId ? null : cur));
-  }, []);
+  const handleConversationDeleteFlush = useCallback(
+    (toastId: string) => {
+      dismissToast(toastId);
+    },
+    [dismissToast],
+  );
 
   const {
     schedule: scheduleConversationDelete,
     undo: undoConversationDeleteById,
-    flushIfToast: flushConversationDeleteIfToast,
-    setToastPaused: setConversationToastPaused,
     isHidden: isConversationHidden,
     hasPending: hasPendingConversationDelete,
   } = useUndoableDelete<number, PendingConversationDelete>({
+    scope: "conversation",
     durationMs: UNDO_DELETE_DURATION_MS,
-    active,
     commit: commitConversationDelete,
     onUndo: handleConversationDeleteUndo,
     onCommitError: handleConversationDeleteError,
@@ -2555,12 +2549,6 @@ const ChatPage = memo(function ChatPage({
   });
   isConversationHiddenRef.current = isConversationHidden;
   hasPendingConversationDeleteRef.current = hasPendingConversationDelete;
-
-  useEffect(() => {
-    if (!active) {
-      setToast((cur) => (cur?.onUndo ? null : cur));
-    }
-  }, [active]);
 
   const undoConversationDelete = useCallback(
     (id: number) => {
@@ -2586,6 +2574,7 @@ const ChatPage = memo(function ChatPage({
           {
             item,
             index,
+            toastId,
             wasActive,
             previousMessages,
             previousConversationId: wasActive ? id : null,
@@ -2601,7 +2590,7 @@ const ChatPage = memo(function ChatPage({
       setHistory((prev) => prev.filter((c) => c.id !== id));
       if (wasActive) startNewChat();
 
-      setToast({
+      showToast({
         id: toastId,
         type: "info",
         title: t("chat.deletedToastTitle"),
@@ -2611,16 +2600,8 @@ const ChatPage = memo(function ChatPage({
         onUndo: () => undoConversationDelete(id),
       });
     },
-    [scheduleConversationDelete, startNewChat, t, undoConversationDelete],
+    [scheduleConversationDelete, showToast, startNewChat, t, undoConversationDelete],
   );
-
-  const handleToastClose = useCallback(() => {
-    const currentToast = toastRef.current;
-    if (currentToast) {
-      flushConversationDeleteIfToast(currentToast.id);
-    }
-    setToast(null);
-  }, [flushConversationDeleteIfToast]);
 
   const resolveConfirmation = useCallback(
     async (messageId: string, token: string, ratingKey?: string) => {
@@ -3730,22 +3711,6 @@ const ChatPage = memo(function ChatPage({
           />
         </div>
       </div>
-      {hasShownToast && (
-        <ChunkErrorBoundary
-          variant="silent"
-          resetKey={toast?.id ?? "none"}
-          onRetry={LazyToast.reset}
-          fallback={<SilentToastAnnouncer toast={toast} />}
-        >
-          <Suspense fallback={null}>
-            <LazyToast
-              toast={toast}
-              onClose={handleToastClose}
-              onPauseChange={setConversationToastPaused}
-            />
-          </Suspense>
-        </ChunkErrorBoundary>
-      )}
     </div>
   );
 });

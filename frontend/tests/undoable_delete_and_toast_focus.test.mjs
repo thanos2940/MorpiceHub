@@ -513,13 +513,17 @@ test("Toast marks notification region with data-toast-region='true' and Pages wi
   assert.match(reqSrc, /const visibleRequests = useMemo/);
   assert.match(reqSrc, /for \(const r of visibleRequests\)/);
   assert.match(reqSrc, /key:\s*"all",[\s\S]{0,80}count:\s*visibleRequests\.length/);
-  assert.match(reqSrc, /onPauseChange=\{setWatchlistToastPaused\}/);
+  assert.match(reqSrc, /scope:\s*"watchlist"/);
 
   const chatSrc = readSrc("pages/Chat.tsx");
   assert.match(chatSrc, /syncChatUrl\(pending\.previousConversationId,\s*\{\s*replace:\s*true\s*\}\)/);
   assert.match(chatSrc, /!hasPendingConversationDeleteRef\.current\(\)/);
   assert.match(chatSrc, /!isConversationHiddenRef\.current\(c\.id\)/);
-  assert.match(chatSrc, /onPauseChange=\{setConversationToastPaused\}/);
+  assert.match(chatSrc, /scope:\s*"conversation"/);
+
+  const toastProviderSrc = readSrc("components/ToastProvider.tsx");
+  assert.match(toastProviderSrc, /onPauseChange=\{handlePauseChange\}/);
+  assert.match(toastProviderSrc, /coordinator\.setToastPaused\(paused,\s*toastId\)/);
 });
 
 test("shared 10-second undo duration governs default useUndoableDelete timing, Toast, and localized EN/EL hints", async () => {

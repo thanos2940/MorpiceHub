@@ -6,6 +6,7 @@ import App from "./App";
 import { AuthProvider } from "./auth";
 import ErrorBoundary from "./components/ErrorBoundary";
 import { LiveAnnouncerProvider } from "./components/LiveAnnouncer";
+import { ToastProvider } from "./components/ToastProvider";
 import { isIOS } from "./utils/platform";
 import "./i18n";
 import "./index.css";
@@ -101,7 +102,9 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
       <ErrorBoundary>
         <LiveAnnouncerProvider>
           <AuthProvider>
-            <App />
+            <ToastProvider>
+              <App />
+            </ToastProvider>
           </AuthProvider>
         </LiveAnnouncerProvider>
       </ErrorBoundary>

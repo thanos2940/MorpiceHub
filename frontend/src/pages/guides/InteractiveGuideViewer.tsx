@@ -30,14 +30,13 @@ import {
 } from "../../components/Icons";
 import {
   ChunkErrorBoundary,
-  LazyToastSlot,
   retryableLazy as lazy,
 } from "../../components/ChunkErrorBoundary";
 import { InlineErrorBanner } from "../../components/InlineErrorBanner";
 import { useReportIssue } from "../../components/Layout";
 import { BarButton, NavBar } from "../../components/NavBar";
 import { ScrollFadeStrip } from "../../components/ScrollFadeStrip";
-import type { ToastData } from "../../components/Toast";
+import { useToast } from "../../components/ToastProvider";
 import type {
   DeviceType,
   GuideId,
@@ -51,9 +50,6 @@ import { scrollElementIntoView } from "../../utils/scroll";
 // guide walkthrough. Defer them off the Step 1 / Step 2 wizard initial chunk
 // and warm them when the user picks an issue.
 const DeviceFrame = lazy(() => import("../../components/DeviceFrame"));
-const Toast = lazy(() =>
-  import("../../components/Toast").then((m) => ({ default: m.Toast })),
-);
 
 function PlatformIcon({ icon, className }: { icon: string; className: string }) {
   switch (icon) {
@@ -203,12 +199,8 @@ export default function InteractiveGuideViewer({
 
   // Copy-link feedback state
   const { openReportIssue } = useReportIssue();
+  const { showToast } = useToast();
   const [copied, setCopied] = useState(false);
-  const [toast, setToast] = useState<ToastData | null>(null);
-  const [hasShownToast, setHasShownToast] = useState(false);
-  useEffect(() => {
-    if (toast) setHasShownToast(true);
-  }, [toast]);
   const copyTimerRef = useRef<number | null>(null);
   const viewerRef = useRef<HTMLDivElement>(null);
   const platformButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -332,7 +324,7 @@ export default function InteractiveGuideViewer({
         setCopied(false);
         copyTimerRef.current = null;
       }, 2000);
-      setToast({
+      showToast({
         id: `guide-copy-${Date.now()}`,
         type: "success",
         title: t("guides.linkCopied"),
@@ -340,7 +332,7 @@ export default function InteractiveGuideViewer({
         durationMs: 2500,
       });
     } catch {
-      setToast({
+      showToast({
         id: `guide-copy-err-${Date.now()}`,
         type: "error",
         title: t("guides.copyLinkFailedTitle"),
@@ -376,11 +368,6 @@ export default function InteractiveGuideViewer({
 
   return (
     <div ref={viewerRef} className={`${pageClass} animate-push-in`}>
-      {(hasShownToast || toast !== null) && (
-        <LazyToastSlot chunk={Toast} toast={toast}>
-          <Toast toast={toast} onClose={() => setToast(null)} />
-        </LazyToastSlot>
-      )}
       <NavBar
         title={guide.title[lang]}
         large

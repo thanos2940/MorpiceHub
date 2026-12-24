@@ -14,7 +14,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
-import { ChunkErrorBoundary, LazySheetSlot, LazyToastSlot, retryableLazy } from "../components/ChunkErrorBoundary";
+import { ChunkErrorBoundary, LazySheetSlot, retryableLazy } from "../components/ChunkErrorBoundary";
 
 import {
   api,
@@ -58,15 +58,13 @@ import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { SidebarSlot } from "../components/SidebarSlot";
 import { AdminCardSkeleton, RowsSkeleton, StatusGridSkeleton } from "../components/Skeleton";
 import type { ToastData } from "../components/Toast";
+import { useToast } from "../components/ToastProvider";
 
 const ConfirmSheet = retryableLazy(() =>
   import("../components/Sheet").then((m) => ({ default: m.ConfirmSheet })),
 );
 const Sheet = retryableLazy(() =>
   import("../components/Sheet").then((m) => ({ default: m.Sheet })),
-);
-const Toast = retryableLazy(() =>
-  import("../components/Toast").then((m) => ({ default: m.Toast })),
 );
 import { usePolling } from "../hooks/usePolling";
 import {
@@ -427,14 +425,16 @@ export default function AdminPage() {
 
   const replyDraftsRef = useRef<Record<number, string>>({});
   const [savingId, setSavingId] = useState<number | null>(null);
-  const [toast, setToast] = useState<ToastData | null>(null);
-  const [hasShownToast, setHasShownToast] = useState(false);
+  const { showToast, dismissToast } = useToast();
+  const handleTabToast = useCallback(
+    (next: ToastData | null) => {
+      if (next) showToast(next);
+      else dismissToast();
+    },
+    [showToast, dismissToast],
+  );
   const [pendingConfirm, setPendingConfirm] = useState<PendingAdminConfirm | null>(null);
   const [hasOpenedConfirm, setHasOpenedConfirm] = useState(false);
-
-  useEffect(() => {
-    if (toast) setHasShownToast(true);
-  }, [toast]);
 
   useEffect(() => {
     if (pendingConfirm !== null) setHasOpenedConfirm(true);
@@ -722,7 +722,7 @@ export default function AdminPage() {
         const resolved = resolveAdminError(err, t, t("admin.loadError"));
         setTabErrors((prev) => ({ ...prev, [targetTab]: resolved }));
         if (force) {
-          setToast({
+          showToast({
             id: `admin-load-err-${Date.now()}`,
             type: "error",
             title: t("common.error"),
@@ -742,7 +742,7 @@ export default function AdminPage() {
         }
       }
     },
-    [applyLibrariesResponse, t],
+    [applyLibrariesResponse, showToast, t],
   );
 
   const isLiveTab = LIVE_TABS.has(tab);
@@ -885,7 +885,7 @@ export default function AdminPage() {
     async (id: number, status: string, reply: string): Promise<boolean> => {
       const replyText = reply.trim();
       setSavingId(id);
-      setToast(null);
+      dismissToast();
       try {
         const res = await api.updateEscalation(id, status, replyText || undefined);
         setEscalations((prev) =>
@@ -901,7 +901,7 @@ export default function AdminPage() {
           ),
         );
         delete replyDraftsRef.current[id];
-        setToast({
+        showToast({
           id: `esc-${Date.now()}-${id}`,
           type: "success",
           title:
@@ -914,7 +914,7 @@ export default function AdminPage() {
         return true;
       } catch (err) {
         const resolved = resolveAdminError(err, t, t("admin.escalationUpdateFailed"));
-        setToast({
+        showToast({
           id: `esc-err-${Date.now()}-${id}`,
           type: "error",
           title: t("common.error"),
@@ -926,7 +926,7 @@ export default function AdminPage() {
         setSavingId((cur) => (cur === id ? null : cur));
       }
     },
-    [t, loadSummary],
+    [t, loadSummary, showToast, dismissToast],
   );
 
   const handleUpdateEscalation = useCallback(
@@ -1540,7 +1540,7 @@ export default function AdminPage() {
                       lang={lang}
                       onRemoveApproval={handleRemoveApproval}
                       onRequestConfirm={handleRequestConfirm}
-                      onToast={setToast}
+                      onToast={handleTabToast}
                       onReloadOverview={handleReloadOverview}
                     />
                   )}
@@ -1550,7 +1550,7 @@ export default function AdminPage() {
                       downloads={downloads}
                       lang={lang}
                       onRequestConfirm={handleRequestConfirm}
-                      onToast={setToast}
+                      onToast={handleTabToast}
                       onRefreshDownloads={handleRefreshDownloads}
                     />
                   )}
@@ -1578,7 +1578,7 @@ export default function AdminPage() {
                       mutations={mutations}
                       lang={lang}
                       onRequestConfirm={handleRequestConfirm}
-                      onToast={setToast}
+                      onToast={handleTabToast}
                       onReloadMutations={handleReloadMutations}
                     />
                   )}
@@ -1599,7 +1599,7 @@ export default function AdminPage() {
                       onToggleLibrary={toggleLibrary}
                       onRetryLibraries={handleRetryLibraries}
                       onUserUpdated={handleUserUpdated}
-                      onToast={setToast}
+                      onToast={handleTabToast}
                     />
                   )}
 
@@ -1611,7 +1611,7 @@ export default function AdminPage() {
                       onMarkLoaded={handleMarkIntegrationsLoaded}
                       onReloadOverview={handleReloadOverview}
                       onIntegrationActionComplete={onIntegrationActionComplete}
-                      onToast={setToast}
+                      onToast={handleTabToast}
                     />
                   )}
                 </Suspense>
@@ -1729,12 +1729,6 @@ export default function AdminPage() {
             onConfirm={() => void handleConfirmAdminAction()}
           />
         </LazySheetSlot>
-      )}
-
-      {(hasShownToast || toast !== null) && (
-        <LazyToastSlot chunk={Toast} toast={toast}>
-          <Toast toast={toast} showDiagnostics onClose={() => setToast(null)} />
-        </LazyToastSlot>
       )}
     </div>
   );

@@ -597,7 +597,7 @@ describe("App.tsx, Chat.tsx, and main.tsx router bridge wiring", () => {
     assert.match(appSrc, /export\s+function\s+ChatRouterBridge\(/);
     assert.match(
       appSrc,
-      /<ErrorBoundary\s+resetKey=\{onChat\s*\?\s*"chat"\s*:\s*"hidden"\}>[\s\S]*?<ChatRouterBridge\s+active=\{onChat\}\s*\/>/,
+      /<ErrorBoundary\s+resetKey=\{onChat\s*\?\s*"chat"\s*:\s*"hidden"\}\s+onRetry=\{ChatPage\.reset\}>[\s\S]*?<ChatRouterBridge\s+active=\{onChat\}\s*\/>/,
       "App.tsx must use an onChat-derived resetKey and render ChatRouterBridge",
     );
     assert.match(mainSrc, /<BrowserRouter\b/, "main.tsx must keep <BrowserRouter> unchanged");

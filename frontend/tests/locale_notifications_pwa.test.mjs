@@ -119,8 +119,9 @@ test("auth.tsx setLocale returns persistence status and Account.tsx surfaces off
   assert.match(authSrc, /catch\s*\{[\s\S]*?return\s*false;/);
 
   const accountSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Account.tsx"), "utf8");
-  assert.match(accountSrc, /account\.languageSyncFailed/);
-  assert.match(accountSrc, /aria-live="polite"/);
+  assert.match(accountSrc, /useToast\(\)/);
+  assert.match(accountSrc, /showToast\(\{[\s\S]*?type:\s*"error"[\s\S]*?account\.languageSyncFailed/);
+  assert.doesNotMatch(accountSrc, /localeSyncFailed/);
 });
 
 test("Notifications.tsx uses distinct push error copy and wires inline install button for needs-install", () => {

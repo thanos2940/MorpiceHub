@@ -614,15 +614,33 @@ test("main.tsx, Layout.tsx, ChatWidgets.tsx, Chat.tsx, PWAInstallPrompt.tsx, Adm
   const adminSrc = readSrc("pages/Admin.tsx");
   const guidesSrc = readSrc("pages/guides/InteractiveGuideViewer.tsx");
   const chunkBoundarySrc = readSrc("components/ChunkErrorBoundary.tsx");
+  const toastProviderSrc = readSrc("components/ToastProvider.tsx");
 
   // Root guard in main.tsx
   assert.match(
     mainSrc,
-    /<ErrorBoundary>[\s\S]*?<LiveAnnouncerProvider>[\s\S]*?<AuthProvider>[\s\S]*?<App \/>[\s\S]*?<\/ErrorBoundary>/,
-    "main.tsx must wrap App tree in root ErrorBoundary",
+    /<ErrorBoundary>[\s\S]*?<LiveAnnouncerProvider>[\s\S]*?<AuthProvider>[\s\S]*?<ToastProvider>[\s\S]*?<App \/>[\s\S]*?<\/ToastProvider>[\s\S]*?<\/ErrorBoundary>/,
+    "main.tsx must wrap App tree in root ErrorBoundary, LiveAnnouncerProvider, AuthProvider, and ToastProvider",
   );
 
-  // Layout.tsx defers LayoutReportHost inside ErrorBoundary; LayoutReportHost wraps ReportIssueSheet and LazyToast
+  // ToastProvider.tsx loads the single root toast host lazily behind a quiet boundary
+  assert.match(
+    toastProviderSrc,
+    /<QuietChunkBoundary[\s\S]*?onRetry=\{ToastHost\.reset\}[\s\S]*?SilentToastAnnouncer[\s\S]*?<Suspense fallback=\{null\}>[\s\S]*?<ToastHost/,
+    "ToastProvider.tsx must wrap the lazy ToastHost in QuietChunkBoundary and still announce its text",
+  );
+  assert.match(
+    readSrc("components/ToastHost.tsx"),
+    /<LazyToastSlot\s+chunk=\{LazyToast\}\s+toast=\{toast\}>[\s\S]*?<LazyToast/,
+    "ToastHost.tsx must wrap the root LazyToast in LazyToastSlot",
+  );
+  assert.doesNotMatch(
+    toastProviderSrc,
+    /from\s+["']\.\/ChunkErrorBoundary["']/,
+    "ToastProvider.tsx is in the entry bundle and must not import ChunkErrorBoundary",
+  );
+
+  // Layout.tsx defers LayoutReportHost, which wraps ReportIssueSheet
   assert.doesNotMatch(
     layoutSrc,
     /^import\s+(?!type\b)[^;]*from\s+["']\.\/ChunkErrorBoundary["']/m,
@@ -640,18 +658,13 @@ test("main.tsx, Layout.tsx, ChatWidgets.tsx, Chat.tsx, PWAInstallPrompt.tsx, Adm
   );
   assert.match(
     layoutSrc,
-    /<ErrorBoundary[\s\S]*?onRetry=\{LayoutReportHost\.reset\}[\s\S]*?<Suspense fallback=\{null\}>[\s\S]*?<LayoutReportHost/,
-    "Layout.tsx must wrap lazy LayoutReportHost in ErrorBoundary",
+    /<QuietChunkBoundary[\s\S]*?onRetry=\{LayoutReportHost\.reset\}[\s\S]*?onError=\{handleReportLoadError\}[\s\S]*?<Suspense fallback=\{null\}>[\s\S]*?<LayoutReportHost/,
+    "Layout.tsx must wrap lazy LayoutReportHost in QuietChunkBoundary",
   );
   assert.match(
     layoutReportHostSrc,
     /<ChunkErrorBoundary[\s\S]*?variant="overlay"[\s\S]*?onRetry=\{ReportIssueSheet\.reset\}[\s\S]*?onDismiss=\{closeReportIssue\}[\s\S]*?<Suspense fallback=\{reportOpen \? <ChunkOverlayLoading \/> : null\}>[\s\S]*?<ReportIssueSheet/,
     "LayoutReportHost.tsx must wrap ReportIssueSheet with ChunkErrorBoundary and ChunkOverlayLoading",
-  );
-  assert.match(
-    layoutReportHostSrc,
-    /<ChunkErrorBoundary[\s\S]*?variant="silent"[\s\S]*?onRetry=\{LazyToast\.reset\}[\s\S]*?SilentToastAnnouncer[\s\S]*?<LazyToast/,
-    "LayoutReportHost.tsx must wrap LazyToast with silent ChunkErrorBoundary and SilentToastAnnouncer",
   );
 
   // ChatWidgets.tsx wraps AdminChatWidget
@@ -661,7 +674,7 @@ test("main.tsx, Layout.tsx, ChatWidgets.tsx, Chat.tsx, PWAInstallPrompt.tsx, Adm
     "ChatWidgets.tsx must wrap AdminChatWidget in compact ChunkErrorBoundary",
   );
 
-  // Chat.tsx wraps ChatHistoryContent (inside eager Drawer), PWAInstallBanner, and LazyToast
+  // Chat.tsx wraps ChatHistoryContent (inside eager Drawer) and PWAInstallBanner
   assert.match(
     chatSrc,
     /<Drawer[\s\S]*?<ChunkErrorBoundary[\s\S]*?onRetry=\{ChatHistoryContent\.reset\}[\s\S]*?onDismiss=\{closeHistory\}[\s\S]*?<Suspense fallback=\{<ChatHistoryBodySkeleton \/>\}>[\s\S]*?<ChatHistoryContent/,
@@ -671,11 +684,6 @@ test("main.tsx, Layout.tsx, ChatWidgets.tsx, Chat.tsx, PWAInstallPrompt.tsx, Adm
     chatSrc,
     /<ChunkErrorBoundary[\s\S]*?variant="silent"[\s\S]*?onRetry=\{PWAInstallBanner\.reset\}[\s\S]*?<PWAInstallBanner/,
     "Chat.tsx must wrap PWAInstallBanner in silent ChunkErrorBoundary",
-  );
-  assert.match(
-    chatSrc,
-    /<ChunkErrorBoundary[\s\S]*?variant="silent"[\s\S]*?onRetry=\{LazyToast\.reset\}[\s\S]*?SilentToastAnnouncer[\s\S]*?<LazyToast/,
-    "Chat.tsx must wrap LazyToast in silent ChunkErrorBoundary with SilentToastAnnouncer",
   );
 
   // PWAInstallPrompt.tsx wraps PWAInstallModal in LazySheetSlot

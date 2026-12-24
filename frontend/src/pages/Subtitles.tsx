@@ -49,7 +49,6 @@ import { AnimatedProgress, StaggerItem } from "../components/Motion";
 import {
   ChunkErrorBoundary,
   LazySheetSlot,
-  LazyToastSlot,
   retryableLazy as lazy,
 } from "../components/ChunkErrorBoundary";
 import { EmptyState } from "../components/EmptyState";
@@ -69,7 +68,8 @@ import {
 import { PullToRefresh } from "../components/PullToRefresh";
 import { isTouchDevice } from "../utils/platform";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
-import type { ToastData, ToastDiagnostic } from "../components/Toast";
+import type { ToastDiagnostic } from "../components/Toast";
+import { useToast } from "../components/ToastProvider";
 
 const NotifyPrompt = lazy(() =>
   import("../components/Notifications").then((m) => ({ default: m.NotifyPrompt })),
@@ -79,9 +79,6 @@ const ConfirmSheet = lazy(() =>
 );
 const Sheet = lazy(() =>
   import("../components/Sheet").then((m) => ({ default: m.Sheet })),
-);
-const Toast = lazy(() =>
-  import("../components/Toast").then((m) => ({ default: m.Toast })),
 );
 import { usePolling } from "../hooks/usePolling";
 import { useTabReselect } from "../hooks/useTabReselect";
@@ -340,8 +337,7 @@ export default function SubtitlesPage() {
   // "Translate again" mode: existing Greek subtitles are the ones to pick.
   const [redo, setRedo] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [toast, setToast] = useState<ToastData | null>(null);
-  const [hasShownToast, setHasShownToast] = useState(false);
+  const { showToast, dismissToast } = useToast();
   const [recentItems, setRecentItems] = useState<SubtitleCandidate[]>(
     () =>
       peekApiCache<{ items: SubtitleCandidate[] } & ServiceHealthMeta>("/subtitles/recent")
@@ -363,10 +359,6 @@ export default function SubtitlesPage() {
 
   const [cancelTarget, setCancelTarget] = useState<SubtitleRequestItem | null>(null);
   const [hasOpenedCancel, setHasOpenedCancel] = useState(false);
-
-  useEffect(() => {
-    if (toast) setHasShownToast(true);
-  }, [toast]);
 
   useEffect(() => {
     if (cancelTarget !== null) setHasOpenedCancel(true);
@@ -884,7 +876,7 @@ export default function SubtitlesPage() {
         episodes: isShow && scope !== "all" ? [...picked].sort((a, b) => a - b) : null,
         retranslate: redo,
       });
-      setToast({
+      showToast({
         id: `sub-${Date.now()}`,
         type: "success",
         title: redo ? t("subtitles.redoTitle") : t("subtitles.requestedToast"),
@@ -895,7 +887,7 @@ export default function SubtitlesPage() {
       void fetchMine();
     } catch (err) {
       const resolved = resolveSubtitleError(err, t, t("common.error"));
-      setToast({
+      showToast({
         id: `sub-${Date.now()}`,
         type: "error",
         title: t("subtitles.failedToast"),
@@ -914,14 +906,14 @@ export default function SubtitlesPage() {
     try {
       const res = await api.cancelSubtitles(cancelTarget.id);
       if (res.partial) {
-        setToast({
+        showToast({
           id: `sub-cancel-partial-${Date.now()}`,
           type: "warning",
           title: t("subtitles.partialCancelToast"),
           message: res.message ?? cancelTarget.title,
         });
       } else {
-        setToast({
+        showToast({
           id: `sub-cancel-${Date.now()}`,
           type: "success",
           title: t("subtitles.cancelledToast"),
@@ -992,7 +984,7 @@ export default function SubtitlesPage() {
     async (req: SubtitleRequestItem) => {
       if (retryingIdRef.current !== null || offlineRef.current) return;
       setRetryingId(req.id);
-      setToast(null);
+      dismissToast();
       try {
         const searchRes = await api.searchSubtitleTitles(req.title);
         const match = pickBestSubtitleCandidate(
@@ -1004,7 +996,7 @@ export default function SubtitlesPage() {
         if (!match) {
           if (searchRes.maintenance && searchRes.maintenance.length > 0) {
             const services = formatServiceNames(searchRes.maintenance, isAdmin, t);
-            setToast({
+            showToast({
               id: `sub-retry-maint-${Date.now()}-${req.id}`,
               type: "warning",
               title: t("subtitles.failedToast"),
@@ -1014,7 +1006,7 @@ export default function SubtitlesPage() {
           }
           if (searchRes.degraded && Object.keys(searchRes.degraded).length > 0) {
             const services = formatServiceNames(searchRes.degraded, isAdmin, t);
-            setToast({
+            showToast({
               id: `sub-retry-deg-${Date.now()}-${req.id}`,
               type: "error",
               title: t("subtitles.failedToast"),
@@ -1039,7 +1031,7 @@ export default function SubtitlesPage() {
           episodes: retryEps && retryEps.length > 0 ? retryEps : null,
           retranslate: req.retranslate,
         });
-        setToast({
+        showToast({
           id: `sub-retry-${Date.now()}-${req.id}`,
           type: "success",
           title: t("subtitles.requestedToast"),
@@ -1049,7 +1041,7 @@ export default function SubtitlesPage() {
         void fetchMine();
       } catch (err) {
         const resolved = resolveSubtitleError(err, t, t("subtitles.lookupFailed"));
-        setToast({
+        showToast({
           id: `sub-retry-err-${Date.now()}-${req.id}`,
           type: "error",
           title: t("subtitles.failedToast"),
@@ -1060,7 +1052,7 @@ export default function SubtitlesPage() {
         setRetryingId(null);
       }
     },
-    [t, fetchMine, isAdmin],
+    [t, fetchMine, isAdmin, showToast, dismissToast],
   );
 
   const handleRetryRequest = useCallback(
@@ -1751,12 +1743,6 @@ export default function SubtitlesPage() {
             error={cancelError}
           />
         </LazySheetSlot>
-      )}
-
-      {(hasShownToast || toast !== null) && (
-        <LazyToastSlot chunk={Toast} toast={toast}>
-          <Toast toast={toast} showDiagnostics={isAdmin} onClose={() => setToast(null)} />
-        </LazyToastSlot>
       )}
     </div>
   );

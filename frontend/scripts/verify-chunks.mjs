@@ -13,6 +13,8 @@ const accountSrc = fs.readFileSync(path.join(root, "src/pages/Account.tsx"), "ut
 const guideViewerSrc = fs.readFileSync(path.join(root, "src/pages/guides/InteractiveGuideViewer.tsx"), "utf8");
 const requestsSrc = fs.readFileSync(path.join(root, "src/pages/Requests.tsx"), "utf8");
 const subtitlesSrc = fs.readFileSync(path.join(root, "src/pages/Subtitles.tsx"), "utf8");
+const toastProviderSrc = fs.readFileSync(path.join(root, "src/components/ToastProvider.tsx"), "utf8");
+const toastHostSrc = fs.readFileSync(path.join(root, "src/components/ToastHost.tsx"), "utf8");
 const assetsDir = path.join(root, "dist/assets");
 
 const failures = [];
@@ -261,12 +263,20 @@ checkHasLazyImport(
   "SubtitleLibraryPicker (./subtitles/SubtitleLibraryPicker)",
 );
 checkNoStaticImport(
-  guideViewerSrc,
-  "src/pages/guides/InteractiveGuideViewer.tsx",
-  "\\.\\./\\.\\./components/Toast",
-  "Toast (../../components/Toast)",
+  toastProviderSrc,
+  "src/components/ToastProvider.tsx",
+  "\\./Toast",
+  "Toast (./Toast)",
 );
 checkHasLazyImport(
+  toastProviderSrc,
+  "src/components/ToastProvider.tsx",
+  "\\./ToastHost",
+  "ToastHost (./ToastHost)",
+);
+checkNoStaticImport(toastHostSrc, "src/components/ToastHost.tsx", "\\./Toast", "Toast (./Toast)");
+checkHasLazyImport(toastHostSrc, "src/components/ToastHost.tsx", "\\./Toast", "Toast (./Toast)");
+checkNoStaticImport(
   guideViewerSrc,
   "src/pages/guides/InteractiveGuideViewer.tsx",
   "\\.\\./\\.\\./components/Toast",
@@ -309,7 +319,6 @@ for (const [pageSrc, pageLabel] of [
   [subtitlesSrc, "src/pages/Subtitles.tsx"],
 ]) {
   checkNoStaticImport(pageSrc, pageLabel, "\\.\\./components/Toast", "Toast (../components/Toast)");
-  checkHasLazyImport(pageSrc, pageLabel, "\\.\\./components/Toast", "Toast (../components/Toast)");
   checkNoStaticImport(pageSrc, pageLabel, "\\.\\./components/Sheet", "Sheet/ConfirmSheet (../components/Sheet)");
   checkHasLazyImport(pageSrc, pageLabel, "\\.\\./components/Sheet", "Sheet/ConfirmSheet (../components/Sheet)");
   checkNoStaticImport(
@@ -381,12 +390,6 @@ checkHasLazyImport(
   "Sheet/ConfirmSheet (../components/Sheet)",
 );
 checkNoStaticImport(
-  adminSrc,
-  "src/pages/Admin.tsx",
-  "\\.\\./components/Toast",
-  "Toast (../components/Toast)",
-);
-checkHasLazyImport(
   adminSrc,
   "src/pages/Admin.tsx",
   "\\.\\./components/Toast",

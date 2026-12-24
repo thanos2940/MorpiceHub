@@ -69,7 +69,6 @@ const LAZY_SHARED_MODULES = new Set([
   "src/utils/haptics.ts",
   "src/utils/dateFormat.ts",
   "src/pages/admin/adminFormatters.ts",
-  "src/utils/undo.ts",
   "src/hooks/usePresence.ts",
   "src/components/MarkdownTableScroll.tsx",
   "src/components/ChunkErrorBoundary.tsx",

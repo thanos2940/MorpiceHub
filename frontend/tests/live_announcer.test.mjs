@@ -323,8 +323,8 @@ describe("Root LiveAnnouncer provider & status surfaces", () => {
     const mainSrc = readSrc("main.tsx");
     assert.match(
       mainSrc,
-      /<LiveAnnouncerProvider>\s*<AuthProvider>\s*<App \/>\s*<\/AuthProvider>\s*<\/LiveAnnouncerProvider>/,
-      "main.tsx must mount LiveAnnouncerProvider above AuthProvider and App",
+      /<LiveAnnouncerProvider>\s*<AuthProvider>\s*<ToastProvider>\s*<App \/>\s*<\/ToastProvider>\s*<\/AuthProvider>\s*<\/LiveAnnouncerProvider>/,
+      "main.tsx must mount LiveAnnouncerProvider above AuthProvider, ToastProvider, and App",
     );
 
     const toastSrc = readSrc("components/Toast.tsx");

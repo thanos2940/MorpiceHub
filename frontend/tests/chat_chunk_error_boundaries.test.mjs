@@ -603,7 +603,7 @@ describe("Chat.tsx, ChatWidgets.tsx, and i18n.ts wiring contracts", () => {
 
   it("wraps every lazy chat chunk in the shared ChunkErrorBoundary with its own reset", () => {
     assert.doesNotMatch(chatSrc, /[^y]lazy\(\(\)/, "Chat chunks must use retryableLazy");
-    for (const name of ["Markdown", "ChatWidgets", "ConfirmationCard", "ChatHistoryContent", "LazyToast", "PWAInstallBanner"]) {
+    for (const name of ["Markdown", "ChatWidgets", "ConfirmationCard", "ChatHistoryContent", "PWAInstallBanner"]) {
       assert.match(chatSrc, new RegExp(`const ${name} = retryableLazy\\(`));
       assert.match(
         chatSrc,
