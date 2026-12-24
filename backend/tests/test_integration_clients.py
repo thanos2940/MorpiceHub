@@ -114,12 +114,106 @@ async def test_discord_unconfigured_raises_integration_error():
     client = DiscordClient()
     client.webhook_url = None
 
-    with pytest.raises(IntegrationError):
+    with pytest.raises(NotConfigured):
         await client.healthcheck()
-    with pytest.raises(IntegrationError):
+    with pytest.raises(NotConfigured):
         await client.send_escalation(username="nikos", summary="Help")
-    with pytest.raises(IntegrationError):
+    with pytest.raises(NotConfigured):
         await client.send_watchdog_alert(title="Alert", description="Down")
+
+
+async def test_discord_maintenance_enforced_across_methods(monkeypatch):
+    client = DiscordClient()
+    client.webhook_url = "https://discord.com/api/webhooks/123/token"
+
+    async def fail_if_called(method: str, url: str, **kwargs: Any) -> httpx.Response:
+        pytest.fail("_send should not be called while discord is in maintenance")
+
+    monkeypatch.setattr(client, "_send", fail_if_called)
+
+    set_service_maintenance("discord", True)
+    try:
+        with pytest.raises(ServiceMaintenanceError) as hc_exc:
+            await client.healthcheck()
+        assert hc_exc.value.service == "discord"
+
+        with pytest.raises(ServiceMaintenanceError) as esc_exc:
+            await client.send_escalation(username="nikos", summary="Help")
+        assert esc_exc.value.service == "discord"
+
+        with pytest.raises(ServiceMaintenanceError) as wd_exc:
+            await client.send_watchdog_alert(title="Alert", description="Down")
+        assert wd_exc.value.service == "discord"
+    finally:
+        set_service_maintenance("discord", False)
+
+
+async def test_discord_empty_read_timeout_classified_as_timed_out(monkeypatch):
+    client = DiscordClient()
+    client.webhook_url = "https://discord.com/api/webhooks/123/token"
+
+    async def raise_empty_timeout(method: str, url: str, **kwargs: Any) -> httpx.Response:
+        raise httpx.ReadTimeout("")
+
+    monkeypatch.setattr(client, "_send", raise_empty_timeout)
+
+    for call in (
+        lambda: client.healthcheck(),
+        lambda: client.send_escalation(username="nikos", summary="Buffering"),
+        lambda: client.send_watchdog_alert(title="Disk low", description="Only 5 GB left"),
+    ):
+        with pytest.raises(IntegrationError) as exc_info:
+            await call()
+        assert exc_info.value.service == "discord"
+        assert exc_info.value.public_message == "[discord] timed out"
+        assert str(exc_info.value) == "[discord] timed out"
+
+    async def raise_connect_error(method: str, url: str, **kwargs: Any) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr(client, "_send", raise_connect_error)
+
+    with pytest.raises(IntegrationError) as conn_exc:
+        await client.healthcheck()
+    assert conn_exc.value.public_message == "[discord] unreachable"
+
+
+async def test_discord_http_error_sanitizes_html_and_omits_trailing_colon(monkeypatch):
+    client = DiscordClient()
+    client.webhook_url = "https://discord.com/api/webhooks/123/token"
+
+    html_body = (
+        f"<html><head><style>{'body{color:red}' * 25}</style></head>"
+        "<body><h1>502 Bad Gateway</h1><p>Cloudflare edge error</p></body></html>"
+    )
+    responses = [
+        httpx.Response(502, text=html_body),
+        httpx.Response(502, text=""),
+        httpx.Response(503, text="<html><body>   </body></html>"),
+    ]
+
+    async def fake_send(method: str, url: str, **kwargs: Any) -> httpx.Response:
+        return responses.pop(0)
+
+    monkeypatch.setattr(client, "_send", fake_send)
+
+    with pytest.raises(IntegrationError) as html_exc:
+        await client.healthcheck()
+    assert html_exc.value.status_code == 502
+    assert html_exc.value.public_message == "[discord] HTTP 502"
+    assert "502 Bad Gateway" in str(html_exc.value)
+    assert "Cloudflare edge error" in str(html_exc.value)
+    assert "<" not in str(html_exc.value)
+
+    with pytest.raises(IntegrationError) as empty_exc:
+        await client.send_watchdog_alert(title="Alert", description="Down")
+    assert empty_exc.value.status_code == 502
+    assert str(empty_exc.value) == "[discord] HTTP 502"
+
+    with pytest.raises(IntegrationError) as markup_only_exc:
+        await client.send_escalation(username="nikos", summary="Help")
+    assert markup_only_exc.value.status_code == 503
+    assert str(markup_only_exc.value) == "[discord] HTTP 503"
 
 
 # ---------------------------------------------------------------------------
