@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const srcDir = path.resolve(__dirname, "../src");
 
 // Minimal globals required for loading api.ts in Node
 globalThis.window = globalThis;
@@ -34,24 +40,25 @@ function makeSseResponse(chunks, status = 200) {
   });
 }
 
-describe("chat stream EOF detection and cooldown helpers", () => {
-  before(async () => {
-    server = await createServer({
-      server: { middlewareMode: true },
-      appType: "custom",
-      logLevel: "silent",
-    });
-    const apiMod = await server.ssrLoadModule("./src/api.ts");
-    streamChat = apiMod.streamChat;
-    const errMod = await server.ssrLoadModule("./src/utils/chatErrors.ts");
-    parseCooldownSeconds = errMod.parseCooldownSeconds;
-    isCooldownErrorCode = errMod.isCooldownErrorCode;
-    formatCooldownDuration = errMod.formatCooldownDuration;
+before(async () => {
+  server = await createServer({
+    server: { middlewareMode: true },
+    appType: "custom",
+    logLevel: "silent",
   });
+  const apiMod = await server.ssrLoadModule("./src/api.ts");
+  streamChat = apiMod.streamChat;
+  const errMod = await server.ssrLoadModule("./src/utils/chatErrors.ts");
+  parseCooldownSeconds = errMod.parseCooldownSeconds;
+  isCooldownErrorCode = errMod.isCooldownErrorCode;
+  formatCooldownDuration = errMod.formatCooldownDuration;
+});
 
-  after(async () => {
-    await server?.close();
-  });
+after(async () => {
+  await server?.close();
+});
+
+describe("chat stream EOF detection and cooldown helpers", () => {
 
   it("emits assistant_unreachable when SSE stream ends silently without done or error", async () => {
     const origFetch = globalThis.fetch;
@@ -193,5 +200,117 @@ describe("chat stream EOF detection and cooldown helpers", () => {
     assert.equal(formatCooldownDuration(12, "en"), "12s");
     assert.equal(formatCooldownDuration(12, "el"), "12δ");
     assert.equal(formatCooldownDuration(0, "en"), "0s");
+  });
+});
+
+describe("chat reconnect recovery queueing and offline history flagging", () => {
+  it("flags offline-cached api.conversations responses while leaving live responses unflagged", async () => {
+    const storeMod = await server.ssrLoadModule("./src/utils/offlineStore.ts");
+    const apiMod = await server.ssrLoadModule("./src/api.ts");
+
+    const map = new Map();
+    const prevStorage = globalThis.localStorage;
+    const origFetch = globalThis.fetch;
+    globalThis.localStorage = {
+      get length() {
+        return map.size;
+      },
+      key(i) {
+        return Array.from(map.keys())[i] ?? null;
+      },
+      getItem(k) {
+        return map.has(k) ? map.get(k) : null;
+      },
+      setItem(k, v) {
+        map.set(String(k), String(v));
+      },
+      removeItem(k) {
+        map.delete(String(k));
+      },
+      clear() {
+        map.clear();
+      },
+    };
+
+    try {
+      apiMod.clearApiCache();
+      storeMod.saveOfflineUser({
+        id: 42,
+        username: "tester",
+        email: null,
+        avatar_url: null,
+        role: "user",
+        locale: "en",
+        can_request: true,
+      });
+
+      globalThis.fetch = async () =>
+        new Response(
+          JSON.stringify({
+            conversations: [{ id: 9, title: "Saved Thread", updated_at: "2026-01-01T00:00:00Z" }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+
+      const live = await apiMod.api.conversations({ force: true });
+      assert.equal(live.conversations.length, 1);
+      assert.equal(live.conversations[0].id, 9);
+      assert.equal("fromOfflineCache" in live, false);
+
+      globalThis.fetch = async () => {
+        throw new TypeError("Failed to fetch");
+      };
+
+      const offline = await apiMod.api.conversations({ force: true });
+      assert.equal(offline.conversations.length, 1);
+      assert.equal(offline.conversations[0].id, 9);
+      assert.equal(offline.fromOfflineCache, true);
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.localStorage = prevStorage;
+      apiMod.clearApiCache();
+    }
+  });
+
+  it("Chat.tsx queues missed reconnect events while inactive, clears them on offline, and replays recovery on becoming active", () => {
+    const chatSrc = fs.readFileSync(path.join(srcDir, "pages/Chat.tsx"), "utf8");
+
+    // 1. Offline-cached history preserves stale state for reconnect and manual refresh
+    assert.match(
+      chatSrc,
+      /const \{ conversations, fromOfflineCache \} = await api\.conversations\(/,
+      "loadHistory must read fromOfflineCache from api.conversations",
+    );
+    assert.match(
+      chatSrc,
+      /setHistoryError\(false\);\s*historyLoadedOkRef\.current = !fromOfflineCache;/,
+      "loadHistory must keep setHistoryError(false) and set historyLoadedOkRef.current = !fromOfflineCache",
+    );
+
+    // 2. Memoized runReconnectRecovery covers all four recovery paths
+    assert.match(
+      chatSrc,
+      /const runReconnectRecovery = useCallback\(\(\) => \{[\s\S]*?if \(shouldLoadHistoryRef\.current && !historyLoadedOkRef\.current\)\s*\{\s*void loadHistory\(\);\s*\}[\s\S]*?if \(hasLoadedAlertsRef\.current && !alertsLoadedOkRef\.current\)\s*\{\s*void loadAlerts\(\);\s*\}[\s\S]*?currentLoadError && currentLoadError\.kind === "load_failed"[\s\S]*?void openConversation\(retryId\);[\s\S]*?reconcilingConfirmationsRef\.current\.entries\(\)[\s\S]*?void reconcileConfirmation\(entry\.conversationId, entry\.messageId, token\);[\s\S]*?\}, \[loadHistory, loadAlerts, openConversation, reconcileConfirmation\]\);/,
+      "runReconnectRecovery must memoize all four reconnect recovery paths",
+    );
+
+    // 3. Transport listener resets pendingReconnectRef on offline, queues when inactive, and runs when active
+    assert.match(
+      chatSrc,
+      /const pendingReconnectRef = useRef\(false\);/,
+      "Chat.tsx must declare pendingReconnectRef",
+    );
+    assert.match(
+      chatSrc,
+      /subscribeApiTransport\(\(event\) => \{\s*if \(event\.type === "offline"\) \{\s*pendingReconnectRef\.current = false;\s*return;\s*\}\s*if \(event\.type !== "reconnect"\) return;\s*if \(!activeRef\.current\) \{\s*pendingReconnectRef\.current = true;\s*return;\s*\}\s*runReconnectRecovery\(\);\s*\}\);/,
+      "subscribeApiTransport must clear pendingReconnectRef on offline, queue reconnect when inactive, and run immediately when active",
+    );
+
+    // 4. Active effect replays queued reconnect recovery once when returning to Chat
+    assert.match(
+      chatSrc,
+      /useEffect\(\(\) => \{\s*if \(!active \|\| !pendingReconnectRef\.current\) return;\s*pendingReconnectRef\.current = false;\s*runReconnectRecovery\(\);\s*\}, \[active, runReconnectRecovery\]\);/,
+      "Chat.tsx must replay queued reconnect recovery when active becomes true",
+    );
   });
 });

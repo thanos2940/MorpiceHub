@@ -1072,7 +1072,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     historyLoadingRef.current = true;
     setHistoryLoading(true);
     try {
-      const { conversations } = await api.conversations(
+      const { conversations, fromOfflineCache } = await api.conversations(
         options?.force ? { force: true } : undefined,
       );
       if (!mountedRef.current || requestEpoch !== historyEpochRef.current) return;
@@ -1080,7 +1080,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         conversations.filter((c) => !isConversationHiddenRef.current(c.id)),
       );
       setHistoryError(false);
-      historyLoadedOkRef.current = true;
+      historyLoadedOkRef.current = !fromOfflineCache;
     } catch {
       if (!mountedRef.current || requestEpoch !== historyEpochRef.current) return;
       historyLoadedOkRef.current = false;
@@ -2268,30 +2268,50 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   // Re-fetch failed non-polling loaders after OfflineBanner Retry without
   // unmounting ChatPage or discarding unsent composer drafts.
+  const pendingReconnectRef = useRef(false);
+
+  const runReconnectRecovery = useCallback(() => {
+    if (shouldLoadHistoryRef.current && !historyLoadedOkRef.current) {
+      void loadHistory();
+    }
+    if (hasLoadedAlertsRef.current && !alertsLoadedOkRef.current) {
+      void loadAlerts();
+    }
+    const currentLoadError = threadLoadErrorRef.current;
+    const retryId =
+      currentLoadError && currentLoadError.kind === "load_failed"
+        ? currentLoadError.conversationId
+        : undefined;
+    if (retryId != null && !loadingConversationRef.current) {
+      void openConversation(retryId);
+    }
+    for (const [token, entry] of reconcilingConfirmationsRef.current.entries()) {
+      if (entry.conversationId === conversationIdRef.current) {
+        void reconcileConfirmation(entry.conversationId, entry.messageId, token);
+      }
+    }
+  }, [loadHistory, loadAlerts, openConversation, reconcileConfirmation]);
+
   useEffect(() => {
     return subscribeApiTransport((event) => {
-      if (event.type !== "reconnect" || !activeRef.current) return;
-      if (shouldLoadHistoryRef.current && !historyLoadedOkRef.current) {
-        void loadHistory();
+      if (event.type === "offline") {
+        pendingReconnectRef.current = false;
+        return;
       }
-      if (hasLoadedAlertsRef.current && !alertsLoadedOkRef.current) {
-        void loadAlerts();
+      if (event.type !== "reconnect") return;
+      if (!activeRef.current) {
+        pendingReconnectRef.current = true;
+        return;
       }
-      const currentLoadError = threadLoadErrorRef.current;
-      const retryId =
-        currentLoadError && currentLoadError.kind === "load_failed"
-          ? currentLoadError.conversationId
-          : undefined;
-      if (retryId != null && !loadingConversationRef.current) {
-        void openConversation(retryId);
-      }
-      for (const [token, entry] of reconcilingConfirmationsRef.current.entries()) {
-        if (entry.conversationId === conversationIdRef.current) {
-          void reconcileConfirmation(entry.conversationId, entry.messageId, token);
-        }
-      }
+      runReconnectRecovery();
     });
-  }, [loadHistory, loadAlerts, openConversation, reconcileConfirmation]);
+  }, [runReconnectRecovery]);
+
+  useEffect(() => {
+    if (!active || !pendingReconnectRef.current) return;
+    pendingReconnectRef.current = false;
+    runReconnectRecovery();
+  }, [active, runReconnectRecovery]);
 
   // Synchronize URL `?chat=<id>` with active thread state across mount hydration,
   // browser Back/Forward (`POP`), PUSH deep-links (e.g. notification taps),

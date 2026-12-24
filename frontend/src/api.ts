@@ -1871,7 +1871,12 @@ export const api = {
   },
 
   // --- chat ---------------------------------------------------------------
-  conversations: (options?: GetRequestOptions) => {
+  conversations: (
+    options?: GetRequestOptions,
+  ): Promise<{
+    conversations: { id: number; title: string; updated_at: string }[];
+    fromOfflineCache?: boolean;
+  }> => {
     const startedEpoch = cacheEpoch;
     return request<{ conversations: { id: number; title: string; updated_at: string }[] }>(
       "/chat/conversations",
@@ -1891,7 +1896,7 @@ export const api = {
             conversations: { id: number; title: string; updated_at: string }[];
           }>();
           if (cached !== null) {
-            return cached;
+            return { ...cached, fromOfflineCache: true };
           }
         }
         throw error;
