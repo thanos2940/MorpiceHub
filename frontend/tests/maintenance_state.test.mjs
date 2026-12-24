@@ -325,7 +325,7 @@ test("Admin Downloads and Streams tabs check maintenance before unavailable with
   );
   assert.match(
     streamsSrc,
-    /\{sessionsData\?\.maintenance \? \([\s\S]*?<EmptyState[\s\S]*?admin\.ops\.streamsMaintenanceTitle[\s\S]*?admin\.ops\.streamsMaintenanceBlurb[\s\S]*?\) : !sessionsData\?\.available \? \(/,
+    /\{sessionsData\?\.maintenance \? \([\s\S]*?<ServiceStatusNotice[\s\S]*?kind="maintenance"[\s\S]*?variant="empty"[\s\S]*?framed[\s\S]*?admin\.ops\.streamsMaintenanceTitle[\s\S]*?admin\.ops\.streamsMaintenanceBlurb[\s\S]*?onRetry=\{onRetry\}[\s\S]*?retrying=\{retrying\}[\s\S]*?\) : !sessionsData\?\.available \? \([\s\S]*?<ServiceStatusNotice[\s\S]*?kind="degraded"[\s\S]*?variant="empty"[\s\S]*?framed[\s\S]*?status\.unavailable[\s\S]*?admin\.ops\.streamsUnavailableBlurb[\s\S]*?onRetry=\{onRetry\}[\s\S]*?retrying=\{retrying\}/,
   );
 
   for (const lang of ["en", "el"]) {
@@ -336,15 +336,15 @@ test("Admin Downloads and Streams tabs check maintenance before unavailable with
   }
 });
 
-test("Admin Quotas tab tracks maintenance flag and renders shared amber maintenance state in EN and EL", () => {
+test("Admin Quotas tab tracks maintenance flag and renders ServiceStatusNotice in EN and EL", () => {
   const adminSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Admin.tsx"), "utf8");
   const apiSrc = fs.readFileSync(path.join(frontendRoot, "src/api.ts"), "utf8");
-  const sharedMaintenanceSrc = fs.readFileSync(
-    path.join(frontendRoot, "src/pages/admin/AdminMaintenanceState.tsx"),
-    "utf8",
-  );
 
-  assert.match(sharedMaintenanceSrc, /<EmptyState[\s\S]*?framed[\s\S]*?tone="amber"[\s\S]*?<InfoIcon/);
+  assert.equal(
+    fs.existsSync(path.join(frontendRoot, "src/pages/admin/AdminMaintenanceState.tsx")),
+    false,
+    "AdminMaintenanceState.tsx must be removed once consolidated onto ServiceStatusNotice",
+  );
   assert.match(apiSrc, /export interface AdminQuotasResponse[\s\S]*?maintenance\?: boolean;/);
   assert.match(
     adminSrc,
@@ -355,7 +355,7 @@ test("Admin Quotas tab tracks maintenance flag and renders shared amber maintena
   const quotasTabSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/admin/QuotasTab.tsx"), "utf8");
   assert.match(
     quotasTabSrc,
-    /\) : quotasMaintenance \? \([\s\S]*?<AdminMaintenanceState[\s\S]*?admin\.ops\.quotasMaintenanceTitle[\s\S]*?admin\.ops\.quotasMaintenanceBlurb[\s\S]*?\) : quotas\.length === 0 \? \(/,
+    /\) : quotasMaintenance \? \([\s\S]*?<ServiceStatusNotice[\s\S]*?kind="maintenance"[\s\S]*?variant="empty"[\s\S]*?framed[\s\S]*?admin\.ops\.quotasMaintenanceTitle[\s\S]*?admin\.ops\.quotasMaintenanceBlurb[\s\S]*?onRetry=\{onRetry\}[\s\S]*?retrying=\{retrying\}[\s\S]*?\) : quotas\.length === 0 \? \(/,
   );
 
   for (const lang of ["en", "el"]) {
@@ -365,18 +365,18 @@ test("Admin Quotas tab tracks maintenance flag and renders shared amber maintena
   }
 });
 
-test("Every Pulsarr-backed admin tab in INTEGRATION_DEPENDENT_TABS tracks and renders shared amber maintenance state in EN and EL", () => {
+test("Every Pulsarr-backed admin tab in INTEGRATION_DEPENDENT_TABS tracks and renders ServiceStatusNotice maintenance state in EN and EL", () => {
   const adminSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Admin.tsx"), "utf8");
   const apiSrc = fs.readFileSync(path.join(frontendRoot, "src/api.ts"), "utf8");
-  const sharedMaintenanceSrc = fs.readFileSync(
-    path.join(frontendRoot, "src/pages/admin/AdminMaintenanceState.tsx"),
+  const noticeSrc = fs.readFileSync(
+    path.join(frontendRoot, "src/components/ServiceStatusNotice.tsx"),
     "utf8",
   );
 
   assert.match(
-    sharedMaintenanceSrc,
-    /<EmptyState[\s\S]*?framed[\s\S]*?tone="amber"[\s\S]*?icon=\{<InfoIcon/,
-    "AdminMaintenanceState must render a framed amber EmptyState with InfoIcon",
+    noticeSrc,
+    /<EmptyState[\s\S]*?framed=\{framed\}[\s\S]*?tone="amber"[\s\S]*?<WrenchIcon/,
+    "ServiceStatusNotice must render a framed amber EmptyState with WrenchIcon for maintenance",
   );
 
   const depsMatch = adminSrc.match(
@@ -428,9 +428,9 @@ test("Every Pulsarr-backed admin tab in INTEGRATION_DEPENDENT_TABS tracks and re
     assert.match(
       tabSrc,
       new RegExp(
-        `!${tab}Configured \\?[\\s\\S]*?\\) : ${tab}Maintenance \\? \\([\\s\\S]*?<AdminMaintenanceState[\\s\\S]*?${titleKey.replace(/\./g, "\\.")}[\\s\\S]*?${blurbKey.replace(/\./g, "\\.")}[\\s\\S]*?\\) : ${tab}\\.length === 0 \\? \\(`,
+        `!${tab}Configured \\?[\\s\\S]*?\\) : ${tab}Maintenance \\? \\([\\s\\S]*?<ServiceStatusNotice[\\s\\S]*?kind="maintenance"[\\s\\S]*?variant="empty"[\\s\\S]*?framed[\\s\\S]*?${titleKey.replace(/\./g, "\\.")}[\\s\\S]*?${blurbKey.replace(/\./g, "\\.")}[\\s\\S]*?onRetry=\\{onRetry\\}[\\s\\S]*?retrying=\\{retrying\\}[\\s\\S]*?\\) : ${tab}\\.length === 0 \\? \\(`,
       ),
-      `${pascal}Tab.tsx must render AdminMaintenanceState after !${tab}Configured and before ${tab}.length === 0`,
+      `${pascal}Tab.tsx must render ServiceStatusNotice after !${tab}Configured and before ${tab}.length === 0`,
     );
 
     for (const lang of ["en", "el"]) {

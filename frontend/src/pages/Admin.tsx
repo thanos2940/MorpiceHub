@@ -935,13 +935,17 @@ export default function AdminPage() {
     await Promise.all([loadTab("downloads", true), loadOverview()]);
   }, [loadTab, loadOverview]);
 
+  const handleRetryApprovals = useCallback(() => {
+    void Promise.all([loadTab("approvals", true), loadOverview(true)]);
+  }, [loadTab, loadOverview]);
+
   const handleRetryStreams = useCallback(() => {
-    void loadTab("streams", true);
-  }, [loadTab]);
+    void Promise.all([loadTab("streams", true), loadOverview(true)]);
+  }, [loadTab, loadOverview]);
 
   const handleRetryQuotas = useCallback(() => {
-    void loadTab("quotas", true);
-  }, [loadTab]);
+    void Promise.all([loadTab("quotas", true), loadOverview(true)]);
+  }, [loadTab, loadOverview]);
 
   const handleReloadMutations = useCallback(async () => {
     await loadTab("mutations", true);
@@ -1481,6 +1485,8 @@ export default function AdminPage() {
                       approvals={approvals}
                       approvalsConfigured={approvalsConfigured}
                       approvalsMaintenance={approvalsMaintenance}
+                      retrying={refreshing || tabLoading}
+                      onRetry={handleRetryApprovals}
                       lang={lang}
                       onRemoveApproval={handleRemoveApproval}
                       onRequestConfirm={handleRequestConfirm}
@@ -1514,6 +1520,8 @@ export default function AdminPage() {
                       quotas={quotas}
                       quotasConfigured={quotasConfigured}
                       quotasMaintenance={quotasMaintenance}
+                      retrying={refreshing || tabLoading}
+                      onRetry={handleRetryQuotas}
                     />
                   )}
 
