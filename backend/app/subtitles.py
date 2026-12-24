@@ -24,6 +24,7 @@ and the requester is notified once per request (or once per whole-show batch).
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
@@ -32,7 +33,7 @@ import uuid
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -309,6 +310,26 @@ class LibraryTitleSearchResult:
     items: list[dict]
     degraded: dict[str, str]
     maintenance: list[str]
+    circuit_breaker: dict[str, int] = field(default_factory=dict)
+
+
+async def _call_patched_find_library_titles(
+    query: str,
+    media_type: str | None = None,
+    year: int | None = None,
+    limit: int = 4,
+) -> list[dict]:
+    accepts_limit = True
+    try:
+        params = inspect.signature(find_library_titles).parameters
+        accepts_limit = "limit" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_limit = True
+    if accepts_limit:
+        return await find_library_titles(query, media_type, year=year, limit=limit)
+    return await find_library_titles(query, media_type, year)
 
 
 async def find_library_titles_with_status(
@@ -319,7 +340,9 @@ async def find_library_titles_with_status(
 ) -> LibraryTitleSearchResult:
     """Titles matching `query` in the server's library, plus degraded/maintenance status."""
     if find_library_titles is not _default_find_library_titles:
-        patched_items = await find_library_titles(query, media_type, year=year, limit=limit)
+        patched_items = await _call_patched_find_library_titles(
+            query, media_type, year=year, limit=limit
+        )
         return LibraryTitleSearchResult(items=patched_items, degraded={}, maintenance=[])
 
     if not query or not query.strip():
@@ -334,6 +357,16 @@ async def find_library_titles_with_status(
 
     degraded: dict[str, str] = {}
     maintenance: list[str] = []
+    circuit_breaker: dict[str, int] = {}
+
+    def _record_circuit_breaker(outcome: Any) -> None:
+        exc = outcome.exception
+        if isinstance(exc, CircuitBreakerOpenError):
+            svc = (outcome.service or exc.service or "").strip().lower()
+            if svc:
+                retry_s = max(0, int(exc.retry_after))
+                circuit_breaker[svc] = max(circuit_breaker.get(svc, 0), retry_s)
+
     targets: list[tuple[str, Any, str, Any, str]] = []
     if media_type in (None, "movie") and radarr.configured:
         targets.append(
@@ -365,6 +398,7 @@ async def find_library_titles_with_status(
         fallback_targets: list[tuple[str, Any, str, Any, str, dict[Any, dict]]] = []
         for target, outcome in zip(targets, local_outcomes, strict=True):
             service, client, id_field, build, context = target
+            _record_circuit_breaker(outcome)
             matches, downloaded_by_id = outcome.value
             if isinstance(matches, list):
                 items.extend(matches)
@@ -393,6 +427,7 @@ async def find_library_titles_with_status(
                 )
             )
             for outcome in fallback_outcomes:
+                _record_circuit_breaker(outcome)
                 if isinstance(outcome.value, list):
                     items.extend(outcome.value)
 
@@ -404,7 +439,12 @@ async def find_library_titles_with_status(
             (i.get("year") != year) if year else False,
         )
     )
-    return LibraryTitleSearchResult(items=items, degraded=degraded, maintenance=maintenance)
+    return LibraryTitleSearchResult(
+        items=items,
+        degraded=degraded,
+        maintenance=maintenance,
+        circuit_breaker=circuit_breaker,
+    )
 
 
 async def find_library_titles(
