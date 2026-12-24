@@ -2030,7 +2030,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       };
 
       try {
-        const conversation = await api.conversation(conversationId);
+        const conversation = await api.conversation(conversationId, { skipOfflineCache: true });
         if (conversationIdRef.current !== conversationId) {
           stopReconcilingToken(token);
           return;
