@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from unittest.mock import AsyncMock
 
@@ -14,6 +15,7 @@ from sqlmodel import Session, select
 from app.config import settings
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
+    _SERVICE_CACHE_REGISTRY,
     IntegrationError,
     ServiceMaintenanceError,
     is_service_in_maintenance,
@@ -23,7 +25,7 @@ from app.integrations.base import (
 )
 from app.integrations.omnisub import OmnisubError, OmnisubMaintenanceError, omnisub
 from app.integrations.pulsarr import pulsarr
-from app.integrations.qbittorrent import qbittorrent
+from app.integrations.qbittorrent import AUTH_FAILURE_THRESHOLD, qbittorrent
 from app.integrations.tautulli import tautulli
 from app.models import IntegrationStateEntry, SharedMutationAudit
 from app.routers.status import get_arr_health_summary
@@ -584,4 +586,243 @@ def test_status_integrations_reports_circuit_breaker_open_for_standard_and_omnis
         r.levelno == logging.DEBUG and "omnisub health probe skipped (circuit breaker open)" in r.message
         for r in caplog.records
     )
+
+
+def _configure_qbittorrent_for_auth_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qbit.test:8080")
+    monkeypatch.setattr(qbittorrent, "username", "admin")
+    monkeypatch.setattr(qbittorrent, "password", "secret-pass")
+    monkeypatch.setattr(qbittorrent, "_sid", None)
+    qbittorrent.reset_recovery_state()
+
+
+def _trigger_qbittorrent_auth_cooldown(as_owner: TestClient) -> None:
+    for _ in range(AUTH_FAILURE_THRESHOLD):
+        resp = as_owner.get("/api/status/integrations?force=true")
+        assert resp.status_code == 200
+        assert resp.json()["qbittorrent"]["reachable"] is False
+        assert resp.json()["qbittorrent"]["status_code"] == 403
+    assert qbittorrent._auth_failures == AUTH_FAILURE_THRESHOLD
+    assert qbittorrent._auth_cooldown_until is not None
+    # HTTP 403 auth failures must not open the circuit breaker.
+    assert qbittorrent.breaker.state == "closed"
+
+
+@respx.mock
+def test_qbittorrent_auth_cooldown_recovery_via_admin_test_and_maintenance_guard(
+    as_owner: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _configure_qbittorrent_for_auth_recovery(monkeypatch)
+
+    allow_login = False
+
+    def login_handler(_request: httpx.Request) -> httpx.Response:
+        if allow_login:
+            return httpx.Response(200, text="Ok.", headers={"Set-Cookie": "SID=sid-test-ok"})
+        return httpx.Response(403, text="Fails.")
+
+    login_route = respx.post("http://qbit.test:8080/api/v2/auth/login").mock(
+        side_effect=login_handler
+    )
+    transfer_route = respx.get("http://qbit.test:8080/api/v2/transfer/info").mock(
+        return_value=httpx.Response(200, json={"dl_info_speed": 1024, "up_info_speed": 0})
+    )
+
+    _trigger_qbittorrent_auth_cooldown(as_owner)
+    assert login_route.call_count == AUTH_FAILURE_THRESHOLD
+
+    # While in cooldown, a normal forced probe fails fast without hitting login.
+    r_paused = as_owner.get("/api/status/integrations?force=true")
+    assert r_paused.status_code == 200
+    assert r_paused.json()["qbittorrent"]["reachable"] is False
+    assert r_paused.json()["qbittorrent"]["status_code"] == 403
+    assert login_route.call_count == AUTH_FAILURE_THRESHOLD
+
+    # Manual Test Now clears auth cooldown even though the circuit breaker is closed.
+    allow_login = True
+    r_test = as_owner.post("/api/admin/integrations/qbittorrent/test")
+    assert r_test.status_code == 200
+    body = r_test.json()
+    assert body["ok"] is True
+    assert body["reachable"] is True
+    assert body["status_code"] == 200
+    assert qbittorrent._auth_cooldown_until is None
+    assert qbittorrent._auth_failures == 0
+    assert login_route.call_count == AUTH_FAILURE_THRESHOLD + 1
+    assert transfer_route.call_count == 1
+
+    # Failed post-recovery logins still count back toward AUTH_FAILURE_THRESHOLD (IP-ban protection).
+    allow_login = False
+    qbittorrent._sid = None
+    _trigger_qbittorrent_auth_cooldown(as_owner)
+    cooldown_before_maint = qbittorrent._auth_cooldown_until
+    calls_before_maint = login_route.call_count
+
+    # Enabling maintenance and running Test Now in maintenance must preserve auth cooldown.
+    r_maint = as_owner.patch("/api/admin/integrations/qbittorrent", json={"maintenance": True})
+    assert r_maint.status_code == 200
+    assert qbittorrent._auth_cooldown_until == cooldown_before_maint
+
+    r_test_maint = as_owner.post("/api/admin/integrations/qbittorrent/test")
+    assert r_test_maint.status_code == 200
+    assert r_test_maint.json()["maintenance"] is True
+    assert qbittorrent._auth_cooldown_until == cooldown_before_maint
+    assert login_route.call_count == calls_before_maint
+
+
+@respx.mock
+def test_qbittorrent_auth_cooldown_recovery_via_reset_breaker(
+    as_owner: TestClient,
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _configure_qbittorrent_for_auth_recovery(monkeypatch)
+
+    allow_login = False
+
+    def login_handler(_request: httpx.Request) -> httpx.Response:
+        if allow_login:
+            return httpx.Response(200, text="Ok.", headers={"Set-Cookie": "SID=sid-reset-ok"})
+        return httpx.Response(403, text="Fails.")
+
+    login_route = respx.post("http://qbit.test:8080/api/v2/auth/login").mock(
+        side_effect=login_handler
+    )
+    transfer_route = respx.get("http://qbit.test:8080/api/v2/transfer/info").mock(
+        return_value=httpx.Response(200, json={"dl_info_speed": 2048, "up_info_speed": 512})
+    )
+
+    _trigger_qbittorrent_auth_cooldown(as_owner)
+
+    allow_login = True
+    r_reset = as_owner.post("/api/admin/integrations/qbittorrent/reset-breaker")
+    assert r_reset.status_code == 200
+    body = r_reset.json()
+    assert body["ok"] is True
+    assert body["service"] == "qbittorrent"
+    assert body["status"]["reachable"] is True
+    assert body["status"]["status_code"] == 200
+    assert qbittorrent._auth_cooldown_until is None
+    assert qbittorrent._auth_failures == 0
+    assert login_route.call_count == AUTH_FAILURE_THRESHOLD + 1
+    assert transfer_route.call_count == 1
+
+    audits = db.exec(
+        select(SharedMutationAudit).where(SharedMutationAudit.kind == "integration_breaker_reset")
+    ).all()
+    assert len(audits) == 1
+    assert "qbittorrent" in audits[0].title
+
+
+@respx.mock
+def test_qbittorrent_auth_cooldown_recovery_via_maintenance_unpause(
+    as_owner: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _configure_qbittorrent_for_auth_recovery(monkeypatch)
+
+    allow_login = False
+
+    def login_handler(_request: httpx.Request) -> httpx.Response:
+        if allow_login:
+            return httpx.Response(200, text="Ok.", headers={"Set-Cookie": "SID=sid-unpause-ok"})
+        return httpx.Response(403, text="Fails.")
+
+    login_route = respx.post("http://qbit.test:8080/api/v2/auth/login").mock(
+        side_effect=login_handler
+    )
+    transfer_route = respx.get("http://qbit.test:8080/api/v2/transfer/info").mock(
+        return_value=httpx.Response(200, json={"dl_info_speed": 4096, "up_info_speed": 1024})
+    )
+
+    _trigger_qbittorrent_auth_cooldown(as_owner)
+    cooldown_before_maint = qbittorrent._auth_cooldown_until
+
+    r_on = as_owner.patch("/api/admin/integrations/qbittorrent", json={"maintenance": True})
+    assert r_on.status_code == 200
+    assert qbittorrent._auth_cooldown_until == cooldown_before_maint
+    assert login_route.call_count == AUTH_FAILURE_THRESHOLD
+
+    # Disabling maintenance clears auth cooldown and completes a live probe immediately.
+    allow_login = True
+    r_off = as_owner.patch("/api/admin/integrations/qbittorrent", json={"maintenance": False})
+    assert r_off.status_code == 200
+    payload = r_off.json()
+    assert payload["maintenance"] is False
+    assert payload["status"]["reachable"] is True
+    assert payload["status"]["status_code"] == 200
+    assert qbittorrent._auth_cooldown_until is None
+    assert qbittorrent._auth_failures == 0
+    assert login_route.call_count == AUTH_FAILURE_THRESHOLD + 1
+    assert transfer_route.call_count == 1
+
+
+@respx.mock
+def test_admin_test_clears_service_caches_on_live_probe(
+    as_owner: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key-123")
+    radarr.reset_recovery_state()
+    radarr.get_health.cache_clear()
+
+    health_calls = 0
+
+    def health_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal health_calls
+        health_calls += 1
+        if health_calls == 1:
+            return httpx.Response(200, json=[{"type": "warning", "message": "stale warning"}])
+        return httpx.Response(200, json=[{"type": "ok", "message": "fresh status"}])
+
+    respx.get("http://radarr.test:7878/api/v3/health").mock(side_effect=health_handler)
+    respx.get("http://radarr.test:7878/api/v3/system/status").mock(
+        return_value=httpx.Response(200, json={"version": "5.0.0"})
+    )
+
+    registry_clears = 0
+
+    def _on_registry_clear() -> None:
+        nonlocal registry_clears
+        registry_clears += 1
+
+    callbacks = _SERVICE_CACHE_REGISTRY.setdefault("radarr", [])
+    callbacks.append(_on_registry_clear)
+    try:
+        # Populate client method cache with stale data while breaker is closed.
+        first = asyncio.run(radarr.get_health())
+        assert first == [{"type": "warning", "message": "stale warning"}]
+        assert health_calls == 1
+        assert radarr.breaker.state == "closed"
+
+        # Repeated read hits cache.
+        cached = asyncio.run(radarr.get_health())
+        assert cached == first
+        assert health_calls == 1
+
+        # Manual live test clears client method caches and registered service caches.
+        resp = as_owner.post("/api/admin/integrations/radarr/test")
+        assert resp.status_code == 200
+        assert resp.json()["reachable"] is True
+        assert registry_clears == 1
+
+        # Next call fetches fresh upstream data instead of stale cached data.
+        fresh = asyncio.run(radarr.get_health())
+        assert fresh == [{"type": "ok", "message": "fresh status"}]
+        assert health_calls == 2
+
+        # In maintenance mode, manual test does not clear service caches.
+        r_maint = as_owner.patch("/api/admin/integrations/radarr", json={"maintenance": True})
+        assert r_maint.status_code == 200
+        clears_after_maint_toggle = registry_clears
+
+        resp_maint = as_owner.post("/api/admin/integrations/radarr/test")
+        assert resp_maint.status_code == 200
+        assert resp_maint.json()["maintenance"] is True
+        assert registry_clears == clears_after_maint_toggle
+    finally:
+        callbacks.remove(_on_registry_clear)
+
 

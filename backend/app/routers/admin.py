@@ -421,7 +421,7 @@ async def admin_reset_integration_breaker(
 
     client = INTEGRATION_CLIENTS[key]
     previous = client.breaker.snapshot()
-    client.breaker.reset()
+    client.reset_recovery_state()
     clear_service_caches(key, client)
 
     if admin.id is not None:
@@ -499,7 +499,7 @@ async def admin_update_integration(
 
     # Clear cached client and service-tagged module responses and refresh diagnostic cache.
     if not payload.maintenance:
-        client.breaker.reset()
+        client.reset_recovery_state()
     clear_service_caches(key, client)
 
     fresh_status = await probe_single_integration(key)
