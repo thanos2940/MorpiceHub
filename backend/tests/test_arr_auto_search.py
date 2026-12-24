@@ -930,7 +930,7 @@ async def test_execute_download_media_incomplete_tv_show_saves_submitted_audit(
 async def test_execute_download_media_monitor_put_failure_propagates_monitored_false_and_warning(
     viewer: User, db: Session, monkeypatch
 ):
-    """When Radarr/Sonarr monitor PUT fails, execute_download_media returns monitored=False, warning, diagnostic, and warning message."""
+    """When Radarr/Sonarr monitor PUT fails, execute_download_media returns monitored=False, warning, warning_code, diagnostic, and localized warning copy."""
     async def fake_add_or_search_movie(term, **kwargs):
         return {
             "ok": True,
@@ -945,6 +945,7 @@ async def test_execute_download_media_monitor_put_failure_propagates_monitored_f
             "monitored": False,
             "search_initiated": True,
             "warning": "Failed to update monitored state: HTTP 500",
+            "warning_code": "monitored_state_update_failed",
             "diagnostic": "HTTP 500",
             "message": "Initiated search for 'Inception'. Warning: Failed to update monitored state: HTTP 500",
         }
@@ -962,8 +963,10 @@ async def test_execute_download_media_monitor_put_failure_propagates_monitored_f
     assert res_en["ok"] is True
     assert res_en["monitored"] is False
     assert res_en["warning"] == "Failed to update monitored state: HTTP 500"
+    assert res_en["warning_code"] == "monitored_state_update_failed"
     assert res_en["diagnostic"] == "HTTP 500"
-    assert "Warning: Failed to update monitored state: HTTP 500" in res_en["message"]
+    assert "Warning: Could not update the monitored state." in res_en["message"]
+    assert "HTTP 500" not in res_en["message"]
 
     # Greek locale
     viewer.locale = "el"
@@ -972,7 +975,47 @@ async def test_execute_download_media_monitor_put_failure_propagates_monitored_f
 
     assert res_el["monitored"] is False
     assert res_el["warning"] == "Failed to update monitored state: HTTP 500"
-    assert "Προειδοποίηση: Failed to update monitored state: HTTP 500" in res_el["message"]
+    assert res_el["warning_code"] == "monitored_state_update_failed"
+    assert "Προειδοποίηση: Δεν ήταν δυνατή η ενημέρωση της κατάστασης παρακολούθησης." in res_el["message"]
+    assert "Failed to update monitored state" not in res_el["message"]
+    assert "HTTP 500" not in res_el["message"]
+
+
+@pytest.mark.asyncio
+async def test_base_arr_client_emits_warning_code_on_monitor_put_failure(monkeypatch):
+    """BaseArrClient sets warning_code='monitored_state_update_failed' alongside warning/diagnostic."""
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "fake-key")
+    radarr.get_by_external_id.cache_clear()
+    radarr.lookup.cache_clear()
+
+    with respx.mock(base_url="http://radarr.test:7878") as mock:
+        mock.get("/api/v3/movie", params={"tmdbId": "27205"}).respond(
+            200,
+            json=[
+                {
+                    "id": 55,
+                    "title": "Inception",
+                    "year": 2010,
+                    "tmdbId": 27205,
+                    "monitored": False,
+                    "hasFile": False,
+                    "tags": [],
+                }
+            ],
+        )
+        mock.get("/api/v3/tag").respond(200, json=[])
+        mock.put("/api/v3/movie/55").respond(400, json={"message": "Bad monitor payload"})
+        mock.post("/api/v3/command").respond(201, json={"id": 999, "name": "MoviesSearch"})
+
+        res = await radarr.add_or_search_movie(term="Inception", tmdb_id=27205, search_now=True)
+
+    assert res["ok"] is True
+    assert res["monitored"] is False
+    assert res["warning_code"] == "monitored_state_update_failed"
+    assert res["warning"].startswith("Failed to update monitored state:")
+    assert res["diagnostic"]
+    assert "Warning: Failed to update monitored state:" in res["message"]
 
 
 @pytest.mark.asyncio

@@ -833,6 +833,7 @@ class ArrClient(ServiceClient):
             }
             if warning_msg:
                 result["warning"] = warning_msg
+                result["warning_code"] = "monitored_state_update_failed"
                 result["diagnostic"] = combined_error
             return result
 

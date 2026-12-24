@@ -3696,6 +3696,26 @@ async def check_subtitles(
     return payload
 
 
+def _download_service_labels(service: str) -> tuple[str, str, str, str, str]:
+    """Return plain-language viewer labels for download messages.
+
+    Returns ``(en_title, en_lower, el_title, el_lower, el_locative)`` derived from
+    ``_MAINTENANCE_SERVICE_LABELS`` so internal service names never leak into
+    viewer-facing confirmation receipts.
+    """
+    en_label, el_label, _ = _MAINTENANCE_SERVICE_LABELS.get(
+        (service or "").strip().lower(),
+        ("This service", "Αυτή η υπηρεσία", False),
+    )
+    en_lower = en_label[0].lower() + en_label[1:] if en_label else "this service"
+    el_lower = el_label[0].lower() + el_label[1:] if el_label else "αυτή η υπηρεσία"
+    if el_label.startswith("Η "):
+        el_locative = f"στη {el_label[2:]}"
+    else:
+        el_locative = "σε αυτή την υπηρεσία"
+    return en_label, en_lower, el_label, el_lower, el_locative
+
+
 def _format_download_message(
     *,
     el: bool,
@@ -3725,12 +3745,29 @@ def _format_download_message(
                 if el
                 else f"Started a new search for {title}."
             )
+        warning_code = res.get("warning_code")
         warning = res.get("warning")
-        if warning:
-            return (
-                f"{base_msg} Προειδοποίηση: {warning}"
+        if warning_code == "monitored_state_update_failed":
+            localized_warning = (
+                "Δεν ήταν δυνατή η ενημέρωση της κατάστασης παρακολούθησης."
                 if el
-                else f"{base_msg} Warning: {warning}"
+                else "Could not update the monitored state."
+            )
+            return (
+                f"{base_msg} Προειδοποίηση: {localized_warning}"
+                if el
+                else f"{base_msg} Warning: {localized_warning}"
+            )
+        if warning or warning_code:
+            localized_warning = (
+                "Ορισμένες ρυθμίσεις δεν μπόρεσαν να ενημερωθούν αυτόματα."
+                if el
+                else "Some library settings could not be updated automatically."
+            )
+            return (
+                f"{base_msg} Προειδοποίηση: {localized_warning}"
+                if el
+                else f"{base_msg} Warning: {localized_warning}"
             )
         return base_msg
     if res.get("not_in_library"):
@@ -3740,12 +3777,13 @@ def _format_download_message(
             if el
             else f"{title} is not in the server library yet — new requests must go through your Plex Watchlist."
         )
-    err = res.get("error") or res.get("message") or ("Search failed." if not el else "Η αναζήτηση απέτυχε.")
-    return (
-        f"Δεν μπόρεσα να ξεκινήσω αναζήτηση για το «{title}»: {err}"
-        if el
-        else f"Could not start a search for {title}: {err}"
-    )
+    if el:
+        return (
+            f"Δεν μπόρεσα να ξεκινήσω αναζήτηση για το «{title}». "
+            "Δοκίμασε ξανά σε λίγο."
+        )
+    err = res.get("error") or res.get("message") or "Search failed."
+    return f"Could not start a search for {title}: {err}"
 
 
 async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
@@ -3799,14 +3837,15 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
             }
         if blocked == "not_configured":
             service_label = service.title()
+            en_title, _, el_title, _, _ = _download_service_labels(service)
             return _download_failure(
                 service,
                 title,
                 f"{service_label} is not configured on this server.",
                 message=(
-                    f"Το {service_label} δεν έχει ρυθμιστεί σε αυτόν τον διακομιστή."
+                    f"{el_title} δεν έχει ρυθμιστεί σε αυτόν τον διακομιστή."
                     if el
-                    else f"{service_label} is not configured on this server."
+                    else f"{en_title} is not configured on this server."
                 ),
             )
 
@@ -3856,6 +3895,8 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
         }
         if res.get("warning"):
             out["warning"] = res["warning"]
+        if res.get("warning_code"):
+            out["warning_code"] = res["warning_code"]
         if res.get("diagnostic"):
             out["diagnostic"] = res["diagnostic"]
         if resolved_type != "movie":
@@ -3884,6 +3925,7 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
         log.warning("download_media failed for %s: %s", title, sanitize_error_message(exc))
         err_msg = exc.public_message
         service_label = service.title()
+        _, en_lower, _, el_lower, _ = _download_service_labels(service)
         return {
             "ok": False,
             "title": title,
@@ -3892,9 +3934,9 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
             "error": err_msg,
             "error_diagnosis": f"Service error ({service_label}): {err_msg}",
             "message": (
-                f"Δεν μπόρεσα να ξεκινήσω αναζήτηση για το «{title}» γιατί το {service_label} επέστρεψε σφάλμα. Δοκίμασε ξανά σε λίγο."
+                f"Δεν μπόρεσα να ξεκινήσω αναζήτηση για το «{title}» γιατί {el_lower} επέστρεψε σφάλμα. Δοκίμασε ξανά σε λίγο."
                 if el
-                else f"Could not start a search for {title} because {service_label} returned an error. Please try again shortly."
+                else f"Could not start a search for {title} because {en_lower} returned an error. Please try again shortly."
             ),
             "created_new": False,
             "already_present": False,
@@ -3905,26 +3947,27 @@ async def execute_download_media(ctx: ToolContext, payload: dict) -> dict:
     except Exception as exc:
         log.warning("download_media failed for %s: %s", title, sanitize_error_message(exc))
         service_label = service.title()
+        _, en_lower, _, el_lower, el_locative = _download_service_labels(service)
         if isinstance(exc, httpx.TimeoutException):
             err_msg = f"[{service}] timed out"
             user_msg = (
-                f"Δεν μπόρεσα να ξεκινήσω αναζήτηση για το «{title}» γιατί το {service_label} δεν απάντησε εγκαίρως. Δοκίμασε ξανά σε λίγο."
+                f"Δεν μπόρεσα να ξεκινήσω αναζήτηση για το «{title}» γιατί {el_lower} δεν απάντησε εγκαίρως. Δοκίμασε ξανά σε λίγο."
                 if el
-                else f"Could not start a search for {title} because {service_label} timed out. Please try again shortly."
+                else f"Could not start a search for {title} because {en_lower} timed out. Please try again shortly."
             )
         elif isinstance(exc, httpx.TransportError):
             err_msg = f"[{service}] unreachable"
             user_msg = (
-                f"Δεν μπόρεσα να ξεκινήσω αναζήτηση για το «{title}» γιατί το {service_label} δεν είναι προσβάσιμο αυτή τη στιγμή. Δοκίμασε ξανά σε λίγο."
+                f"Δεν μπόρεσα να ξεκινήσω αναζήτηση για το «{title}» γιατί {el_lower} δεν είναι προσβάσιμη αυτή τη στιγμή. Δοκίμασε ξανά σε λίγο."
                 if el
-                else f"Could not start a search for {title} because {service_label} is currently unreachable. Please try again shortly."
+                else f"Could not start a search for {title} because {en_lower} is currently unreachable. Please try again shortly."
             )
         else:
             err_msg = f"[{service}] request failed"
             user_msg = (
-                f"Δεν μπόρεσα να ξεκινήσω αναζήτηση για το «{title}» λόγω απρόσμενου σφάλματος στο {service_label}. Δοκίμασε ξανά σε λίγο."
+                f"Δεν μπόρεσα να ξεκινήσω αναζήτηση για το «{title}» λόγω απρόσμενου σφάλματος {el_locative}. Δοκίμασε ξανά σε λίγο."
                 if el
-                else f"Could not start a search for {title} due to an unexpected {service_label} error. Please try again shortly."
+                else f"Could not start a search for {title} due to an unexpected error with {en_lower}. Please try again shortly."
             )
         return {
             "ok": False,
@@ -4097,11 +4140,20 @@ async def prepare_download_media(
     if resolved_type == "movie":
         ext_key = "tmdb_id"
         ext_id = best.get("tmdbId")
-        library = await radarr.get_by_external_id(ext_id) if ext_id else None
     else:
         ext_key = "tvdb_id"
         ext_id = best.get("tvdbId")
-        library = await sonarr.get_by_external_id(ext_id) if ext_id else None
+
+    library = None
+    if ext_id:
+        try:
+            library = await client.get_by_external_id(ext_id)
+        except ServiceMaintenanceError:
+            raise
+        except CircuitBreakerOpenError as exc:
+            return _download_breaker_failure(service, resolved_title, exc, ctx.locale)
+        except IntegrationError as exc:
+            return _download_failure(service, resolved_title, exc.public_message)
 
     if library is None:
         limit_summary = await _fetch_limit_summary(ctx)

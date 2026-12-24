@@ -758,13 +758,21 @@ async def test_execute_download_media_maps_breaker_and_sanitizes_errors(
     assert "xyz" not in res_raw["message"]
     if locale == "el":
         assert "Δεν μπόρεσα να ξεκινήσω αναζήτηση" in res_int["message"]
+        assert "η διαχείριση ταινιών" in res_int["message"]
+        assert "Radarr" not in res_int["message"]
         assert "HTTP 503" not in res_int["message"]
         assert "[radarr]" not in res_int["message"]
         assert "Δεν μπόρεσα να ξεκινήσω αναζήτηση" in res_raw["message"]
+        assert "στη διαχείριση ταινιών" in res_raw["message"]
+        assert "Radarr" not in res_raw["message"]
         assert "request failed" not in res_raw["message"]
         assert "[radarr]" not in res_raw["message"]
     else:
+        assert "the movie manager" in res_int["message"]
+        assert "Radarr" not in res_int["message"]
         assert "[radarr]" not in res_int["message"]
+        assert "the movie manager" in res_raw["message"]
+        assert "Radarr" not in res_raw["message"]
         assert "[radarr]" not in res_raw["message"]
 
     # TimeoutException & TransportError -> localized user message while keeping raw error/diagnosis
@@ -781,11 +789,13 @@ async def test_execute_download_media_maps_breaker_and_sanitizes_errors(
     assert res_timeout["error"] == "[radarr] timed out"
     assert res_timeout["error_diagnosis"] == "Service error (Radarr): [radarr] timed out"
     if locale == "el":
-        assert "δεν απάντησε εγκαίρως" in res_timeout["message"]
+        assert "η διαχείριση ταινιών δεν απάντησε εγκαίρως" in res_timeout["message"]
+        assert "Radarr" not in res_timeout["message"]
         assert "timed out" not in res_timeout["message"]
         assert "[radarr]" not in res_timeout["message"]
     else:
-        assert "timed out" in res_timeout["message"]
+        assert "the movie manager timed out" in res_timeout["message"]
+        assert "Radarr" not in res_timeout["message"]
         assert "[radarr]" not in res_timeout["message"]
 
     monkeypatch.setattr(
@@ -801,11 +811,13 @@ async def test_execute_download_media_maps_breaker_and_sanitizes_errors(
     assert res_transport["error"] == "[radarr] unreachable"
     assert res_transport["error_diagnosis"] == "Service error (Radarr): [radarr] unreachable"
     if locale == "el":
-        assert "δεν είναι προσβάσιμο" in res_transport["message"]
+        assert "η διαχείριση ταινιών δεν είναι προσβάσιμη" in res_transport["message"]
+        assert "Radarr" not in res_transport["message"]
         assert "unreachable" not in res_transport["message"]
         assert "[radarr]" not in res_transport["message"]
     else:
-        assert "unreachable" in res_transport["message"]
+        assert "the movie manager is currently unreachable" in res_transport["message"]
+        assert "Radarr" not in res_transport["message"]
         assert "[radarr]" not in res_transport["message"]
 
 
@@ -823,13 +835,240 @@ async def test_execute_download_media_not_configured_returns_localized_message(
         {"title": "Arrival", "media_type": "movie", "tmdb_id": 329865},
     )
     assert res["ok"] is False
+    assert res["service"] == "radarr"
     assert res["error"] == "Radarr is not configured on this server."
     assert res["error_diagnosis"] == "Radarr is not configured on this server."
     assert res["message"]
     if locale == "el":
-        assert res["message"] == "Το Radarr δεν έχει ρυθμιστεί σε αυτόν τον διακομιστή."
+        assert res["message"] == "Η διαχείριση ταινιών δεν έχει ρυθμιστεί σε αυτόν τον διακομιστή."
     else:
-        assert res["message"] == "Radarr is not configured on this server."
+        assert res["message"] == "The movie manager is not configured on this server."
+
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: False))
+    res_show = await execute_download_media(
+        _ctx(owner, db, locale=locale),
+        {"title": "Severance", "media_type": "show", "tvdb_id": 371980},
+    )
+    assert res_show["ok"] is False
+    assert res_show["service"] == "sonarr"
+    assert res_show["error"] == "Sonarr is not configured on this server."
+    assert res_show["error_diagnosis"] == "Sonarr is not configured on this server."
+    if locale == "el":
+        assert res_show["message"] == "Η διαχείριση σειρών δεν έχει ρυθμιστεί σε αυτόν τον διακομιστή."
+    else:
+        assert res_show["message"] == "The series manager is not configured on this server."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+async def test_execute_download_media_sonarr_plain_language_error_labels(
+    owner: User,
+    db,
+    monkeypatch,
+    locale: str,
+):
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+
+    monkeypatch.setattr(
+        sonarr,
+        "add_or_search_series",
+        AsyncMock(side_effect=IntegrationError("sonarr", "HTTP 500 upstream", status_code=500)),
+    )
+    res_int = await execute_download_media(
+        _ctx(owner, db, locale=locale),
+        {"title": "Severance", "media_type": "show", "tvdb_id": 371980},
+    )
+    assert res_int["ok"] is False
+    assert res_int["service"] == "sonarr"
+    assert res_int["error"] == "[sonarr] HTTP 500"
+    assert res_int["error_diagnosis"] == "Service error (Sonarr): [sonarr] HTTP 500"
+    assert "Sonarr" not in res_int["message"]
+
+    monkeypatch.setattr(
+        sonarr,
+        "add_or_search_series",
+        AsyncMock(side_effect=httpx.ConnectError("connection refused")),
+    )
+    res_conn = await execute_download_media(
+        _ctx(owner, db, locale=locale),
+        {"title": "Severance", "media_type": "show", "tvdb_id": 371980},
+    )
+    assert res_conn["error"] == "[sonarr] unreachable"
+    assert res_conn["error_diagnosis"] == "Service error (Sonarr): [sonarr] unreachable"
+    assert "Sonarr" not in res_conn["message"]
+
+    monkeypatch.setattr(
+        sonarr,
+        "add_or_search_series",
+        AsyncMock(side_effect=RuntimeError("boom")),
+    )
+    res_raw = await execute_download_media(
+        _ctx(owner, db, locale=locale),
+        {"title": "Severance", "media_type": "show", "tvdb_id": 371980},
+    )
+    assert res_raw["error"] == "[sonarr] request failed"
+    assert res_raw["error_diagnosis"] == "Service error (Sonarr): [sonarr] request failed"
+    assert "Sonarr" not in res_raw["message"]
+
+    if locale == "el":
+        assert "η διαχείριση σειρών επέστρεψε σφάλμα" in res_int["message"]
+        assert "η διαχείριση σειρών δεν είναι προσβάσιμη" in res_conn["message"]
+        assert "στη διαχείριση σειρών" in res_raw["message"]
+    else:
+        assert "the series manager returned an error" in res_int["message"]
+        assert "the series manager is currently unreachable" in res_conn["message"]
+        assert "the series manager" in res_raw["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+async def test_execute_download_media_localizes_unrecognized_warning_and_greek_failure_receipt(
+    owner: User,
+    db,
+    monkeypatch,
+    locale: str,
+):
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+
+    # Unrecognized warning without warning_code -> safe localized fallback, no raw exception text
+    monkeypatch.setattr(
+        radarr,
+        "add_or_search_movie",
+        AsyncMock(
+            return_value={
+                "ok": True,
+                "status": "searched_existing",
+                "action": "searched_existing",
+                "already_existed": True,
+                "movie_id": 77,
+                "title": "Arrival",
+                "year": 2016,
+                "has_file": False,
+                "monitored": True,
+                "search_initiated": True,
+                "warning": "Raw English internal warning: HTTP 500",
+            }
+        ),
+    )
+    res_warn = await execute_download_media(
+        _ctx(owner, db, locale=locale),
+        {"title": "Arrival", "media_type": "movie", "tmdb_id": 329865},
+    )
+    assert res_warn["ok"] is True
+    assert res_warn["warning"] == "Raw English internal warning: HTTP 500"
+    assert "Raw English internal warning" not in res_warn["message"]
+    assert "HTTP 500" not in res_warn["message"]
+    if locale == "el":
+        assert "Προειδοποίηση:" in res_warn["message"]
+        assert "Ορισμένες ρυθμίσεις δεν μπόρεσαν να ενημερωθούν αυτόματα." in res_warn["message"]
+    else:
+        assert "Warning:" in res_warn["message"]
+        assert "Some library settings could not be updated automatically." in res_warn["message"]
+
+    # Non-ok upstream response -> Greek receipt must not splice raw English error, error_diagnosis preserved
+    monkeypatch.setattr(
+        radarr,
+        "add_or_search_movie",
+        AsyncMock(
+            return_value={
+                "ok": False,
+                "already_existed": True,
+                "title": "Arrival",
+                "year": 2016,
+                "has_file": False,
+                "error": "Indexer rate limit exceeded",
+            }
+        ),
+    )
+    res_fail = await execute_download_media(
+        _ctx(owner, db, locale=locale),
+        {"title": "Arrival", "media_type": "movie", "tmdb_id": 329865},
+    )
+    assert res_fail["ok"] is False
+    assert res_fail["error_diagnosis"] == "Indexer rate limit exceeded"
+    if locale == "el":
+        assert "Indexer rate limit exceeded" not in res_fail["message"]
+        assert "Δεν μπόρεσα να ξεκινήσω αναζήτηση για το «Arrival»." in res_fail["message"]
+    else:
+        assert "Could not start a search for Arrival: Indexer rate limit exceeded" == res_fail["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+@pytest.mark.parametrize(
+    ("media_type", "client_obj", "service_name", "lookup_item"),
+    [
+        ("movie", radarr, "radarr", {"title": "Arrival", "year": 2016, "tmdbId": 329865}),
+        ("show", sonarr, "sonarr", {"title": "Severance", "year": 2022, "tvdbId": 371980}),
+    ],
+)
+async def test_prepare_download_media_guards_get_by_external_id_errors(
+    owner: User,
+    db,
+    monkeypatch,
+    locale: str,
+    media_type: str,
+    client_obj,
+    service_name: str,
+    lookup_item: dict,
+):
+    monkeypatch.setattr(type(client_obj), "configured", property(lambda self: True))
+    monkeypatch.setattr(client_obj, "lookup", AsyncMock(return_value=[lookup_item]))
+
+    # CircuitBreakerOpenError -> structured retryable payload
+    monkeypatch.setattr(
+        client_obj,
+        "get_by_external_id",
+        AsyncMock(side_effect=CircuitBreakerOpenError(service_name, retry_after=22)),
+    )
+    res_breaker = await prepare_download_media(
+        _ctx(owner, db, locale=locale),
+        title=lookup_item["title"],
+        media_type=media_type,
+    )
+    assert res_breaker["ok"] is False
+    assert res_breaker["service"] == service_name
+    assert res_breaker["circuit_breaker_open"] is True
+    assert res_breaker["retryable"] is True
+    assert res_breaker["retry_after"] == 22
+    assert "22" in res_breaker["error"]
+
+    # IntegrationError -> structured sanitized failure payload
+    monkeypatch.setattr(
+        client_obj,
+        "get_by_external_id",
+        AsyncMock(
+            side_effect=IntegrationError(
+                service_name,
+                f"HTTP 502 from http://10.0.0.9:7878/api?apikey=secret_{service_name}",
+                status_code=502,
+            )
+        ),
+    )
+    res_err = await prepare_download_media(
+        _ctx(owner, db, locale=locale),
+        title=lookup_item["title"],
+        media_type=media_type,
+    )
+    assert res_err["ok"] is False
+    assert res_err["service"] == service_name
+    assert res_err["error"] == f"[{service_name}] HTTP 502"
+    assert res_err["error_diagnosis"] == f"[{service_name}] HTTP 502"
+    assert "10.0.0.9" not in res_err["error"]
+    assert f"secret_{service_name}" not in res_err["error"]
+
+    # ServiceMaintenanceError -> re-raised for _dispatch maintenance payload
+    monkeypatch.setattr(
+        client_obj,
+        "get_by_external_id",
+        AsyncMock(side_effect=ServiceMaintenanceError(service_name)),
+    )
+    with pytest.raises(ServiceMaintenanceError):
+        await prepare_download_media(
+            _ctx(owner, db, locale=locale),
+            title=lookup_item["title"],
+            media_type=media_type,
+        )
 
 
 # ---------------------------------------------------------------------------
