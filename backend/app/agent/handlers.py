@@ -1497,13 +1497,14 @@ async def check_media(
 
                     clean_match_title = qb_match.get("title") or qb_match["name"]
                     stuck_info = _stuck_fields(qb_match)
+                    qb_has_live_speed = bool(qb_match.get("has_live_speed", qbittorrent.configured))
                     dl_info = _compact_check_media_download_entry(
                         {
                             "status": qb_match["state"],
                             "progress_percent": qb_match["progress"],
                             "download_speed": _display_speed(
                                 qb_match.get("download_speed_human"),
-                                has_live_speed=qbittorrent.configured,
+                                has_live_speed=qb_has_live_speed,
                             ),
                             "eta": _clean_eta(qb_match.get("eta_human")),
                             "name": clean_match_title,
@@ -1534,7 +1535,7 @@ async def check_media(
                                     "progress_percent": float(qb_match["progress"] or 0),
                                     "speed": _display_speed(
                                         qb_match.get("download_speed_human"),
-                                        has_live_speed=qbittorrent.configured,
+                                        has_live_speed=qb_has_live_speed,
                                     ),
                                     "eta": _clean_eta(qb_match.get("eta_human")),
                                     "stuck": bool(stuck_info.get("stuck")),
@@ -1797,7 +1798,7 @@ async def check_media(
     def _apply_qb_enrichment(target: dict[str, Any], qb_match: dict[str, Any]) -> None:
         speed = _display_speed(
             qb_match.get("download_speed_human"),
-            has_live_speed=qbittorrent.configured,
+            has_live_speed=bool(qb_match.get("has_live_speed", qbittorrent.configured)),
         )
         if speed is not None:
             target["download_speed"] = speed
@@ -1836,7 +1837,9 @@ async def check_media(
                 "progress_percent": fallback_dl_match["progress"],
                 "download_speed": _display_speed(
                     fallback_dl_match.get("download_speed_human"),
-                    has_live_speed=qbittorrent.configured,
+                    has_live_speed=bool(
+                        fallback_dl_match.get("has_live_speed", qbittorrent.configured)
+                    ),
                 ),
                 "eta": _clean_eta(fallback_dl_match.get("eta_human")),
                 "name": clean_name or fallback_dl_match.get("title") or fallback_dl_match["name"],
@@ -1907,7 +1910,7 @@ async def check_media(
             "progress_percent": float(raw_dl.get("progress_percent") or 0),
             "speed": _display_speed(
                 raw_dl.get("speed") or raw_dl.get("download_speed"),
-                has_live_speed=qbittorrent.configured,
+                has_live_speed=bool(raw_dl.get("has_live_speed", qbittorrent.configured)),
             ),
             "eta": _clean_eta(raw_dl.get("eta") or raw_dl.get("time_left")),
             "stuck": bool(raw_dl.get("stuck")),
@@ -1929,7 +1932,7 @@ async def check_media(
                 "progress_percent": float(primary_dl.get("progress_percent") or 0),
                 "speed": _display_speed(
                     primary_dl.get("speed") or primary_dl.get("download_speed"),
-                    has_live_speed=qbittorrent.configured,
+                    has_live_speed=bool(primary_dl.get("has_live_speed", qbittorrent.configured)),
                 ),
                 "eta": _clean_eta(primary_dl.get("eta") or primary_dl.get("time_left")),
                 "stuck": bool(primary_dl.get("stuck")),
@@ -2543,7 +2546,8 @@ def _display_speed(value: Any, *, has_live_speed: bool) -> str | None:
 
 
 def _download_widget_item(item: dict, *, has_live_speed: bool | None = None) -> dict[str, Any]:
-    live_speed = qbittorrent.configured if has_live_speed is None else has_live_speed
+    default_live_speed = qbittorrent.configured if has_live_speed is None else has_live_speed
+    live_speed = bool(default_live_speed and item.get("has_live_speed", True))
     stuck_info = _stuck_fields(item)
     return {
         "title": item.get("title") or item.get("name") or "Unknown",
@@ -2712,7 +2716,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
             labels, max_retry, ctx.locale
         )
 
-    has_live_speed = qbittorrent.configured
+    has_live_speed = qbittorrent.configured and "qbittorrent" not in degraded
     downloads = telemetry.get("downloads", [])
     total_dl_speed = _display_speed(
         telemetry.get("total_download_speed_human"),
@@ -2729,6 +2733,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         if match:
             clean_title = match.get("title") or match["name"]
             stuck_info = _stuck_fields(match)
+            match_live_speed = bool(has_live_speed and match.get("has_live_speed", True))
             out: dict[str, Any] = {
                 "found": True,
                 "query": query,
@@ -2736,7 +2741,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
                 "progress_percent": match["progress"],
                 "download_speed": _display_speed(
                     match.get("download_speed_human"),
-                    has_live_speed=has_live_speed,
+                    has_live_speed=match_live_speed,
                 ),
                 "eta": _clean_eta(match.get("eta_human")),
                 "state": match["state"],
@@ -2746,7 +2751,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
                     {
                         "kind": "downloads",
                         "total_download_speed": total_dl_speed,
-                        "items": [_download_widget_item(match, has_live_speed=has_live_speed)],
+                        "items": [_download_widget_item(match, has_live_speed=match_live_speed)],
                     }
                 ],
             }
@@ -2802,7 +2807,11 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
                     "kind": "downloads",
                     "total_download_speed": total_dl_speed,
                     "items": [
-                        _download_widget_item(d, has_live_speed=has_live_speed) for d in downloads
+                        _download_widget_item(
+                            d,
+                            has_live_speed=bool(has_live_speed and d.get("has_live_speed", True)),
+                        )
+                        for d in downloads
                     ],
                 }
             ]
@@ -2847,7 +2856,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
                 "progress_percent": d["progress"],
                 "download_speed": _display_speed(
                     d.get("download_speed_human"),
-                    has_live_speed=has_live_speed,
+                    has_live_speed=bool(has_live_speed and d.get("has_live_speed", True)),
                 ),
                 "eta": _clean_eta(d.get("eta_human")),
                 "state": d["state"],
@@ -2863,7 +2872,11 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
                 "kind": "downloads",
                 "total_download_speed": total_dl_speed,
                 "items": [
-                    _download_widget_item(d, has_live_speed=has_live_speed) for d in downloads
+                    _download_widget_item(
+                        d,
+                        has_live_speed=bool(has_live_speed and d.get("has_live_speed", True)),
+                    )
+                    for d in downloads
                 ],
             }
         ],

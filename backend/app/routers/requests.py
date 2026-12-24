@@ -58,6 +58,7 @@ from app.media_requests import (
     _AvailabilityIndex,
     _DownloadIndex,
     _QueueIndex as _BaseQueueIndex,
+    _download_item_status,
     _is_active_queue_record,
     _match_queue_record,
     _matches_title,
@@ -1356,12 +1357,7 @@ async def get_my_requests(
                 )
 
                 if matched_dl:
-                    if matched_dl.get("stuck"):
-                        status_val = "stuck"
-                    elif str(matched_dl.get("state") or "").strip().lower() == "importing":
-                        status_val = "importing"
-                    else:
-                        status_val = "downloading"
+                    status_val = _download_item_status(matched_dl)
                     progress_val = float(matched_dl.get("progress", 0.0))
                     speed_val = matched_dl.get("download_speed_human")
                     eta_val = matched_dl.get("eta_human")
@@ -1684,15 +1680,7 @@ async def get_my_requests(
                     "has_file": bool(dl_has_file),
                     "in_library": dl_in_library,
                     "held_reason": None,
-                    "status": (
-                        "stuck"
-                        if dl.get("stuck")
-                        else (
-                            "importing"
-                            if str(dl.get("state") or "").strip().lower() == "importing"
-                            else "downloading"
-                        )
-                    ),
+                    "status": _download_item_status(dl),
                     "progress": float(dl.get("progress", 0.0)),
                     "download_speed": dl.get("download_speed_human"),
                     "eta": dl.get("eta_human"),

@@ -951,6 +951,18 @@ def _queue_stuck_info(
     return info
 
 
+def _download_item_status(item: dict[str, Any]) -> str:
+    """Map a download telemetry item to a UserRequestItem status."""
+    if item.get("stuck"):
+        return "stuck"
+    state = str(item.get("state") or "").strip().lower()
+    if state in {"importing", "importpending"}:
+        return "importing"
+    if state in {"queued", "paused"}:
+        return "queued"
+    return "downloading"
+
+
 def _is_active_queue_record(record: dict[str, Any] | None, *, media_type: str | None = None) -> bool:
     """Return True when a Radarr/Sonarr queue record is actively downloading, importing, or stuck."""
     if not record:
@@ -1282,16 +1294,13 @@ async def resolve_media_completion_and_queue_status(
                 else download_index.find_match(title, media_type=media_type)
             )
         if matched_dl is not None:
-            dl_state = str(matched_dl.get("state") or "").strip().lower()
-            if matched_dl.get("stuck"):
-                status_val = "stuck"
+            status_val = _download_item_status(matched_dl)
+            if status_val == "stuck":
                 stuck_info = matched_dl
-            elif dl_state in {"importing", "importpending"}:
-                status_val = "importing"
-            else:
-                status_val = "downloading"
             progress_val = round(float(matched_dl.get("progress", 0.0)), 1)
-            download_speed = matched_dl.get("download_speed_human")
+            # Arr-only telemetry has no live rate; "0 B/s" there means "unknown".
+            if matched_dl.get("has_live_speed", True):
+                download_speed = matched_dl.get("download_speed_human")
             eta_val = matched_dl.get("eta_human")
         else:
             if title and (

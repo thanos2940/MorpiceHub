@@ -1862,4 +1862,161 @@ def test_stuck_tracker_prune_clears_source_and_anchor_metadata():
     assert tracker._sources["fresh-id"] == "torrent"
 
 
+def test_parse_arr_timeleft_and_item_from_record_eta_and_live_speed():
+    """_item_from_record parses valid .NET TimeSpan timeleft, handles bad values, and marks has_live_speed=False."""
+    from app.integrations.downloads import _item_from_record, parse_arr_timeleft
+
+    assert parse_arr_timeleft("00:15:30") == 930
+    assert parse_arr_timeleft(" 1.02:03:04 ") == 93_784
+    assert parse_arr_timeleft("00:05:10.9876543") == 310
+    assert parse_arr_timeleft("00:00:00") is None
+    assert parse_arr_timeleft("00:00:00.500") is None
+    assert parse_arr_timeleft("-00:05:00") is None
+    assert parse_arr_timeleft("25:00:00") is None
+    assert parse_arr_timeleft("not-a-timespan") is None
+    assert parse_arr_timeleft("") is None
+    assert parse_arr_timeleft(None) is None
+    assert parse_arr_timeleft(120) is None
+
+    valid_item = _item_from_record(
+        {
+            "downloadId": "ABC123",
+            "title": "Severance.S02E01.1080p",
+            "status": "downloading",
+            "size": 1000,
+            "sizeleft": 600,
+            "timeleft": "00:15:30.2500000",
+        }
+    )
+    assert valid_item["eta"] == 930
+    assert valid_item["eta_human"] == "15m 30s"
+    assert valid_item["download_speed"] == 0
+    assert valid_item["download_speed_human"] == "0 B/s"
+    assert valid_item["has_live_speed"] is False
+
+    for bad_timeleft in ("00:00:00", "-00:01:00", "soon", None):
+        bad_item = _item_from_record(
+            {
+                "downloadId": "BAD123",
+                "title": "Severance.S02E02.1080p",
+                "status": "downloading",
+                "size": 1000,
+                "sizeleft": 500,
+                "timeleft": bad_timeleft,
+            }
+        )
+        assert bad_item["eta"] is None
+        assert bad_item["eta_human"] == "unknown"
+        assert bad_item["download_speed"] == 0
+        assert bad_item["has_live_speed"] is False
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_queued_and_paused_arr_records_stay_visible_with_live_speed_flags(viewer: User):
+    """is_arr_record_downloading excludes queued/paused, while telemetry keeps them visible and flags has_live_speed."""
+    from app.integrations.downloads import (
+        is_arr_record_downloading,
+        is_arr_record_queued_or_paused,
+    )
+
+    queued_rec = radarr_record(download_id="HASH-QUEUED", status="queued", tracked_state="queued")
+    queued_rec["trackedDownloadStatus"] = "ok"
+    queued_rec["statusMessages"] = []
+    queued_rec["movie"] = {"id": 10, "title": "Queued Film", "year": 2025, "tags": [VIEWER_TAG_ID]}
+    queued_rec["title"] = "Queued.Film.2025.1080p"
+    queued_rec["timeleft"] = "00:20:00"
+
+    paused_rec = radarr_record(download_id="HASH-PAUSED", status="paused", tracked_state="downloading")
+    paused_rec["trackedDownloadStatus"] = "ok"
+    paused_rec["statusMessages"] = []
+    paused_rec["movie"] = {"id": 11, "title": "Paused Film", "year": 2025, "tags": [VIEWER_TAG_ID]}
+    paused_rec["title"] = "Paused.Film.2025.1080p"
+    paused_rec["timeleft"] = "01:05:00"
+
+    active_rec = sonarr_record(download_id="hash-live-torrent")
+    live_torrent = {
+        **TORRENT_HEALTHY,
+        "hash": "hash-live-torrent",
+        "name": "Severance.S02E01.1080p.WEB-DL",
+    }
+
+    assert is_arr_record_downloading(queued_rec) is False
+    assert is_arr_record_downloading(paused_rec) is False
+    assert is_arr_record_downloading(active_rec) is True
+    assert is_arr_record_queued_or_paused(queued_rec) is True
+    assert is_arr_record_queued_or_paused(paused_rec) is True
+
+    mock_upstreams(
+        torrents=[live_torrent],
+        radarr_queue=[queued_rec, paused_rec],
+        sonarr_queue=[active_rec],
+    )
+
+    telemetry = await get_filtered_download_telemetry(viewer)
+    by_title = {item["title"]: item for item in telemetry["downloads"]}
+
+    assert set(by_title) == {"Queued Film (2025)", "Paused Film (2025)", "Severance - S02E01"}
+    assert by_title["Queued Film (2025)"]["state"] == "queued"
+    assert by_title["Queued Film (2025)"]["eta"] == 1200
+    assert by_title["Queued Film (2025)"]["eta_human"] == "20m"
+    assert by_title["Queued Film (2025)"]["has_live_speed"] is False
+
+    assert by_title["Paused Film (2025)"]["state"] == "paused"
+    assert by_title["Paused Film (2025)"]["eta"] == 3900
+    assert by_title["Paused Film (2025)"]["eta_human"] == "1h 5m"
+    assert by_title["Paused Film (2025)"]["has_live_speed"] is False
+
+    assert by_title["Severance - S02E01"]["state"] == "downloading"
+    assert by_title["Severance - S02E01"]["has_live_speed"] is True
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_download_status_omits_zero_speed_and_keeps_eta_for_arr_fallback(
+    viewer: User, db
+):
+    """AI Concierge get_download_status omits synthetic '0 B/s' and keeps Arr ETA when qBittorrent is configured."""
+    from app.agent.handlers import ToolContext, _download_widget_item, get_download_status
+
+    rec = sonarr_record(download_id="MISSING-TORRENT-HASH")
+    rec["timeleft"] = "00:15:30"
+
+    mock_upstreams(
+        torrents=[],
+        sonarr_queue=[rec],
+    )
+
+    ctx = ToolContext(user=viewer, session=db)
+    list_res = await get_download_status(ctx)
+
+    assert list_res["count"] == 1
+    assert list_res["active_downloads"][0]["download_speed"] is None
+    assert list_res["active_downloads"][0]["eta"] == "15m 30s"
+    widget_item = list_res["_widgets"][0]["items"][0]
+    assert widget_item["speed"] is None
+    assert widget_item["eta"] == "15m 30s"
+
+    query_res = await get_download_status(ctx, query="Severance")
+    assert query_res["found"] is True
+    assert query_res["download_speed"] is None
+    assert query_res["eta"] == "15m 30s"
+    assert query_res["_widgets"][0]["items"][0]["speed"] is None
+    assert query_res["_widgets"][0]["items"][0]["eta"] == "15m 30s"
+
+    # Direct widget helper also respects per-item has_live_speed=False when qBittorrent is configured
+    direct = _download_widget_item(
+        {
+            "title": "Fallback Movie",
+            "progress": 50.0,
+            "download_speed_human": "0 B/s",
+            "eta_human": "15m 30s",
+            "state": "downloading",
+            "has_live_speed": False,
+        }
+    )
+    assert direct["speed"] is None
+    assert direct["eta"] == "15m 30s"
+
+
 

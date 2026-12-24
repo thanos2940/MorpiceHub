@@ -4851,4 +4851,106 @@ def test_cancel_wl_with_audit_fallback_but_no_downloads_preserves_error_and_audi
     assert audit.result == "submitted"
 
 
+def test_get_my_requests_preserves_queued_paused_status_and_arr_eta(
+    client: TestClient, linked_viewer: User, db: Session, monkeypatch
+):
+    """/api/requests/me maps queued/paused matched_dl and unmatched downloads to 'queued' and preserves ETAs."""
+    db.add(
+        RequestAudit(
+            user_id=linked_viewer.id,
+            media_type="movie",
+            title="Queued Audit Movie",
+            external_id="rk-queued-audit",
+            backend="pulsarr",
+            result="submitted",
+            detail=json.dumps({"year": 2025}),
+        )
+    )
+    db.add(
+        RequestAudit(
+            user_id=linked_viewer.id,
+            media_type="movie",
+            title="Paused Audit Movie",
+            external_id="rk-paused-audit",
+            backend="pulsarr",
+            result="submitted",
+            detail=json.dumps({"year": 2025}),
+        )
+    )
+    db.commit()
+
+    async def fake_telemetry(_user, **_kwargs):
+        return {
+            "available": True,
+            "downloads": [
+                {
+                    "hash": "hash-queued-audit",
+                    "name": "Queued Audit Movie (2025)",
+                    "title": "Queued Audit Movie (2025)",
+                    "base_title": "Queued Audit Movie",
+                    "year": 2025,
+                    "media_type": "movie",
+                    "progress": 10.0,
+                    "download_speed": 0,
+                    "download_speed_human": "0 B/s",
+                    "has_live_speed": False,
+                    "eta": 930,
+                    "eta_human": "15m 30s",
+                    "state": "queued",
+                    "stuck": False,
+                },
+                {
+                    "hash": "hash-paused-audit",
+                    "name": "Paused Audit Movie (2025)",
+                    "title": "Paused Audit Movie (2025)",
+                    "base_title": "Paused Audit Movie",
+                    "year": 2025,
+                    "media_type": "movie",
+                    "progress": 35.0,
+                    "download_speed": 0,
+                    "download_speed_human": "0 B/s",
+                    "has_live_speed": False,
+                    "eta": 3900,
+                    "eta_human": "1h 5m",
+                    "state": "paused",
+                    "stuck": False,
+                },
+                {
+                    "hash": "hash-unmatched-paused",
+                    "name": "Unmatched Paused Movie (2024)",
+                    "title": "Unmatched Paused Movie (2024)",
+                    "base_title": "Unmatched Paused Movie",
+                    "year": 2024,
+                    "media_type": "movie",
+                    "progress": 20.0,
+                    "download_speed": 0,
+                    "download_speed_human": "0 B/s",
+                    "has_live_speed": False,
+                    "eta": 600,
+                    "eta_human": "10m",
+                    "state": "paused",
+                    "stuck": False,
+                },
+            ],
+        }
+
+    async def empty_watchlist(_token, *, limit=50):
+        return []
+
+    monkeypatch.setattr("app.routers.requests.get_filtered_download_telemetry", fake_telemetry)
+    monkeypatch.setattr(plex_discover, "get_watchlist", empty_watchlist)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.get("/api/requests/me")
+    assert resp.status_code == 200
+    by_title = {item["title"]: item for item in resp.json()["requests"]}
+
+    assert by_title["Queued Audit Movie"]["status"] == "queued"
+    assert by_title["Queued Audit Movie"]["eta"] == "15m 30s"
+    assert by_title["Paused Audit Movie"]["status"] == "queued"
+    assert by_title["Paused Audit Movie"]["eta"] == "1h 5m"
+    assert by_title["Unmatched Paused Movie (2024)"]["status"] == "queued"
+    assert by_title["Unmatched Paused Movie (2024)"]["eta"] == "10m"
+
+
 
