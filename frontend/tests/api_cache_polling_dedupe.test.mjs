@@ -219,6 +219,7 @@ function findElement(node, predicate) {
 
 let server;
 let apiMod;
+let offlineStoreMod;
 let requestsMod;
 let chatMod;
 let reportSheetMod;
@@ -232,6 +233,7 @@ before(async () => {
   // Ensure i18n is initialized before loading components
   await server.ssrLoadModule("./src/i18n.ts");
   apiMod = await server.ssrLoadModule("./src/api.ts");
+  offlineStoreMod = await server.ssrLoadModule("./src/utils/offlineStore.ts");
   requestsMod = await server.ssrLoadModule("./src/pages/Requests.tsx");
   chatMod = await server.ssrLoadModule("./src/pages/Chat.tsx");
   reportSheetMod = await server.ssrLoadModule("./src/components/ReportIssueSheet.tsx");
@@ -830,5 +832,277 @@ describe("API cache payload deduplication and polling stability", () => {
 
     unsubReq();
     unsubSub();
+  });
+
+  it("fingerprints raw JSON text before JSON.parse and skips JSON.parse, JSON.stringify, and localStorage writes on unchanged polls", async () => {
+    const originalLocalStorage = globalThis.localStorage;
+    const originalJsonParse = JSON.parse;
+    const originalJsonStringify = JSON.stringify;
+
+    const map = new Map();
+    let setItemCalls = 0;
+    let getItemCalls = 0;
+    const trackedStorage = {
+      get length() {
+        return map.size;
+      },
+      key(i) {
+        return Array.from(map.keys())[i] ?? null;
+      },
+      getItem(k) {
+        getItemCalls += 1;
+        return map.has(k) ? map.get(k) : null;
+      },
+      setItem(k, v) {
+        setItemCalls += 1;
+        map.set(String(k), String(v));
+      },
+      removeItem(k) {
+        map.delete(String(k));
+      },
+      clear() {
+        map.clear();
+      },
+    };
+
+    const rawTextResponse = (rawText, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      statusText: status === 200 ? "OK" : "Error",
+      async text() {
+        return rawText;
+      },
+      async json() {
+        throw new Error("cached GET with response.text() must not call response.json()");
+      },
+    });
+
+    let parseCalls = 0;
+    let stringifyCalls = 0;
+    const resetCounts = () => {
+      parseCalls = 0;
+      stringifyCalls = 0;
+      setItemCalls = 0;
+      getItemCalls = 0;
+    };
+
+    globalThis.localStorage = trackedStorage;
+    offlineStoreMod.saveOfflineUser({
+      id: 7,
+      username: "alice",
+      email: "alice@example.com",
+      avatar_url: null,
+      role: "admin",
+      locale: "en",
+      can_request: true,
+    });
+
+    JSON.parse = (...args) => {
+      parseCalls += 1;
+      return originalJsonParse(...args);
+    };
+    JSON.stringify = (...args) => {
+      stringifyCalls += 1;
+      return originalJsonStringify(...args);
+    };
+
+    try {
+      // 1. Non-offline cached GET called twice with identical raw JSON:
+      //    1 JSON.parse total, 0 JSON.stringify total, 0 localStorage writes, exact ref reuse.
+      const sessionsRaw = originalJsonStringify({
+        available: true,
+        sessions: [{ session_key: "s1", title: "Dune", player: "Apple TV", state: "playing" }],
+      });
+      globalThis.fetch = async () => rawTextResponse(sessionsRaw);
+
+      resetCounts();
+      const s1 = await apiMod.api.adminSessions({ revalidate: "await" });
+      assert.equal(parseCalls, 1, "initial cached GET must parse JSON once");
+      assert.equal(stringifyCalls, 0, "raw-text fingerprinting must not call JSON.stringify");
+      assert.equal(setItemCalls, 0, "non-offline endpoint must not write localStorage");
+
+      now += 10_000;
+      const s2 = await apiMod.api.adminSessions({ revalidate: "await" });
+      assert.equal(Object.is(s2, s1), true, "unchanged raw-text poll must reuse exact object ref");
+      assert.equal(parseCalls, 1, "unchanged poll must perform zero additional JSON.parse calls");
+      assert.equal(stringifyCalls, 0, "unchanged poll must perform zero JSON.stringify calls");
+      assert.equal(setItemCalls, 0, "unchanged poll must perform zero localStorage.setItem calls");
+
+      // 2. All 4 LIVE offline-eligible endpoints: initial snapshot written once, then 0 parse/stringify/storage on unchanged ticks.
+      const offlineRawPayloads = {
+        "/requests/me": originalJsonStringify({
+          requests: [{ id: "r1", title: "Dune", media_type: "movie", status: "downloading" }],
+          quota: { any_exceeded: false, movie: null, show: null },
+          has_more: false,
+          degraded: {},
+        }),
+        "/subtitles/me": originalJsonStringify({
+          configured: true,
+          language: "el",
+          requests: [{ id: "sub-1", title: "Dune", status: "in_progress" }],
+        }),
+        "/status/me": originalJsonStringify({
+          available: true,
+          sessions: [{ session_key: "s1", title: "Dune", player: "Apple TV", state: "playing" }],
+        }),
+        "/status/downloads": originalJsonStringify({
+          available: true,
+          downloads: [{ hash: "abc", title: "Dune", progress: 42, state: "downloading" }],
+        }),
+      };
+
+      globalThis.fetch = async (url) => {
+        const key = Object.keys(offlineRawPayloads).find((p) => url.endsWith(p));
+        assert.ok(key, `Unexpected URL ${url}`);
+        return rawTextResponse(offlineRawPayloads[key]);
+      };
+
+      const offlineCases = [
+        { path: "/requests/me", call: () => apiMod.api.myRequests({ revalidate: "await" }) },
+        { path: "/subtitles/me", call: () => apiMod.api.mySubtitles({ revalidate: "await" }) },
+        { path: "/status/me", call: () => apiMod.api.myStatus({ revalidate: "await" }) },
+        { path: "/status/downloads", call: () => apiMod.api.downloads({ revalidate: "await" }) },
+      ];
+
+      for (const c of offlineCases) {
+        let notifications = 0;
+        const unsub = apiMod.subscribeApiCache(c.path, () => {
+          notifications += 1;
+        });
+
+        resetCounts();
+        const first = await c.call();
+        assert.equal(notifications, 1, `${c.path}: initial cold fetch notifies subscribers`);
+        assert.ok(setItemCalls > 0, `${c.path}: initial cold fetch must persist offline snapshot`);
+
+        // Reset counters and run 3 unchanged stale-window poll ticks.
+        resetCounts();
+        for (let tick = 0; tick < 3; tick++) {
+          now += 10_000;
+          const next = await c.call();
+          assert.equal(Object.is(next, first), true, `${c.path}: unchanged poll must reuse exact ref`);
+        }
+        assert.equal(parseCalls, 0, `${c.path}: unchanged polls must perform zero JSON.parse calls`);
+        assert.equal(stringifyCalls, 0, `${c.path}: unchanged polls must perform zero JSON.stringify calls`);
+        assert.equal(setItemCalls, 0, `${c.path}: unchanged polls must perform zero localStorage.setItem calls`);
+        assert.equal(getItemCalls, 0, `${c.path}: unchanged polls must skip saveOfflineApiResponse completely`);
+        assert.equal(notifications, 1, `${c.path}: unchanged polls must not notify subscribers`);
+
+        unsub();
+      }
+
+      // 3. Changed JSON body updates responseCache, notifies listeners, writes updated offline snapshot,
+      //    and serves the updated snapshot when offline.
+      let dlNotifications = 0;
+      const unsubDl = apiMod.subscribeApiCache("/status/downloads", () => {
+        dlNotifications += 1;
+      });
+      offlineRawPayloads["/status/downloads"] = originalJsonStringify({
+        available: true,
+        downloads: [{ hash: "abc", title: "Dune", progress: 88, state: "downloading" }],
+      });
+      now += 10_000;
+      resetCounts();
+      const updatedDl = await apiMod.api.downloads({ revalidate: "await" });
+      assert.equal(updatedDl.downloads[0].progress, 88);
+      assert.equal(dlNotifications, 1, "changed payload must notify subscribers");
+      assert.ok(setItemCalls > 0, "changed payload must update offline snapshot in localStorage");
+      unsubDl();
+
+      // Going offline serves the latest changed snapshot without data loss.
+      globalThis.fetch = async () => {
+        throw new TypeError("Failed to fetch");
+      };
+      const offlineFallback = await apiMod.api.downloads({ force: true });
+      assert.equal(offlineFallback.downloads[0].progress, 88);
+
+      // 4. /admin/overview mirrors to /admin/attention on change and does 0 parse/stringify when unchanged.
+      let overviewRaw = originalJsonStringify({
+        open_escalations: 2,
+        pending_approvals: 3,
+        services: {},
+      });
+      globalThis.fetch = async () => rawTextResponse(overviewRaw);
+
+      let attentionNotifications = 0;
+      const unsubAttention = apiMod.subscribeApiCache("/admin/attention", () => {
+        attentionNotifications += 1;
+      });
+
+      const ov1 = await apiMod.api.adminOverview({ revalidate: "await" });
+      assert.deepEqual(apiMod.peekApiCache("/admin/attention"), {
+        open_escalations: 2,
+        pending_approvals: 3,
+      });
+      assert.equal(attentionNotifications, 1);
+
+      // Unchanged /admin/overview poll -> 0 JSON.parse, 0 JSON.stringify, 0 attention notifications
+      now += 10_000;
+      resetCounts();
+      const ov2 = await apiMod.api.adminOverview({ revalidate: "await" });
+      assert.equal(Object.is(ov2, ov1), true);
+      assert.equal(parseCalls, 0, "unchanged /admin/overview poll must perform zero JSON.parse calls");
+      assert.equal(stringifyCalls, 0, "unchanged /admin/overview poll must perform zero JSON.stringify calls");
+      assert.equal(attentionNotifications, 1);
+
+      // Changed /admin/overview poll -> mirrors updated counts to /admin/attention
+      overviewRaw = originalJsonStringify({
+        open_escalations: 4,
+        pending_approvals: 1,
+        services: {},
+      });
+      now += 10_000;
+      const ov3 = await apiMod.api.adminOverview({ revalidate: "await" });
+      assert.equal(Object.is(ov3, ov1), false);
+      assert.deepEqual(apiMod.peekApiCache("/admin/attention"), {
+        open_escalations: 4,
+        pending_approvals: 1,
+      });
+      assert.equal(attentionNotifications, 2);
+      unsubAttention();
+
+      // 5. Degraded payload on raw-text path clears responseCache and skips saveOfflineApiResponse.
+      const degradedRaw = originalJsonStringify({ available: false, downloads: [] });
+      globalThis.fetch = async () => rawTextResponse(degradedRaw);
+      now += 10_000;
+      resetCounts();
+      const degradedRes = await apiMod.api.downloads({ revalidate: "await" });
+      assert.equal(degradedRes.available, false);
+      assert.equal(apiMod.peekApiCache("/status/downloads"), undefined, "degraded payload must clear cache");
+      assert.equal(setItemCalls, 0, "degraded payload must skip saveOfflineApiResponse");
+
+      // 6. Fallback fetch mock with only response.json() (no response.text()) still guards offline writes on unchanged polls.
+      apiMod.clearApiCache();
+      offlineStoreMod.saveOfflineUser({
+        id: 7,
+        username: "alice",
+        email: "alice@example.com",
+        avatar_url: null,
+        role: "admin",
+        locale: "en",
+        can_request: true,
+      });
+      const reqBody = {
+        requests: [{ id: "r2", title: "Arrival", media_type: "movie", status: "completed" }],
+        quota: { any_exceeded: false, movie: null, show: null },
+        has_more: false,
+        degraded: {},
+      };
+      globalThis.fetch = async () => jsonResponse(reqBody);
+      resetCounts();
+      const fb1 = await apiMod.api.myRequests({ revalidate: "await" });
+      assert.ok(setItemCalls > 0, "json-only fallback initial fetch persists offline snapshot");
+
+      now += 10_000;
+      resetCounts();
+      const fb2 = await apiMod.api.myRequests({ revalidate: "await" });
+      assert.equal(Object.is(fb2, fb1), true, "json-only fallback unchanged poll reuses exact ref");
+      assert.equal(setItemCalls, 0, "json-only fallback unchanged poll skips localStorage writes");
+      assert.equal(getItemCalls, 0, "json-only fallback unchanged poll skips saveOfflineApiResponse");
+    } finally {
+      JSON.parse = originalJsonParse;
+      JSON.stringify = originalJsonStringify;
+      globalThis.localStorage = originalLocalStorage;
+    }
   });
 });

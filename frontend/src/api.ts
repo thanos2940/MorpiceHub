@@ -857,8 +857,47 @@ function notifyCacheListeners(path: string, data: unknown): void {
   }
 }
 
-function writeCacheEntry<T>(path: string, data: T, policy: CachePolicy): T {
-  const fingerprint = computePayloadFingerprint(data);
+interface CacheWriteResult<T> {
+  data: T;
+  changed: boolean;
+}
+
+function refreshCacheEntry<T>(
+  path: string,
+  existing: CacheEntry,
+  policy: CachePolicy,
+): CacheWriteResult<T> {
+  const now = Date.now();
+  // Refresh LRU order by deleting before setting.
+  responseCache.delete(path);
+  responseCache.set(path, {
+    data: existing.data,
+    fingerprint: existing.fingerprint,
+    fetchedAt: now,
+    ttlMs: policy.ttlMs,
+    staleMs: policy.staleMs,
+  });
+  if (path === "/admin/overview") {
+    const existingAttention = responseCache.get("/admin/attention");
+    if (existingAttention) {
+      responseCache.delete("/admin/attention");
+      responseCache.set("/admin/attention", {
+        ...existingAttention,
+        fetchedAt: now,
+      });
+    }
+  }
+  return { data: existing.data as T, changed: false };
+}
+
+function writeCacheEntry<T>(
+  path: string,
+  data: T,
+  policy: CachePolicy,
+  prebuiltFingerprint?: string | null,
+): CacheWriteResult<T> {
+  const fingerprint =
+    prebuiltFingerprint !== undefined ? prebuiltFingerprint : computePayloadFingerprint(data);
   const existing = responseCache.get(path);
   const isUnchanged =
     existing !== undefined &&
@@ -866,15 +905,17 @@ function writeCacheEntry<T>(path: string, data: T, policy: CachePolicy): T {
     existing.fingerprint !== null &&
     existing.fingerprint === fingerprint;
 
-  const storedData = isUnchanged ? (existing.data as T) : data;
+  if (isUnchanged) {
+    return refreshCacheEntry<T>(path, existing, policy);
+  }
 
   // Refresh LRU order by deleting before setting.
   if (existing !== undefined) {
     responseCache.delete(path);
   }
   responseCache.set(path, {
-    data: storedData,
-    fingerprint: isUnchanged ? existing.fingerprint : fingerprint,
+    data,
+    fingerprint,
     fetchedAt: Date.now(),
     ttlMs: policy.ttlMs,
     staleMs: policy.staleMs,
@@ -884,11 +925,9 @@ function writeCacheEntry<T>(path: string, data: T, policy: CachePolicy): T {
     if (oldestKey === undefined) break;
     responseCache.delete(oldestKey);
   }
-  if (!isUnchanged) {
-    notifyCacheListeners(path, storedData);
-  }
-  if (path === "/admin/overview" && storedData && typeof storedData === "object") {
-    const ov = storedData as Partial<AdminOverview>;
+  notifyCacheListeners(path, data);
+  if (path === "/admin/overview" && data && typeof data === "object") {
+    const ov = data as Partial<AdminOverview>;
     if (
       typeof ov.open_escalations === "number" ||
       typeof ov.pending_approvals === "number"
@@ -903,7 +942,7 @@ function writeCacheEntry<T>(path: string, data: T, policy: CachePolicy): T {
       );
     }
   }
-  return storedData;
+  return { data, changed: true };
 }
 
 /**
@@ -1297,11 +1336,13 @@ function invalidationTargetsForMutation(path: string, method: string): string[] 
   return [];
 }
 
-async function rawRequest<T>(
+type RawGetResult<T> = { kind: "raw"; text: string } | { kind: "parsed"; data: T };
+
+async function fetchOkResponse(
   path: string,
   init?: RequestInit,
   timeoutMs: number = DEFAULT_TIMEOUT_MS,
-): Promise<T> {
+): Promise<Response> {
   const callerSignal = init?.signal;
   if (callerSignal?.aborted) {
     throw new RequestAbortedError();
@@ -1386,8 +1427,32 @@ async function rawRequest<T>(
   }
 
   emitApiTransport({ type: "online" });
+  return response;
+}
+
+async function rawRequest<T>(
+  path: string,
+  init?: RequestInit,
+  timeoutMs: number = DEFAULT_TIMEOUT_MS,
+): Promise<T> {
+  const response = await fetchOkResponse(path, init, timeoutMs);
   if (response.status === 204) return undefined as T;
   return (await response.json()) as T;
+}
+
+async function rawGetRequest<T>(
+  path: string,
+  init?: RequestInit,
+  timeoutMs: number = DEFAULT_TIMEOUT_MS,
+): Promise<RawGetResult<T>> {
+  const response = await fetchOkResponse(path, init, timeoutMs);
+  if (response.status === 204) {
+    return { kind: "parsed", data: undefined as T };
+  }
+  if (typeof response.text === "function") {
+    return { kind: "raw", text: await response.text() };
+  }
+  return { kind: "parsed", data: (await response.json()) as T };
 }
 
 function attachCallerToInFlight<T>(
@@ -1465,23 +1530,78 @@ function fetchAndCacheGet<T>(
     signal: controller.signal,
   };
 
-  entry.promise = rawRequest<T>(path, fetchInit, timeoutMs)
-    .then((data) => {
-      if (startedEpoch === cacheEpoch && inFlight.get(path) === entry) {
-        let result = data;
-        if (policy) {
-          if (isDegradedErrorPayload(path, data)) {
-            responseCache.delete(path);
-          } else {
-            result = writeCacheEntry(path, data, policy);
+  const requestPromise: Promise<RawGetResult<T>> = policy
+    ? rawGetRequest<T>(path, fetchInit, timeoutMs)
+    : rawRequest<T>(path, fetchInit, timeoutMs).then((data) => ({
+        kind: "parsed" as const,
+        data,
+      }));
+
+  entry.promise = requestPromise
+    .then((raw) => {
+      const canCommit = startedEpoch === cacheEpoch && inFlight.get(path) === entry;
+
+      if (raw.kind === "raw") {
+        const fingerprint = raw.text;
+        if (canCommit && policy) {
+          const existing = responseCache.get(path);
+          if (
+            existing !== undefined &&
+            existing.fingerprint !== null &&
+            existing.fingerprint === fingerprint
+          ) {
+            // Because degraded payloads are never stored in responseCache, a
+            // matching fingerprint guarantees the response is non-degraded and
+            // identical — skip JSON.parse, listener notifications, and
+            // redundant offline localStorage writes.
+            return refreshCacheEntry<T>(path, existing, policy).data;
           }
         }
-        if (isOfflineEligiblePath(path) && !isDegradedErrorPayload(path, data)) {
+
+        const data = JSON.parse(raw.text) as T;
+        if (!canCommit) {
+          return data;
+        }
+        const degraded = isDegradedErrorPayload(path, data);
+        let result = data;
+        let changed = true;
+        if (policy) {
+          if (degraded) {
+            responseCache.delete(path);
+            changed = false;
+          } else {
+            const written = writeCacheEntry(path, data, policy, fingerprint);
+            result = written.data;
+            changed = written.changed;
+          }
+        }
+        if (changed && !degraded && isOfflineEligiblePath(path)) {
           saveOfflineApiResponse(path, result);
         }
         return result;
       }
-      return data;
+
+      const data = raw.data;
+      if (!canCommit) {
+        return data;
+      }
+      const degraded = isDegradedErrorPayload(path, data);
+      let result = data;
+      let changed = true;
+      if (policy) {
+        if (degraded) {
+          responseCache.delete(path);
+          changed = false;
+        } else {
+          const written = writeCacheEntry(path, data, policy);
+          result = written.data;
+          changed = written.changed;
+        }
+      }
+      if (changed && !degraded && isOfflineEligiblePath(path)) {
+        saveOfflineApiResponse(path, result);
+      }
+      return result;
     })
     .finally(() => {
       if (inFlight.get(path) === entry) {
