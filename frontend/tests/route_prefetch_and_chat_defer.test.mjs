@@ -160,7 +160,7 @@ test("prefetchRouteChunk gates authenticated routes behind signed-in hint and sk
 test("App.tsx wires parallel auth-loading prefetch and deferred ChatPage mount with sign-out reset", () => {
   const appSrc = fs.readFileSync("./src/App.tsx", "utf-8");
 
-  // Keep React.lazy(() => import(...)) declarations intact for verify-chunks.mjs.
+  // Keep retryableLazy(() => import(...)) declarations intact for verify-chunks.mjs.
   for (const page of [
     "Chat",
     "Login",
@@ -172,8 +172,8 @@ test("App.tsx wires parallel auth-loading prefetch and deferred ChatPage mount w
   ]) {
     assert.match(
       appSrc,
-      new RegExp(`lazy\\(\\s*\\(\\)\\s*=>\\s*import\\(\\s*["']\\./pages/${page}["']\\s*\\)\\s*\\)`),
-      `App.tsx must keep lazy(() => import("./pages/${page}"))`,
+      new RegExp(`retryableLazy\\(\\s*\\(\\)\\s*=>\\s*import\\(\\s*["']\\./pages/${page}["']\\s*\\)\\s*\\)`),
+      `App.tsx must keep retryableLazy(() => import("./pages/${page}"))`,
     );
   }
 

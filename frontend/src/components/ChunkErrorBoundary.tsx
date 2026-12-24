@@ -200,19 +200,28 @@ export class ChunkErrorBoundary extends Component<
   componentWillUnmount() {
     this.unsubscribeTransport?.();
     this.unsubscribeTransport = null;
+    if (this.state.hasError) {
+      this.props.onRetry?.();
+    }
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error("Lazy chunk error caught by ChunkErrorBoundary:", error, info);
   }
 
-  componentDidUpdate(prevProps: ChunkErrorBoundaryProps) {
-    if (!this.state.hasError || this.props.active === false) {
+  componentDidUpdate(
+    prevProps: ChunkErrorBoundaryProps,
+    prevState: ChunkErrorBoundaryState,
+  ) {
+    if (!prevState.hasError || !this.state.hasError || this.props.active === false) {
       return;
     }
     const resetKeyChanged = prevProps.resetKey !== this.props.resetKey;
     const becameActive = prevProps.active === false;
-    if (resetKeyChanged || becameActive) {
+    if (resetKeyChanged) {
+      prevProps.onRetry?.();
+      this.setState((s) => ({ hasError: false, retryKey: s.retryKey + 1 }));
+    } else if (becameActive) {
       this.handleRetry();
     }
   }
