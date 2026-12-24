@@ -81,6 +81,8 @@ const LAZY_SHARED_MODULES = new Set([
   "src/components/ChunkErrorBoundary.tsx",
   "src/components/ChatBusyContext.tsx",
   "src/components/NavBar.tsx",
+  "src/components/SnapshotFreshnessNotice.tsx",
+  "src/hooks/useSnapshotSavedAt.ts",
   "src/components/LayoutReportHost.tsx",
 ]);
 

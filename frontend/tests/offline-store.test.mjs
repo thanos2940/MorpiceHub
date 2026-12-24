@@ -247,6 +247,51 @@ describe("offlineStore unit behavior", () => {
       assert.equal(key.startsWith(storeMod.OFFLINE_STORE_PREFIX), false, `leftover key: ${key}`);
     }
   });
+
+  it("readOfflineApiSnapshot preserves savedAt, memoizes object references, and expires stale entries", () => {
+    const originalNow = Date.now;
+    let clock = 1_700_000_000_000;
+    Date.now = () => clock;
+
+    try {
+      storeMod.saveOfflineUser(alice);
+      const savedTime = clock;
+      assert.equal(
+        storeMod.saveOfflineApiResponse("/requests/me", { requests: [{ id: "r1", title: "Dune" }] }),
+        true,
+      );
+
+      const snap1 = storeMod.readOfflineApiSnapshot("/requests/me");
+      assert.ok(snap1, "snapshot should exist before expiry");
+      assert.equal(snap1.savedAt, savedTime);
+      assert.deepEqual(snap1.data, { requests: [{ id: "r1", title: "Dune" }] });
+
+      // Repeated reads return the exact same memoized object reference.
+      clock += 60_000;
+      const snap2 = storeMod.readOfflineApiSnapshot("/requests/me");
+      assert.strictEqual(snap2, snap1);
+      assert.strictEqual(snap2.data, snap1.data);
+      assert.strictEqual(storeMod.readOfflineApiResponse("/requests/me"), snap1.data);
+
+      // Saving a newer snapshot invalidates the memoized reference and updates savedAt.
+      clock += 60_000;
+      const updatedTime = clock;
+      storeMod.saveOfflineApiResponse("/requests/me", { requests: [{ id: "r2", title: "Arrival" }] });
+      const snap3 = storeMod.readOfflineApiSnapshot("/requests/me");
+      assert.ok(snap3);
+      assert.equal(snap3.savedAt, updatedTime);
+      assert.notStrictEqual(snap3.data, snap1.data);
+      assert.equal(snap3.data.requests[0].id, "r2");
+
+      // Advancing past MAX_OFFLINE_API_AGE_MS rejects and removes the expired entry.
+      clock = updatedTime + storeMod.MAX_OFFLINE_API_AGE_MS + 1;
+      assert.equal(storeMod.readOfflineApiSnapshot("/requests/me"), null);
+      assert.equal(storeMod.readOfflineApiResponse("/requests/me"), null);
+      assert.equal(storage.getItem(`${storeMod.OFFLINE_STORE_PREFIX}api:/requests/me`), null);
+    } finally {
+      Date.now = originalNow;
+    }
+  });
 });
 
 describe("api.ts offline fallback integration", () => {
@@ -286,7 +331,9 @@ describe("api.ts offline fallback integration", () => {
         return jsonResponse({ ok: true });
       };
 
-      await apiMod.api.myRequests();
+      const liveReq = await apiMod.api.myRequests();
+      assert.equal(apiMod.getOfflineSnapshotMeta(liveReq), null);
+      assert.equal(apiMod.isTransportOffline(), false);
       const liveList = await apiMod.api.conversations();
       assert.equal("fromOfflineCache" in liveList, false);
       await apiMod.api.conversation(7);
@@ -302,6 +349,15 @@ describe("api.ts offline fallback integration", () => {
       const reqFallback = await apiMod.api.myRequests({ force: true });
       assert.deepEqual(reqFallback, { requests: [{ id: "r1", title: "Dune" }] });
       assert.deepEqual(events.at(-1), { type: "offline" });
+      assert.equal(apiMod.isTransportOffline(), true);
+      const reqMeta = apiMod.getOfflineSnapshotMeta(reqFallback);
+      assert.ok(reqMeta && reqMeta.offline === true && typeof reqMeta.savedAt === "number");
+      assert.equal(reqMeta.path, "/requests/me");
+      assert.equal(apiMod.getLastOfflineSnapshotAt("/requests/me"), reqMeta.savedAt);
+
+      // Repeated offline fallback returns the same object reference (memoized).
+      const reqFallback2 = await apiMod.api.myRequests({ force: true });
+      assert.strictEqual(reqFallback2, reqFallback);
 
       const listFallback = await apiMod.api.conversations({ force: true });
       assert.equal(listFallback.conversations[0].id, 7);
@@ -316,6 +372,8 @@ describe("api.ts offline fallback integration", () => {
       // HTTP 401 wipes both in-memory and persistent offline snapshots.
       globalThis.fetch = async () => jsonResponse({ detail: "Unauthorized" }, 401);
       await assert.rejects(() => apiMod.api.me(), apiMod.ApiError);
+      assert.equal(apiMod.isTransportOffline(), false);
+      assert.equal(apiMod.getLastOfflineSnapshotAt("/requests/me"), null);
       assert.equal(storeMod.readOfflineUser(), null);
       assert.equal(storeMod.readOfflineConversations(), null);
       assert.equal(storeMod.readOfflineConversation(7), null);

@@ -70,6 +70,7 @@ const Sheet = retryableLazy(() =>
   import("../components/Sheet").then((m) => ({ default: m.Sheet })),
 );
 import { usePolling } from "../hooks/usePolling";
+import { useSnapshotSavedAt } from "../hooks/useSnapshotSavedAt";
 import {
   resolveAdminError,
   resolvePlexLibrariesError,
@@ -282,7 +283,7 @@ export function hasUnhealthyIntegration(
 
 export default function AdminPage() {
   const { t, i18n } = useTranslation();
-  const { sessionExpired } = useAuth();
+  const { sessionExpired, offline } = useAuth();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
@@ -348,6 +349,9 @@ export default function AdminPage() {
   const [summary, setSummary] = useState<AdminSummary | null>(() => initialCache.summary ?? null);
   const [overview, setOverview] = useState<AdminOverview | null>(() => initialCache.overview ?? null);
   const shellSummary = summary ?? overview;
+  const [downloadsSavedAt, noteDownloadsSnapshot] = useSnapshotSavedAt(() =>
+    initialCache.downloads ? Date.now() : null,
+  );
 
   useEffect(() => {
     if (!shellSummary || autoRoutedRef.current || userPickedTabRef.current) return;
@@ -700,6 +704,7 @@ export default function AdminPage() {
           const d = await api.adminDownloads(opts);
           if (isStale()) return;
           setDownloads(d);
+          noteDownloadsSnapshot(d);
         } else if (targetTab === "streams") {
           const s = await api.adminSessions(opts);
           if (isStale()) return;
@@ -1653,6 +1658,8 @@ export default function AdminPage() {
                     <DownloadsTab
                       downloads={downloads}
                       lang={lang}
+                      offline={offline}
+                      snapshotSavedAt={offline ? downloadsSavedAt : null}
                       onRequestConfirm={handleRequestConfirm}
                       onToast={handleTabToast}
                       onRefreshDownloads={handleRefreshDownloads}

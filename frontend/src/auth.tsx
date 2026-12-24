@@ -21,6 +21,7 @@ import {
   subscribeApiTransport,
   type User,
 } from "./api";
+import { useReconnectCheck } from "./hooks/useReconnectCheck";
 import { clearOfflineStore, readOfflineUser, saveOfflineUser } from "./utils/offlineStore";
 import { clearPushSyncFingerprint } from "./utils/push";
 import { clearReturnPath, saveReturnPath } from "./utils/returnPath";
@@ -142,7 +143,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       } else if (error instanceof RequestTimeoutError) {
         // A timed-out /auth/me check does not mean the session expired or the
         // whole hub is offline. Keep the active session intact without forcing
-        // sign-out or setting global offline to true.
+        // sign-out or setting global offline to true. If we already were
+        // offline, stay so and let the reconnect check below try again.
+        if (offlineRef.current) setOffline(true);
       } else if (error instanceof ApiError && error.status === 401) {
         clearOfflineStore();
         setSignedInHint(false);
@@ -163,6 +166,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // whoever is signed in and let the next call settle it.
         offlineRef.current = false;
         setOffline(false);
+        // The hub answers again, so let paused views resume.
+        if (recoveringFromOffline) emitConnectivityRecovery();
       }
     } finally {
       setLoading(false);
@@ -212,6 +217,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       unsubscribe();
     };
   }, [refresh]);
+
+  useReconnectCheck(offline, refresh);
 
   const requireSignIn = useCallback(() => {
     saveReturnPath(activeRouteRef.current);

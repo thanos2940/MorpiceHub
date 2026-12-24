@@ -15,9 +15,11 @@ export function getAdminDownloadDisplay(
   >,
   lang: "el" | "en",
   t: TFunction,
+  options?: { offline?: boolean },
 ) {
-  const activeSpeed = getActiveDownloadSpeed(item.download_speed_human);
-  const eta = humanEtaLabel(item.eta_human, lang);
+  const offline = Boolean(options?.offline);
+  const activeSpeed = offline ? null : getActiveDownloadSpeed(item.download_speed_human);
+  const eta = offline ? null : humanEtaLabel(item.eta_human, lang);
   const rawPct = Number(item.progress || 0);
   const clampedPct = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, rawPct)) : 0;
   const presentation = resolveDownloadPresentation(

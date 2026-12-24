@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 
-import { subscribeApiTransport } from "../api";
+import { isTransportOffline, subscribeApiTransport } from "../api";
 
 interface PollingOptions {
   /** Interval to use while something is actually moving. */
@@ -21,14 +21,24 @@ interface PollingOptions {
   initialDelayMs?: number;
 }
 
+function isCurrentlyOffline(): boolean {
+  return (
+    isTransportOffline() ||
+    (typeof navigator !== "undefined" && navigator.onLine === false)
+  );
+}
+
 /**
- * Poll while the tab is in front, and only while it is.
+ * Poll while the tab is in front and online, and only while it is.
  *
- * Four things this fixes over a bare `setInterval`:
+ * Five things this fixes over a bare `setInterval`:
  *
  * - A backgrounded tab stops asking. Every open phone used to keep a hub
  *   conversation running against Plex, Radarr, Sonarr and qBittorrent whether
  *   or not anyone was looking at it.
+ * - An offline tab pauses scheduled timers completely instead of looping
+ *   against localStorage fallback snapshots every 10 seconds, and triggers one
+ *   fresh fetch when connectivity recovers (`reconnect`).
  * - The next tick is scheduled only once the previous one has finished, so a
  *   slow response delays the next request instead of stacking another on top.
  * - Exactly one chain is ever alive. Returning to the tab while a request was
@@ -76,6 +86,7 @@ export function usePolling(
   const runRef = useRef<() => void>(() => {});
   const scheduledDelayRef = useRef(delay);
   const runningRef = useRef(false);
+  const offlineRef = useRef(false);
 
   useEffect(() => {
     if (!enabled) return;
@@ -87,15 +98,24 @@ export function usePolling(
     runningRef.current = false;
     // The very first poll runs even in a hidden tab. Pages gate their loading
     // spinner on it, and a tab restored in the background would otherwise sit
-    // on that spinner until someone looked at it.
+    // on that spinner until someone looked at it. It runs offline too: the API
+    // client answers it from the saved snapshot.
     let isFirstRun = true;
     let activeController: AbortController | null = null;
     let lastCompletedAt: number | null = null;
+    let pendingReconnect = false;
+    offlineRef.current = isCurrentlyOffline();
+
+    const clearPendingTimer = () => {
+      if (timerRef.current !== undefined) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = undefined;
+      }
+    };
 
     const schedule = (ms = delayRef.current) => {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = undefined;
-      if (cancelled || document.hidden) return;
+      clearPendingTimer();
+      if (cancelled || document.hidden || offlineRef.current) return;
       scheduledDelayRef.current = ms;
       timerRef.current = window.setTimeout(() => {
         timerRef.current = undefined;
@@ -104,7 +124,7 @@ export function usePolling(
     };
 
     const run = async () => {
-      if (cancelled || running) return;
+      if (cancelled || running || (offlineRef.current && !isFirstRun)) return;
       running = true;
       runningRef.current = true;
       try {
@@ -132,20 +152,14 @@ export function usePolling(
           runningRef.current = false;
         }
       }
-      if (cancelled || document.hidden) return;
+      if (cancelled || document.hidden || offlineRef.current) return;
       schedule();
     };
 
     runRef.current = () => void run();
     const startDelay = Math.max(0, initialDelayRef.current);
     if (startDelay > 0) {
-      if (!document.hidden) {
-        scheduledDelayRef.current = startDelay;
-        timerRef.current = window.setTimeout(() => {
-          timerRef.current = undefined;
-          void run();
-        }, startDelay);
-      }
+      schedule(startDelay);
     } else {
       void run();
     }
@@ -153,11 +167,16 @@ export function usePolling(
     const onVisibilityChange = () => {
       if (cancelled) return;
       if (document.hidden) {
-        window.clearTimeout(timerRef.current);
-        timerRef.current = undefined;
+        clearPendingTimer();
         return;
       }
-      if (running) return;
+      if (offlineRef.current || running) return;
+      if (pendingReconnect) {
+        pendingReconnect = false;
+        clearPendingTimer();
+        void run();
+        return;
+      }
       if (lastCompletedAt !== null) {
         const minElapsed = resumeMinElapsedRef.current ?? delayRef.current;
         const elapsed = Math.max(0, Date.now() - lastCompletedAt);
@@ -166,16 +185,45 @@ export function usePolling(
           return;
         }
       }
-      window.clearTimeout(timerRef.current);
-      timerRef.current = undefined;
+      clearPendingTimer();
       void run();
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
 
+    const onBrowserOffline = () => {
+      if (cancelled) return;
+      offlineRef.current = true;
+      clearPendingTimer();
+    };
+    const hasWindowEvents =
+      typeof window !== "undefined" && typeof window.addEventListener === "function";
+    if (hasWindowEvents) {
+      window.addEventListener("offline", onBrowserOffline);
+    }
+
     const unsubscribeTransport = subscribeApiTransport((event) => {
-      if (event.type !== "reconnect" || cancelled || document.hidden) return;
-      window.clearTimeout(timerRef.current);
-      timerRef.current = undefined;
+      if (cancelled) return;
+      if (event.type !== "reconnect") {
+        if (event.type === "offline") {
+          offlineRef.current = true;
+          clearPendingTimer();
+        } else if (event.type === "online") {
+          const wasOffline = offlineRef.current;
+          offlineRef.current = false;
+          if (wasOffline && !running && timerRef.current === undefined && !document.hidden) {
+            schedule();
+          }
+        }
+        return;
+      }
+      offlineRef.current = false;
+      if (document.hidden) {
+        pendingReconnect = true;
+        clearPendingTimer();
+        return;
+      }
+      pendingReconnect = false;
+      clearPendingTimer();
       void run();
     });
 
@@ -184,9 +232,11 @@ export function usePolling(
       runningRef.current = false;
       activeController?.abort();
       activeController = null;
-      window.clearTimeout(timerRef.current);
-      timerRef.current = undefined;
+      clearPendingTimer();
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      if (hasWindowEvents && typeof window.removeEventListener === "function") {
+        window.removeEventListener("offline", onBrowserOffline);
+      }
       unsubscribeTransport();
     };
   }, [enabled]);
@@ -195,7 +245,15 @@ export function usePolling(
   // the clock. When the cadence tightens, pull the pending tick forward to
   // whatever time is left under the new, shorter delay.
   useEffect(() => {
-    if (!enabled || document.hidden || runningRef.current || timerRef.current === undefined) return;
+    if (
+      !enabled ||
+      document.hidden ||
+      offlineRef.current ||
+      runningRef.current ||
+      timerRef.current === undefined
+    ) {
+      return;
+    }
     if (delay >= scheduledDelayRef.current) return;
     window.clearTimeout(timerRef.current);
     scheduledDelayRef.current = delay;

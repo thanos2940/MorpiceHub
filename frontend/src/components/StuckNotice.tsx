@@ -2,6 +2,7 @@ import { useTranslation } from "react-i18next";
 
 import type { StuckReason } from "../api";
 import { useAppConfig } from "../appConfig";
+import { useOptionalAuth } from "../auth";
 import { AlertIcon, SendIcon } from "./Icons";
 import { useReportIssue } from "./Layout";
 
@@ -80,20 +81,33 @@ export function StuckBadge({ className = "" }: { className?: string }) {
  * The way out of a stuck download: an in-app report to the owner, which
  * arrives with the diagnostics already attached.
  */
-export function ContactOwnerAction({ summary }: { summary: string }) {
+export function ContactOwnerAction({
+  summary,
+  offline = false,
+}: {
+  summary: string;
+  offline?: boolean;
+}) {
   const { t } = useTranslation();
   const { openReportIssue } = useReportIssue();
   const { owner_name: owner } = useAppConfig();
+  const effectiveOffline = offline || Boolean(useOptionalAuth()?.offline);
 
   return (
-    <button
-      type="button"
-      onClick={() => openReportIssue({ initialSummary: summary })}
-      className="btn btn-filled h-auto min-h-[44px] w-full whitespace-normal py-2.5 text-center"
-    >
-      <SendIcon className="h-4 w-4" />
-      <span>{t("status.stuck.reportInApp", { owner })}</span>
-    </button>
+    <div className="w-full space-y-1.5">
+      {effectiveOffline && (
+        <p className="text-footnote text-label-2">{t("requests.offlineAction")}</p>
+      )}
+      <button
+        type="button"
+        disabled={effectiveOffline}
+        onClick={() => openReportIssue({ initialSummary: summary })}
+        className="btn btn-filled h-auto min-h-[44px] w-full whitespace-normal py-2.5 text-center"
+      >
+        <SendIcon className="h-4 w-4" />
+        <span>{t("status.stuck.reportInApp", { owner })}</span>
+      </button>
+    </div>
   );
 }
 
@@ -111,6 +125,7 @@ export function StuckReasonBlock({
   summary,
   lang,
   hideActions = false,
+  offline = false,
 }: {
   reason: StuckReason | null | undefined;
   message?: string | null;
@@ -119,6 +134,7 @@ export function StuckReasonBlock({
   summary: string;
   lang: "el" | "en";
   hideActions?: boolean;
+  offline?: boolean;
 }) {
   const { t } = useTranslation();
   const copy = useStuckCopy()(reason, message);
@@ -156,7 +172,7 @@ export function StuckReasonBlock({
       {/* Full block width, not the text column: the Greek labels need it. */}
       {!hideActions && (
         <div className="mt-4">
-          <ContactOwnerAction summary={summary} />
+          <ContactOwnerAction summary={summary} offline={offline} />
         </div>
       )}
     </div>
@@ -164,7 +180,15 @@ export function StuckReasonBlock({
 }
 
 /** Page-level heads-up, shown once above a list that contains stuck items. */
-export function StuckBanner({ count, summary }: { count: number; summary: string }) {
+export function StuckBanner({
+  count,
+  summary,
+  offline = false,
+}: {
+  count: number;
+  summary: string;
+  offline?: boolean;
+}) {
   const { t } = useTranslation();
   const { owner_name: owner } = useAppConfig();
 
@@ -187,7 +211,7 @@ export function StuckBanner({ count, summary }: { count: number; summary: string
           </div>
         </div>
         <div className="w-full sm:w-auto">
-          <ContactOwnerAction summary={summary} />
+          <ContactOwnerAction summary={summary} offline={offline} />
         </div>
       </div>
     </div>
