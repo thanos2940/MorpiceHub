@@ -559,6 +559,199 @@ async def test_remediate_download_blocklist_non_ok_response_parity(
     assert exc_info.value.message == "Failed to blocklist queue item"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["direct", "lookup"])
+async def test_remediate_download_season_pack_uses_bulk_delete_and_limits_cache_clears(
+    mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Multi-episode season pack remediation uses one /api/v3/queue/bulk call for secondary IDs,
+    one primary DELETE /api/v3/queue/{qids[0]}, and at most 2 get_queue cache clears."""
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: False))
+
+    qids = [101, 102, 103, 104, 105]
+    ep_ids = [201, 202, 203, 204, 205]
+    queue_records = [
+        {
+            "id": qid,
+            "downloadId": "PACKHASH",
+            "seriesId": 55,
+            "episodeId": eid,
+            "series": {"id": 55, "title": "Severance"},
+        }
+        for qid, eid in zip(qids, ep_ids)
+    ]
+
+    requests_made: list[tuple[str, str, dict | None, Any]] = []
+    cache_clears = 0
+
+    orig_cache_clear = type(sonarr).get_queue.cache_clear
+    orig_cache_clear()
+
+    def count_cache_clear():
+        nonlocal cache_clears
+        cache_clears += 1
+        orig_cache_clear()
+
+    async def fake_request(method: str, path: str, *, params=None, json=None, **_kwargs):
+        requests_made.append((method, path, params, json))
+        if method == "GET" and path == "/api/v3/queue":
+            return {"records": queue_records}
+        if method == "POST" and path == "/api/v3/command":
+            return {"id": 9001, "name": "EpisodeSearch"}
+        return None
+
+    monkeypatch.setattr(sonarr, "request", fake_request)
+    monkeypatch.setattr(type(sonarr).get_queue, "cache_clear", count_cache_clear)
+
+    if mode == "direct":
+        res = await admin_ops.remediate_download(
+            action="blocklist_and_research",
+            media_type="show",
+            queue_id=qids[0],
+            queue_ids=qids,
+            item_id=55,
+            episode_ids=ep_ids,
+        )
+    else:
+        res = await admin_ops.remediate_download(
+            action="blocklist_and_research",
+            torrent_hash="packhash",
+        )
+
+    assert res["ok"] is True
+    assert res["service"] == "sonarr"
+    assert res["queue_ids"] == qids
+    assert res["result"]["ok"] is True
+    assert res["result"]["searched"] is True
+
+    delete_requests = [req for req in requests_made if req[0] == "DELETE"]
+    assert delete_requests == [
+        (
+            "DELETE",
+            "/api/v3/queue/bulk",
+            {"removeFromClient": "true", "blocklist": "true"},
+            {"ids": qids[1:]},
+        ),
+        (
+            "DELETE",
+            f"/api/v3/queue/{qids[0]}",
+            {"removeFromClient": "true", "blocklist": "true"},
+            None,
+        ),
+    ]
+    assert cache_clears <= 2
+    assert cache_clears == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [404, 405])
+async def test_remediate_download_season_pack_bulk_delete_404_or_405_fallback(
+    status_code: int,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """HTTP 404/405 on /api/v3/queue/bulk falls back to deleting secondary items individually
+    before blocklisting and researching the primary queue item."""
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: False))
+
+    qids = [101, 102, 103, 104]
+    ep_ids = [201, 202, 203, 204]
+    bulk_calls = 0
+    single_delete_paths: list[tuple[str, dict | None]] = []
+    command_calls: list[Any] = []
+
+    async def fake_request(method: str, path: str, *, params=None, json=None, **_kwargs):
+        nonlocal bulk_calls
+        if method == "DELETE" and path == "/api/v3/queue/bulk":
+            bulk_calls += 1
+            raise IntegrationError("sonarr", f"HTTP {status_code}", status_code=status_code)
+        if method == "DELETE":
+            single_delete_paths.append((path, params))
+            return None
+        if method == "POST" and path == "/api/v3/command":
+            command_calls.append(json)
+            return {"id": 9002, "name": "EpisodeSearch"}
+        return None
+
+    monkeypatch.setattr(sonarr, "request", fake_request)
+
+    res = await admin_ops.remediate_download(
+        action="blocklist_and_research",
+        media_type="show",
+        queue_id=qids[0],
+        queue_ids=qids,
+        item_id=55,
+        episode_ids=ep_ids,
+    )
+
+    assert res["ok"] is True
+    assert res["queue_ids"] == qids
+    assert bulk_calls == 1
+    # Secondary deletes complete before primary delete (qids[0])
+    assert len(single_delete_paths) == len(qids)
+    assert single_delete_paths[-1] == (
+        f"/api/v3/queue/{qids[0]}",
+        {"removeFromClient": "true", "blocklist": "true"},
+    )
+    assert sorted(path for path, _ in single_delete_paths[:-1]) == sorted(
+        f"/api/v3/queue/{qid}" for qid in qids[1:]
+    )
+    assert all(
+        params == {"removeFromClient": "true", "blocklist": "true"}
+        for _, params in single_delete_paths
+    )
+    assert command_calls == [{"name": "EpisodeSearch", "episodeIds": ep_ids}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: IntegrationError("sonarr", "Sonarr 500 internal error", status_code=500),
+        lambda: ServiceMaintenanceError("sonarr"),
+        lambda: CircuitBreakerOpenError("sonarr", retry_after=30),
+    ],
+)
+async def test_remediate_download_season_pack_bulk_delete_propagates_non_fallback_error(
+    exc_factory,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Non-404/405 IntegrationErrors on /api/v3/queue/bulk do not fall back and wrap into
+    AdminOpsError(error_code='blocklist_failed')."""
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: False))
+
+    upstream_err = exc_factory()
+    single_delete_called = False
+
+    async def fake_request(method: str, path: str, **_kwargs):
+        nonlocal single_delete_called
+        if method == "DELETE" and path == "/api/v3/queue/bulk":
+            raise upstream_err
+        single_delete_called = True
+        return None
+
+    monkeypatch.setattr(sonarr, "request", fake_request)
+
+    with pytest.raises(AdminOpsError) as exc_info:
+        await admin_ops.remediate_download(
+            action="blocklist_and_research",
+            media_type="show",
+            queue_id=101,
+            queue_ids=[101, 102, 103],
+            item_id=55,
+            episode_ids=[201, 202, 203],
+        )
+
+    assert single_delete_called is False
+    assert exc_info.value.category == "upstream"
+    assert exc_info.value.error_code == "blocklist_failed"
+    assert exc_info.value.public_message == upstream_err.public_message
+    assert exc_info.value.cause is upstream_err
+
+
 # ---------------------------------------------------------------------------
 # 3. Subtitle timing revert parity (router + agent)
 # ---------------------------------------------------------------------------
