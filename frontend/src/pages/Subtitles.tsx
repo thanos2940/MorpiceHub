@@ -1,10 +1,8 @@
 import {
   Suspense,
-  forwardRef,
   memo,
   useCallback,
   useEffect,
-  useImperativeHandle,
   useMemo,
   useRef,
   useState,
@@ -52,6 +50,10 @@ import {
   LazySheetSlot,
   retryableLazy as lazy,
 } from "../components/ChunkErrorBoundary";
+import {
+  DebouncedSearchInput,
+  type DebouncedSearchInputHandle,
+} from "../components/DebouncedSearchInput";
 import { EmptyState } from "../components/EmptyState";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { ServiceStatusNotice } from "../components/ServiceStatusNotice";
@@ -84,7 +86,6 @@ const Sheet = lazy(() =>
 import { usePolling } from "../hooks/usePolling";
 import { useTabReselect } from "../hooks/useTabReselect";
 import { useTransitionFocus } from "../hooks/useTransitionFocus";
-import { scrollElementIntoView } from "../utils/scroll";
 
 // Lazy-load the library search candidates and season/episode picker so the default
 // /subtitles requests view renders without downloading picker rows until needed.
@@ -375,7 +376,7 @@ export default function SubtitlesPage() {
   const handledParamRef = useRef<string | null>(null);
   const skipNextDebounceRef = useRef<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
-  const searchInputRef = useRef<SubtitleSearchInputHandle>(null);
+  const searchInputRef = useRef<DebouncedSearchInputHandle>(null);
   const backButtonRef = useRef<HTMLButtonElement>(null);
   const candidateButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const lastSelectedKeyRef = useRef<string | null>(null);
@@ -649,7 +650,7 @@ export default function SubtitlesPage() {
     };
   }, [configured, fetchRecent]);
 
-  // Library search: only titles the server actually has (debounced 400 ms in SubtitleSearchInput).
+  // Library search: only titles the server actually has (debounced 400 ms in DebouncedSearchInput).
   useEffect(() => {
     const trimmed = committedQuery.trim();
     if (!trimmed || !configured || offline) {
@@ -1232,10 +1233,14 @@ export default function SubtitlesPage() {
                 </div>
               ) : null
             ) : (
-              <SubtitleSearchInput
+              <DebouncedSearchInput
                 ref={searchInputRef}
                 initialValue={committedQuery}
                 searching={searching}
+                debounceMs={400}
+                placeholder={t("subtitles.searchPlaceholder")}
+                clearLabel={t("subtitles.clear")}
+                className="mt-4"
                 onHasQueryChange={handleHasQueryChange}
                 onCommitQuery={handleCommitQuery}
                 onClear={handleClearSearch}
@@ -1767,133 +1772,6 @@ export default function SubtitlesPage() {
     </div>
   );
 }
-
-type SubtitleSearchInputHandle = {
-  focus: (options?: FocusOptions) => void;
-  focusAndScroll: () => void;
-  setValue: (next: string) => void;
-};
-
-const SubtitleSearchInput = memo(
-  forwardRef<
-    SubtitleSearchInputHandle,
-    {
-      initialValue: string;
-      searching: boolean;
-      onHasQueryChange: (hasQuery: boolean) => void;
-      onCommitQuery: (query: string) => void;
-      onClear: () => void;
-      onTyping: () => void;
-      onPrefetch?: () => void;
-    }
-  >(function SubtitleSearchInput(
-    { initialValue, searching, onHasQueryChange, onCommitQuery, onClear, onTyping, onPrefetch },
-    ref,
-  ) {
-    const { t } = useTranslation();
-    const [value, setValue] = useState(initialValue);
-    const inputRef = useRef<HTMLInputElement>(null);
-    const debounceTimerRef = useRef<number | null>(null);
-    const wasNonEmptyRef = useRef(initialValue.trim().length > 0);
-
-    useImperativeHandle(
-      ref,
-      () => ({
-        focus: (options?: FocusOptions) => {
-          inputRef.current?.focus(options);
-        },
-        focusAndScroll: () => {
-          inputRef.current?.focus();
-          scrollElementIntoView(inputRef.current, { block: "center" });
-        },
-        setValue: (next: string) => {
-          if (debounceTimerRef.current !== null) {
-            window.clearTimeout(debounceTimerRef.current);
-            debounceTimerRef.current = null;
-          }
-          wasNonEmptyRef.current = next.trim().length > 0;
-          setValue(next);
-        },
-      }),
-      [],
-    );
-
-    useEffect(() => {
-      return () => {
-        if (debounceTimerRef.current !== null) {
-          window.clearTimeout(debounceTimerRef.current);
-          debounceTimerRef.current = null;
-        }
-      };
-    }, []);
-
-    const handleChange = (next: string) => {
-      onPrefetch?.();
-      setValue(next);
-      onTyping();
-      const trimmed = next.trim();
-      const isNonEmpty = trimmed.length > 0;
-      if (debounceTimerRef.current !== null) {
-        window.clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = null;
-      }
-      if (isNonEmpty !== wasNonEmptyRef.current) {
-        wasNonEmptyRef.current = isNonEmpty;
-        onHasQueryChange(isNonEmpty);
-      }
-      if (!isNonEmpty) {
-        onCommitQuery("");
-        return;
-      }
-      debounceTimerRef.current = window.setTimeout(() => {
-        debounceTimerRef.current = null;
-        onCommitQuery(trimmed);
-      }, 400);
-    };
-
-    const handleClear = () => {
-      if (debounceTimerRef.current !== null) {
-        window.clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = null;
-      }
-      wasNonEmptyRef.current = false;
-      setValue("");
-      onClear();
-    };
-
-    return (
-      <div className="relative mt-4 flex items-center">
-        <SearchIcon className="pointer-events-none absolute left-3.5 h-5 w-5 text-label-3" />
-        <input
-          ref={inputRef}
-          type="text"
-          inputMode="search"
-          enterKeyHint="search"
-          value={value}
-          onFocus={onPrefetch}
-          onChange={(e) => handleChange(e.target.value)}
-          placeholder={t("subtitles.searchPlaceholder")}
-          aria-label={t("subtitles.searchPlaceholder")}
-          className="search-field"
-        />
-        {searching ? (
-          <Spinner className="absolute right-3.5 h-5 w-5 text-label-3" />
-        ) : value ? (
-          <button
-            type="button"
-            onClick={handleClear}
-            className="absolute right-0 flex h-11 w-11 items-center justify-center"
-            aria-label={t("subtitles.clear")}
-          >
-            <span className="flex h-5 w-5 items-center justify-center rounded-full bg-label-3 text-canvas">
-              <XIcon className="h-3 w-3 [stroke-width:3]" />
-            </span>
-          </button>
-        ) : null}
-      </div>
-    );
-  }),
-);
 
 /** Why the queued episodes of a request are not moving, if they are not. */
 function WaitNote({ throughput }: { throughput: SubtitleThroughput }) {

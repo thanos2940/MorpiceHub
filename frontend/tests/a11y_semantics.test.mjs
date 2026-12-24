@@ -187,7 +187,7 @@ test("Zero raw behavior: smooth literals remain in frontend/src and scroll helpe
 
   assert.match(readSrc("components/Layout.tsx"), /scrollElementTo\(/);
   assert.match(readSrc("pages/Chat.tsx"), /scrollElementTo\(/);
-  assert.match(readSrc("pages/Subtitles.tsx"), /scrollElementIntoView\(/);
+  assert.match(readSrc("components/DebouncedSearchInput.tsx"), /scrollElementIntoView\(/);
 });
 
 test("ChatHistorySidebar and ChatHistorySheet expose aria-current and touch-safe delete control", () => {

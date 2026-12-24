@@ -13,6 +13,10 @@ const pickerSrc = fs.readFileSync(
   path.resolve(__dirname, "../src/pages/subtitles/SubtitleLibraryPicker.tsx"),
   "utf8",
 );
+const searchInputSrc = fs.readFileSync(
+  path.resolve(__dirname, "../src/components/DebouncedSearchInput.tsx"),
+  "utf8",
+);
 
 test("Subtitles selected picker uses compact pushed NavBar without duplicate swipe-back", () => {
   assert.match(
@@ -58,16 +62,16 @@ test("Subtitles season and episode selection toolbars wrap with vertical hit-slo
   );
 });
 
-test("SubtitleSearchInput seeds value and wasNonEmptyRef from committedQuery on remount", () => {
+test("DebouncedSearchInput seeds value and wasNonEmptyRef from committedQuery on remount", () => {
   assert.match(
     subtitlesSrc,
-    /<SubtitleSearchInput[\s\S]*?initialValue=\{committedQuery\}/,
-    "SubtitlesPage must pass initialValue={committedQuery} to SubtitleSearchInput so remounting after selection restores the active query",
+    /<DebouncedSearchInput[\s\S]*?initialValue=\{committedQuery\}/,
+    "SubtitlesPage must pass initialValue={committedQuery} to DebouncedSearchInput so remounting after selection restores the active query",
   );
   assert.match(
-    subtitlesSrc,
-    /function SubtitleSearchInput\(\s*\{\s*initialValue,\s*searching,[\s\S]*?const \[value, setValue\] = useState\(initialValue\);[\s\S]*?const wasNonEmptyRef = useRef\(initialValue\.trim\(\)\.length > 0\);/,
-    "SubtitleSearchInput must initialize value and wasNonEmptyRef from initialValue",
+    searchInputSrc,
+    /function DebouncedSearchInput\(\s*\{\s*initialValue = "",\s*searching,[\s\S]*?const \[value, setValue\] = useState\(initialValue\);[\s\S]*?const wasNonEmptyRef = useRef\(initialValue\.trim\(\)\.length > 0\);/,
+    "DebouncedSearchInput must initialize value and wasNonEmptyRef from initialValue",
   );
   assert.match(
     subtitlesSrc,
