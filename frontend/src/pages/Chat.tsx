@@ -122,6 +122,8 @@ const warmAdminChatWidgets = () =>
   void import("../components/AdminChatWidgets").catch(() => undefined);
 const warmConfirmationCards = () =>
   void import("../components/ChatConfirmationCards").catch(() => undefined);
+const warmChatHistorySheet = () =>
+  void import("../components/ChatHistorySheet").catch(() => undefined);
 import {
   ChunkErrorBoundary,
   SilentToastAnnouncer,
@@ -927,7 +929,14 @@ const ChatPage = memo(function ChatPage({
   shouldLoadHistoryRef.current = shouldLoadHistory;
   // Mounted closed while a swipe right on the chat decides whether to open it.
   const [historyPeeking, setHistoryPeeking] = useState(false);
-  const historyDrawerRef = useRef<DrawerHandle>(null);
+  const historyDrawerRef = useRef<DrawerHandle | null>(null);
+  const pendingHistoryDragRef = useRef<number | null>(null);
+  const attachHistoryDrawer = useCallback((handle: DrawerHandle | null) => {
+    historyDrawerRef.current = handle;
+    if (handle && pendingHistoryDragRef.current !== null) {
+      handle.dragTo(pendingHistoryDragRef.current);
+    }
+  }, []);
   const { openReportIssue } = useReportIssue();
   const [showPWABanner, setShowPWABanner] = useState(false);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
@@ -946,6 +955,36 @@ const ChatPage = memo(function ChatPage({
   useEffect(() => {
     if (toast) setHasShownToast(true);
   }, [toast]);
+
+  const hasWarmedHistorySheetRef = useRef(false);
+  useEffect(() => {
+    if (!active || isDesktop || hasWarmedHistorySheetRef.current) return;
+    let cancelled = false;
+    let idleId: number | undefined;
+    let timerId: number | undefined;
+
+    const triggerWarm = () => {
+      if (cancelled || hasWarmedHistorySheetRef.current) return;
+      hasWarmedHistorySheetRef.current = true;
+      warmChatHistorySheet();
+    };
+
+    if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+      idleId = window.requestIdleCallback(triggerWarm, { timeout: 2000 });
+    } else {
+      timerId = window.setTimeout(triggerWarm, 1200);
+    }
+
+    return () => {
+      cancelled = true;
+      if (idleId !== undefined && typeof window.cancelIdleCallback === "function") {
+        window.cancelIdleCallback(idleId);
+      }
+      if (timerId !== undefined) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [active, isDesktop]);
 
   // Live Stream Telemetry & Active Downloads State
   const [checkup, setCheckup] = useState<PlaybackCheckupIssue | null>(null);
@@ -3038,12 +3077,17 @@ const ChatPage = memo(function ChatPage({
   const historySwipe = useMemo<TabSwipeLeadingHandler>(
     () => ({
       start: () => {
+        pendingHistoryDragRef.current = 0;
         setHasOpenedHistory(true);
         setHistoryPeeking(true);
         refreshHistory();
       },
-      move: (dx) => historyDrawerRef.current?.dragTo(dx),
+      move: (dx) => {
+        pendingHistoryDragRef.current = dx;
+        historyDrawerRef.current?.dragTo(dx);
+      },
       end: (commit) => {
+        pendingHistoryDragRef.current = null;
         if (commit) {
           setShowHistory(true);
           if (!historyLoadedOkRef.current) refreshHistory();
@@ -3203,7 +3247,7 @@ const ChatPage = memo(function ChatPage({
           loads lazily inside. */}
       {!isDesktop && (
         <Drawer
-          ref={historyDrawerRef}
+          ref={attachHistoryDrawer}
           open={showHistory}
           peeking={historyPeeking}
           onClose={closeHistory}

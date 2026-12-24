@@ -105,6 +105,46 @@ test("swiping right on the chat pulls History out as a left drawer that swipes a
   assert.match(drawer, /createPortal\(/);
 });
 
+test("Chat pre-warms ChatHistorySheet on idle and replays pending drags on Drawer ref attach", () => {
+  const chat = readSrc("pages/Chat.tsx");
+
+  // 1. Idle chunk warmer for ChatHistorySheet on mobile when Chat is active
+  assert.match(
+    chat,
+    /const warmChatHistorySheet = \(\) =>\s*void import\("\.\.\/components\/ChatHistorySheet"\)\.catch\(\(\) => undefined\);/,
+    "Chat.tsx must define warmChatHistorySheet using dynamic import",
+  );
+  assert.match(
+    chat,
+    /if \(!active \|\| isDesktop \|\| hasWarmedHistorySheetRef\.current\) return;[\s\S]*?warmChatHistorySheet\(\);[\s\S]*?window\.requestIdleCallback\([\s\S]*?window\.setTimeout\([\s\S]*?window\.cancelIdleCallback\([\s\S]*?window\.clearTimeout\(/,
+    "Chat.tsx must schedule warmChatHistorySheet on idle when active and !isDesktop with setTimeout fallback and cleanup",
+  );
+
+  // 2. Pending drag offset tracking and replay on Drawer ref attachment
+  assert.match(
+    chat,
+    /const pendingHistoryDragRef = useRef<number \| null>\(null\);/,
+    "Chat.tsx must track pending horizontal drag distance in pendingHistoryDragRef",
+  );
+  assert.match(
+    chat,
+    /const attachHistoryDrawer = useCallback\(\(handle: DrawerHandle \| null\) => \{\s*historyDrawerRef\.current = handle;\s*if \(handle && pendingHistoryDragRef\.current !== null\) \{\s*handle\.dragTo\(pendingHistoryDragRef\.current\);\s*\}\s*\}, \[\]\);/,
+    "attachHistoryDrawer must save the handle and immediately replay pendingHistoryDragRef.current",
+  );
+  assert.match(
+    chat,
+    /start: \(\) => \{\s*pendingHistoryDragRef\.current = 0;[\s\S]*?move: \(dx\) => \{\s*pendingHistoryDragRef\.current = dx;\s*historyDrawerRef\.current\?\.dragTo\(dx\);\s*\},[\s\S]*?end: \(commit\) => \{\s*pendingHistoryDragRef\.current = null;/,
+    "historySwipe must initialize, update, and clear pendingHistoryDragRef across start/move/end",
+  );
+
+  // 3. Eager Drawer attaches its ref via attachHistoryDrawer
+  assert.match(
+    chat,
+    /<Drawer\s+ref=\{attachHistoryDrawer\}\s+open=\{showHistory\}\s+peeking=\{historyPeeking\}/,
+    "Eager Drawer must attach its ref via attachHistoryDrawer",
+  );
+});
+
 test("History and New chat sit in the mobile NavBar so the composer keeps full width", () => {
   const chat = readSrc("pages/Chat.tsx");
   assert.match(chat, /import \{ BarButton, NavBar \} from "\.\.\/components\/NavBar";/);
