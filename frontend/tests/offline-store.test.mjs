@@ -287,7 +287,8 @@ describe("api.ts offline fallback integration", () => {
       };
 
       await apiMod.api.myRequests();
-      await apiMod.api.conversations();
+      const liveList = await apiMod.api.conversations();
+      assert.equal("fromOfflineCache" in liveList, false);
       await apiMod.api.conversation(7);
       // Paginating older messages must NOT overwrite the latest page snapshot.
       await apiMod.api.conversation(7, { limit: 40, beforeId: 100 });
@@ -302,8 +303,9 @@ describe("api.ts offline fallback integration", () => {
       assert.deepEqual(reqFallback, { requests: [{ id: "r1", title: "Dune" }] });
       assert.deepEqual(events.at(-1), { type: "offline" });
 
-      const listFallback = await apiMod.api.conversations();
+      const listFallback = await apiMod.api.conversations({ force: true });
       assert.equal(listFallback.conversations[0].id, 7);
+      assert.equal(listFallback.fromOfflineCache, true);
 
       const convFallback = await apiMod.api.conversation(7);
       assert.equal(convFallback.messages[0].content, "Latest");
