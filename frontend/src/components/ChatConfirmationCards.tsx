@@ -36,6 +36,7 @@ import {
   SubtitlesIcon,
   TrashIcon,
   UserIcon,
+  WifiOffIcon,
   WrenchIcon,
   XIcon,
   ZapIcon,
@@ -208,6 +209,7 @@ function ActionButtons({
   cooldownDisabled,
   isBusy,
   errorNotice,
+  offline = false,
   onConfirm,
   onCancel,
   confirmClass = "btn-filled",
@@ -220,27 +222,41 @@ function ActionButtons({
   cooldownDisabled?: boolean;
   isBusy?: boolean;
   errorNotice?: ReactNode;
+  offline?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
   confirmClass?: string;
   confirmIcon?: ReactNode;
 }) {
   const { t } = useTranslation();
+  const blockedByOffline = Boolean(offline) && !sending;
   const blockedByStream = Boolean(isBusy) && !sending;
-  const waitingLabel = blockedByStream ? t("chat.confirm.waitingForReply") : undefined;
-  const cancelDisabled = sending || Boolean(isBusy);
+  const statusNotice = blockedByOffline
+    ? t("chat.confirm.offlineNotice")
+    : blockedByStream
+      ? t("chat.confirm.waitingForReply")
+      : undefined;
+  const cancelDisabled = sending || Boolean(isBusy) || Boolean(offline);
   const confirmDisabled =
-    sending || Boolean(disabled) || Boolean(isBusy) || Boolean(cooldownDisabled);
+    sending ||
+    Boolean(disabled) ||
+    Boolean(isBusy) ||
+    Boolean(offline) ||
+    Boolean(cooldownDisabled);
   return (
     <>
       {errorNotice}
-      {waitingLabel && (
+      {statusNotice && (
         <p
           role="status"
           className="mt-3 flex items-center gap-1.5 px-1 text-footnote text-label-2"
         >
-          <ClockIcon className="h-3.5 w-3.5 shrink-0 text-label-3" />
-          <span>{waitingLabel}</span>
+          {blockedByOffline ? (
+            <WifiOffIcon className="h-3.5 w-3.5 shrink-0 text-label-3" />
+          ) : (
+            <ClockIcon className="h-3.5 w-3.5 shrink-0 text-label-3" />
+          )}
+          <span>{statusNotice}</span>
         </p>
       )}
       <div className="mt-4 flex flex-col-reverse gap-2 sm:flex-row sm:items-stretch">
@@ -248,7 +264,7 @@ function ActionButtons({
           type="button"
           onClick={onCancel}
           disabled={cancelDisabled}
-          aria-label={waitingLabel ? `${t("chat.confirm.cancel")} — ${waitingLabel}` : undefined}
+          aria-label={statusNotice ? `${t("chat.confirm.cancel")} — ${statusNotice}` : undefined}
           className="btn btn-gray btn-wrap w-full sm:w-auto"
         >
           {t("chat.confirm.cancel")}
@@ -257,7 +273,7 @@ function ActionButtons({
           type="button"
           onClick={onConfirm}
           disabled={confirmDisabled}
-          aria-label={waitingLabel ? `${confirmLabel} — ${waitingLabel}` : undefined}
+          aria-label={statusNotice ? `${confirmLabel} — ${statusNotice}` : undefined}
           className={`btn btn-wrap w-full sm:min-w-0 sm:flex-1 ${confirmClass}`}
         >
           {sending ? <Spinner className="h-[18px] w-[18px] shrink-0" /> : confirmIcon}
@@ -272,6 +288,7 @@ export function ConfirmationCard({
   confirmation,
   username,
   isBusy = false,
+  offline = false,
   onConfirm,
   onCancel,
   onCheckStatus,
@@ -279,6 +296,7 @@ export function ConfirmationCard({
   confirmation: Confirmation;
   username: string;
   isBusy?: boolean;
+  offline?: boolean;
   onConfirm: (ratingKey?: string) => void;
   onCancel: () => void;
   onCheckStatus?: () => void;
@@ -364,6 +382,7 @@ export function ConfirmationCard({
 
   if (confirmation.state === "reconciling") {
     const exhausted = Boolean(confirmation.reconcileExhausted);
+    const offlineNotice = offline ? t("chat.confirm.offlineNotice") : undefined;
     return (
       <div
         role="status"
@@ -392,12 +411,19 @@ export function ConfirmationCard({
             </p>
           </div>
         </div>
+        {offlineNotice && (
+          <p className="mt-3 flex items-center gap-1.5 px-1 text-footnote text-label-2">
+            <WifiOffIcon className="h-3.5 w-3.5 shrink-0 text-label-3" />
+            <span>{offlineNotice}</span>
+          </p>
+        )}
         {exhausted ? (
           <div className="mt-4 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
             <button
               type="button"
               onClick={onCancel}
-              disabled={Boolean(isBusy)}
+              disabled={Boolean(isBusy || offline)}
+              aria-label={offlineNotice ? `${t("chat.confirm.cancel")} — ${offlineNotice}` : undefined}
               className="btn btn-gray btn-wrap w-full sm:w-auto"
             >
               {t("chat.confirm.cancel")}
@@ -406,6 +432,8 @@ export function ConfirmationCard({
               <button
                 type="button"
                 onClick={onCheckStatus}
+                disabled={Boolean(offline)}
+                aria-label={offlineNotice ? `${t("chat.confirm.checkStatus")} — ${offlineNotice}` : undefined}
                 className="btn btn-filled btn-wrap w-full sm:w-auto"
               >
                 {t("chat.confirm.checkStatus")}
@@ -418,6 +446,8 @@ export function ConfirmationCard({
               <button
                 type="button"
                 onClick={onCheckStatus}
+                disabled={Boolean(offline)}
+                aria-label={offlineNotice ? `${t("chat.confirm.checkStatus")} — ${offlineNotice}` : undefined}
                 className="btn btn-gray"
               >
                 {t("chat.confirm.checkStatus")}
@@ -462,7 +492,7 @@ export function ConfirmationCard({
       remainingSeconds={remainingSeconds}
       initialCooldownSeconds={initialCooldownSeconds}
       sessionExpired={sessionExpired}
-      disabled={sending || Boolean(isBusy) || (requiresSelection && !selected)}
+      disabled={sending || Boolean(isBusy) || offline || (requiresSelection && !selected)}
       onRetry={() => onConfirm(requiresSelection ? selected : undefined)}
     />
   ) : null;
@@ -512,6 +542,7 @@ export function ConfirmationCard({
           cooldownDisabled={isCoolingDown}
           isBusy={isBusy}
           errorNotice={cardErrorNotice}
+          offline={offline}
           onConfirm={() => onConfirm()}
           onCancel={onCancel}
           confirmClass="btn-filled"
@@ -531,6 +562,7 @@ export function ConfirmationCard({
         cooldownDisabled={isCoolingDown}
         isBusy={isBusy}
         errorNotice={cardErrorNotice}
+        offline={offline}
         onConfirm={() => onConfirm()}
         onCancel={onCancel}
       />
@@ -545,6 +577,7 @@ export function ConfirmationCard({
         cooldownDisabled={isCoolingDown}
         isBusy={isBusy}
         errorNotice={cardErrorNotice}
+        offline={offline}
         onConfirm={() => onConfirm()}
         onCancel={onCancel}
       />
@@ -559,6 +592,7 @@ export function ConfirmationCard({
         cooldownDisabled={isCoolingDown}
         isBusy={isBusy}
         errorNotice={cardErrorNotice}
+        offline={offline}
         onConfirm={() => onConfirm()}
         onCancel={onCancel}
       />
@@ -587,6 +621,7 @@ export function ConfirmationCard({
           cooldownDisabled={isCoolingDown}
           isBusy={isBusy}
           errorNotice={cardErrorNotice}
+          offline={offline}
           confirmClass="btn-destructive"
           confirmIcon={<TrashIcon className="h-[18px] w-[18px]" />}
           onConfirm={() => onConfirm()}
@@ -623,6 +658,7 @@ export function ConfirmationCard({
           cooldownDisabled={isCoolingDown}
           isBusy={isBusy}
           errorNotice={cardErrorNotice}
+          offline={offline}
           confirmClass="btn-filled"
           confirmIcon={<CheckIcon className="h-[18px] w-[18px] [stroke-width:2.5]" />}
           onConfirm={() => onConfirm()}
@@ -683,6 +719,7 @@ export function ConfirmationCard({
           cooldownDisabled={isCoolingDown}
           isBusy={isBusy}
           errorNotice={cardErrorNotice}
+          offline={offline}
           confirmClass={isApprove ? "btn-filled" : "btn-destructive"}
           confirmIcon={
             isApprove ? (
@@ -748,6 +785,7 @@ export function ConfirmationCard({
           cooldownDisabled={isCoolingDown}
           isBusy={isBusy}
           errorNotice={cardErrorNotice}
+          offline={offline}
           confirmIcon={<WrenchIcon className="h-[18px] w-[18px]" />}
           onConfirm={() => onConfirm()}
           onCancel={onCancel}
@@ -791,6 +829,7 @@ export function ConfirmationCard({
           cooldownDisabled={isCoolingDown}
           isBusy={isBusy}
           errorNotice={cardErrorNotice}
+          offline={offline}
           confirmIcon={<SendIcon className="h-[18px] w-[18px]" />}
           onConfirm={() => onConfirm()}
           onCancel={onCancel}
@@ -837,6 +876,7 @@ export function ConfirmationCard({
           cooldownDisabled={isCoolingDown}
           isBusy={isBusy}
           errorNotice={cardErrorNotice}
+          offline={offline}
           confirmIcon={<SendIcon className="h-[18px] w-[18px]" />}
           onConfirm={() => onConfirm()}
           onCancel={onCancel}
@@ -889,6 +929,7 @@ export function ConfirmationCard({
           cooldownDisabled={isCoolingDown}
           isBusy={isBusy}
           errorNotice={cardErrorNotice}
+          offline={offline}
           confirmIcon={<ClockIcon className="h-[18px] w-[18px]" />}
           onConfirm={() => onConfirm()}
           onCancel={onCancel}
@@ -1011,6 +1052,7 @@ export function ConfirmationCard({
         cooldownDisabled={isCoolingDown}
         isBusy={isBusy}
         errorNotice={cardErrorNotice}
+        offline={offline}
         onConfirm={() => onConfirm(selected)}
         onCancel={onCancel}
       />
@@ -1024,6 +1066,7 @@ function DownloadConfirmationCard({
   cooldownDisabled,
   isBusy,
   errorNotice,
+  offline = false,
   onConfirm,
   onCancel,
 }: {
@@ -1032,6 +1075,7 @@ function DownloadConfirmationCard({
   cooldownDisabled?: boolean;
   isBusy?: boolean;
   errorNotice?: ReactNode;
+  offline?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
@@ -1068,6 +1112,7 @@ function DownloadConfirmationCard({
         cooldownDisabled={cooldownDisabled}
         isBusy={isBusy}
         errorNotice={errorNotice}
+        offline={offline}
         onConfirm={onConfirm}
         onCancel={onCancel}
       />
@@ -1081,6 +1126,7 @@ function SubtitleConfirmationCard({
   cooldownDisabled,
   isBusy,
   errorNotice,
+  offline = false,
   onConfirm,
   onCancel,
 }: {
@@ -1089,6 +1135,7 @@ function SubtitleConfirmationCard({
   cooldownDisabled?: boolean;
   isBusy?: boolean;
   errorNotice?: ReactNode;
+  offline?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
@@ -1153,6 +1200,7 @@ function SubtitleConfirmationCard({
         cooldownDisabled={cooldownDisabled}
         isBusy={isBusy}
         errorNotice={errorNotice}
+        offline={offline}
         onConfirm={onConfirm}
         onCancel={onCancel}
       />
@@ -1207,6 +1255,7 @@ function TimingConfirmationCard({
   cooldownDisabled,
   isBusy,
   errorNotice,
+  offline = false,
   onConfirm,
   onCancel,
 }: {
@@ -1215,6 +1264,7 @@ function TimingConfirmationCard({
   cooldownDisabled?: boolean;
   isBusy?: boolean;
   errorNotice?: ReactNode;
+  offline?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
@@ -1251,6 +1301,7 @@ function TimingConfirmationCard({
         cooldownDisabled={cooldownDisabled}
         isBusy={isBusy}
         errorNotice={errorNotice}
+        offline={offline}
         onConfirm={onConfirm}
         onCancel={onCancel}
       />

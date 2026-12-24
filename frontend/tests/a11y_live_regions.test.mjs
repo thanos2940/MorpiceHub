@@ -23,7 +23,7 @@ test("Chat.tsx and ChatHistorySheet.tsx expose mobile delete button (>=44px), up
   );
   assert.match(
     historySheet,
-    /className="flex h-12 w-12 shrink-0 items-center justify-center rounded-\[14px\] text-label-3 transition-colors hover:text-danger active:bg-danger\/\[0\.14\] active:text-danger-text"/,
+    /className="flex h-12 w-12 shrink-0 items-center justify-center rounded-\[14px\] text-label-3 transition-colors hover:text-danger active:bg-danger\/\[0\.14\] active:text-danger-text disabled:pointer-events-none disabled:opacity-35"/,
   );
 
   // Transcript wrapper must expose role="log" with aria-live="off"
