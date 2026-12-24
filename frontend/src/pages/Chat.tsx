@@ -31,8 +31,10 @@ import {
   isAbortError,
   peekApiCache,
   RequestTimeoutError,
+  resolveApiErrorCodeMessage,
   streamChat,
   subscribeApiTransport,
+  type ApiErrorTranslationNamespace,
   type ChatEvent,
   type ChatOption,
   type ChatWidget,
@@ -160,6 +162,7 @@ import {
   formatCooldownDuration,
   isCooldownErrorCode,
   parseCooldownSeconds,
+  type ChatActionErrorCode,
 } from "../utils/chatErrors";
 import {
   appendUniqueWidget,
@@ -177,21 +180,122 @@ import {
   type HydrateConfirmationNotices,
 } from "../utils/chatConfirmation";
 
+const CONFIRMATION_ERROR_NAMESPACES: readonly ApiErrorTranslationNamespace[] = [
+  "admin.errors",
+  "requests.errors",
+  "subtitles.errors",
+];
+
 export function resolveConfirmationErrorText(
   result: {
     error_code?: string;
     error_params?: Record<string, string | number>;
     message?: string;
+    maintenance?: boolean;
+    circuit_breaker_open?: boolean;
+    retry_after?: number;
   },
   t: TFunction,
 ): string {
+  const trimmedMessage = result.message?.trim() ?? "";
+  if (result.maintenance || result.circuit_breaker_open) {
+    if (trimmedMessage) {
+      return trimmedMessage;
+    }
+    if (
+      result.maintenance &&
+      !(
+        typeof result.retry_after === "number" &&
+        Number.isFinite(result.retry_after) &&
+        result.retry_after > 0
+      )
+    ) {
+      return t("admin.errors.service_in_maintenance", { defaultValue: t("common.error") });
+    }
+    return resolveApiErrorCodeMessage(
+      "service_temporarily_unavailable",
+      result.retry_after,
+      t,
+      "admin.errors",
+      t("common.error"),
+    );
+  }
   if (result.error_code) {
+    if (
+      result.error_code === "service_temporarily_unavailable" &&
+      typeof result.retry_after === "number" &&
+      Number.isFinite(result.retry_after) &&
+      result.retry_after > 0
+    ) {
+      return resolveApiErrorCodeMessage(
+        result.error_code,
+        result.retry_after,
+        t,
+        "admin.errors",
+        t("common.error"),
+      );
+    }
     return t(`admin.errors.${result.error_code}`, {
       ...(result.error_params ?? {}),
       defaultValue: t("common.error"),
     });
   }
-  return result.message || t("common.error");
+  if (trimmedMessage) {
+    return trimmedMessage;
+  }
+  if (
+    typeof result.retry_after === "number" &&
+    Number.isFinite(result.retry_after) &&
+    result.retry_after > 0
+  ) {
+    return resolveApiErrorCodeMessage(
+      "service_temporarily_unavailable",
+      result.retry_after,
+      t,
+      "admin.errors",
+      t("common.error"),
+    );
+  }
+  return t("common.error");
+}
+
+export function resolveConfirmationCatchError(
+  err: unknown,
+  classifiedCode: ChatActionErrorCode,
+  t: TFunction,
+): { error?: string; errorText?: string } {
+  if (classifiedCode !== "assistant_error" || !(err instanceof ApiError)) {
+    return { error: classifiedCode, errorText: undefined };
+  }
+
+  const errorCode = err.errorCode?.trim();
+  if (errorCode) {
+    for (const namespace of CONFIRMATION_ERROR_NAMESPACES) {
+      const localized = resolveApiErrorCodeMessage(
+        errorCode,
+        err.retryAfterSeconds,
+        t,
+        namespace,
+        "",
+      );
+      if (localized) {
+        return { error: undefined, errorText: localized };
+      }
+    }
+  }
+
+  if (
+    typeof err.retryAfterSeconds === "number" &&
+    Number.isFinite(err.retryAfterSeconds) &&
+    err.retryAfterSeconds > 0
+  ) {
+    return {
+      error: `assistant_unavailable:${Math.ceil(err.retryAfterSeconds)}`,
+      errorText: undefined,
+    };
+  }
+
+  return { error: classifiedCode, errorText: undefined };
 }
 
 interface PendingImage {
@@ -2871,10 +2975,7 @@ const ChatPage = memo(function ChatPage({
         const classifiedCode = classifyChatActionError(err, {
           fallbackCode: "assistant_error",
         });
-        const localizedAdminError =
-          classifiedCode === "assistant_error" && err instanceof ApiError && err.errorCode
-            ? t(`admin.errors.${err.errorCode}`, { defaultValue: "" })
-            : "";
+        const resolvedError = resolveConfirmationCatchError(err, classifiedCode, t);
         setMessages((current) =>
           current.map((m) =>
             m.id === messageId
@@ -2883,8 +2984,8 @@ const ChatPage = memo(function ChatPage({
                   confirmations: (m.confirmations ?? []).map((c) =>
                     c.token === token ? { ...c, state: "pending" as const } : c,
                   ),
-                  error: localizedAdminError ? undefined : classifiedCode,
-                  errorText: localizedAdminError || undefined,
+                  error: resolvedError.error,
+                  errorText: resolvedError.errorText,
                 }
               : m,
           ),

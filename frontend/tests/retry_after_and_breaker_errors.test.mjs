@@ -155,6 +155,8 @@ function makeDownload(overrides = {}) {
 if (!globalThis.window) {
   globalThis.window = globalThis;
 }
+globalThis.window.addEventListener ??= () => {};
+globalThis.window.removeEventListener ??= () => {};
 if (!globalThis.document) {
   globalThis.document = {
     documentElement: { lang: "en" },
@@ -170,11 +172,14 @@ let ApiError;
 let NetworkError;
 let clearApiCache;
 let parseRetryAfterHeader;
+let streamChat;
 let resolveAdminError;
 let resolvePlexLibrariesError;
 let useDownloadRemediation;
 let resolveRequestMutationError;
 let resolveSubtitleError;
+let resolveConfirmationErrorText;
+let resolveConfirmationCatchError;
 let usePlexSignIn;
 
 const originalFetch = globalThis.fetch;
@@ -191,6 +196,7 @@ before(async () => {
   const remediationMod = await server.ssrLoadModule("./src/hooks/useDownloadRemediation.ts");
   const requestsMod = await server.ssrLoadModule("./src/pages/Requests.tsx");
   const subtitlesMod = await server.ssrLoadModule("./src/pages/Subtitles.tsx");
+  const chatMod = await server.ssrLoadModule("./src/pages/Chat.tsx");
   const plexSignInMod = await server.ssrLoadModule("./src/hooks/usePlexSignIn.ts");
 
   i18n = i18nMod.default;
@@ -199,11 +205,14 @@ before(async () => {
   NetworkError = apiMod.NetworkError;
   clearApiCache = apiMod.clearApiCache;
   parseRetryAfterHeader = apiMod.parseRetryAfterHeader;
+  streamChat = apiMod.streamChat;
   resolveAdminError = adminLocMod.resolveAdminError;
   resolvePlexLibrariesError = adminLocMod.resolvePlexLibrariesError;
   useDownloadRemediation = remediationMod.useDownloadRemediation;
   resolveRequestMutationError = requestsMod.resolveRequestMutationError;
   resolveSubtitleError = subtitlesMod.resolveSubtitleError;
+  resolveConfirmationErrorText = chatMod.resolveConfirmationErrorText;
+  resolveConfirmationCatchError = chatMod.resolveConfirmationCatchError;
   usePlexSignIn = plexSignInMod.usePlexSignIn;
 });
 
@@ -819,6 +828,237 @@ describe("usePlexSignIn maintenance and Retry-After handling", () => {
     } finally {
       hook.unmount();
       env.restore();
+    }
+  });
+});
+
+describe("Chat maintenance messages, confirmation catch Retry-After, and streamChat Retry-After", () => {
+  it("resolveConfirmationErrorText preserves maintenance and open-breaker messages over fallback error_code", async () => {
+    for (const lng of ["en", "el"]) {
+      await i18n.changeLanguage(lng);
+      const t = i18n.t.bind(i18n);
+
+      const maintenanceMsg =
+        lng === "el"
+          ? "Το Radarr βρίσκεται σε προγραμματισμένη συντήρηση."
+          : "Radarr is currently in scheduled maintenance.";
+      assert.equal(
+        resolveConfirmationErrorText(
+          {
+            maintenance: true,
+            message: maintenanceMsg,
+            error_code: "approval_action_failed",
+          },
+          t,
+        ),
+        maintenanceMsg,
+      );
+
+      const breakerMsg =
+        lng === "el"
+          ? "Το Radarr κάνει ένα μικρό διάλειμμα. Δοκίμασε ξανά σε 30δ."
+          : "Radarr is temporarily paused. Try again in 30s.";
+      assert.equal(
+        resolveConfirmationErrorText(
+          {
+            circuit_breaker_open: true,
+            retry_after: 30,
+            message: breakerMsg,
+            error_code: "approval_action_failed",
+          },
+          t,
+        ),
+        breakerMsg,
+      );
+
+      // Breaker without message formats retry_after with localized cooldown copy
+      assert.equal(
+        resolveConfirmationErrorText(
+          {
+            circuit_breaker_open: true,
+            retry_after: 22,
+            message: "",
+            error_code: "approval_action_failed",
+          },
+          t,
+        ),
+        t("admin.errors.service_temporarily_unavailable_retry", { seconds: 22 }),
+      );
+
+      // Maintenance without message or retry_after falls back to localized maintenance copy
+      assert.equal(
+        resolveConfirmationErrorText(
+          {
+            maintenance: true,
+            message: "",
+            error_code: "approval_action_failed",
+          },
+          t,
+        ),
+        t("admin.errors.service_in_maintenance"),
+      );
+
+      // Unknown non-maintenance error_code still falls back cleanly to common.error
+      assert.equal(
+        resolveConfirmationErrorText(
+          {
+            error_code: "unknown_future_code",
+            message: "Raw English error",
+          },
+          t,
+        ),
+        t("common.error"),
+      );
+    }
+  });
+
+  it("resolveConfirmationCatchError formats ApiError.retryAfterSeconds and resolves across error namespaces", async () => {
+    for (const lng of ["en", "el"]) {
+      await i18n.changeLanguage(lng);
+      const t = i18n.t.bind(i18n);
+
+      // Breaker errorCode with positive Retry-After -> localized cooldown text
+      const breakerRes = resolveConfirmationCatchError(
+        new ApiError(503, "Radarr circuit breaker open", "service_temporarily_unavailable", 35),
+        "assistant_error",
+        t,
+      );
+      assert.deepEqual(breakerRes, {
+        error: undefined,
+        errorText: t("admin.errors.service_temporarily_unavailable_retry", { seconds: 35 }),
+      });
+
+      // Non-admin error namespace (requests.errors)
+      const reqRes = resolveConfirmationCatchError(
+        new ApiError(403, "Requests disabled", "requests_disabled"),
+        "assistant_error",
+        t,
+      );
+      assert.deepEqual(reqRes, {
+        error: undefined,
+        errorText: t("requests.errors.requests_disabled"),
+      });
+
+      // Positive Retry-After with no/unknown errorCode -> assistant_unavailable:<seconds>
+      const cooldownRes = resolveConfirmationCatchError(
+        new ApiError(503, "Overloaded", undefined, 19),
+        "assistant_error",
+        t,
+      );
+      assert.deepEqual(cooldownRes, {
+        error: "assistant_unavailable:19",
+        errorText: undefined,
+      });
+
+      // Non-assistant_error classifications (e.g. 401) are preserved untouched
+      const unauthRes = resolveConfirmationCatchError(
+        new ApiError(401, "Session expired"),
+        "unauthorized",
+        t,
+      );
+      assert.deepEqual(unauthRes, {
+        error: "unauthorized",
+        errorText: undefined,
+      });
+    }
+  });
+
+  it("streamChat parses Retry-After headers on 429 and 503 while preserving offline and 502/504 fallbacks", async () => {
+    // 429 with Retry-After integer header when detail.retry_after is absent
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ detail: "Too many requests" }), {
+        status: 429,
+        headers: {
+          "Content-Type": "application/json",
+          "Retry-After": "42",
+        },
+      });
+    let events = [];
+    await streamChat({ message: "hi", onEvent: (ev) => events.push(ev) });
+    assert.deepEqual(events, [{ type: "error", code: "rate_limited:42" }]);
+
+    // 429 with HTTP-date Retry-After header when body is not JSON
+    const future429Date = new Date(Date.now() + 30_000).toUTCString();
+    globalThis.fetch = async () =>
+      new Response("rate limited", {
+        status: 429,
+        headers: { "Retry-After": future429Date },
+      });
+    events = [];
+    await streamChat({ message: "hi", onEvent: (ev) => events.push(ev) });
+    assert.equal(events.length, 1);
+    assert.equal(events[0].type, "error");
+    const rateSeconds = Number(events[0].code.replace("rate_limited:", ""));
+    assert.ok(
+      events[0].code.startsWith("rate_limited:") && rateSeconds >= 28 && rateSeconds <= 31,
+      `Expected rate_limited near 30s, got ${events[0].code}`,
+    );
+
+    // 503 with integer Retry-After header -> assistant_unavailable:<seconds>
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ detail: "Circuit breaker open" }), {
+        status: 503,
+        headers: {
+          "Content-Type": "application/json",
+          "Retry-After": "27",
+        },
+      });
+    events = [];
+    await streamChat({ message: "hi", onEvent: (ev) => events.push(ev) });
+    assert.deepEqual(events, [{ type: "error", code: "assistant_unavailable:27" }]);
+
+    // 503 with HTTP-date Retry-After header -> assistant_unavailable:<seconds>
+    const future503Date = new Date(Date.now() + 20_000).toUTCString();
+    globalThis.fetch = async () =>
+      new Response("service unavailable", {
+        status: 503,
+        headers: { "Retry-After": future503Date },
+      });
+    events = [];
+    await streamChat({ message: "hi", onEvent: (ev) => events.push(ev) });
+    assert.equal(events.length, 1);
+    const unavailSeconds = Number(events[0].code.replace("assistant_unavailable:", ""));
+    assert.ok(
+      events[0].code.startsWith("assistant_unavailable:") &&
+        unavailSeconds >= 18 &&
+        unavailSeconds <= 21,
+      `Expected assistant_unavailable near 20s, got ${events[0].code}`,
+    );
+
+    // 503 with detail.retry_after and no Retry-After header -> assistant_unavailable:<seconds>
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ detail: { retry_after: 15 } }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" },
+      });
+    events = [];
+    await streamChat({ message: "hi", onEvent: (ev) => events.push(ev) });
+    assert.deepEqual(events, [{ type: "error", code: "assistant_unavailable:15" }]);
+
+    // 503 with bodyError === "offline" keeps assistant_unreachable even if Retry-After is present
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ error: "offline" }), {
+        status: 503,
+        headers: {
+          "Content-Type": "application/json",
+          "Retry-After": "30",
+        },
+      });
+    events = [];
+    await streamChat({ message: "hi", onEvent: (ev) => events.push(ev) });
+    assert.deepEqual(events, [{ type: "error", code: "assistant_unreachable" }]);
+
+    // 503 with Retry-After: 0 or malformed header, and 502/504 -> assistant_unreachable
+    for (const [status, headers] of [
+      [503, { "Retry-After": "0" }],
+      [503, { "Retry-After": "not-a-date" }],
+      [502, { "Retry-After": "25" }],
+      [504, { "Retry-After": "25" }],
+    ]) {
+      globalThis.fetch = async () => new Response("error", { status, headers });
+      events = [];
+      await streamChat({ message: "hi", onEvent: (ev) => events.push(ev) });
+      assert.deepEqual(events, [{ type: "error", code: "assistant_unreachable" }]);
     }
   });
 });
