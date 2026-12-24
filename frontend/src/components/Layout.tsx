@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
   type MouseEvent,
+  type PointerEvent,
   type ReactNode,
   type RefObject,
 } from "react";
@@ -33,6 +34,12 @@ import {
   type TabSwipeLeadingHandler,
 } from "../hooks/useTabSwipe";
 import { setOwnerNameVariable } from "../i18n";
+import {
+  createHoverPrefetchController,
+  isSameRouteTarget,
+  type HoverPrefetchController,
+  type RouteIntentPrefetchOptions,
+} from "../prefetch";
 import { isIOS } from "../utils/platform";
 import { clearPushSyncFingerprint, syncPush } from "../utils/push";
 import { scrollElementTo } from "../utils/scroll";
@@ -92,8 +99,8 @@ export default function Layout({
   prefetchRoute,
 }: {
   children: ReactNode;
-  /** Warms a tab's code before a swipe lands on it. */
-  prefetchRoute?: (path: string) => void;
+  /** Warms a tab's code and primary data on navigation intent or swipe. */
+  prefetchRoute?: (path: string, options?: RouteIntentPrefetchOptions) => void;
 }) {
   const { t } = useTranslation();
   const { user, sessionExpired } = useAuth();
@@ -292,6 +299,40 @@ export default function Layout({
     // The routes are fixed; only their labels follow the language.
     [],
   );
+  const hoverPrefetchRef = useRef<HoverPrefetchController | null>(null);
+  useEffect(() => () => hoverPrefetchRef.current?.cancel(), []);
+
+  const triggerPrefetch = useCallback(
+    (to: string) => {
+      if (!prefetchRoute) return;
+      if (isSameRouteTarget(to, location.pathname, location.search)) return;
+      prefetchRoute(to, { isAdmin });
+    },
+    [prefetchRoute, location.pathname, location.search, isAdmin],
+  );
+
+  const getNavPrefetchHandlers = (to: string) => ({
+    onPointerEnter: (event: PointerEvent<HTMLAnchorElement>) => {
+      if (event.pointerType === "touch") return;
+      if (!prefetchRoute || isSameRouteTarget(to, location.pathname, location.search)) return;
+      if (!hoverPrefetchRef.current) {
+        hoverPrefetchRef.current = createHoverPrefetchController();
+      }
+      hoverPrefetchRef.current.schedule(to, triggerPrefetch);
+    },
+    onPointerLeave: () => {
+      hoverPrefetchRef.current?.cancel(to);
+    },
+    onFocus: () => {
+      hoverPrefetchRef.current?.cancel();
+      triggerPrefetch(to);
+    },
+    onTouchStart: () => {
+      hoverPrefetchRef.current?.cancel();
+      triggerPrefetch(to);
+    },
+  });
+
   useTabSwipe({
     mainRef,
     pillRef: mobilePillRef,
@@ -299,7 +340,7 @@ export default function Layout({
     index: swipeRoutes.indexOf(location.pathname),
     navigate,
     leading: swipeLeadingRef,
-    prefetch: prefetchRoute,
+    prefetch: triggerPrefetch,
   });
 
   // Tapping the tab you are already on goes back to the top of it, as on
@@ -330,6 +371,7 @@ export default function Layout({
         <NavLink
           to="/"
           onClick={onTabClick("/")}
+          {...getNavPrefetchHandlers("/")}
           className="flex items-center gap-3 px-5 pb-4 pt-6 transition-opacity hover:opacity-80"
         >
           <BrandMark />
@@ -357,6 +399,7 @@ export default function Layout({
                     to={to}
                     end={end}
                     onClick={onTabClick(to)}
+                    {...getNavPrefetchHandlers(to)}
                     className={({ isActive }) =>
                       [
                         "relative flex h-11 items-center gap-3 rounded-xl px-3 text-callout font-medium transition-colors duration-200",
@@ -397,6 +440,7 @@ export default function Layout({
         <div className="border-t border-sep p-3">
           <NavLink
             to="/account"
+            {...getNavPrefetchHandlers("/account")}
             className={({ isActive }) =>
               `flex items-center gap-3 rounded-xl px-2.5 py-2 transition-colors ${
                 isActive ? "bg-fill-2" : "hover:bg-fill"
@@ -474,6 +518,7 @@ export default function Layout({
                   end={end}
                   tabIndex={keyboardOpen ? -1 : undefined}
                   onClick={onTabClick(to)}
+                  {...getNavPrefetchHandlers(to)}
                   className="tab-item relative"
                   data-active={active}
                 >
@@ -496,6 +541,7 @@ export default function Layout({
               to="/account"
               tabIndex={keyboardOpen ? -1 : undefined}
               onClick={onTabClick("/account")}
+              {...getNavPrefetchHandlers("/account")}
               className="tab-item relative"
               data-active={accountActive}
               aria-current={accountActive ? "page" : undefined}

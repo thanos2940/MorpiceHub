@@ -2,9 +2,16 @@ import { Suspense, lazy, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 
-import { api } from "./api";
-import { prefetchAppConfig } from "./appConfig";
 import { hasSignedInHint, useAuth } from "./auth";
+import {
+  prefetchBootData,
+  prefetchRouteChunk,
+  prefetchRouteIntent,
+  resolveRouteChunkKey,
+  type BootDataPrefetchOptions,
+  type RouteChunkKey,
+  type RouteIntentPrefetchOptions,
+} from "./prefetch";
 import { Ambient } from "./components/Ambient";
 import ErrorBoundary from "./components/ErrorBoundary";
 import Layout, { BrandMark } from "./components/Layout";
@@ -24,129 +31,16 @@ const GuidesPage = lazy(() => import("./pages/Guides"));
 const AdminPage = lazy(() => import("./pages/Admin"));
 const AccountPage = lazy(() => import("./pages/Account"));
 
-export type RouteChunkKey =
-  | "chat"
-  | "login"
-  | "requests"
-  | "subtitles"
-  | "account"
-  | "admin"
-  | "guides";
-
-const ROUTE_PREFETCHERS: Record<RouteChunkKey, () => Promise<unknown>> = {
-  chat: () => import("./pages/Chat"),
-  login: () => import("./pages/Login"),
-  requests: () => import("./pages/Requests"),
-  subtitles: () => import("./pages/Subtitles"),
-  account: () => import("./pages/Account"),
-  admin: () => import("./pages/Admin"),
-  guides: () => import("./pages/Guides"),
+export {
+  prefetchBootData,
+  prefetchRouteChunk,
+  resolveRouteChunkKey,
+  type BootDataPrefetchOptions,
+  type RouteChunkKey,
 };
 
-/**
- * Resolve the route chunk key for a router-relative pathname so we can
- * prefetch the target lazy module in parallel with GET /api/auth/me.
- */
-export function resolveRouteChunkKey(pathname: string): RouteChunkKey | null {
-  const normalized =
-    pathname.length > 1 && pathname.endsWith("/")
-      ? pathname.slice(0, -1)
-      : pathname || "/";
-
-  if (normalized === "/") return "chat";
-  if (normalized === "/login") return "login";
-  if (normalized === "/requests") return "requests";
-  if (normalized === "/subtitles") return "subtitles";
-  if (normalized === "/account") return "account";
-  if (normalized === "/status") return "admin";
-  if (normalized === "/admin") return "admin";
-  if (normalized === "/guides" || normalized.startsWith("/guides/")) return "guides";
-  return null;
-}
-
-const PUBLIC_ROUTE_CHUNK_KEYS = new Set<RouteChunkKey>(["login", "guides"]);
-
-export function prefetchRouteChunk(
-  pathname: string,
-  prefetchers: Partial<Record<RouteChunkKey, () => Promise<unknown>>> = ROUTE_PREFETCHERS,
-  signedInHint: boolean = hasSignedInHint(),
-): Promise<unknown> | null {
-  const key = resolveRouteChunkKey(pathname);
-  if (!key) return null;
-
-  let targetKey: RouteChunkKey | null = key;
-  if (!PUBLIC_ROUTE_CHUNK_KEYS.has(key) && !signedInHint) {
-    // Signed-out visits to "/" land on Login once /api/auth/me returns 401;
-    // skip Chat and other authenticated chunks to avoid bandwidth contention.
-    targetKey = key === "chat" ? "login" : null;
-  }
-  if (!targetKey) return null;
-
-  const loader = prefetchers[targetKey];
-  if (!loader) return null;
-  // Swallow network/offline rejections during speculative prefetch; React.lazy
-  // and ErrorBoundary will handle real load failures once auth settles.
-  return loader().catch(() => undefined);
-}
-
-export interface BootDataPrefetchOptions {
-  signedInHint?: boolean;
-  online?: boolean;
-}
-
-/**
- * Prefetch public app config and signed-in-hinted shell + active route GETs
- * in parallel with GET /api/auth/me so mounted screens read warm cache entries
- * or join in-flight promises instead of waiting for a second round trip.
- */
-const DESKTOP_MEDIA_QUERY = "(min-width: 1024px)";
-
-export function prefetchBootData(
-  pathname: string,
-  options: BootDataPrefetchOptions = {},
-): Promise<unknown> | null {
-  const online =
-    options.online ?? (typeof navigator === "undefined" || navigator.onLine !== false);
-  if (!online) return null;
-
-  const signedInHint = options.signedInHint ?? hasSignedInHint();
-  const tasks: Promise<unknown>[] = [prefetchAppConfig()];
-
-  if (signedInHint) {
-    const key = resolveRouteChunkKey(pathname);
-    if (key && key !== "login") {
-      if (key !== "subtitles") {
-        tasks.push(api.unseenSubtitles().catch(() => undefined));
-      }
-      if (key === "chat") {
-        tasks.push(
-          api.myStatus().catch(() => undefined),
-          api.downloads().catch(() => undefined),
-        );
-        // Only the desktop sidebar shows History straight away. Phones load it
-        // when the drawer opens, and the landing alerts wait for idle time.
-        if (typeof window !== "undefined" && window.matchMedia?.(DESKTOP_MEDIA_QUERY).matches) {
-          tasks.push(api.conversations().catch(() => undefined));
-        }
-      } else if (key === "requests") {
-        tasks.push(
-          api.myRequests().catch(() => undefined),
-          api.mySubtitles().catch(() => undefined),
-          api.leavingSoon().catch(() => undefined),
-        );
-      } else if (key === "subtitles") {
-        tasks.push(api.mySubtitles().catch(() => undefined));
-      } else if (key === "admin") {
-        tasks.push(api.adminOverview().catch(() => undefined));
-      }
-    }
-  }
-
-  return Promise.all(tasks).then(() => undefined);
-}
-
-function prefetchTabRoute(pathname: string): void {
-  void prefetchRouteChunk(pathname);
+function prefetchTabRoute(pathname: string, options?: RouteIntentPrefetchOptions): void {
+  void prefetchRouteIntent(pathname, options);
 }
 
 export function shouldHoldOfflineSession(
@@ -237,8 +131,8 @@ export default function App() {
   // GET /api/auth/me so mounted screens read warm cache or in-flight promises.
   useEffect(() => {
     if (!loading) return;
-    void prefetchBootData(location.pathname);
-  }, [loading, location.pathname]);
+    void prefetchBootData(location.pathname, location.search);
+  }, [loading, location.pathname, location.search]);
 
   // Latch hasVisitedChat on the first signed-in visit to "/" and clear it on
   // sign-out so a later sign-in on a non-chat deep link never mounts a stale

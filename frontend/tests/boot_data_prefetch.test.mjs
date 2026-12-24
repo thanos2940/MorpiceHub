@@ -63,10 +63,14 @@ function mockPayloadForPath(url) {
   if (url.endsWith("/api/status/downloads")) return { available: true, downloads: [] };
   if (url.endsWith("/api/requests/me")) return { requests: [], has_more: false };
   if (url.endsWith("/api/subtitles/me")) return { configured: true, language: "el", requests: [] };
+  if (url.endsWith("/api/subtitles/recent")) return { items: [], degraded: {}, maintenance: [] };
   if (url.endsWith("/api/requests/leaving-soon")) return { configured: true, items: [] };
   if (url.endsWith("/api/admin/overview")) {
     return { open_escalations: 1, pending_approvals: 2, active_streams: 0 };
   }
+  if (url.endsWith("/api/admin/escalations")) return { escalations: [] };
+  if (url.endsWith("/api/admin/approvals")) return { configured: true, approvals: [] };
+  if (url.endsWith("/api/admin/sessions")) return { available: true, sessions: [] };
   throw new Error(`Unexpected URL in test: ${url}`);
 }
 
@@ -229,28 +233,31 @@ test(
       },
       {
         pathname: "/subtitles",
-        expected: ["/api/config", "/api/subtitles/me"],
+        expected: ["/api/config", "/api/subtitles/me", "/api/subtitles/recent"],
         mountConsumers: async () => {
           await appConfigMod.prefetchAppConfig();
           await apiMod.api.mySubtitles({ revalidate: "await" });
+          await apiMod.api.recentSubtitles();
         },
       },
       {
         pathname: "/admin",
-        expected: ["/api/config", "/api/subtitles/unseen", "/api/admin/overview"],
+        expected: ["/api/config", "/api/subtitles/unseen", "/api/admin/overview", "/api/admin/escalations"],
         mountConsumers: async () => {
           await appConfigMod.prefetchAppConfig();
           await apiMod.api.unseenSubtitles({ revalidate: "await" });
           await apiMod.api.adminOverview({ revalidate: "await" });
+          await apiMod.api.escalations();
         },
       },
       {
         pathname: "/status",
-        expected: ["/api/config", "/api/subtitles/unseen", "/api/admin/overview"],
+        expected: ["/api/config", "/api/subtitles/unseen", "/api/admin/overview", "/api/admin/sessions"],
         mountConsumers: async () => {
           await appConfigMod.prefetchAppConfig();
           await apiMod.api.unseenSubtitles({ revalidate: "await" });
           await apiMod.api.adminOverview({ revalidate: "await" });
+          await apiMod.api.adminSessions();
         },
       },
     ];
@@ -445,8 +452,8 @@ test("round-trip measurement: boot prefetch reduces cold-start serial API rounds
 
   assert.match(
     appSrc,
-    /useEffect\(\(\)\s*=>\s*\{\s*if\s*\(!loading\)\s*return;\s*void\s+prefetchBootData\(location\.pathname\);\s*\},\s*\[loading,\s*location\.pathname\]\)/,
-    "App.tsx must invoke prefetchBootData(location.pathname) while auth is loading",
+    /useEffect\(\(\)\s*=>\s*\{\s*if\s*\(!loading\)\s*return;\s*void\s+prefetchBootData\(location\.pathname,\s*location\.search\);\s*\},\s*\[loading,\s*location\.pathname,\s*location\.search\]\)/,
+    "App.tsx must invoke prefetchBootData(location.pathname, location.search) while auth is loading",
   );
   assert.match(
     appConfigSrc,
