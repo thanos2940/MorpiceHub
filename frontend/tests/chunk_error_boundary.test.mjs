@@ -657,11 +657,11 @@ test("main.tsx, Layout.tsx, ChatWidgets.tsx, Chat.tsx, PWAInstallPrompt.tsx, Adm
     "Chat.tsx must wrap LazyToast in silent ChunkErrorBoundary with SilentToastAnnouncer",
   );
 
-  // PWAInstallPrompt.tsx wraps PWAInstallModal with active={showModal}
+  // PWAInstallPrompt.tsx wraps PWAInstallModal in LazySheetSlot
   assert.match(
     pwaPromptSrc,
-    /<ChunkErrorBoundary[\s\S]*?variant="silent"[\s\S]*?active=\{showModal\}[\s\S]*?onRetry=\{PWAInstallModal\.reset\}[\s\S]*?<PWAInstallModal/,
-    "PWAInstallPrompt.tsx must wrap PWAInstallModal in ChunkErrorBoundary with active={showModal}",
+    /<LazySheetSlot[\s\S]*?chunk=\{PWAInstallModal\}[\s\S]*?open=\{showModal\}[\s\S]*?onClose=\{[\s\S]*?setShowModal\(false\)[\s\S]*?\}[\s\S]*?<PWAInstallModal/,
+    "PWAInstallPrompt.tsx must wrap PWAInstallModal in LazySheetSlot",
   );
 
   // Admin.tsx and InteractiveGuideViewer.tsx reuse ChunkErrorBoundary
@@ -738,6 +738,189 @@ test("page-level lazy sheets, toasts and prompts are isolated so a failed chunk 
       count(/onRetry=\{NotifyPrompt\.reset\}/g),
       `${page}: the lazy notification prompt needs a silent boundary`,
     );
+  }
+});
+
+test("PWAInstallBanner shows overlay fallback on rejected PWAInstallModal load, dismisses cleanly, and retries on tap", async () => {
+  const modalPath = path.join(frontendDir, "src", "components", "PWAInstallModal.tsx");
+  const mockState = { attempts: 0, fail: true, invalidate: () => {} };
+  globalThis.__pwaInstallModalMock = mockState;
+
+  const mockServer = await createServer({
+    root: frontendDir,
+    server: { middlewareMode: true, hmr: false, ws: false },
+    optimizeDeps: { noDiscovery: true },
+    appType: "custom",
+    logLevel: "silent",
+    plugins: [
+      {
+        name: "mock-flaky-pwa-install-modal",
+        enforce: "pre",
+        load(id) {
+          const cleanId = id.split("?")[0];
+          if (cleanId === modalPath) {
+            return `
+import React from "react";
+const state = globalThis.__pwaInstallModalMock;
+state.attempts += 1;
+if (state.fail) {
+  setTimeout(() => state.invalidate(), 0);
+  throw new Error("PWAInstallModal chunk 503");
+}
+export function PWAInstallModal({ isOpen, onClose }) {
+  if (!isOpen) return null;
+  return React.createElement(
+    "div",
+    { role: "dialog", "data-pwa-modal": "open" },
+    React.createElement("button", { type: "button", onClick: onClose }, "Done"),
+  );
+}
+`;
+          }
+          return null;
+        },
+      },
+    ],
+  });
+  mockState.invalidate = () => {
+    const mod = mockServer.moduleGraph.getModuleById(modalPath);
+    if (mod) mockServer.moduleGraph.invalidateModule(mod);
+  };
+
+  const prevLocalStorage = globalThis.localStorage;
+  const store = new Map([["morpice_visits", "1"]]);
+  globalThis.localStorage = {
+    getItem(k) {
+      return store.has(k) ? store.get(k) : null;
+    },
+    setItem(k, v) {
+      store.set(k, String(v));
+    },
+    removeItem(k) {
+      store.delete(k);
+    },
+  };
+
+  try {
+    await withDom(async ({ dom, container, root }) => {
+      dom.win.matchMedia = () => ({ matches: false });
+
+      const i18nMod = await mockServer.ssrLoadModule("/src/i18n.ts");
+      await i18nMod.default.changeLanguage("en");
+      const { PWAInstallBanner } = await mockServer.ssrLoadModule(
+        "/src/components/PWAInstallPrompt.tsx",
+      );
+
+      await act(async () => {
+        root.render(React.createElement(PWAInstallBanner));
+      });
+
+      // Modal chunk must not load before the user taps the install button.
+      assert.equal(mockState.attempts, 0, "PWAInstallModal should stay unloaded before first tap");
+
+      const findHowBtn = () =>
+        dom.findAll(
+          container,
+          (el) => el.tagName === "BUTTON" && el.textContent === "How",
+        )[0];
+
+      const howBtn = findHowBtn();
+      assert.ok(howBtn, "PWAInstallBanner install button should render on second visit");
+
+      const waitFor = async (pred, timeoutMs = 2000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (pred()) return;
+          await act(async () => {
+            await new Promise((r) => setTimeout(r, 10));
+          });
+        }
+      };
+
+      // First tap: chunk fails -> overlay alert renders with Retry & Close.
+      await act(async () => {
+        howBtn.click();
+      });
+      await waitFor(
+        () => dom.findAll(container, (el) => el.getAttribute("role") === "alert").length === 1,
+      );
+
+      assert.equal(mockState.attempts, 1, "first tap should attempt to load PWAInstallModal");
+      let alerts = dom.findAll(container, (el) => el.getAttribute("role") === "alert");
+      assert.equal(alerts.length, 1, "rejected PWAInstallModal load must show overlay alert");
+      assert.match(alerts[0].textContent, /Couldn't load this view/);
+      assert.doesNotMatch(alerts[0].textContent, /chunk 503/, "must not leak raw error text");
+
+      // Dismiss overlay -> closes overlay and resets showModal so repeat tap is not a no-op.
+      const closeBtn = dom.findAll(
+        container,
+        (el) => el.tagName === "BUTTON" && el.textContent === "Close",
+      )[0];
+      assert.ok(closeBtn, "overlay fallback must provide a Close button");
+
+      await act(async () => {
+        closeBtn.click();
+      });
+      await waitFor(
+        () => dom.findAll(container, (el) => el.getAttribute("role") === "alert").length === 0,
+      );
+
+      alerts = dom.findAll(container, (el) => el.getAttribute("role") === "alert");
+      assert.equal(alerts.length, 0, "dismissing overlay must hide the error card");
+
+      // Second tap on banner button while still offline -> retries chunk load and shows overlay again.
+      mockState.invalidate();
+      const attemptsBeforeReopen = mockState.attempts;
+      await act(async () => {
+        findHowBtn().click();
+      });
+      await waitFor(
+        () =>
+          mockState.attempts > attemptsBeforeReopen &&
+          dom.findAll(container, (el) => el.getAttribute("role") === "alert").length === 1,
+      );
+
+      assert.ok(
+        mockState.attempts > attemptsBeforeReopen,
+        "tapping banner button after dismiss must retry chunk load",
+      );
+      alerts = dom.findAll(container, (el) => el.getAttribute("role") === "alert");
+      assert.equal(alerts.length, 1, "second rejection should show overlay alert again");
+
+      // Network recovers -> clicking Try again inside the overlay retries and opens the modal.
+      mockState.fail = false;
+      mockState.invalidate();
+      const attemptsBeforeRetry = mockState.attempts;
+      const retryBtn = dom.findAll(
+        container,
+        (el) => el.tagName === "BUTTON" && el.textContent === "Try again",
+      )[0];
+      assert.ok(retryBtn, "overlay fallback must provide a Try again button");
+
+      await act(async () => {
+        retryBtn.click();
+      });
+      await waitFor(
+        () => dom.findAll(container, (el) => el.getAttribute("data-pwa-modal") === "open").length === 1,
+      );
+
+      assert.equal(
+        mockState.attempts,
+        attemptsBeforeRetry + 1,
+        "clicking Try again must trigger a fresh chunk load",
+      );
+      alerts = dom.findAll(container, (el) => el.getAttribute("role") === "alert");
+      assert.equal(alerts.length, 0, "overlay alert should clear after successful retry");
+      const dialogs = dom.findAll(
+        container,
+        (el) => el.getAttribute("data-pwa-modal") === "open",
+      );
+      assert.equal(dialogs.length, 1, "PWAInstallModal must render open once chunk load succeeds");
+    });
+  } finally {
+    delete globalThis.__pwaInstallModalMock;
+    globalThis.localStorage = prevLocalStorage;
+    await mockServer.close();
   }
 });
 
