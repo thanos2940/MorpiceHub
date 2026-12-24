@@ -27,6 +27,7 @@ from starlette.staticfiles import NotModifiedResponse
 from starlette.types import Receive, Scope, Send
 
 from app import __version__
+from app.agent.gemini import gemini
 from app.config import REPO_ROOT, settings
 from app.db import init_db
 from app.errors import StructuredHTTPException, integration_error_response
@@ -101,13 +102,30 @@ async def lifespan(_app: FastAPI):
     housekeeping_task = asyncio.create_task(housekeeping_loop())
     updater_task = asyncio.create_task(auto_update_loop())
 
-    yield
-    subtitle_poller.cancel()
-    ready_poller.cancel()
-    throttle_task.cancel()
-    housekeeping_task.cancel()
-    updater_task.cancel()
-    await close_http_client()
+    try:
+        yield
+    finally:
+        subtitle_poller.cancel()
+        ready_poller.cancel()
+        throttle_task.cancel()
+        housekeeping_task.cancel()
+        updater_task.cancel()
+        await asyncio.gather(
+            subtitle_poller,
+            ready_poller,
+            throttle_task,
+            housekeeping_task,
+            updater_task,
+            return_exceptions=True,
+        )
+        try:
+            await close_http_client()
+        except Exception:
+            log.warning("Failed to close shared HTTP client on shutdown", exc_info=True)
+        try:
+            await gemini.aclose()
+        except Exception:
+            log.warning("Failed to close Gemini HTTP client on shutdown", exc_info=True)
 
 
 _SIDECAR_ENCODINGS: tuple[tuple[str, str], ...] = (("br", ".br"), ("gzip", ".gz"))

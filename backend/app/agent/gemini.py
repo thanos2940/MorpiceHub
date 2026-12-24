@@ -473,6 +473,24 @@ class GeminiClient:
     def configured(self) -> bool:
         return bool(self.api_key)
 
+    async def aclose(self) -> None:
+        """Close the dedicated httpx connection pool if open on the active loop."""
+        client = self._httpx_client
+        owner_loop = self._loop
+        try:
+            if client is not None and not client.is_closed:
+                running_loop = asyncio.get_running_loop()
+                if owner_loop is None or owner_loop is running_loop:
+                    try:
+                        await client.aclose()
+                    except Exception:
+                        pass
+        finally:
+            self._httpx_client = None
+            self._sdk_client = None
+            self._sdk_key = None
+            self._loop = None
+
     async def _get_sdk_client(self) -> genai.Client:
         """Build or reuse a dedicated Gemini `genai.Client` for the current loop."""
         loop = asyncio.get_running_loop()
@@ -481,15 +499,6 @@ class GeminiClient:
             or self._httpx_client.is_closed
             or self._loop is not loop
         ):
-            if (
-                self._httpx_client is not None
-                and not self._httpx_client.is_closed
-                and self._loop is loop
-            ):
-                try:
-                    await self._httpx_client.aclose()
-                except Exception:
-                    pass
             self._httpx_client = httpx.AsyncClient(
                 timeout=httpx.Timeout(120.0, connect=10.0),
                 limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
