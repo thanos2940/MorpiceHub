@@ -256,7 +256,7 @@ test("PullToRefresh locks to vertical pulls and rejects horizontal, diagonal, an
   const ptrSrc = readSrc("components/PullToRefresh.tsx");
   assert.match(ptrSrc, /startX = touch\.clientX/);
   assert.match(ptrSrc, /startY = touch\.clientY/);
-  assert.match(ptrSrc, /addEventListener\("touchmove", onMove, \{ passive: true \}\)/);
+  assert.match(ptrSrc, /\["touchmove", onMove as EventListener\][\s\S]*?addEventListener\(type, handler, \{ passive: true \}\)/);
 });
 
 function createGestureTestEnv({

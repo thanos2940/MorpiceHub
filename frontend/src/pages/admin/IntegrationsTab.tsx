@@ -6,7 +6,7 @@ import { CheckIcon, RefreshIcon, Spinner, XIcon } from "../../components/Icons";
 import { Switch } from "../../components/Switch";
 import type { ToastData } from "../../components/Toast";
 import { resolveAdminError, resolveProbeError } from "../../utils/adminLocalization";
-import { formatIntegrationName } from "../../utils/statusMappers";
+import { formatIntegrationName } from "../../utils/maintenanceDegraded";
 import { formatDateTime } from "./adminFormatters";
 
 export interface IntegrationActionCoordinator {

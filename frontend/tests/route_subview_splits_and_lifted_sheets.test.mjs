@@ -61,8 +61,11 @@ test("Requests.tsx lazily splits DiscoverSearchSection, LeavingSoonTab, and Quot
   assert.match(requestsSrc, /<LazyLeavingSoonTab\b/);
   assert.match(requestsSrc, /<LazyQuotaAlerts\b/);
 
-  // Ensure extracted sub-views are not statically imported
-  assert.doesNotMatch(requestsSrc, /^import\s+[\s\S]*?from\s+["']\.\/requests\//m);
+  // Ensure extracted lazy sub-views are not statically imported
+  assert.doesNotMatch(
+    requestsSrc,
+    /^import\s+[\s\S]*?from\s+["']\.\/requests\/(?:DiscoverSearchSection|LeavingSoonTab|QuotaAlerts)["']/m,
+  );
 });
 
 test("Subtitles.tsx lazily splits SubtitleLibraryPicker with ErrorBoundary, Suspense fallback, and prefetching", () => {
@@ -73,7 +76,10 @@ test("Subtitles.tsx lazily splits SubtitleLibraryPicker with ErrorBoundary, Susp
   assert.match(subtitlesSrc, /onRetry=\{LazySubtitleLibraryPicker\.reset\}/);
   assert.match(subtitlesSrc, /<ChunkErrorBoundary[\s\S]*?<Suspense/);
   assert.match(subtitlesSrc, /<LazySubtitleLibraryPicker\b/);
-  assert.doesNotMatch(subtitlesSrc, /^import\s+[\s\S]*?from\s+["']\.\/subtitles\//m);
+  assert.doesNotMatch(
+    subtitlesSrc,
+    /^import\s+[\s\S]*?from\s+["']\.\/subtitles\/SubtitleLibraryPicker["']/m,
+  );
 });
 
 test("RequestCard in Requests.tsx and Subtitles.tsx renders zero <Sheet> instances while each page mounts a single lifted overflow <Sheet>", () => {

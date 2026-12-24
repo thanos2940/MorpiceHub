@@ -376,9 +376,10 @@ test("Every Pulsarr-backed admin tab in INTEGRATION_DEPENDENT_TABS tracks and re
 
   assert.match(
     noticeSrc,
-    /<EmptyState[\s\S]*?framed=\{framed\}[\s\S]*?tone="amber"[\s\S]*?<WrenchIcon/,
+    /<EmptyState[\s\S]*?framed=\{framed\}[\s\S]*?tone="amber"[\s\S]*?icon=\{<StatusIcon/,
     "ServiceStatusNotice must render a framed amber EmptyState with WrenchIcon for maintenance",
   );
+  assert.match(noticeSrc, /const StatusIcon = isMaintenance \? WrenchIcon : AlertIcon;/);
 
   const depsMatch = adminSrc.match(
     /const INTEGRATION_DEPENDENT_TABS:[\s\S]*?pulsarr:\s*\[([^\]]+)\]/,

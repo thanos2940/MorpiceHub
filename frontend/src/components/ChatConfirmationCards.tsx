@@ -44,7 +44,7 @@ import {
 import { formatDaysLeft } from "../utils/statusMappers";
 import { NotifyPrompt } from "./Notifications";
 import { triggerInPlaceSignIn } from "./SessionExpiredBanner";
-import { FadeImage } from "./Skeleton";
+import { FadeImage } from "./FadeImage";
 import { isKnownStuckReason, useStuckCopy } from "./StuckNotice";
 
 export interface Confirmation {

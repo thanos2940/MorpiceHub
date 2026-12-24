@@ -217,7 +217,7 @@ const {
   resolveTmdbPosterImage,
   rewriteTmdbPosterUrl,
 } = await server.ssrLoadModule("./src/utils/tmdbImage.ts");
-const { FadeImage } = await server.ssrLoadModule("./src/components/Skeleton.tsx");
+const { FadeImage } = await server.ssrLoadModule("./src/components/FadeImage.tsx");
 const { Poster } = await server.ssrLoadModule("./src/components/Poster.tsx");
 
 test.after(() => server.close());

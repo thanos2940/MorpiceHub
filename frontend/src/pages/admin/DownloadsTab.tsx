@@ -15,7 +15,7 @@ import {
   useDownloadRemediation,
 } from "../../hooks/useDownloadRemediation";
 import { getCleanMediaTitle } from "../../utils/media";
-import { formatIntegrationName } from "../../utils/statusMappers";
+import { formatIntegrationName } from "../../utils/maintenanceDegraded";
 import { getAdminDownloadDisplay } from "./downloadDisplay";
 import type { PendingAdminConfirm } from "./types";
 

@@ -18,7 +18,8 @@ import { InlineErrorBanner } from "../../components/InlineErrorBanner";
 import { Poster } from "../../components/Poster";
 import { ScrollFadeStrip } from "../../components/ScrollFadeStrip";
 import { ServiceStatusNotice } from "../../components/ServiceStatusNotice";
-import { RowsSkeleton, SearchRowsSkeleton } from "../../components/Skeleton";
+import { SearchRowsSkeleton } from "../../components/MediaSkeletons";
+import { RowsSkeleton } from "../../components/RowsSkeleton";
 
 type Scope = number | "all";
 
