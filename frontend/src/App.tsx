@@ -1,6 +1,18 @@
-import { Suspense, lazy, useEffect, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState, type ComponentType } from "react";
 import { useTranslation } from "react-i18next";
-import { Navigate, Route, Routes, useLocation } from "react-router-dom";
+import {
+  Navigate,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+  useNavigationType,
+  type Location,
+  type NavigateFunction,
+  type NavigateOptions,
+  type NavigationType,
+  type To,
+} from "react-router-dom";
 
 import { api } from "./api";
 import { prefetchAppConfig } from "./appConfig";
@@ -13,6 +25,7 @@ import { Spinner } from "./components/Icons";
 import { RowsSkeleton } from "./components/RowsSkeleton";
 import { StatusBannerSlot, useActiveStatusBanner } from "./components/StatusBannerSlot";
 import { clearReturnPath, peekReturnPath, saveReturnPath } from "./utils/returnPath";
+import type { ChatPageProps } from "./pages/Chat";
 // Split off route pages so signed-out visitors on /login or /guides never
 // download ChatPage, and signed-in users never download LoginPage, Guides,
 // or owner-only dashboards on initial load.
@@ -216,6 +229,71 @@ export function RouteFallback({
   );
 }
 
+export interface ChatRouterBridgeProps {
+  active: boolean;
+  ChatComponent?: ComponentType<ChatPageProps>;
+}
+
+/**
+ * Active-gated router bridge for the persistently mounted ChatPage.
+ *
+ * React Router's `useLocation`, `useNavigationType`, and `useNavigate` all
+ * subscribe to `LocationContext` under `<BrowserRouter>`. Keeping those hooks
+ * here and freezing the passed route snapshot whenever `active` is `false`
+ * allows `React.memo(ChatPage)` to bail out completely on non-chat navigations
+ * and `setSearchParams` updates while delivering fresh route state on return.
+ */
+export function ChatRouterBridge({
+  active,
+  ChatComponent = ChatPage,
+}: ChatRouterBridgeProps) {
+  const location = useLocation();
+  const navigationType = useNavigationType();
+  const navigate = useNavigate();
+
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
+
+  const stableNavigate = useCallback<NavigateFunction>(
+    ((to: To | number, options?: NavigateOptions) => {
+      if (typeof to === "number") {
+        navigateRef.current(to);
+      } else {
+        navigateRef.current(to, options);
+      }
+    }) as NavigateFunction,
+    [],
+  );
+
+  const snapshotRef = useRef<{
+    location: Location;
+    navigationType: NavigationType;
+  }>({
+    location,
+    navigationType,
+  });
+
+  if (
+    active &&
+    (snapshotRef.current.location !== location ||
+      snapshotRef.current.navigationType !== navigationType)
+  ) {
+    snapshotRef.current = {
+      location,
+      navigationType,
+    };
+  }
+
+  return (
+    <ChatComponent
+      active={active}
+      location={snapshotRef.current.location}
+      navigationType={snapshotRef.current.navigationType}
+      navigate={stableNavigate}
+    />
+  );
+}
+
 export default function App() {
   const { t } = useTranslation();
   const { user, loading, offline } = useAuth();
@@ -321,9 +399,9 @@ export default function App() {
     <Layout prefetchRoute={prefetchTabRoute}>
       {shouldMountChat && (
         <div className={onChat ? "flex h-full min-h-0 flex-1 flex-col overflow-hidden" : "hidden"}>
-          <ErrorBoundary resetKey={location.pathname}>
+          <ErrorBoundary resetKey={onChat ? "chat" : "hidden"}>
             <Suspense fallback={<RouteFallback />}>
-              <ChatPage active={onChat} />
+              <ChatRouterBridge active={onChat} />
             </Suspense>
           </ErrorBoundary>
         </div>

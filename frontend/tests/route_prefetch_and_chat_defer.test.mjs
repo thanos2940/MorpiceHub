@@ -202,8 +202,8 @@ test("App.tsx wires parallel auth-loading prefetch and deferred ChatPage mount w
   );
   assert.match(
     appSrc,
-    /\{shouldMountChat\s*&&\s*\(\s*<div\s+className=\{\s*onChat\s*\?[\s\S]*?<ChatPage\s+active=\{onChat\}\s*\/>/,
-    "ChatPage must only mount inside its persistent hidden wrapper when shouldMountChat is true",
+    /\{shouldMountChat\s*&&\s*\(\s*<div\s+className=\{\s*onChat\s*\?[\s\S]*?<ChatRouterBridge\s+active=\{onChat\}\s*\/>/,
+    "ChatPage must only mount inside its persistent hidden wrapper via ChatRouterBridge when shouldMountChat is true",
   );
 
   // AuthProvider must set the signed-in hint on api.me() and clear it on 401 and signOut().

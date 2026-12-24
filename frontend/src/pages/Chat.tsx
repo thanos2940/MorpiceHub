@@ -13,7 +13,12 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
-import { Link, useLocation, useNavigate, useNavigationType } from "react-router-dom";
+import {
+  Link,
+  type Location,
+  type NavigateFunction,
+  type NavigationType,
+} from "react-router-dom";
 
 import type { ToastData } from "../components/Toast";
 import { useLiveAnnouncer } from "../components/LiveAnnouncer";
@@ -842,7 +847,19 @@ function useIsDesktop(): boolean {
   return isDesktop;
 }
 
-const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean }) {
+export interface ChatPageProps {
+  active?: boolean;
+  location: Location;
+  navigationType: NavigationType;
+  navigate: NavigateFunction;
+}
+
+const ChatPage = memo(function ChatPage({
+  active = true,
+  location,
+  navigationType,
+  navigate,
+}: ChatPageProps) {
   const { t, i18n } = useTranslation();
   const { user, offline, sessionExpired } = useAuth();
   const offlineRef = useRef(offline);
@@ -852,9 +869,6 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   isAdminRef.current = user?.role === "admin";
   const canRequestMedia = Boolean(user && (user.role === "admin" || user.can_request));
   const { owner_name: ownerName } = useAppConfig();
-  const location = useLocation();
-  const navigate = useNavigate();
-  const navigationType = useNavigationType();
 
   /**
    * Clear the one-shot router state a hand-off arrived with.
@@ -865,6 +879,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
    * that desynced back-navigation for the rest of the session.
    */
   const clearNavState = useCallback(() => {
+    if (!activeRef.current) return;
     navigate({ pathname: location.pathname, search: location.search }, { replace: true, state: null });
   }, [navigate, location.pathname, location.search]);
 
@@ -1571,7 +1586,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   const syncChatUrl = useCallback(
     (target: number | "new", options?: { replace?: boolean }) => {
-      if (locationRef.current.pathname !== "/") return;
+      if (!activeRef.current || locationRef.current.pathname !== "/") return;
       const parsed = parseChatSearchParam(locationRef.current.search);
       const nextSearch = buildChatSearch(locationRef.current.search, target);
       if (locationRef.current.search === nextSearch) return;
@@ -1588,6 +1603,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const startNewChat = useCallback(() => {
     const currentSearch = locationRef.current.search;
     const hadChatEntry =
+      activeRef.current &&
       locationRef.current.pathname === "/" &&
       parseChatSearchParam(currentSearch).kind !== "none";
     const shouldPop = hadChatEntry && canSafelyPopChatEntry(pushedChatEntryRef.current);
@@ -2820,6 +2836,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   // Handle incoming contextual navigation state (prompt, subtitleContext, attachedStream).
   // Contextual jumps from other pages always start a clean new conversation.
   useEffect(() => {
+    if (!active) return;
+
     const state = location.state as {
       prompt?: string;
       attachedStream?: PlaybackSession;
@@ -2864,6 +2882,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     resetChatLocal();
     clearNavState();
   }, [
+    active,
     location.key,
     location.state,
     send,
