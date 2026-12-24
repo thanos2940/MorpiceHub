@@ -203,6 +203,7 @@ def fresh_upstream_caches():
         media_requests._availability_outages.clear()
         subtitles._subtitle_outages.clear()
         subtitles._last_refresh_degraded = False
+        subtitles._clear_local_library_index_cache()
         push._ready_outages.clear()
         push._last_ready_check_degraded = False
         gemini_client.clear_google_search_capability_cache()

@@ -1215,6 +1215,265 @@ async def test_check_subtitles_movie_clamps_season_and_avoids_check_media_loop(
     assert "Do NOT call check_subtitles, check_media" in err_result["note"]
 
 
+async def test_local_library_index_matching_ranking_and_fallback(monkeypatch):
+    from app.integrations.arr import radarr
+
+    movies = [
+        {"title": "Dune", "year": 1984, "tmdbId": 841, "hasFile": True},
+        {"title": "Dune", "year": 2021, "tmdbId": 438631, "hasFile": True},
+        {
+            "title": "Dune: Part Two",
+            "originalTitle": "Dune: Part Two",
+            "alternateTitles": [{"title": "Ντιουν: Μέρος Δεύτερο"}],
+            "year": 2024,
+            "tmdbId": 693134,
+            "hasFile": True,
+        },
+        {
+            "title": "Spirited Away",
+            "originalTitle": "千と千尋の神隠し",
+            "alternateTitles": [{"title": "Ταξίδι στη Χώρα των Θαυμάτων"}, "Sen to Chihiro"],
+            "year": 2001,
+            "tmdbId": 129,
+            "hasFile": True,
+        },
+        {"title": "Unreleased Film", "year": 2025, "tmdbId": 9999, "hasFile": False},
+    ]
+
+    async def fake_movies():
+        return movies
+
+    seen_lookup: list[str] = []
+
+    async def fake_lookup(query: str):
+        seen_lookup.append(query)
+        return [
+            {"title": "Unreleased Film", "year": 2025, "tmdbId": 9999},
+            {"title": "Spirited Away", "year": 2001, "tmdbId": 129},
+        ]
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_library_movies", fake_movies)
+    monkeypatch.setattr(radarr, "lookup", fake_lookup)
+
+    # Exact primary match with year tie-breaking and custom build callable
+    built_ids: list[int] = []
+
+    def custom_build(candidate: dict, library: dict) -> dict:
+        built_ids.append(library["tmdbId"])
+        return {**subtitles._movie_item(candidate, library), "custom": True}
+
+    matches, downloaded_by_id = await subtitles._local_library_search(
+        radarr, "tmdbId", custom_build, "Dune", limit=1, year=2021
+    )
+    assert len(matches) == 1
+    assert matches[0]["tmdb_id"] == 438631
+    assert matches[0]["custom"] is True
+    assert built_ids == [438631]
+    assert 9999 not in downloaded_by_id
+    assert set(downloaded_by_id) == {841, 438631, 693134, 129}
+
+    # Exact Greek unaccented alias match (rank 1)
+    alias_matches, _ = await subtitles._local_library_search(
+        radarr, "tmdbId", subtitles._movie_item, "Ταξιδι στη Χωρα των Θαυματων", limit=2
+    )
+    assert [m["tmdb_id"] for m in alias_matches] == [129]
+
+    # Partial substring match (rank 2, bidirectional)
+    partial_matches, _ = await subtitles._local_library_search(
+        radarr, "tmdbId", subtitles._movie_item, "Part Two", limit=2
+    )
+    assert [m["tmdb_id"] for m in partial_matches] == [693134]
+
+    # External fallback resolves downloaded record via downloaded_by_id and ignores undownloaded
+    fallback_matches = await subtitles._external_library_fallback(
+        radarr, "tmdbId", subtitles._movie_item, "Chihiro's Journey", limit=2, downloaded_by_id=downloaded_by_id
+    )
+    assert seen_lookup == ["Chihiro's Journey"]
+    assert [m["tmdb_id"] for m in fallback_matches] == [129]
+
+
+async def test_local_library_index_rebuilds_only_when_list_identity_changes(monkeypatch):
+    from app.integrations.arr import radarr, sonarr
+
+    movie_snapshot_1 = [
+        {"title": "Arrival", "year": 2016, "tmdbId": 329865, "hasFile": True},
+    ]
+    show_snapshot_1 = [
+        {
+            "title": "Severance",
+            "year": 2022,
+            "tvdbId": 371980,
+            "statistics": {"episodeFileCount": 19},
+            "seasons": [],
+        },
+    ]
+    current_movies = movie_snapshot_1
+    current_shows = show_snapshot_1
+
+    async def fake_movies():
+        return current_movies
+
+    async def fake_shows():
+        return current_shows
+
+    async def no_lookup(_q):
+        return []
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_library_movies", fake_movies)
+    monkeypatch.setattr(sonarr, "get_library_series", fake_shows)
+    monkeypatch.setattr(radarr, "lookup", no_lookup)
+    monkeypatch.setattr(sonarr, "lookup", no_lookup)
+
+    build_calls: list[str] = []
+    orig_build_index = subtitles._build_local_library_index
+
+    def spy_build_index(id_field: str, rows: list[dict]):
+        build_calls.append(id_field)
+        return orig_build_index(id_field, rows)
+
+    monkeypatch.setattr(subtitles, "_build_local_library_index", spy_build_index)
+
+    # First search builds each index once; subsequent searches reuse the cached indexes.
+    r1 = await subtitles.find_library_titles("Arrival")
+    r2 = await subtitles.find_library_titles("Severance")
+    r3 = await subtitles.find_library_titles("Arrival", media_type="movie")
+    assert [i["tmdb_id"] for i in r1] == [329865]
+    assert [i["tvdb_id"] for i in r2] == [371980]
+    assert [i["tmdb_id"] for i in r3] == [329865]
+    assert build_calls == ["tmdbId", "tvdbId"]
+
+    # Returning a new list instance (as happens after TTL_QUERY expiry or cache clear) rebuilds automatically.
+    current_movies = [
+        {"title": "Interstellar", "year": 2014, "tmdbId": 157336, "hasFile": True},
+    ]
+    r4 = await subtitles.find_library_titles("Interstellar", media_type="movie")
+    r5 = await subtitles.find_library_titles("Arrival", media_type="movie")
+    assert [i["tmdb_id"] for i in r4] == [157336]
+    assert r5 == []
+    assert build_calls == ["tmdbId", "tvdbId", "tmdbId"]
+
+
+async def test_local_library_search_skips_redundant_normalization_and_item_builds(monkeypatch):
+    from app.integrations.arr import radarr, sonarr
+
+    movies = [
+        {
+            "title": f"Filler Movie {i}",
+            "originalTitle": f"Original Filler {i}",
+            "alternateTitles": [{"title": f"Ταινία {i}"}],
+            "year": 2000 + (i % 20),
+            "tmdbId": 1000 + i,
+            "hasFile": True,
+        }
+        for i in range(50)
+    ]
+    movies.append(
+        {
+            "title": "Dune",
+            "originalTitle": "Dune",
+            "alternateTitles": [{"title": "Ντιουν"}],
+            "year": 2021,
+            "tmdbId": 438631,
+            "hasFile": True,
+        }
+    )
+    shows = [
+        {
+            "title": f"Filler Show {i}",
+            "originalTitle": f"Original Show {i}",
+            "alternateTitles": [{"title": f"Σειρά {i}"}],
+            "year": 2010 + (i % 15),
+            "tvdbId": 2000 + i,
+            "statistics": {"episodeFileCount": 10},
+            "seasons": [
+                {"seasonNumber": 1, "statistics": {"episodeFileCount": 10, "totalEpisodeCount": 10}}
+            ],
+        }
+        for i in range(30)
+    ]
+    shows.append(
+        {
+            "title": "Dark",
+            "originalTitle": "Dark",
+            "alternateTitles": [{"title": "Σκοτάδι"}],
+            "year": 2017,
+            "tvdbId": 334824,
+            "statistics": {"episodeFileCount": 26},
+            "seasons": [
+                {"seasonNumber": 1, "statistics": {"episodeFileCount": 10, "totalEpisodeCount": 10}}
+            ],
+        }
+    )
+
+    async def fake_movies():
+        return movies
+
+    async def fake_shows():
+        return shows
+
+    async def no_lookup(_q):
+        return []
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_library_movies", fake_movies)
+    monkeypatch.setattr(sonarr, "get_library_series", fake_shows)
+    monkeypatch.setattr(radarr, "lookup", no_lookup)
+    monkeypatch.setattr(sonarr, "lookup", no_lookup)
+
+    # Warm up both cached indexes
+    warm = await subtitles.find_library_titles_with_status("Dune", limit=1)
+    assert len(warm.items) == 1
+
+    orig_normalise = subtitles._normalise
+    orig_movie_item = subtitles._movie_item
+    orig_show_item = subtitles._show_item
+    counts = {"normalise": 0, "movie_item": 0, "show_item": 0}
+
+    def counted_normalise(value):
+        counts["normalise"] += 1
+        return orig_normalise(value)
+
+    def counted_movie_item(candidate, library):
+        counts["movie_item"] += 1
+        return orig_movie_item(candidate, library)
+
+    def counted_show_item(candidate, library):
+        counts["show_item"] += 1
+        return orig_show_item(candidate, library)
+
+    monkeypatch.setattr(subtitles, "_normalise", counted_normalise)
+    monkeypatch.setattr(subtitles, "_movie_item", counted_movie_item)
+    monkeypatch.setattr(subtitles, "_show_item", counted_show_item)
+
+    # Exact primary movie search with limit=1
+    res_movie = await subtitles.find_library_titles_with_status("Dune", media_type="movie", limit=1)
+    assert [i["tmdb_id"] for i in res_movie.items] == [438631]
+    assert counts["movie_item"] == 1
+    assert counts["show_item"] == 0
+    # _normalise runs once in _local_library_search + once for wanted_norm + once for the 1 result item
+    assert counts["normalise"] <= 4
+
+    # Exact Greek alias show search with limit=1
+    counts["normalise"] = counts["movie_item"] = counts["show_item"] = 0
+    res_show = await subtitles.find_library_titles_with_status("Σκοταδι", media_type="show", limit=1)
+    assert [i["tvdb_id"] for i in res_show.items] == [334824]
+    assert counts["movie_item"] == 0
+    assert counts["show_item"] == 1
+    assert counts["normalise"] <= 4
+
+    # Partial substring search builds at most `limit` items and does not re-normalize records
+    counts["normalise"] = counts["movie_item"] = counts["show_item"] = 0
+    res_partial = await subtitles.find_library_titles_with_status("Filler Movie", media_type="movie", limit=3)
+    assert len(res_partial.items) == 3
+    assert counts["movie_item"] == 3
+    assert counts["show_item"] == 0
+    assert counts["normalise"] <= 6
+
+
 async def _async_val(val):
     return val
 
