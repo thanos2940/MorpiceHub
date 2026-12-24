@@ -55,21 +55,24 @@ const MEDIA_SHARED_MODULES = new Set([
   "src/utils/maintenanceDegraded.ts",
 ]);
 
-// Tiny dependency-free helpers and icon/platform utilities shared by entry and
-// lazy routes. Grouped so they ship as one preloaded chunk instead of several,
-// which keeps each route's static import closure within the verify-chunks budget.
-const CORE_SHARED_MODULES = new Set([
+// Lazy-only shared helpers and recovery UI used across async routes and overlays.
+// Grouped into one lazy chunk (never preloaded on initial boot) so each route's
+// static import closure stays within the verify-chunks 6-chunk budget and
+// Markdown stays below its 25 kB ceiling. Including dynamically imported
+// LayoutReportHost.tsx marks lazy-shared as a dynamic entry in Rollup so
+// entry-shared modules (api.ts, Icons.tsx, LiveAnnouncer.tsx) stay in index-*.js.
+const LAZY_SHARED_MODULES = new Set([
   "src/hooks/useModalDialog.ts",
   "src/hooks/useTransitionFocus.ts",
   "src/utils/focusable.ts",
+  "src/utils/gestureLock.ts",
   "src/utils/haptics.ts",
   "src/utils/dateFormat.ts",
   "src/utils/undo.ts",
   "src/hooks/usePresence.ts",
   "src/components/MarkdownTableScroll.tsx",
-  "src/components/Icons.tsx",
-  "src/utils/platform.ts",
-  "src/utils/modal.ts",
+  "src/components/ChunkErrorBoundary.tsx",
+  "src/components/LayoutReportHost.tsx",
 ]);
 
 function getNodeModulePackageName(normalizedId: string): string | null {
@@ -150,8 +153,8 @@ export default defineConfig({
           if (MEDIA_SHARED_MODULES.has(srcPath)) {
             return "media-shared";
           }
-          if (CORE_SHARED_MODULES.has(srcPath)) {
-            return "core-shared";
+          if (LAZY_SHARED_MODULES.has(srcPath)) {
+            return "lazy-shared";
           }
 
           return undefined;

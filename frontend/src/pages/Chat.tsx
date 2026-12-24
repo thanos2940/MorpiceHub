@@ -144,7 +144,7 @@ import { useSmoothReveal } from "../hooks/useSmoothReveal";
 import { usePresence } from "../hooks/usePresence";
 import { usePolling } from "../hooks/usePolling";
 import { useTabReselect } from "../hooks/useTabReselect";
-import { useTabSwipeLeading, type TabSwipeLeadingHandler } from "../hooks/useTabSwipe";
+import { useTabSwipeLeading, type TabSwipeLeadingHandler } from "../hooks/tabSwipeShared";
 import { evaluatePWAInstallBanner } from "../utils/pwaInstall";
 import {
   classifyOptionIntent,

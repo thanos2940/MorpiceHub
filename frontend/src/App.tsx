@@ -6,13 +6,13 @@ import { api } from "./api";
 import { prefetchAppConfig } from "./appConfig";
 import { hasSignedInHint, useAuth } from "./auth";
 import { Ambient } from "./components/Ambient";
-import { retryableLazy } from "./components/ChunkErrorBoundary";
 import ErrorBoundary from "./components/ErrorBoundary";
 import Layout, { BrandMark } from "./components/Layout";
 import { SkipToContentLink } from "./components/SkipToContentLink";
 import { Spinner } from "./components/Icons";
 import { RowsSkeleton } from "./components/RowsSkeleton";
 import { StatusBannerSlot, useActiveStatusBanner } from "./components/StatusBannerSlot";
+import { retryableLazy } from "./utils/retryableLazy";
 import { clearReturnPath, peekReturnPath, saveReturnPath } from "./utils/returnPath";
 // Split off route pages so signed-out visitors on /login or /guides never
 // download ChatPage, and signed-in users never download LoginPage, Guides,

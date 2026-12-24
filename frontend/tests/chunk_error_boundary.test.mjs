@@ -607,6 +607,7 @@ test("Root ErrorBoundary catches render errors thrown inside Layout and renders 
 test("main.tsx, Layout.tsx, ChatWidgets.tsx, Chat.tsx, PWAInstallPrompt.tsx, Admin.tsx, and InteractiveGuideViewer.tsx wire boundaries cleanly", () => {
   const mainSrc = readSrc("main.tsx");
   const layoutSrc = readSrc("components/Layout.tsx");
+  const layoutReportHostSrc = readSrc("components/LayoutReportHost.tsx");
   const chatWidgetsSrc = readSrc("components/ChatWidgets.tsx");
   const chatSrc = readSrc("pages/Chat.tsx");
   const pwaPromptSrc = readSrc("components/PWAInstallPrompt.tsx");
@@ -621,16 +622,36 @@ test("main.tsx, Layout.tsx, ChatWidgets.tsx, Chat.tsx, PWAInstallPrompt.tsx, Adm
     "main.tsx must wrap App tree in root ErrorBoundary",
   );
 
-  // Layout.tsx wraps ReportIssueSheet and LazyToast
-  assert.match(
+  // Layout.tsx defers LayoutReportHost inside ErrorBoundary; LayoutReportHost wraps ReportIssueSheet and LazyToast
+  assert.doesNotMatch(
     layoutSrc,
-    /<ChunkErrorBoundary[\s\S]*?variant="overlay"[\s\S]*?onRetry=\{ReportIssueSheet\.reset\}[\s\S]*?onDismiss=\{closeReportIssue\}[\s\S]*?<Suspense fallback=\{reportOpen \? <ChunkOverlayLoading \/> : null\}>[\s\S]*?<ReportIssueSheet/,
-    "Layout.tsx must wrap ReportIssueSheet with ChunkErrorBoundary and ChunkOverlayLoading",
+    /^import\s+(?!type\b)[^;]*from\s+["']\.\/ChunkErrorBoundary["']/m,
+    "Layout.tsx must not statically import ChunkErrorBoundary",
   );
   assert.match(
     layoutSrc,
+    /import\s*\{\s*retryableLazy as lazy\s*\}\s*from\s*["']\.\.\/utils\/retryableLazy["']/,
+    "Layout.tsx must import retryableLazy from ../utils/retryableLazy",
+  );
+  assert.match(
+    layoutSrc,
+    /const LayoutReportHost = lazy\(\(\) => import\("\.\/LayoutReportHost"\)\)/,
+    "Layout.tsx must lazy-load LayoutReportHost",
+  );
+  assert.match(
+    layoutSrc,
+    /<ErrorBoundary[\s\S]*?onRetry=\{LayoutReportHost\.reset\}[\s\S]*?<Suspense fallback=\{null\}>[\s\S]*?<LayoutReportHost/,
+    "Layout.tsx must wrap lazy LayoutReportHost in ErrorBoundary",
+  );
+  assert.match(
+    layoutReportHostSrc,
+    /<ChunkErrorBoundary[\s\S]*?variant="overlay"[\s\S]*?onRetry=\{ReportIssueSheet\.reset\}[\s\S]*?onDismiss=\{closeReportIssue\}[\s\S]*?<Suspense fallback=\{reportOpen \? <ChunkOverlayLoading \/> : null\}>[\s\S]*?<ReportIssueSheet/,
+    "LayoutReportHost.tsx must wrap ReportIssueSheet with ChunkErrorBoundary and ChunkOverlayLoading",
+  );
+  assert.match(
+    layoutReportHostSrc,
     /<ChunkErrorBoundary[\s\S]*?variant="silent"[\s\S]*?onRetry=\{LazyToast\.reset\}[\s\S]*?SilentToastAnnouncer[\s\S]*?<LazyToast/,
-    "Layout.tsx must wrap LazyToast with silent ChunkErrorBoundary and SilentToastAnnouncer",
+    "LayoutReportHost.tsx must wrap LazyToast with silent ChunkErrorBoundary and SilentToastAnnouncer",
   );
 
   // ChatWidgets.tsx wraps AdminChatWidget

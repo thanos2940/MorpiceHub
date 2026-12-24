@@ -7,6 +7,8 @@
  * multi-touch start, and unmount so gestures can never become stuck.
  */
 export type GestureAxis = "horizontal" | "vertical";
+/** Touches starting this close to the left edge belong to swipe-back. */
+export const SWIPE_BACK_EDGE_PX = 26;
 export const PULL_AXIS_LOCK_PX = 10; // movement before committing to vertical pull vs rejecting
 export type PullAxis = "pending" | "vertical" | "rejected";
 

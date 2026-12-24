@@ -69,13 +69,23 @@ test("tab swipes leave text fields, swipe rows, opted-out areas and anything out
   assert.match(hook, /\(g\.onRow && dx < 0\)/);
 });
 
-test("Layout swipes between the tab roots in tab-bar order and lets the pill follow the finger", () => {
+test("Layout swipes between the tab roots in tab-bar order and lets the pill follow the finger", async () => {
   const layout = readSrc("components/Layout.tsx");
   assert.match(layout, /\[\.\.\.tabs\.map\(\(tab\) => tab\.to\), "\/account"\]/);
   assert.match(layout, /index: swipeRoutes\.indexOf\(location\.pathname\)/);
   assert.match(layout, /ref=\{mobilePillRef\}\s+data-mobile-tab-pill=""/);
   assert.match(layout, /<TabSwipeLeadingContext\.Provider value=\{swipeLeadingRef\}>/);
+  assert.match(layout, /window\.matchMedia\("\(max-width: 1023px\)"\)/);
+  assert.match(layout, /import\("\.\.\/hooks\/useTabSwipe"\)/);
+  assert.doesNotMatch(layout, /^import\s+(?!type\b)[^;]*from\s+["']\.\.\/hooks\/useTabSwipe["']/m);
   assert.match(readSrc("App.tsx"), /<Layout prefetchRoute=\{prefetchTabRoute\}>/);
+
+  const shared = await server.ssrLoadModule("./src/hooks/tabSwipeShared.ts");
+  const full = await server.ssrLoadModule("./src/hooks/useTabSwipe.ts");
+  assert.equal(full.TabSwipeLeadingContext, shared.TabSwipeLeadingContext);
+  assert.equal(full.useTabSwipeLeading, shared.useTabSwipeLeading);
+  assert.equal(full.TAB_SWIPE_EASE, shared.TAB_SWIPE_EASE);
+  assert.equal(full.tabSwipeCommits, shared.tabSwipeCommits);
 });
 
 test("swiping right on the chat pulls History out as a left drawer that swipes away", () => {
@@ -136,7 +146,7 @@ test("new gesture strings exist in English and Greek", () => {
 });
 
 test("tab-swipe edge zone sits strictly outside the iOS swipe-back edge zone", async () => {
-  const { SWIPE_BACK_EDGE_PX } = await server.ssrLoadModule("./src/hooks/useSwipeBack.ts");
+  const { SWIPE_BACK_EDGE_PX } = await server.ssrLoadModule("./src/utils/gestureLock.ts");
   const { TAB_SWIPE_EDGE_PX } = await server.ssrLoadModule("./src/hooks/useTabSwipe.ts");
 
   assert.equal(SWIPE_BACK_EDGE_PX, 26);
@@ -146,7 +156,6 @@ test("tab-swipe edge zone sits strictly outside the iOS swipe-back edge zone", a
   );
 
   const swipeBackSrc = readSrc("hooks/useSwipeBack.ts");
-  assert.match(swipeBackSrc, /export const SWIPE_BACK_EDGE_PX = 26/);
   assert.match(swipeBackSrc, /touch\.clientX > SWIPE_BACK_EDGE_PX/);
 });
 

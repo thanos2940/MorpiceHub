@@ -1,9 +1,9 @@
 import { useEffect, useRef, type RefObject } from "react";
 
+import { SWIPE_BACK_EDGE_PX } from "../utils/gestureLock";
 import { haptic } from "../utils/haptics";
 import { isIOS, isModalOpen, isStandalone } from "../utils/platform";
 
-export const SWIPE_BACK_EDGE_PX = 26; // px from the left edge where the gesture may start
 const COMMIT_FRACTION = 0.32; // of the screen width
 const COMMIT_VELOCITY = 0.5; // px per ms
 

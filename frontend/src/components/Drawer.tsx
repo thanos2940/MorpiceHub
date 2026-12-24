@@ -14,7 +14,7 @@ import { useTranslation } from "react-i18next";
 
 import { useModalDialog } from "../hooks/useModalDialog";
 import { usePresence } from "../hooks/usePresence";
-import { TAB_SWIPE_EASE, tabSwipeCommits } from "../hooks/useTabSwipe";
+import { TAB_SWIPE_EASE, tabSwipeCommits } from "../hooks/tabSwipeShared";
 import { haptic } from "../utils/haptics";
 import { prefersReducedMotion } from "../utils/scroll";
 import { XIcon } from "./Icons";
