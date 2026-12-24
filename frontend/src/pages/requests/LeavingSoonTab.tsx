@@ -1,4 +1,4 @@
-import { memo } from "react";
+import { memo, useId } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { LeavingSoonItem } from "../../api";
@@ -44,6 +44,8 @@ const LeavingSoonCard = memo(function LeavingSoonCard({
   onRescue: (item: LeavingSoonItem) => void;
 }) {
   const { t } = useTranslation();
+  const offlineHintId = useId();
+  const offlineHint = offline ? t("requests.offlineAction") : undefined;
   const countdown =
     item.days_left <= 0
       ? t("requests.daysLeftToday")
@@ -81,12 +83,16 @@ const LeavingSoonCard = memo(function LeavingSoonCard({
 
       <div className="mt-3 space-y-2 border-t border-sep pt-3">
         {offline && (
-          <p className="text-footnote text-label-2">{t("requests.offlineAction")}</p>
+          <p id={offlineHintId} className="text-footnote text-label-2">
+            {t("requests.offlineAction")}
+          </p>
         )}
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             disabled={rescuing || offline}
+            title={offlineHint}
+            aria-describedby={offline ? offlineHintId : undefined}
             onClick={() => void onRescue(item)}
             className="btn btn-sm btn-filled gap-1.5"
           >
@@ -167,6 +173,25 @@ export default function LeavingSoonTab({
           })}
         </div>
       </div>
+    );
+  }
+
+  if (offline) {
+    return (
+      <EmptyState
+        icon={<ClockIcon className="h-7 w-7" />}
+        title={t("requests.leavingOfflineTitle")}
+        blurb={t("requests.leavingOfflineBlurb")}
+        action={
+          <button
+            type="button"
+            onClick={onShowAll}
+            className="btn btn-gray"
+          >
+            {t("requests.tabs.all")}
+          </button>
+        }
+      />
     );
   }
 
