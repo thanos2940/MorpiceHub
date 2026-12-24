@@ -7,6 +7,7 @@ import asyncio
 import inspect
 import json
 import textwrap
+import threading
 import time
 from contextlib import contextmanager
 from datetime import timedelta
@@ -807,17 +808,33 @@ async def test_poll_once_holds_zero_pool_connections_during_omnisub_plex_and_pus
     delivered_tags: list[str | None] = []
     timestamps_before_deliver: dict[str, bool] = {}
 
+    # Pushes run concurrently and `run_db` gives each its own worker thread, so two
+    # short sessions may overlap harmlessly. Count per thread: a nested session, or
+    # one the event loop holds across an await, still shows up on its own thread.
     peak_checkedout = 0
+    held: dict[int, int] = {}
 
-    def _on_checkout(_dbapi_conn, _conn_record, _conn_proxy) -> None:
+    def _held_here() -> int:
+        return held.get(threading.get_ident(), 0)
+
+    def _on_checkout(_dbapi_conn, conn_record, _conn_proxy) -> None:
         nonlocal peak_checkedout
-        peak_checkedout = max(peak_checkedout, app_engine.pool.checkedout())
+        owner = threading.get_ident()
+        conn_record.info["test_owner"] = owner
+        held[owner] = held.get(owner, 0) + 1
+        peak_checkedout = max(peak_checkedout, held[owner])
+
+    def _on_checkin(_dbapi_conn, conn_record) -> None:
+        owner = conn_record.info.pop("test_owner", None)
+        if owner is not None:
+            held[owner] -= 1
 
     event.listen(app_engine.pool, "checkout", _on_checkout)
+    event.listen(app_engine.pool, "checkin", _on_checkin)
     try:
         async def fake_get_request(omnisub_id: str) -> dict:
             await asyncio.sleep(0.01)
-            samples["omnisub_get_request"].append(app_engine.pool.checkedout())
+            samples["omnisub_get_request"].append(_held_here())
             if omnisub_id == "od-poll-done":
                 return {
                     "id": omnisub_id,
@@ -838,21 +855,21 @@ async def test_poll_once_holds_zero_pool_connections_during_omnisub_plex_and_pus
 
         async def fake_plex_search(query: str, limit: int = 8) -> list[dict]:
             await asyncio.sleep(0.01)
-            samples["plex_search"].append(app_engine.pool.checkedout())
+            samples["plex_search"].append(_held_here())
             return [{"title": "Severance", "year": 2022, "media_type": "show", "rating_key": "sev-rk"}]
 
         async def fake_episode_keys(show_key: str, season: int, episodes: list[int]) -> list[str]:
             await asyncio.sleep(0.01)
-            samples["plex_episode_keys"].append(app_engine.pool.checkedout())
+            samples["plex_episode_keys"].append(_held_here())
             return [f"ep-{season}-{e}" for e in episodes]
 
         async def fake_refresh_item(rating_key: str) -> None:
             await asyncio.sleep(0.01)
-            samples["plex_refresh_item"].append(app_engine.pool.checkedout())
+            samples["plex_refresh_item"].append(_held_here())
 
         async def fake_deliver(subscription: PushSubscription, message: dict) -> tuple[int, str]:
             await asyncio.sleep(0.01)
-            samples["push_deliver"].append(app_engine.pool.checkedout())
+            samples["push_deliver"].append(_held_here())
             delivered_tags.append(message.get("tag"))
             # Verify side-effect ordering: notified_at / last_progress_push_at committed before push delivery.
             with Session(app_engine, expire_on_commit=False) as verify_s:
@@ -875,6 +892,7 @@ async def test_poll_once_holds_zero_pool_connections_during_omnisub_plex_and_pus
         checked = await subtitles_module.poll_once()
     finally:
         event.remove(app_engine.pool, "checkout", _on_checkout)
+        event.remove(app_engine.pool, "checkin", _on_checkin)
 
     assert checked == 2
     assert samples["omnisub_get_request"] == [0, 0]
