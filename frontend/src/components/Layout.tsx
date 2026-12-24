@@ -654,6 +654,8 @@ export function useUnseenSubtitles(signedIn: boolean, section: string, paused = 
 
   usePolling(poll, {
     activeMs: BADGE_POLL_MS,
+    idleMs: BADGE_IDLE_POLL_MS,
+    isActive: count > 0,
     enabled: signedIn && !onSubtitles && !paused,
     initialDelayMs: BADGE_INITIAL_DELAY_MS,
   });

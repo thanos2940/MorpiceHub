@@ -716,4 +716,226 @@ describe("usePolling guarded visibility resume and immediate reconnect", () => {
       Date.now = realDateNow;
     }
   });
+
+  it("clears pending timers on hide, holds zero active timers while hidden, and resumes remaining or immediate cadence on return", async () => {
+    const realDateNow = Date.now;
+    let now = 1_700_000_000_000;
+    Date.now = () => now;
+    const fakeTimers = installFakeTimers();
+
+    try {
+      let pollCount = 0;
+      const poll = async () => {
+        pollCount += 1;
+      };
+
+      const hook = renderHook(
+        (props) => pollingMod.usePolling(poll, props),
+        { activeMs: 10_000, idleMs: 45_000, isActive: false, enabled: true },
+      );
+
+      await flushMicrotasks();
+      assert.equal(pollCount, 1);
+      assert.deepEqual(fakeTimers.activeTimers().map((t) => t.ms), [45_000]);
+
+      // Hiding a visible tab immediately clears all pending timers
+      mockDocument.dispatchVisibility(true);
+      assert.equal(
+        fakeTimers.activeTimers().length,
+        0,
+        "hiding a visible tab must leave zero active window.setTimeout timers",
+      );
+
+      // Returning within resumeMinElapsedMs reschedules only the remaining delay without polling
+      now += 15_000;
+      mockDocument.dispatchVisibility(false);
+      await flushMicrotasks();
+      assert.equal(pollCount, 1, "returning within resumeMinElapsedMs must not poll immediately");
+      assert.deepEqual(fakeTimers.activeTimers().map((t) => t.ms), [30_000]);
+
+      // Hide again -> zero timers; return after >= resumeMinElapsedMs -> immediate poll and normal visible schedule
+      mockDocument.dispatchVisibility(true);
+      assert.equal(fakeTimers.activeTimers().length, 0);
+      now += 35_000; // 50_000ms total since lastCompletedAt (>= 45_000ms)
+      mockDocument.dispatchVisibility(false);
+      await flushMicrotasks();
+      assert.equal(pollCount, 2, "returning after resumeMinElapsedMs must trigger one immediate poll");
+      assert.deepEqual(fakeTimers.activeTimers().map((t) => t.ms), [45_000]);
+
+      hook.unmount();
+    } finally {
+      fakeTimers.restore();
+      Date.now = realDateNow;
+    }
+  });
+
+  it("runs first poll once when mounted in a hidden tab, then holds zero timers until visible", async () => {
+    const realDateNow = Date.now;
+    const now = 1_700_000_000_000;
+    Date.now = () => now;
+    const fakeTimers = installFakeTimers();
+
+    try {
+      mockDocument.hidden = true;
+      mockDocument.visibilityState = "hidden";
+
+      let pollCount = 0;
+      const poll = async () => {
+        pollCount += 1;
+      };
+
+      const hook = renderHook(
+        (props) => pollingMod.usePolling(poll, props),
+        { activeMs: 10_000, idleMs: 45_000, isActive: false, enabled: true },
+      );
+
+      await flushMicrotasks();
+      assert.equal(pollCount, 1, "background-restored tab must run its initial poll once");
+      assert.equal(
+        fakeTimers.activeTimers().length,
+        0,
+        "hidden tab must hold zero active timers after initial poll completes",
+      );
+
+      // Becoming visible starts polling and arms visible schedule
+      mockDocument.dispatchVisibility(false);
+      await flushMicrotasks();
+      assert.equal(pollCount, 2, "becoming visible after hidden first run must poll and resume");
+      assert.deepEqual(fakeTimers.activeTimers().map((t) => t.ms), [45_000]);
+
+      hook.unmount();
+    } finally {
+      fakeTimers.restore();
+      Date.now = realDateNow;
+    }
+  });
+
+  it("does not abort an in-flight visible poll on hide, skips scheduling while still hidden, and preserves lastCompletedAt", async () => {
+    const realDateNow = Date.now;
+    let now = 1_700_000_000_000;
+    Date.now = () => now;
+    const fakeTimers = installFakeTimers();
+
+    try {
+      let pollCount = 0;
+      let aborted = false;
+      let resolvePoll;
+      const poll = (signal) => {
+        pollCount += 1;
+        signal.addEventListener("abort", () => {
+          aborted = true;
+        });
+        return new Promise((resolve) => {
+          resolvePoll = resolve;
+        });
+      };
+
+      const hook = renderHook(
+        (props) => pollingMod.usePolling(poll, props),
+        { activeMs: 10_000, idleMs: 45_000, isActive: false, enabled: true },
+      );
+
+      assert.equal(pollCount, 1);
+      assert.equal(fakeTimers.activeTimers().length, 0);
+
+      // Hide tab while initial visible poll is still in flight
+      mockDocument.dispatchVisibility(true);
+      assert.equal(aborted, false, "hiding tab must not abort an already in-flight visible poll");
+
+      // In-flight poll finishes while tab is still hidden
+      now += 1_000;
+      resolvePoll();
+      await flushMicrotasks();
+      assert.equal(
+        fakeTimers.activeTimers().length,
+        0,
+        "completing an in-flight poll while hidden must not arm a timer",
+      );
+
+      // Quick return 4s later (< 45s idleMs) uses recorded lastCompletedAt and avoids immediate refetch
+      now += 4_000;
+      mockDocument.dispatchVisibility(false);
+      await flushMicrotasks();
+      assert.equal(pollCount, 1, "quick return after in-flight poll completed must not refetch immediately");
+      assert.deepEqual(fakeTimers.activeTimers().map((t) => t.ms), [41_000]);
+
+      hook.unmount();
+    } finally {
+      fakeTimers.restore();
+      Date.now = realDateNow;
+    }
+  });
+
+  it("does not re-arm a timer on cadence tightening while hidden or while a poll is in flight", async () => {
+    const realDateNow = Date.now;
+    let now = 1_700_000_000_000;
+    Date.now = () => now;
+    const fakeTimers = installFakeTimers();
+
+    try {
+      let pollCount = 0;
+      let pendingResolve = null;
+      const poll = () => {
+        pollCount += 1;
+        if (pollCount === 2) {
+          return new Promise((resolve) => {
+            pendingResolve = resolve;
+          });
+        }
+        return Promise.resolve();
+      };
+
+      const hook = renderHook(
+        (props) => pollingMod.usePolling(poll, props),
+        { activeMs: 10_000, idleMs: 60_000, isActive: false, enabled: true },
+      );
+
+      await flushMicrotasks();
+      assert.equal(pollCount, 1);
+      assert.deepEqual(fakeTimers.activeTimers().map((t) => t.ms), [60_000]);
+
+      // 1. Hide tab, then tighten cadence (isActive: false -> true): must create zero new timers
+      mockDocument.dispatchVisibility(true);
+      assert.equal(fakeTimers.activeTimers().length, 0);
+      const timersBeforeHiddenTighten = fakeTimers.timers.length;
+
+      hook.rerender({ activeMs: 10_000, idleMs: 60_000, isActive: true, enabled: true });
+      await flushMicrotasks();
+      assert.equal(
+        fakeTimers.timers.length,
+        timersBeforeHiddenTighten,
+        "tightening cadence while hidden must create zero new timers",
+      );
+      assert.equal(fakeTimers.activeTimers().length, 0);
+
+      // Return to idle, return to visible after 65s to trigger in-flight poll #2
+      hook.rerender({ activeMs: 10_000, idleMs: 60_000, isActive: false, enabled: true });
+      now += 65_000;
+      mockDocument.dispatchVisibility(false);
+      await flushMicrotasks();
+      assert.equal(pollCount, 2, "returning after idleMs should start poll #2");
+      assert.equal(fakeTimers.activeTimers().length, 0, "no timer should be active while poll #2 is in flight");
+
+      // 2. Tighten cadence (isActive: false -> true) while poll #2 is in flight: must create zero new timers
+      const timersBeforeInFlightTighten = fakeTimers.timers.length;
+      hook.rerender({ activeMs: 10_000, idleMs: 60_000, isActive: true, enabled: true });
+      await flushMicrotasks();
+      assert.equal(
+        fakeTimers.timers.length,
+        timersBeforeInFlightTighten,
+        "tightening cadence while a poll is in flight must create zero new timers",
+      );
+      assert.equal(fakeTimers.activeTimers().length, 0);
+
+      // Once poll #2 finishes while visible, it schedules the tightened 10_000 ms cadence
+      pendingResolve();
+      await flushMicrotasks();
+      assert.deepEqual(fakeTimers.activeTimers().map((t) => t.ms), [10_000]);
+
+      hook.unmount();
+    } finally {
+      fakeTimers.restore();
+      Date.now = realDateNow;
+    }
+  });
 });
