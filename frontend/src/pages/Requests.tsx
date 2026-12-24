@@ -1950,6 +1950,7 @@ export default function RequestsPage() {
     setCandidates([]);
     setHasSearched(false);
     setSearchError(false);
+    setSearchMaintenance(false);
     setSearching(false);
   }, []);
 
@@ -1989,6 +1990,9 @@ export default function RequestsPage() {
       setHasSearched(true);
       setSearching(false);
     } else {
+      // A new query must not show the previous one's results. A retry of the
+      // same query keeps them, dimmed, until the answer arrives.
+      if (!isForcedRetry) setCandidates([]);
       setSearching(true);
       setSearchError(false);
       setSearchMaintenance(false);

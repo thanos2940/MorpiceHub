@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 
 // Regression suite for disambiguated Discover search status indexing,
@@ -16,6 +18,10 @@ const server = await createServer({
   appType: "custom",
 });
 
+const { default: i18n } = await server.ssrLoadModule("./src/i18n.ts");
+const { default: DiscoverSearchSection } = await server.ssrLoadModule(
+  "./src/pages/requests/DiscoverSearchSection.tsx",
+);
 const requestsMod = await server.ssrLoadModule("./src/pages/Requests.tsx");
 const {
   buildDiscoverStatusIndex,
@@ -339,6 +345,137 @@ test("Requests.tsx wires discoverStatusIndex to visibleRequests, syncs requested
   assert.ok(discoverSrc.includes('btn btn-sm shrink-0 disabled:opacity-100'));
 });
 
+function decodeHtml(html) {
+  return html
+    .replace(/&#x27;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, "&");
+}
+
+function renderDiscoverSection(overrides = {}) {
+  const props = {
+    searchType: "all",
+    onSearchTypeChange: () => {},
+    searching: false,
+    hasSearched: true,
+    searchError: false,
+    searchMaintenance: false,
+    committedQuery: "dune",
+    candidates: [],
+    visibleRequests: [],
+    requestingKeys: {},
+    requestedKeys: {},
+    hiddenWatchlistKeys: new Set(),
+    onRetrySearch: () => {},
+    onClearSearch: () => {},
+    onRequest: () => {},
+    ...overrides,
+  };
+  return renderToStaticMarkup(React.createElement(DiscoverSearchSection, props));
+}
+
+test("Requests.tsx clears stale candidates on new Discover search and resets searchMaintenance on clear", () => {
+  const src = fs.readFileSync("./src/pages/Requests.tsx", "utf-8");
+
+  assert.match(
+    src,
+    /const handleClearSearch = useCallback\(\(\) => \{[\s\S]*?setCandidates\(\[\]\);[\s\S]*?setSearchError\(false\);[\s\S]*?setSearchMaintenance\(false\);[\s\S]*?setSearching\(false\);[\s\S]*?\}, \[\]\);/,
+    "handleClearSearch must clear searchMaintenance alongside candidates and searchError",
+  );
+  assert.match(
+    src,
+    /\} else \{[^}]*?if \(!isForcedRetry\) setCandidates\(\[\]\);\s*setSearching\(true\);\s*setSearchError\(false\);\s*setSearchMaintenance\(false\);/,
+    "Discover search effect must clear prior candidates before starting a new request",
+  );
+});
+
+test("DiscoverSearchSection exposes aria-busy, searching header, and dimmed non-interactive list while searching", async () => {
+  await i18n.changeLanguage("en");
+  const tEn = i18n.getFixedT("en");
+  const sampleCandidate = {
+    rating_key: "rk-dune-2021",
+    title: "Dune",
+    year: 2021,
+    media_type: "movie",
+    thumb: null,
+    summary: "Paul Atreides arrives on Arrakis.",
+  };
+
+  const html = renderDiscoverSection({
+    searching: true,
+    candidates: [sampleCandidate],
+  });
+
+  assert.match(html, /<section[^>]*aria-busy="true"/);
+  assert.ok(
+    html.includes(tEn("requests.searching")),
+    "Header must show searching text even if candidates are still present",
+  );
+  assert.match(html, /<ul[^>]*class="[^"]*opacity-50[^"]*pointer-events-none[^"]*"/);
+});
+
+test("DiscoverSearchSection renders maintenance and degraded banners with Retry above partial results", async () => {
+  await i18n.changeLanguage("en");
+  const tEn = i18n.getFixedT("en");
+  const sampleCandidate = {
+    rating_key: "rk-dune-2021",
+    title: "Dune",
+    year: 2021,
+    media_type: "movie",
+    thumb: null,
+    summary: "Paul Atreides arrives on Arrakis.",
+  };
+
+  const maintHtml = renderDiscoverSection({
+    candidates: [sampleCandidate],
+    searchMaintenance: true,
+  });
+  assert.match(maintHtml, /role="status"/);
+  assert.ok(maintHtml.includes(tEn("requests.searchMaintenanceBlurb")));
+  assert.ok(maintHtml.includes(tEn("common.retry")));
+  assert.ok(maintHtml.includes("Dune"));
+
+  const degradedHtml = renderDiscoverSection({
+    candidates: [sampleCandidate],
+    searchError: true,
+  });
+  assert.match(degradedHtml, /role="alert"/);
+  assert.ok(decodeHtml(degradedHtml).includes(tEn("requests.searchFailed")));
+  assert.ok(degradedHtml.includes(tEn("common.retry")));
+  assert.ok(degradedHtml.includes("Dune"));
+});
+
+test("DiscoverSearchSection renders framed ServiceStatusNotice maintenance recovery actions and preserves searchError precedence", async () => {
+  for (const lang of ["en", "el"]) {
+    await i18n.changeLanguage(lang);
+    const tFixed = i18n.getFixedT(lang);
+
+    const maintHtml = renderDiscoverSection({
+      searchMaintenance: true,
+      searchError: false,
+      candidates: [],
+    });
+    assert.match(maintHtml, /role="status"/);
+    assert.match(maintHtml, /card px-6 py-10/);
+    assert.ok(decodeHtml(maintHtml).includes(tFixed("requests.searchMaintenanceTitle")));
+    assert.ok(decodeHtml(maintHtml).includes(tFixed("requests.searchMaintenanceBlurb")));
+    assert.ok(decodeHtml(maintHtml).includes(tFixed("common.retry")));
+    assert.ok(decodeHtml(maintHtml).includes(tFixed("requests.clearSearch")));
+
+    // When both searchError and searchMaintenance are true, searchError takes precedence
+    const bothHtml = renderDiscoverSection({
+      searchMaintenance: true,
+      searchError: true,
+      candidates: [],
+    });
+    assert.match(bothHtml, /role="alert"/);
+    assert.ok(decodeHtml(bothHtml).includes(tFixed("requests.searchFailed")));
+    assert.ok(decodeHtml(bothHtml).includes(tFixed("common.retry")));
+    assert.ok(decodeHtml(bothHtml).includes(tFixed("requests.clearSearch")));
+    assert.ok(!decodeHtml(bothHtml).includes(tFixed("requests.searchMaintenanceTitle")));
+  }
+});
+
 test("DiscoverCandidateRow stacks action pill below metadata on mobile and aligns title/metadata hierarchy with RequestCard", () => {
   const discoverSrc = fs.readFileSync("./src/pages/requests/DiscoverSearchSection.tsx", "utf-8");
   const i18nSrc = fs.readFileSync("./src/i18n.ts", "utf-8");
@@ -387,4 +524,3 @@ test("DiscoverCandidateRow stacks action pill below metadata on mobile and align
   assert.ok(i18nSrc.includes('downloading: "Σε λήψη"'));
   assert.ok(i18nSrc.includes('importing: "Εισαγωγή"'));
 });
-
