@@ -912,16 +912,25 @@ export default function SubtitlesPage() {
     setCancelling(true);
     setCancelError(null);
     try {
-      await api.cancelSubtitles(cancelTarget.id);
-      setToast({
-        id: `sub-cancel-${Date.now()}`,
-        type: "success",
-        title: t("subtitles.cancelledToast"),
-        message: cancelTarget.title,
-      });
+      const res = await api.cancelSubtitles(cancelTarget.id);
+      if (res.partial) {
+        setToast({
+          id: `sub-cancel-partial-${Date.now()}`,
+          type: "warning",
+          title: t("subtitles.partialCancelToast"),
+          message: res.message ?? cancelTarget.title,
+        });
+      } else {
+        setToast({
+          id: `sub-cancel-${Date.now()}`,
+          type: "success",
+          title: t("subtitles.cancelledToast"),
+          message: cancelTarget.title,
+        });
+      }
       setCancelTarget(null);
       setLookupNonce((n) => n + 1);
-      void fetchMine();
+      void fetchMine(true);
     } catch (err) {
       setCancelError(resolveSubtitleErrorMessage(err, t, t("subtitles.cancelFailedToast")));
     } finally {
@@ -1104,6 +1113,20 @@ export default function SubtitlesPage() {
   }, [selected, deepLinkTitle]);
 
   const showUnifiedUnconfigured = !configured && mine !== null && allRequests.length === 0;
+  const mineMaintenance = useMemo(() => mine?.maintenance ?? [], [mine]);
+  const mineDegraded = useMemo(() => mine?.degraded ?? {}, [mine]);
+  const mineRetryAfter =
+    typeof mine?.retry_after === "number" && mine.retry_after > 0 ? mine.retry_after : null;
+  const hasMineMaintenance = mineMaintenance.length > 0;
+  const hasMineDegraded = Object.keys(mineDegraded).length > 0;
+  const mineMaintenanceServices = useMemo(
+    () => formatServiceNames(mineMaintenance, isAdmin, t),
+    [mineMaintenance, isAdmin, t],
+  );
+  const mineDegradedServices = useMemo(
+    () => formatServiceNames(mineDegraded, isAdmin, t),
+    [mineDegraded, isAdmin, t],
+  );
   const hasSearchMaintenance = searchMaintenance.length > 0;
   const hasSearchDegraded = Object.keys(searchDegraded).length > 0;
   const searchMaintenanceServices = useMemo(
@@ -1443,6 +1466,37 @@ export default function SubtitlesPage() {
             <InlineErrorBanner
               message={mineError}
               onRetry={() => void fetchMine()}
+              className="mb-4"
+            />
+          )}
+
+          {!offline && mine !== null && !mineError && hasMineMaintenance && (
+            <ServiceStatusNotice
+              kind="maintenance"
+              variant="banner"
+              message={t("subtitles.requestsMaintenanceBanner", {
+                services: mineMaintenanceServices,
+              })}
+              onRetry={() => void fetchMine(true)}
+              className="mb-4"
+            />
+          )}
+
+          {!offline && mine !== null && !mineError && !hasMineMaintenance && hasMineDegraded && (
+            <ServiceStatusNotice
+              kind="degraded"
+              variant="banner"
+              message={
+                mineRetryAfter !== null
+                  ? t("subtitles.requestsDegradedRetryBanner", {
+                      services: mineDegradedServices,
+                      seconds: mineRetryAfter,
+                    })
+                  : t("subtitles.requestsDegradedBanner", {
+                      services: mineDegradedServices,
+                    })
+              }
+              onRetry={() => void fetchMine(true)}
               className="mb-4"
             />
           )}

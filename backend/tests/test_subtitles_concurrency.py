@@ -611,7 +611,7 @@ async def test_cancel_request_runs_concurrently_ignores_404_and_commits_once(
     assert elapsed < 6 * delay * 0.75
 
 
-async def test_cancel_request_propagates_non_404_error_without_committing(
+async def test_cancel_request_commits_succeeded_seasons_on_partial_failure(
     viewer, db, monkeypatch
 ):
     monkeypatch.setattr(omnisub, "base_url", "http://omnisub:8000")
@@ -641,6 +641,53 @@ async def test_cancel_request_propagates_non_404_error_without_committing(
         return {"id": omnisub_id, "status": "cancelled"}
 
     monkeypatch.setattr(omnisub, "cancel_request", failing_cancel)
+    commits = _count_commits(monkeypatch)
+
+    outcome = await subtitles.cancel_request(db, rows[0], with_outcome=True)
+    assert outcome.partial is True
+    assert outcome.cancelled_count == 2
+    assert outcome.failed_count == 1
+    assert outcome.cancelled_seasons == [1, 3]
+    assert outcome.failed_seasons == [2]
+    assert "omnisub" in outcome.degraded
+    assert commits[0] == 1
+
+    for idx, r in enumerate(rows):
+        db.refresh(r)
+        if idx == 1:
+            assert r.status == "queued"
+        else:
+            assert r.status == "cancelled"
+
+
+async def test_cancel_request_propagates_non_404_error_without_committing_when_all_fail(
+    viewer, db, monkeypatch
+):
+    monkeypatch.setattr(omnisub, "base_url", "http://omnisub:8000")
+
+    rows = []
+    for i in range(3):
+        row = SubtitleRequest(
+            user_id=viewer.id,
+            omnisub_id=f"od-callfail-{i}",
+            media_type="show",
+            title="Severance",
+            year=2022,
+            tvdb_id=371980,
+            season=i + 1,
+            batch_id="batch-callfail",
+            status="queued",
+            episodes_json=json.dumps([_ep(i + 1, 1, "queued")]),
+        )
+        db.add(row)
+        rows.append(row)
+    db.commit()
+    db.refresh(rows[0])
+
+    async def all_failing_cancel(omnisub_id: str) -> dict:
+        raise OmnisubError("unreachable", "Omnisub down", status_code=503)
+
+    monkeypatch.setattr(omnisub, "cancel_request", all_failing_cancel)
     commits = _count_commits(monkeypatch)
 
     with pytest.raises(OmnisubError) as exc:

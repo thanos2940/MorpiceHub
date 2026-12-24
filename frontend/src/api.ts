@@ -104,6 +104,7 @@ export type TelemetryState = "online" | "degraded" | "maintenance" | "offline" |
 export interface ServiceHealthMeta {
   degraded?: Record<string, string>;
   maintenance?: string[];
+  retry_after?: number | null;
 }
 
 export interface IntegrationDiagnostic {
@@ -1938,11 +1939,13 @@ export const api = {
 
   // --- subtitles ----------------------------------------------------------
   mySubtitles: (options?: GetRequestOptions) =>
-    request<{
-      configured: boolean;
-      language: string;
-      requests: SubtitleRequestItem[];
-    }>("/subtitles/me", undefined, DEFAULT_TIMEOUT_MS, options),
+    request<
+      {
+        configured: boolean;
+        language: string;
+        requests: SubtitleRequestItem[];
+      } & ServiceHealthMeta
+    >("/subtitles/me", undefined, DEFAULT_TIMEOUT_MS, options),
   recentSubtitles: (options?: GetRequestOptions) =>
     request<{ items: SubtitleCandidate[] } & ServiceHealthMeta>(
       "/subtitles/recent",
@@ -1979,10 +1982,18 @@ export const api = {
       SUBTITLE_REQUEST_TIMEOUT_MS,
     ),
   cancelSubtitles: (requestId: number) =>
-    request<{
-      ok: boolean;
-      request: SubtitleRequestItem;
-    }>(`/subtitles/${requestId}/cancel`, { method: "POST" }),
+    request<
+      {
+        ok: boolean;
+        request: SubtitleRequestItem;
+        partial?: boolean;
+        cancelled_count?: number;
+        failed_count?: number;
+        cancelled_seasons?: number[];
+        failed_seasons?: number[];
+        message?: string;
+      } & ServiceHealthMeta
+    >(`/subtitles/${requestId}/cancel`, { method: "POST" }, MULTI_HOP_MUTATION_TIMEOUT_MS),
   escalateSubtitleRequest: (requestId: number, message: string) =>
     request<{
       ok: boolean;
