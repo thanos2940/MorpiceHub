@@ -303,19 +303,124 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
     unsub();
   });
 
-  it("only caches listed endpoints: /chat/conversations uses SLOW cache while individual threads and unlisted GETs always hit the network", async () => {
+  it("caches /chat/conversations and unparameterized /chat/conversations/:id under SLOW while keeping paginated queries uncached, supporting force bypass, and invalidating on streamChat", async () => {
+    let version = 1;
     globalThis.fetch = async (url, init) => {
-      fetchCalls.push({ url, method: init?.method ?? "GET" });
-      return jsonResponse({ id: 7, title: "t", messages: [], conversations: [] });
+      const urlStr = String(url);
+      const method = init?.method ?? "GET";
+      fetchCalls.push({ url: urlStr, method });
+      if (urlStr.endsWith("/chat/stream") && method === "POST") {
+        const body = JSON.parse(init?.body ?? "{}");
+        if (body.message === "abort-me") {
+          return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            body: new ReadableStream({
+              start(controller) {
+                const onAbort = () => {
+                  try {
+                    controller.error(new DOMException("Aborted", "AbortError"));
+                  } catch {
+                    /* ignore */
+                  }
+                };
+                init?.signal?.addEventListener("abort", onAbort, { once: true });
+              },
+            }),
+          };
+        }
+        const enc = new TextEncoder();
+        return {
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          body: new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                enc.encode(
+                  `data: ${JSON.stringify({ type: "done", conversation_id: 7 })}\n\n`,
+                ),
+              );
+              controller.close();
+            },
+          }),
+        };
+      }
+      return jsonResponse({
+        id: 7,
+        title: `t-${version}`,
+        messages: [{ id: version, role: "assistant", content: `msg-${version}`, tools: [], created_at: "" }],
+        conversations: [{ id: 7, title: `t-${version}`, updated_at: "2026-01-01T00:00:00Z" }],
+      });
     };
 
-    await apiMod.api.conversation(7);
-    await apiMod.api.conversation(7);
+    // 1. Both /chat/conversations and /chat/conversations/7 use SLOW cache (30s TTL)
+    const first = await apiMod.api.conversation(7);
+    assert.equal(first.title, "t-1");
+    now += 10_000;
+    const second = await apiMod.api.conversation(7);
+    assert.equal(second.title, "t-1");
     await apiMod.api.conversations();
     await apiMod.api.conversations();
-    assert.equal(fetchCalls.length, 3, "individual thread reads must hit network while /chat/conversations reuses SLOW cache");
+    assert.equal(
+      fetchCalls.length,
+      2,
+      "both /chat/conversations and /chat/conversations/:id must reuse SLOW cache within TTL",
+    );
     assert.ok(apiMod.peekApiCache("/chat/conversations"));
-    assert.equal(apiMod.peekApiCache("/chat/conversations/7"), undefined);
+    assert.ok(apiMod.peekApiCache("/chat/conversations/7"));
+
+    // 2. Paginated/parameterized thread reads stay uncached
+    await apiMod.api.conversation(7, { beforeId: 50 });
+    await apiMod.api.conversation(7, { beforeId: 50 });
+    await apiMod.api.conversation(7, { limit: 10 });
+    assert.equal(apiMod.peekApiCache("/chat/conversations/7?before_id=50"), undefined);
+    assert.equal(apiMod.peekApiCache("/chat/conversations/7?limit=10"), undefined);
+    assert.equal(fetchCalls.length, 5);
+
+    // 3. { force: true } bypasses SLOW cache and updates the cached thread
+    version = 2;
+    const forced = await apiMod.api.conversation(7, { force: true });
+    assert.equal(forced.title, "t-2");
+    assert.equal(fetchCalls.length, 6);
+    assert.equal(apiMod.peekApiCache("/chat/conversations/7")?.title, "t-2");
+
+    // 4. streamChat done invalidates both /chat/conversations and /chat/conversations/7 before onEvent(done)
+    let threadCacheOnDone = "not-checked";
+    let listCacheOnDone = "not-checked";
+    await apiMod.streamChat("hi", 7, (ev) => {
+      if (ev.type === "done") {
+        threadCacheOnDone = apiMod.peekApiCache("/chat/conversations/7");
+        listCacheOnDone = apiMod.peekApiCache("/chat/conversations");
+      }
+    });
+    assert.equal(threadCacheOnDone, undefined, "streamChat done must invalidate /chat/conversations/:id");
+    assert.equal(listCacheOnDone, undefined, "streamChat done must invalidate /chat/conversations");
+
+    // 5. Re-seed cache, then abort streamChat: finally must invalidate both list and thread cache
+    version = 3;
+    await apiMod.api.conversations();
+    await apiMod.api.conversation(7);
+    assert.ok(apiMod.peekApiCache("/chat/conversations"));
+    assert.ok(apiMod.peekApiCache("/chat/conversations/7"));
+
+    const abortController = new AbortController();
+    const streamPromise = apiMod.streamChat("abort-me", 7, () => {}, abortController.signal);
+    await flushMicrotasks();
+    abortController.abort();
+    await streamPromise;
+
+    assert.equal(
+      apiMod.peekApiCache("/chat/conversations/7"),
+      undefined,
+      "aborted streamChat must invalidate /chat/conversations/:id",
+    );
+    assert.equal(
+      apiMod.peekApiCache("/chat/conversations"),
+      undefined,
+      "aborted streamChat must invalidate /chat/conversations",
+    );
   });
 
   it("bypasses cache and updates cached value when { force: true } is passed", async () => {

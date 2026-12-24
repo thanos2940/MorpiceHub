@@ -988,6 +988,163 @@ describe("Search, subtitle lookup, closeSelection, and page polling abort lifecy
     assert.equal(toastCount, 0);
   });
 
+  it("aborts superseded chat thread switches, hydrates cached revisits without a loading flash, and preserves cached messages on failed revalidation", async () => {
+    const lifecycleMod = await server.ssrLoadModule("./src/hooks/useChatRequestLifecycle.ts");
+    const harness = createAbortAwareFetchHarness();
+    globalThis.fetch = harness.fetchMock;
+
+    const realDateNow = Date.now;
+    let now = 1_700_000_000_000;
+    Date.now = () => now;
+
+    const state = {
+      conversationId: null,
+      messages: [],
+      loadingConversation: false,
+      loadingFlashes: 0,
+      threadLoadError: null,
+    };
+
+    function useThreadOpener() {
+      const { begin: beginRequest, isCurrent: isCurrentRequest } =
+        lifecycleMod.useChatRequestLifecycle();
+      const openConversation = React.useCallback(
+        async (id) => {
+          const { epoch, signal } = beginRequest({ busy: false });
+          const cached = apiMod.peekApiCache(`/chat/conversations/${id}`);
+          const hasCached = cached !== undefined;
+          state.threadLoadError = null;
+
+          if (hasCached) {
+            state.loadingConversation = false;
+            state.conversationId = id;
+            state.messages = cached.messages;
+          } else {
+            state.conversationId = null;
+            state.messages = [];
+            state.loadingConversation = true;
+            state.loadingFlashes += 1;
+          }
+
+          try {
+            const conversation = await apiMod.api.conversation(
+              id,
+              hasCached ? { signal, revalidate: "await" } : { signal },
+            );
+            if (!isCurrentRequest(epoch)) return;
+            if (hasCached && conversation === cached) return;
+            state.conversationId = id;
+            state.messages = conversation.messages;
+          } catch (err) {
+            if (apiMod.isAbortError(err) || !isCurrentRequest(epoch)) return;
+            if (hasCached) return;
+            state.threadLoadError = { conversationId: id, err };
+          } finally {
+            if (isCurrentRequest(epoch)) {
+              state.loadingConversation = false;
+            }
+          }
+        },
+        [beginRequest, isCurrentRequest],
+      );
+      return { openConversation };
+    }
+
+    const hook = renderHook(useThreadOpener);
+    try {
+      // 1. Rapid switch 1 -> 2 -> 3 aborts 1 and 2 cleanly with zero threadLoadError
+      const p1 = hook.current.openConversation(1);
+      assert.equal(harness.calls.length, 1);
+      assert.equal(harness.active.size, 1);
+      assert.equal(state.loadingConversation, true);
+
+      const p2 = hook.current.openConversation(2);
+      await flushMicrotasks();
+      assert.equal(harness.calls[0].signal.aborted, true, "thread 1 fetch must abort on switch to thread 2");
+      assert.equal(harness.calls.length, 2);
+      assert.equal(harness.active.size, 1);
+
+      const p3 = hook.current.openConversation(3);
+      await flushMicrotasks();
+      assert.equal(harness.calls[1].signal.aborted, true, "thread 2 fetch must abort on switch to thread 3");
+      assert.equal(harness.calls.length, 3);
+      assert.equal(harness.active.size, 1);
+      assert.equal(state.threadLoadError, null, "aborted thread switches must never set threadLoadError");
+
+      harness.calls[2].resolve({
+        id: 3,
+        title: "Thread 3",
+        has_more: false,
+        next_before_id: null,
+        messages: [{ id: 30, role: "assistant", content: "Hello from 3", tools: [], created_at: "" }],
+      });
+      await Promise.all([p1, p2, p3]);
+      assert.equal(state.conversationId, 3);
+      assert.equal(state.messages[0].content, "Hello from 3");
+      assert.equal(state.loadingConversation, false);
+      assert.equal(state.threadLoadError, null);
+
+      // 2. Open thread 4 and resolve so both 3 and 4 are in SLOW cache
+      const p4 = hook.current.openConversation(4);
+      harness.calls[3].resolve({
+        id: 4,
+        title: "Thread 4",
+        has_more: false,
+        next_before_id: null,
+        messages: [{ id: 40, role: "assistant", content: "Hello from 4", tools: [], created_at: "" }],
+      });
+      await p4;
+      assert.equal(harness.calls.length, 4);
+      const flashesBeforeRevisit = state.loadingFlashes;
+
+      // 3. Revisit thread 3 within 30s TTL: zero network calls, zero loading flash
+      now += 10_000;
+      await hook.current.openConversation(3);
+      assert.equal(harness.calls.length, 4, "fresh cached revisit must make 0 network requests");
+      assert.equal(state.loadingFlashes, flashesBeforeRevisit, "cached revisit must not flash loading state");
+      assert.equal(state.conversationId, 3);
+      assert.equal(state.messages[0].content, "Hello from 3");
+
+      // 4. Advance past 30s TTL (within 180s staleMs): stale revisit renders cached immediately and revalidates
+      now += 35_000;
+      const staleRevisit = hook.current.openConversation(4);
+      assert.equal(state.conversationId, 4, "stale revisit must render cached thread immediately");
+      assert.equal(state.messages[0].content, "Hello from 4");
+      assert.equal(state.loadingFlashes, flashesBeforeRevisit, "stale revisit must not flash loading state");
+      assert.equal(harness.calls.length, 5, "stale revisit must trigger background revalidation");
+
+      // Failed revalidation must keep displayed cached messages without setting threadLoadError
+      harness.calls[4].reject(new TypeError("Failed to fetch"));
+      await staleRevisit;
+      assert.equal(state.conversationId, 4);
+      assert.equal(state.messages[0].content, "Hello from 4");
+      assert.equal(state.threadLoadError, null, "failed stale revalidation must not overwrite cached messages with error");
+
+      // 5. Stale revalidation aborts cleanly if user switches away mid-flight
+      const staleSwitch = hook.current.openConversation(3);
+      assert.equal(harness.calls.length, 6);
+      assert.equal(state.messages[0].content, "Hello from 3");
+
+      const switchTo4 = hook.current.openConversation(4);
+      await flushMicrotasks();
+      assert.equal(harness.calls[5].signal.aborted, true, "stale revalidation must abort on thread switch");
+      harness.calls[6].resolve({
+        id: 4,
+        title: "Thread 4",
+        has_more: false,
+        next_before_id: null,
+        messages: [{ id: 41, role: "assistant", content: "Updated 4", tools: [], created_at: "" }],
+      });
+      await Promise.all([staleSwitch, switchTo4]);
+      assert.equal(state.conversationId, 4);
+      assert.equal(state.messages[0].content, "Updated 4");
+      assert.equal(state.threadLoadError, null);
+    } finally {
+      hook.unmount();
+      Date.now = realDateNow;
+    }
+  });
+
   it("verifies Admin.tsx, Requests.tsx, Subtitles.tsx, and Chat.tsx wire AbortSignal and ignore abort errors", () => {
     const adminSrc = fs.readFileSync("./src/pages/Admin.tsx", "utf-8");
     const requestsSrc = fs.readFileSync("./src/pages/Requests.tsx", "utf-8");

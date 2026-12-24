@@ -786,9 +786,9 @@ const STATIC: CachePolicy = { ttlMs: 300_000, staleMs: 600_000 };
 /**
  * Per-endpoint fresh (ttlMs) and stale-while-revalidate (staleMs) windows.
  * Caching is opt-in: a GET path not listed here always goes to the network.
- * Individual `/chat/conversations/:id` threads stay uncached, while the
- * summary list is cached with `SLOW` and invalidated by `streamChat` on `done`
- * and by chat mutations.
+ * The `/chat/conversations` summary list and unparameterized
+ * `/chat/conversations/:id` thread details are cached with `SLOW` and
+ * invalidated by `streamChat` (on `done` or abort/error) and by chat mutations.
  */
 const EXACT_CACHE_POLICIES: Record<string, CachePolicy> = {
   "/admin/attention": LIVE,
@@ -897,6 +897,9 @@ function getCachePolicy(path: string): CachePolicy | null {
   }
   if (Object.prototype.hasOwnProperty.call(EXACT_CACHE_POLICIES, pathname)) {
     return EXACT_CACHE_POLICIES[pathname];
+  }
+  if (queryIndex === -1 && /^\/chat\/conversations\/\d+$/.test(pathname)) {
+    return SLOW;
   }
   if (pathname.startsWith("/guides")) return STATIC;
   return null;
@@ -1996,9 +1999,15 @@ export const api = {
     const requestOptions: GetRequestOptions | undefined =
       options &&
       (options.force !== undefined ||
+        options.skipOfflineCache ||
         options.signal !== undefined ||
         options.revalidate !== undefined)
-        ? { force: options.force, signal: options.signal, revalidate: options.revalidate }
+        ? {
+            // A caller that refuses the saved copy needs the live answer too.
+            force: options.force || options.skipOfflineCache,
+            signal: options.signal,
+            revalidate: options.revalidate,
+          }
         : undefined;
     const isLatestPage = options?.beforeId == null;
     const startedEpoch = cacheEpoch;
@@ -3292,6 +3301,15 @@ export async function streamChat(
             if (parsed.type === "done") {
               sawDone = true;
               invalidateApiCache(["/chat/conversations"]);
+              const doneConvId = parsed.conversation_id ?? conversationId;
+              const threadTargets: string[] = [];
+              if (doneConvId != null) {
+                threadTargets.push(`/chat/conversations/${doneConvId}`);
+              }
+              if (conversationId != null && conversationId !== doneConvId) {
+                threadTargets.push(`/chat/conversations/${conversationId}`);
+              }
+              invalidateApiCache(threadTargets);
             }
           }
           onEvent(parsed);
@@ -3398,6 +3416,12 @@ export async function streamChat(
     settlePendingRead = null;
     signal?.removeEventListener("abort", onCallerAbort);
     // A stopped or failed reply can still have created or retitled a thread.
-    if (!sawDone) invalidateApiCache(["/chat/conversations"]);
+    if (!sawDone) {
+      const targets = ["/chat/conversations"];
+      if (conversationId != null) {
+        targets.push(`/chat/conversations/${conversationId}`);
+      }
+      invalidateApiCache(targets);
+    }
   }
 }
