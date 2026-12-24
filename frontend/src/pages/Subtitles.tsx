@@ -964,19 +964,20 @@ export default function SubtitlesPage() {
   );
 
   const askAi = useCallback(
-    (req: SubtitleRequestItem) => {
+    async (req: SubtitleRequestItem) => {
+      const detailed = await resolveAskAiRequest(req, (id) => api.subtitleRequest(id));
       navigate("/", {
         state: {
-          prompt: t("subtitles.askAiPrompt", { title: req.title }),
-          subtitleRequestId: req.id,
+          prompt: t("subtitles.askAiPrompt", { title: detailed.title }),
+          subtitleRequestId: detailed.id,
           subtitleContext: {
-            request_id: req.id,
-            title: req.title,
-            media_type: req.media_type,
-            status: req.status,
-            stage: req.stage ?? null,
-            error: req.error ?? null,
-            logs: (req.logs ?? []).slice(-15),
+            request_id: detailed.id,
+            title: detailed.title,
+            media_type: detailed.media_type,
+            status: detailed.status,
+            stage: detailed.stage ?? null,
+            error: detailed.error ?? null,
+            logs: (detailed.logs ?? []).slice(-15),
           },
         },
       });
@@ -1023,16 +1024,9 @@ export default function SubtitlesPage() {
           }
           throw new Error(t("subtitles.lookupFailed"));
         }
-        const retryEps =
-          !req.whole_show && req.season != null
-            ? req.episodes
-                .filter(
-                  (e) =>
-                    e.episode != null &&
-                    ["failed", "errored", "unavailable", "requestable"].includes(e.state),
-                )
-                .map((e) => e.episode as number)
-            : null;
+        const retryEps = await resolveRetryEpisodeNumbers(req, (id) =>
+          api.subtitleRequest(id),
+        );
         const res = await api.requestSubtitles({
           media_type: match.media_type,
           title: match.title,
@@ -1912,6 +1906,73 @@ function WaitNote({ throughput }: { throughput: SubtitleThroughput }) {
   );
 }
 
+export function resolvePerSeasonCounts(
+  request: Pick<SubtitleRequestItem, "whole_show" | "season_counts" | "episodes">,
+): [number, { done: number; total: number }][] {
+  if (request.season_counts && request.season_counts.length > 0) {
+    return request.season_counts.map((sc) => [sc.season, { done: sc.done, total: sc.total }]);
+  }
+  if (!request.whole_show && request.episodes.length <= 16) return [];
+  const bySeason = new Map<number, { done: number; total: number }>();
+  for (const e of request.episodes) {
+    if (e.season == null) continue;
+    const entry = bySeason.get(e.season) ?? { done: 0, total: 0 };
+    entry.total += 1;
+    if (e.state === "completed" || e.state === "complete" || e.state === "available") {
+      entry.done += 1;
+    }
+    bySeason.set(e.season, entry);
+  }
+  return [...bySeason.entries()].sort((a, b) => a[0] - b[0]);
+}
+
+export function resolveMovieQueuePosition(
+  request: Pick<SubtitleRequestItem, "media_type" | "queue_position" | "episodes">,
+): number | null {
+  if (request.media_type !== "movie") return null;
+  const pos = request.queue_position ?? request.episodes[0]?.queue_position ?? null;
+  return pos ? pos : null;
+}
+
+export async function resolveAskAiRequest(
+  req: SubtitleRequestItem,
+  fetchDetail: (requestId: number) => Promise<{ request: SubtitleRequestItem }>,
+): Promise<SubtitleRequestItem> {
+  if (req.logs && req.logs.length > 0) return req;
+  try {
+    const res = await fetchDetail(req.id);
+    if (res?.request) return res.request;
+  } catch {
+    /* Fall back gracefully: backend /api/chat also loads full context via subtitle_request_id. */
+  }
+  return req;
+}
+
+export async function resolveRetryEpisodeNumbers(
+  req: SubtitleRequestItem,
+  fetchDetail: (requestId: number) => Promise<{ request: SubtitleRequestItem }>,
+): Promise<number[] | null> {
+  if (req.whole_show || req.season == null) return null;
+  let episodes = req.episodes;
+  if (episodes.length === 0 && req.total > 0) {
+    try {
+      const res = await fetchDetail(req.id);
+      if (res?.request?.episodes) {
+        episodes = res.request.episodes;
+      }
+    } catch {
+      /* Fall back to season-level retry if detail fetch fails. */
+    }
+  }
+  return episodes
+    .filter(
+      (e) =>
+        e.episode != null &&
+        ["failed", "errored", "unavailable", "requestable"].includes(e.state),
+    )
+    .map((e) => e.episode as number);
+}
+
 const RequestCard = memo(function RequestCard({
   request,
   retrying = false,
@@ -1950,20 +2011,8 @@ const RequestCard = memo(function RequestCard({
         : t("subtitles.movie");
 
   // A whole show (or multi-season batch with many episodes) groups by season.
-  const perSeason = useMemo(() => {
-    if (!request.whole_show && request.episodes.length <= 16) return [];
-    const bySeason = new Map<number, { done: number; total: number }>();
-    for (const e of request.episodes) {
-      if (e.season == null) continue;
-      const entry = bySeason.get(e.season) ?? { done: 0, total: 0 };
-      entry.total += 1;
-      if (e.state === "completed" || e.state === "complete" || e.state === "available") {
-        entry.done += 1;
-      }
-      bySeason.set(e.season, entry);
-    }
-    return [...bySeason.entries()].sort((a, b) => a[0] - b[0]);
-  }, [request]);
+  const perSeason = useMemo(() => resolvePerSeasonCounts(request), [request]);
+  const movieQueuePosition = resolveMovieQueuePosition(request);
 
   const inlineError = useMemo(() => {
     if (request.error) return request.error;
@@ -2034,9 +2083,9 @@ const RequestCard = memo(function RequestCard({
         </div>
       )}
 
-      {request.media_type === "movie" && request.episodes[0]?.queue_position ? (
+      {movieQueuePosition ? (
         <p className="mt-2 text-footnote text-label-2">
-          {t("subtitles.queuePosition", { n: request.episodes[0].queue_position })}
+          {t("subtitles.queuePosition", { n: movieQueuePosition })}
         </p>
       ) : null}
 

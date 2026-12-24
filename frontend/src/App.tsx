@@ -131,7 +131,7 @@ export function prefetchBootData(
       } else if (key === "requests") {
         tasks.push(
           api.myRequests().catch(() => undefined),
-          api.mySubtitles().catch(() => undefined),
+          api.mySubtitles({ readOnly: true }).catch(() => undefined),
           api.leavingSoon().catch(() => undefined),
         );
       } else if (key === "subtitles") {

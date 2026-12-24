@@ -62,7 +62,9 @@ function mockPayloadForPath(url) {
   if (url.endsWith("/api/status/me")) return { available: true, sessions: [] };
   if (url.endsWith("/api/status/downloads")) return { available: true, downloads: [] };
   if (url.endsWith("/api/requests/me")) return { requests: [], has_more: false };
-  if (url.endsWith("/api/subtitles/me")) return { configured: true, language: "el", requests: [] };
+  if (url.endsWith("/api/subtitles/me") || url.endsWith("/api/subtitles/me?read_only=true")) {
+    return { configured: true, language: "el", requests: [] };
+  }
   if (url.endsWith("/api/requests/leaving-soon")) return { configured: true, items: [] };
   if (url.endsWith("/api/admin/overview")) {
     return { open_escalations: 1, pending_approvals: 2, active_streams: 0 };
@@ -216,14 +218,14 @@ test(
           "/api/config",
           "/api/subtitles/unseen",
           "/api/requests/me",
-          "/api/subtitles/me",
+          "/api/subtitles/me?read_only=true",
           "/api/requests/leaving-soon",
         ],
         mountConsumers: async () => {
           await appConfigMod.prefetchAppConfig();
           await apiMod.api.unseenSubtitles({ revalidate: "await" });
           await apiMod.api.myRequests({ revalidate: "await" });
-          await apiMod.api.mySubtitles();
+          await apiMod.api.mySubtitles({ readOnly: true });
           await apiMod.api.leavingSoon();
         },
       },

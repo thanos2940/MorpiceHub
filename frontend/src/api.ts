@@ -458,6 +458,12 @@ export type SubtitleRequestStatus =
   | "partial"
   | "unavailable";
 
+export interface SubtitleSeasonCount {
+  season: number;
+  done: number;
+  total: number;
+}
+
 /** One request — or one whole-show batch — as the Subtitles page shows it. */
 export interface SubtitleRequestItem {
   id: number;
@@ -480,6 +486,8 @@ export interface SubtitleRequestItem {
   total: number;
   done: number;
   summary?: Record<string, number>;
+  season_counts?: SubtitleSeasonCount[];
+  queue_position?: number | null;
   throughput: SubtitleThroughput;
   error?: string | null;
   logs?: string[];
@@ -799,6 +807,7 @@ const EXACT_CACHE_POLICIES: Record<string, CachePolicy> = {
   "/requests/leaving-soon": { ttlMs: 60_000, staleMs: 300_000 },
   "/requests/upcoming": { ttlMs: 60_000, staleMs: 300_000 },
   "/subtitles/me": LIVE,
+  "/subtitles/me?read_only=true": LIVE,
   "/subtitles/recent": { ttlMs: 60_000, staleMs: 300_000 },
   "/subtitles/unseen": SLOW,
   "/config": STATIC,
@@ -830,6 +839,9 @@ function getCachePolicy(path: string): CachePolicy | null {
   }
   // Never cache authentication endpoints.
   if (pathname.startsWith("/auth/")) return null;
+  if (Object.prototype.hasOwnProperty.call(EXACT_CACHE_POLICIES, path)) {
+    return EXACT_CACHE_POLICIES[path];
+  }
   if (Object.prototype.hasOwnProperty.call(EXACT_CACHE_POLICIES, pathname)) {
     return EXACT_CACHE_POLICIES[pathname];
   }
@@ -1131,6 +1143,7 @@ const INTEGRATION_SERVICE_INVALIDATION_TARGETS: Record<string, readonly string[]
   ],
   omnisub: [
     "/subtitles/me",
+    "/subtitles/me?read_only=true",
     "/subtitles/recent",
     "/subtitles/unseen",
   ],
@@ -1250,14 +1263,15 @@ function invalidationTargetsForMutation(path: string, method: string): string[] 
   }
 
   if (path === "/subtitles/request") {
-    return ["/subtitles/me", "/subtitles/unseen", "/subtitles/recent"];
+    return ["/subtitles/me", "/subtitles/me?read_only=true", "/subtitles/unseen", "/subtitles/recent"];
   }
   if (path.startsWith("/subtitles/") && path.endsWith("/cancel")) {
-    return ["/subtitles/me", "/subtitles/unseen"];
+    return ["/subtitles/me", "/subtitles/me?read_only=true", "/subtitles/unseen"];
   }
   if (path.startsWith("/subtitles/") && path.endsWith("/escalate")) {
     return [
       "/subtitles/me",
+      "/subtitles/me?read_only=true",
       "/status/escalations/mine",
       "/admin/escalations",
       "/admin/attention",
@@ -1938,14 +1952,26 @@ export const api = {
     ),
 
   // --- subtitles ----------------------------------------------------------
-  mySubtitles: (options?: GetRequestOptions) =>
-    request<
+  mySubtitles: (options?: GetRequestOptions & { readOnly?: boolean }) => {
+    const { readOnly, ...getOptions } = options ?? {};
+    const path = readOnly ? "/subtitles/me?read_only=true" : "/subtitles/me";
+    return request<
       {
         configured: boolean;
         language: string;
         requests: SubtitleRequestItem[];
       } & ServiceHealthMeta
-    >("/subtitles/me", undefined, DEFAULT_TIMEOUT_MS, options),
+    >(
+      path,
+      undefined,
+      DEFAULT_TIMEOUT_MS,
+      Object.keys(getOptions).length > 0 ? getOptions : undefined,
+    );
+  },
+  subtitleRequest: (requestId: number, signal?: AbortSignal) =>
+    request<{
+      request: SubtitleRequestItem;
+    }>(`/subtitles/${requestId}`, signal ? { signal } : undefined),
   recentSubtitles: (options?: GetRequestOptions) =>
     request<{ items: SubtitleCandidate[] } & ServiceHealthMeta>(
       "/subtitles/recent",

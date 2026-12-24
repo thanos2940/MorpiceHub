@@ -2095,7 +2095,32 @@ def _derive_progress(episodes: list[dict], done: int, total: int) -> int | None:
     return max(0, min(100, round((done / total) * 100)))
 
 
-def public_group(rows: list[SubtitleRequest], admin: bool = False, unseen: bool = False) -> dict:
+def public_group_shallow(rows: list[SubtitleRequest], unseen: bool = False) -> dict:
+    """Shallow status projection for read-only callers (e.g. /requests badges)
+    without parsing episodes_json or logs_json."""
+    lead = rows[0]
+    seasons = sorted({r.season for r in rows if r.season is not None})
+    return {
+        "id": lead.id,
+        "batch_id": lead.batch_id,
+        "media_type": lead.media_type,
+        "title": lead.title,
+        "year": lead.year,
+        "season": seasons[0] if len(seasons) == 1 and not lead.batch_id else None,
+        "seasons": seasons,
+        "whole_show": bool(lead.batch_id),
+        "status": rollup([r.status for r in rows]),
+        "unseen": unseen,
+    }
+
+
+def public_group(
+    rows: list[SubtitleRequest],
+    admin: bool = False,
+    unseen: bool = False,
+    *,
+    include_details: bool = True,
+) -> dict:
     """One request — or one whole-show batch — as the page shows it."""
     lead = rows[0]
     episodes = [e for r in rows for e in json.loads(r.episodes_json or "[]")]
@@ -2106,9 +2131,34 @@ def public_group(rows: list[SubtitleRequest], admin: bool = False, unseen: bool 
     is_active = status in ACTIVE_REQUEST_STATUSES
     done = counts["completed"] + counts["complete"] + counts["available"]
     total = len(episodes)
+    whole_show = bool(lead.batch_id)
     throughput = next((_throughput(r) for r in rows if r.status in ACTIVE_REQUEST_STATUSES), None) \
         or {"reason": None, "paused_until": None}
-    recent_logs = [line for r in rows for line in _logs(r)][-30:]
+    recent_logs = [line for r in rows for line in _logs(r)][-30:] if include_details else []
+    season_counts: list[dict[str, int]] = []
+    if whole_show or total > 16:
+        by_season: dict[int, list[int]] = {}
+        for e in episodes:
+            s = e.get("season")
+            if s is None:
+                continue
+            entry = by_season.setdefault(s, [0, 0])
+            entry[1] += 1
+            if e.get("state") in ("completed", "complete", "available"):
+                entry[0] += 1
+        season_counts = [
+            {"season": s, "done": pair[0], "total": pair[1]}
+            for s, pair in sorted(by_season.items())
+        ]
+    queue_position = (
+        episodes[0].get("queue_position")
+        if lead.media_type == "movie" and episodes
+        else None
+    )
+    if include_details or (lead.media_type != "movie" and not whole_show and total <= 16):
+        public_episodes = [_public_episode(e, admin) for e in episodes]
+    else:
+        public_episodes = []
     return {
         "id": lead.id,
         "omnisub_id": lead.omnisub_id,
@@ -2119,7 +2169,7 @@ def public_group(rows: list[SubtitleRequest], admin: bool = False, unseen: bool 
         "year": lead.year,
         "season": seasons[0] if len(seasons) == 1 and not lead.batch_id else None,
         "seasons": seasons,
-        "whole_show": bool(lead.batch_id),
+        "whole_show": whole_show,
         "poster": lead.poster,
         "language": lead.language,
         "retranslate": lead.retranslate,
@@ -2130,11 +2180,13 @@ def public_group(rows: list[SubtitleRequest], admin: bool = False, unseen: bool 
         "total": total,
         "done": done,
         "summary": {k: v for k, v in counts.items() if k},
+        "season_counts": season_counts,
+        "queue_position": queue_position,
         "throughput": throughput if is_active else {"reason": None, "paused_until": None},
         "error": _plain_error(rows, episodes, throughput if is_active else None, admin),
         "logs": recent_logs,
         "unseen": unseen,
-        "episodes": [_public_episode(e, admin) for e in episodes],
+        "episodes": public_episodes,
         "created_at": ensure_utc(lead.created_at).isoformat(),
         "updated_at": ensure_utc(max(r.updated_at for r in rows)).isoformat(),
         "completed_at": (
