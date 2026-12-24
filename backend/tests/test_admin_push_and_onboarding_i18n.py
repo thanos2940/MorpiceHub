@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 from email import message_from_string
 from email.header import decode_header
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import event
 from sqlmodel import Session
 
 from app import push, watchdog
 from app.agent import handlers, loop, tools
 from app.config import settings
+from app.db import engine
 from app.integrations import onboarding
 from app.integrations.pulsarr import pulsarr
 from app.models import Role, User
@@ -100,6 +104,90 @@ async def test_notify_admins_localizes_per_admin_and_preserves_raw_compat(
     assert count_raw == 3
     assert delivered[owner.id] == ("Custom Raw Title", "Custom Raw Body", "/admin", "custom-tag")
     assert delivered[en_admin.id] == ("Custom Raw Title", "Custom Raw Body", "/admin", "custom-tag")
+
+
+@pytest.mark.asyncio
+async def test_notify_admins_batches_locale_query_bounds_concurrency_and_isolates_errors(
+    db: Session, owner: User, monkeypatch: pytest.MonkeyPatch
+):
+    owner.locale = "el"
+    db.add(owner)
+    db.commit()
+
+    admins: list[User] = [owner]
+    for idx in range(5):
+        admins.append(
+            _create_admin(
+                db,
+                plex_uuid=f"plex-batch-admin-{idx}",
+                username=f"batch_admin_{idx}",
+                locale="en" if idx % 2 == 0 else "el",
+            )
+        )
+
+    monkeypatch.setattr(push, "_CHECK_CONCURRENCY", 3)
+
+    failing_admin_id = admins[2].id
+    expected_locales = {adm.id: adm.locale for adm in admins}
+
+    in_flight = 0
+    max_in_flight = 0
+    delay = 0.05
+    delivered: dict[int, tuple[str, str]] = {}
+
+    async def slow_notify_user(
+        user_id: int, title: str, body: str, url: str = "/", tag: str = ""
+    ) -> int:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(delay)
+            if user_id == failing_admin_id:
+                raise RuntimeError("transient push error")
+            delivered[user_id] = (title, body)
+            return 1
+        finally:
+            in_flight -= 1
+
+    monkeypatch.setattr(push, "notify_user", slow_notify_user)
+
+    user_queries: list[str] = []
+
+    def _track_sql(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if "FROM users" in statement:
+            user_queries.append(statement)
+
+    event.listen(engine, "before_cursor_execute", _track_sql)
+    try:
+        t0 = time.monotonic()
+        count = await push.notify_admins(
+            template_key="admin_stuck_downloads",
+            body="Dune",
+            url="/admin?tab=downloads",
+            tag="admin-stuck-downloads",
+            count=1,
+        )
+        elapsed = time.monotonic() - t0
+    finally:
+        event.remove(engine, "before_cursor_execute", _track_sql)
+
+    assert count == 5
+    # Single SELECT (User.id, User.locale) query regardless of 6 admins.
+    assert len(user_queries) == 1
+    assert max_in_flight == 3
+    # 6 admins at concurrency 3 take ~2 batches (0.10s) vs 6 serial (0.30s).
+    assert elapsed < delay * 4.5
+    assert failing_admin_id not in delivered
+    for admin_id, admin_locale in expected_locales.items():
+        if admin_id == failing_admin_id:
+            continue
+        expected_title = (
+            "Stuck download(s) need attention (1)"
+            if admin_locale == "en"
+            else "Κολλημένες λήψεις χρειάζονται έλεγχο (1)"
+        )
+        assert delivered[admin_id] == (expected_title, "Dune")
 
 
 @pytest.mark.asyncio

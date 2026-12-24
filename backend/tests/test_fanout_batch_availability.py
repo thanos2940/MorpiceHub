@@ -25,7 +25,7 @@ from app.integrations.base import (
 from app.integrations.omnisub import omnisub
 from app.integrations.plex import plex
 from app.integrations.pulsarr import pulsarr
-from app.models import Role, SubtitleRequest, User
+from app.models import PushSubscription, Role, SubtitleRequest, User
 from app.resilience import OutageTracker, run_bounded_batch
 
 
@@ -466,6 +466,16 @@ async def test_watchdog_stuck_downloads_tag_lookups_debug_breaker_and_track_outa
         role=Role.USER,
     )
     db.add(regular_user)
+    db.commit()
+    db.refresh(regular_user)
+    db.add(
+        PushSubscription(
+            user_id=regular_user.id,
+            endpoint="https://fcm.googleapis.com/fcm/send/stuck-user-1",
+            p256dh="pub",
+            auth="auth",
+        )
+    )
     db.commit()
 
     monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")

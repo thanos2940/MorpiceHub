@@ -10,9 +10,11 @@ import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy import event
 from sqlmodel import Session
 
 from app import main, push, watchdog
+from app.db import engine
 from app.integrations import arr as arr_mod
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
@@ -656,6 +658,15 @@ async def test_stuck_downloads_precomputes_arr_tags_once_and_skips_untagged(
     db.commit()
     for u in users:
         db.refresh(u)
+        db.add(
+            PushSubscription(
+                user_id=u.id,
+                endpoint=f"https://fcm.googleapis.com/fcm/send/sd-{u.id}",
+                p256dh="pub",
+                auth="auth",
+            )
+        )
+    db.commit()
 
     monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
     monkeypatch.setattr(radarr, "api_key", "rad-key")
@@ -710,7 +721,9 @@ async def test_stuck_downloads_precomputes_arr_tags_once_and_skips_untagged(
 
     notified: list[tuple[int, str, str]] = []
 
-    async def fake_notify_user_stuck(user_id: int, title: str, reason: str) -> int:
+    async def fake_notify_user_stuck(
+        user_id: int, title: str, reason: str, locale: str | None = None
+    ) -> int:
         notified.append((user_id, title, reason))
         return 1
 
@@ -762,6 +775,15 @@ async def test_stuck_downloads_unconfigured_arr_fallback_notifies_regular_users(
     db.add(u)
     db.commit()
     db.refresh(u)
+    db.add(
+        PushSubscription(
+            user_id=u.id,
+            endpoint=f"https://fcm.googleapis.com/fcm/send/qb-{u.id}",
+            p256dh="pub",
+            auth="auth",
+        )
+    )
+    db.commit()
 
     monkeypatch.setattr(radarr, "base_url", "")
     monkeypatch.setattr(radarr, "api_key", "")
@@ -778,7 +800,9 @@ async def test_stuck_downloads_unconfigured_arr_fallback_notifies_regular_users(
 
     notified: list[tuple[int, str, str]] = []
 
-    async def fake_notify(user_id: int, title: str, reason: str) -> int:
+    async def fake_notify(
+        user_id: int, title: str, reason: str, locale: str | None = None
+    ) -> int:
         notified.append((user_id, title, reason))
         return 1
 
@@ -804,6 +828,16 @@ async def test_stuck_downloads_isolates_single_arr_tag_fetch_outage(
     db.commit()
     db.refresh(alice)
     db.refresh(bob)
+    for u in (alice, bob):
+        db.add(
+            PushSubscription(
+                user_id=u.id,
+                endpoint=f"https://fcm.googleapis.com/fcm/send/iso-{u.id}",
+                p256dh="pub",
+                auth="auth",
+            )
+        )
+    db.commit()
 
     monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
     monkeypatch.setattr(radarr, "api_key", "rad-key")
@@ -837,7 +871,9 @@ async def test_stuck_downloads_isolates_single_arr_tag_fetch_outage(
 
     notified: list[tuple[int, str, str]] = []
 
-    async def fake_notify(user_id: int, title: str, reason: str) -> int:
+    async def fake_notify(
+        user_id: int, title: str, reason: str, locale: str | None = None
+    ) -> int:
         notified.append((user_id, title, reason))
         return 1
 
@@ -1147,5 +1183,297 @@ async def test_watchdog_check_once_emits_single_warning_for_multiple_discord_fai
     assert "Watchdog down alert failed: [discord] timed out" in warnings[0].message
     assert len(debugs) == 1
     assert "Watchdog disk alert still failing: [discord] timed out" in debugs[0].message
+
+
+@pytest.mark.asyncio
+async def test_stuck_downloads_prefilters_subscribed_users_and_skips_tag_lookups_when_unsubscribed(
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Regular users without PushSubscription rows are skipped; zero subscribed users skips tag lookups."""
+    unsub = User(plex_uuid="unsub-u1", plex_user_id="unsub-1", username="unsub_user", role=Role.USER)
+    db.add(unsub)
+    db.commit()
+    db.refresh(unsub)
+
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "rad-key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "son-key")
+
+    radarr_calls = 0
+    sonarr_calls = 0
+
+    async def fake_radarr_tags(usernames: list[str]) -> dict[str, set[int]]:
+        nonlocal radarr_calls
+        radarr_calls += 1
+        return {u.lower(): {10} for u in usernames}
+
+    async def fake_sonarr_tags(usernames: list[str]) -> dict[str, set[int]]:
+        nonlocal sonarr_calls
+        sonarr_calls += 1
+        return {u.lower(): {20} for u in usernames}
+
+    async def fake_telemetry(_user, *, include_tags: bool = False):
+        return {
+            "downloads": [
+                {"hash": "h1", "title": "Stuck Movie", "media_type": "movie", "stuck": True, "stuck_reason": "stalled", "_tags": [10]},
+                {"hash": "h2", "title": "Stuck Show", "media_type": "show", "stuck": True, "stuck_reason": "stalled", "_tags": [20]},
+            ]
+        }
+
+    notified: list[int] = []
+
+    async def fake_notify(
+        user_id: int, title: str, reason: str, locale: str | None = None
+    ) -> int:
+        notified.append(user_id)
+        return 1
+
+    monkeypatch.setattr(radarr, "get_user_tag_ids_map", fake_radarr_tags)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids_map", fake_sonarr_tags)
+    monkeypatch.setattr(watchdog, "get_filtered_download_telemetry", fake_telemetry)
+    monkeypatch.setattr(push, "notify_user_stuck_download", fake_notify)
+
+    # No subscribed regular user -> 0 tag lookups and 0 pushes.
+    sent = await watchdog._check_stuck_downloads_notifications(watchdog.WatchdogState())
+    assert sent == 0
+    assert radarr_calls == 0
+    assert sonarr_calls == 0
+    assert notified == []
+
+    # Add a subscribed user -> only the subscribed user is queried/notified.
+    sub = User(plex_uuid="sub-u1", plex_user_id="sub-1", username="sub_user", role=Role.USER, locale="en")
+    db.add(sub)
+    db.commit()
+    db.refresh(sub)
+    db.add(
+        PushSubscription(
+            user_id=sub.id,
+            endpoint="https://fcm.googleapis.com/fcm/send/sub-only",
+            p256dh="pub",
+            auth="auth",
+        )
+    )
+    db.commit()
+
+    sent = await watchdog._check_stuck_downloads_notifications(watchdog.WatchdogState())
+    assert sent == 2
+    assert radarr_calls == 1
+    assert sonarr_calls == 1
+    assert notified == [sub.id, sub.id]
+
+
+@pytest.mark.asyncio
+async def test_stuck_downloads_parallelizes_arr_tag_lookups_with_latency_speedup(
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Radarr and Sonarr user tag-map lookups run concurrently via asyncio.gather."""
+    sub = User(plex_uuid="par-u1", plex_user_id="par-1", username="alice", role=Role.USER, locale="en")
+    db.add(sub)
+    db.commit()
+    db.refresh(sub)
+    db.add(
+        PushSubscription(
+            user_id=sub.id,
+            endpoint="https://fcm.googleapis.com/fcm/send/par-1",
+            p256dh="pub",
+            auth="auth",
+        )
+    )
+    db.commit()
+
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "rad-key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "son-key")
+
+    in_flight = 0
+    max_in_flight = 0
+    delay = 0.08
+
+    async def slow_radarr_tags(_usernames: list[str]) -> dict[str, set[int]]:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(delay)
+            return {"alice": {101}}
+        finally:
+            in_flight -= 1
+
+    async def slow_sonarr_tags(_usernames: list[str]) -> dict[str, set[int]]:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(delay)
+            return {"alice": {202}}
+        finally:
+            in_flight -= 1
+
+    async def fake_telemetry(_user, *, include_tags: bool = False):
+        return {
+            "downloads": [
+                {"hash": "m1", "title": "Movie A", "media_type": "movie", "stuck": True, "stuck_reason": "stalled", "_tags": [101]},
+                {"hash": "s1", "title": "Show B", "media_type": "show", "stuck": True, "stuck_reason": "stalled", "_tags": [202]},
+            ]
+        }
+
+    async def fake_notify(
+        user_id: int, title: str, reason: str, locale: str | None = None
+    ) -> int:
+        return 1
+
+    monkeypatch.setattr(radarr, "get_user_tag_ids_map", slow_radarr_tags)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids_map", slow_sonarr_tags)
+    monkeypatch.setattr(watchdog, "get_filtered_download_telemetry", fake_telemetry)
+    monkeypatch.setattr(push, "notify_user_stuck_download", fake_notify)
+
+    t0 = time.monotonic()
+    sent = await watchdog._check_stuck_downloads_notifications(watchdog.WatchdogState())
+    elapsed = time.monotonic() - t0
+
+    assert sent == 2
+    assert max_in_flight == 2
+    # Serial execution would take >= 2 * delay (0.16s); parallel finishes near 1 * delay.
+    assert elapsed < delay * 1.75
+
+
+@pytest.mark.asyncio
+async def test_stuck_downloads_bounds_push_concurrency_passes_locale_and_isolates_errors(
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Stuck-download pushes run with bounded concurrency, pass pre-loaded locale, and isolate errors."""
+    monkeypatch.setattr(watchdog, "HOUSEKEEPING_CONCURRENCY", 3)
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "rad-key")
+    monkeypatch.setattr(sonarr, "base_url", "")
+    monkeypatch.setattr(sonarr, "api_key", "")
+
+    users: list[User] = []
+    for idx in range(6):
+        u = User(
+            plex_uuid=f"bnd-u-{idx}",
+            plex_user_id=f"bnd-{idx}",
+            username=f"user{idx}",
+            role=Role.USER,
+            locale="en" if idx % 2 == 0 else "el",
+        )
+        db.add(u)
+        users.append(u)
+    db.commit()
+    for u in users:
+        db.refresh(u)
+        db.add(
+            PushSubscription(
+                user_id=u.id,
+                endpoint=f"https://fcm.googleapis.com/fcm/send/bnd-{u.id}",
+                p256dh="pub",
+                auth="auth",
+            )
+        )
+    db.commit()
+
+    async def fake_radarr_tags(usernames: list[str]) -> dict[str, set[int]]:
+        return {uname.lower(): {500} for uname in usernames}
+
+    async def fake_telemetry(_user, *, include_tags: bool = False):
+        return {
+            "downloads": [
+                {"hash": "h-shared", "title": "Shared Movie", "media_type": "movie", "stuck": True, "stuck_reason": "stalled", "_tags": [500]},
+            ]
+        }
+
+    in_flight = 0
+    max_in_flight = 0
+    delay = 0.05
+    received_locales: dict[int, str | None] = {}
+
+    async def slow_notify(
+        user_id: int, title: str, reason: str, locale: str | None = None
+    ) -> int:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(delay)
+            received_locales[user_id] = locale
+            if user_id == users[2].id:
+                raise RuntimeError("push endpoint failure")
+            return 1
+        finally:
+            in_flight -= 1
+
+    monkeypatch.setattr(radarr, "get_user_tag_ids_map", fake_radarr_tags)
+    monkeypatch.setattr(watchdog, "get_filtered_download_telemetry", fake_telemetry)
+    monkeypatch.setattr(push, "notify_user_stuck_download", slow_notify)
+
+    t0 = time.monotonic()
+    sent = await watchdog._check_stuck_downloads_notifications(watchdog.WatchdogState())
+    elapsed = time.monotonic() - t0
+
+    assert sent == 5
+    assert max_in_flight == 3
+    # 6 items at concurrency 3 take ~2 batches (0.10s) vs 6 serial (0.30s).
+    assert elapsed < delay * 4.5
+    assert received_locales == {u.id: u.locale for u in users}
+
+
+@pytest.mark.asyncio
+async def test_notify_user_stuck_download_uses_preloaded_locale_without_user_query_and_falls_back(
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Passing locale avoids querying User; omitting locale preserves DB lookup fallback."""
+    en_user = User(
+        plex_uuid="loc-en-u1",
+        plex_user_id="loc-en-1",
+        username="en_viewer",
+        role=Role.USER,
+        locale="en",
+    )
+    db.add(en_user)
+    db.commit()
+    db.refresh(en_user)
+
+    delivered: list[tuple[int, str, str, str, str]] = []
+
+    async def fake_notify_user(user_id: int, title: str, body: str, url: str = "/", tag: str = "") -> int:
+        delivered.append((user_id, title, body, url, tag))
+        return 1
+
+    monkeypatch.setattr(push, "notify_user", fake_notify_user)
+
+    user_queries: list[str] = []
+
+    def _track_sql(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if "FROM users" in statement:
+            user_queries.append(statement)
+
+    event.listen(engine, "before_cursor_execute", _track_sql)
+    try:
+        # 1. Pre-loaded locale -> zero User SQL queries.
+        sent = await push.notify_user_stuck_download(
+            en_user.id, "Dune", "no_space", locale="en"
+        )
+        assert sent == 1
+        assert len(user_queries) == 0
+        assert delivered[-1][1] == push._COPY["en"]["dl_stuck_title"]
+        assert "disk space" in delivered[-1][2].lower()
+
+        # 2. Backward-compatible call without locale -> falls back to DB lookup.
+        sent_fallback = await push.notify_user_stuck_download(
+            en_user.id, "Dune", "no_space"
+        )
+        assert sent_fallback == 1
+        assert len(user_queries) == 1
+        assert delivered[-1][1] == push._COPY["en"]["dl_stuck_title"]
+        assert "disk space" in delivered[-1][2].lower()
+    finally:
+        event.remove(engine, "before_cursor_execute", _track_sql)
+
 
 

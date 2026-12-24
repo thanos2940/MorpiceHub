@@ -464,7 +464,21 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
 
         with Session(engine) as session:
             regular_users = session.exec(select(User).where(User.role != Role.ADMIN)).all()
-        eligible_users = [u for u in regular_users if u.id is not None]
+            regular_user_ids = [u.id for u in regular_users if u.id is not None]
+            subscribed_ids = (
+                set(
+                    session.exec(
+                        select(PushSubscription.user_id)
+                        .where(col(PushSubscription.user_id).in_(regular_user_ids))
+                        .distinct()
+                    ).all()
+                )
+                if regular_user_ids
+                else set()
+            )
+        eligible_users = [
+            u for u in regular_users if u.id is not None and u.id in subscribed_ids
+        ]
         arr_configured = radarr.configured or sonarr.configured
         if arr_configured:
             candidate_downloads: list[tuple[dict[str, Any], set[int] | None]] = []
@@ -481,6 +495,39 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
         radarr_tags_by_user: dict[str, set[int]] = {}
         sonarr_tags_by_user: dict[str, set[int]] = {}
         tag_lookups_complete = telemetry_complete
+
+        async def _fetch_service_tags(
+            service_key: str,
+            service_label: str,
+            client: Any,
+            usernames: list[str],
+        ) -> tuple[dict[str, set[int]], bool]:
+            if is_service_in_maintenance(service_key):
+                log.debug("Watchdog %s tag lookup skipped (maintenance mode)", service_label)
+                return {}, False
+            if not client.is_available():
+                log.debug(
+                    "Watchdog %s tag lookup skipped (%s)",
+                    service_label,
+                    client.unavailable_reason(),
+                )
+                return {}, False
+            tags_map: dict[str, set[int]] = {}
+            ok = False
+            with _suppress_service_outage(
+                state.outages,
+                f"stuck_downloads:{service_key}_tags",
+                f"Watchdog {service_label} tag lookup",
+            ):
+                tags_map = await client.get_user_tag_ids_map(usernames)
+                state.outages.record_recovery(
+                    f"stuck_downloads:{service_key}_tags",
+                    log,
+                    f"Watchdog {service_label} tag lookup recovered",
+                )
+                ok = True
+            return tags_map, ok
+
         if arr_configured and eligible_users and candidate_downloads:
             usernames = [u.username for u in eligible_users if (u.username or "").strip()]
             need_radarr = radarr.configured and any(
@@ -489,61 +536,30 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
             need_sonarr = sonarr.configured and any(
                 dl.get("media_type") in {"show", None} for dl, _ in candidate_downloads
             )
-            if need_radarr and usernames:
-                if is_service_in_maintenance("radarr"):
-                    tag_lookups_complete = False
-                    log.debug("Watchdog Radarr tag lookup skipped (maintenance mode)")
-                elif not radarr.is_available():
-                    tag_lookups_complete = False
-                    log.debug(
-                        "Watchdog Radarr tag lookup skipped (%s)",
-                        radarr.unavailable_reason(),
+            if usernames and (need_radarr or need_sonarr):
+                tag_tasks: list[tuple[str, Any]] = []
+                if need_radarr:
+                    tag_tasks.append(
+                        ("radarr", _fetch_service_tags("radarr", "Radarr", radarr, usernames))
                     )
-                else:
-                    radarr_ok = False
-                    with _suppress_service_outage(
-                        state.outages,
-                        "stuck_downloads:radarr_tags",
-                        "Watchdog Radarr tag lookup",
-                    ):
-                        radarr_tags_by_user = await radarr.get_user_tag_ids_map(usernames)
-                        state.outages.record_recovery(
-                            "stuck_downloads:radarr_tags",
-                            log,
-                            "Watchdog Radarr tag lookup recovered",
-                        )
-                        radarr_ok = True
-                    if not radarr_ok:
-                        tag_lookups_complete = False
-            if need_sonarr and usernames:
-                if is_service_in_maintenance("sonarr"):
-                    tag_lookups_complete = False
-                    log.debug("Watchdog Sonarr tag lookup skipped (maintenance mode)")
-                elif not sonarr.is_available():
-                    tag_lookups_complete = False
-                    log.debug(
-                        "Watchdog Sonarr tag lookup skipped (%s)",
-                        sonarr.unavailable_reason(),
+                if need_sonarr:
+                    tag_tasks.append(
+                        ("sonarr", _fetch_service_tags("sonarr", "Sonarr", sonarr, usernames))
                     )
-                else:
-                    sonarr_ok = False
-                    with _suppress_service_outage(
-                        state.outages,
-                        "stuck_downloads:sonarr_tags",
-                        "Watchdog Sonarr tag lookup",
-                    ):
-                        sonarr_tags_by_user = await sonarr.get_user_tag_ids_map(usernames)
-                        state.outages.record_recovery(
-                            "stuck_downloads:sonarr_tags",
-                            log,
-                            "Watchdog Sonarr tag lookup recovered",
-                        )
-                        sonarr_ok = True
-                    if not sonarr_ok:
+                tag_results = await asyncio.gather(*(coro for _, coro in tag_tasks))
+                for (svc_key, _), (svc_tags, svc_ok) in zip(tag_tasks, tag_results, strict=True):
+                    if svc_key == "radarr":
+                        radarr_tags_by_user = svc_tags
+                    else:
+                        sonarr_tags_by_user = svc_tags
+                    if not svc_ok:
                         tag_lookups_complete = False
 
         active_user_stuck: set[str] = set()
+        to_notify: list[tuple[int, str, str, str | None]] = []
         for u in eligible_users:
+            if u.id is None:
+                continue
             uname = (u.username or "").strip().lower()
             user_radarr_tags = radarr_tags_by_user.get(uname, set()) if arr_configured else None
             user_sonarr_tags = sonarr_tags_by_user.get(uname, set()) if arr_configured else None
@@ -568,11 +584,39 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
                 active_user_stuck.add(ukey)
                 if ukey not in state.notified_user_stuck:
                     state.notified_user_stuck.add(ukey)
-                    sent += await push.notify_user_stuck_download(
-                        u.id,
-                        str(dl.get("title") or dl.get("name") or "Download"),
-                        reason,
+                    to_notify.append(
+                        (
+                            u.id,
+                            str(dl.get("title") or dl.get("name") or "Download"),
+                            reason,
+                            u.locale,
+                        )
                     )
+
+        if to_notify:
+            sem = asyncio.Semaphore(HOUSEKEEPING_CONCURRENCY)
+
+            async def _notify_stuck(
+                user_id: int, title: str, reason: str, locale: str | None
+            ) -> int:
+                async with sem:
+                    return await push.notify_user_stuck_download(
+                        user_id, title, reason, locale=locale
+                    )
+
+            push_results = await asyncio.gather(
+                *(
+                    _notify_stuck(uid, title, reason, locale)
+                    for uid, title, reason, locale in to_notify
+                ),
+                return_exceptions=True,
+            )
+            for (uid, _title, _reason, _locale), res in zip(to_notify, push_results, strict=True):
+                if isinstance(res, Exception):
+                    log.warning("Watchdog stuck download push failed for user %s: %s", uid, res)
+                else:
+                    sent += int(res)
+
         if telemetry_complete and tag_lookups_complete:
             state.notified_user_stuck &= active_user_stuck
     return sent
