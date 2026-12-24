@@ -59,6 +59,7 @@ import {
   TvIcon,
   WrenchIcon,
 } from "./Icons";
+import { ChatActionButton } from "./ChatBusyContext";
 import { ChunkErrorBoundary, retryableLazy as lazy } from "./ChunkErrorBoundary";
 import { Poster } from "./Poster";
 import { QuotaMeterRow } from "./QuotaMeterRow";
@@ -363,7 +364,7 @@ function MediaStatusWidget({
             <p className="mt-2 text-footnote text-warning">{stuckBlurb}</p>
           )}
           {dl.needs_owner && onEscalate && (
-            <button
+            <ChatActionButton
               type="button"
               disabled={disabled}
               onClick={() =>
@@ -374,7 +375,7 @@ function MediaStatusWidget({
             >
               <SendIcon className="h-3.5 w-3.5 shrink-0" />
               <span>{t("chat.widgets.notifyOwner", { owner: ownerName })}</span>
-            </button>
+            </ChatActionButton>
           )}
         </div>
       )}
@@ -412,7 +413,7 @@ function MediaStatusWidget({
             </a>
           )}
           {canCheckSubs && (
-            <button
+            <ChatActionButton
               type="button"
               disabled={disabled}
               onClick={() =>
@@ -423,10 +424,10 @@ function MediaStatusWidget({
             >
               <SubtitlesIcon className="h-4 w-4 shrink-0" />
               <span>{t("chat.widgets.checkSubtitles")}</span>
-            </button>
+            </ChatActionButton>
           )}
           {showRequestAction && (
-            <button
+            <ChatActionButton
               type="button"
               disabled={disabled}
               onClick={() =>
@@ -437,10 +438,10 @@ function MediaStatusWidget({
             >
               <PlusIcon className="h-4 w-4 shrink-0" />
               <span>{t("chat.widgets.requestTitle")}</span>
-            </button>
+            </ChatActionButton>
           )}
           {canSearchAgain && (
-            <button
+            <ChatActionButton
               type="button"
               disabled={disabled}
               onClick={() =>
@@ -451,7 +452,7 @@ function MediaStatusWidget({
             >
               <SearchIcon className="h-4 w-4 shrink-0" />
               <span>{t("chat.widgets.searchAgain")}</span>
-            </button>
+            </ChatActionButton>
           )}
         </div>
       )}
@@ -675,7 +676,7 @@ function QuotaWatchlistWidget({
                         </a>
                       )}
                       {item.rating_key && (
-                        <button
+                        <ChatActionButton
                           type="button"
                           disabled={disabled || isRemoving}
                           onClick={() => void handleRemove(item, itemKey)}
@@ -690,7 +691,7 @@ function QuotaWatchlistWidget({
                           <span>
                             {isRemoving ? t("chat.widgets.removing") : t("chat.widgets.remove")}
                           </span>
-                        </button>
+                        </ChatActionButton>
                       )}
                     </div>
                   )}
@@ -811,7 +812,7 @@ function DownloadsWidget({
               )}
 
               {item.needs_owner && onEscalate && (
-                <button
+                <ChatActionButton
                   type="button"
                   disabled={disabled}
                   onClick={() =>
@@ -822,7 +823,7 @@ function DownloadsWidget({
                 >
                   <SendIcon className="h-3.5 w-3.5 shrink-0" />
                   <span>{t("chat.widgets.notifyOwner", { owner: ownerName })}</span>
-                </button>
+                </ChatActionButton>
               )}
             </li>
           );
@@ -998,7 +999,7 @@ function SubtitlesStatusWidget({
 
       {widget.requestable_count > 0 && onActionPrompt && (
         <div className="mt-3 border-t border-sep pt-3">
-          <button
+          <ChatActionButton
             type="button"
             disabled={disabled}
             onClick={() =>
@@ -1009,7 +1010,7 @@ function SubtitlesStatusWidget({
           >
             <SubtitlesIcon className="h-4 w-4 shrink-0" />
             <span>{t("chat.widgets.makeGreekSubtitles")}</span>
-          </button>
+          </ChatActionButton>
         </div>
       )}
     </section>
@@ -1180,7 +1181,7 @@ function MediaTracksWidget({
             </a>
           )}
           {!hasGreekSub && onActionPrompt && (
-            <button
+            <ChatActionButton
               type="button"
               disabled={disabled}
               onClick={() =>
@@ -1191,7 +1192,7 @@ function MediaTracksWidget({
             >
               <SubtitlesIcon className="h-4 w-4 shrink-0" />
               <span>{t("chat.widgets.checkSubtitles")}</span>
-            </button>
+            </ChatActionButton>
           )}
         </div>
       )}
@@ -1278,7 +1279,7 @@ function WhatsNewWidget({
                         </div>
                       </div>
                       {onActionPrompt && (
-                        <button
+                        <ChatActionButton
                           type="button"
                           disabled={disabled}
                           onClick={() =>
@@ -1294,7 +1295,7 @@ function WhatsNewWidget({
                         >
                           <SearchIcon className="h-3.5 w-3.5" />
                           <span>{t("chat.widgets.checkItem", { defaultValue: "Check" })}</span>
-                        </button>
+                        </ChatActionButton>
                       )}
                     </li>
                   );
@@ -1383,7 +1384,7 @@ function WhatsNewWidget({
                         </div>
                       </div>
                       {item.has_file && onActionPrompt && (
-                        <button
+                        <ChatActionButton
                           type="button"
                           disabled={disabled}
                           onClick={() =>
@@ -1399,7 +1400,7 @@ function WhatsNewWidget({
                         >
                           <SearchIcon className="h-3.5 w-3.5" />
                           <span>{t("chat.widgets.checkItem", { defaultValue: "Check" })}</span>
-                        </button>
+                        </ChatActionButton>
                       )}
                     </li>
                   );
@@ -1588,7 +1589,7 @@ function PlaybackHistoryWidget({
 
       {showTroubleshoot && (
         <div className="mt-3 flex flex-wrap gap-2">
-          <button
+          <ChatActionButton
             type="button"
             disabled={disabled}
             onClick={() =>
@@ -1605,7 +1606,7 @@ function PlaybackHistoryWidget({
             <span>
               {t("chat.widgets.troubleshootPlayback", { defaultValue: "Troubleshoot playback" })}
             </span>
-          </button>
+          </ChatActionButton>
         </div>
       )}
     </section>

@@ -68,6 +68,7 @@ const CORE_SHARED_MODULES = new Set([
   "src/hooks/usePresence.ts",
   "src/components/MarkdownTableScroll.tsx",
   "src/components/Icons.tsx",
+  "src/components/ChatBusyContext.tsx",
   "src/utils/platform.ts",
   "src/utils/modal.ts",
 ]);

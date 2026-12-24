@@ -25,6 +25,7 @@ import {
   UserIcon,
   XIcon,
 } from "./Icons";
+import { ChatActionButton } from "./ChatBusyContext";
 import { ProgressBar } from "./Motion";
 import { Poster } from "./Poster";
 import { QuotaMeterRow } from "./QuotaMeterRow";
@@ -225,7 +226,7 @@ export function AdminSessionsWidget({
 
                 {onActionPrompt && (
                   <div className="mt-2.5 flex justify-end">
-                    <button
+                    <ChatActionButton
                       type="button"
                       disabled={disabled}
                       onClick={() =>
@@ -241,7 +242,7 @@ export function AdminSessionsWidget({
                       className="btn btn-sm btn-tinted"
                     >
                       {t("chat.widgets.askAboutStream", { defaultValue: "Diagnose stream" })}
-                    </button>
+                    </ChatActionButton>
                   </div>
                 )}
               </li>
@@ -586,7 +587,7 @@ export function AdminApprovalsWidget({
 
                 {onActionPrompt && (
                   <div className="mt-2.5 flex flex-wrap gap-2">
-                    <button
+                    <ChatActionButton
                       type="button"
                       disabled={disabled || isResolved}
                       onClick={() => handleDecision(item, "approve")}
@@ -595,8 +596,8 @@ export function AdminApprovalsWidget({
                     >
                       <CheckIcon className="h-3.5 w-3.5 [stroke-width:2.5]" />
                       <span>{approveText}</span>
-                    </button>
-                    <button
+                    </ChatActionButton>
+                    <ChatActionButton
                       type="button"
                       disabled={disabled || isResolved}
                       onClick={() => handleDecision(item, "reject")}
@@ -605,7 +606,7 @@ export function AdminApprovalsWidget({
                     >
                       <XIcon className="h-3.5 w-3.5" />
                       <span>{rejectText}</span>
-                    </button>
+                    </ChatActionButton>
                   </div>
                 )}
               </li>
@@ -693,7 +694,7 @@ export function AdminEscalationsWidget({
 
                 {onActionPrompt && !isResolved && (
                   <div className="mt-2.5 flex flex-wrap gap-2">
-                    <button
+                    <ChatActionButton
                       type="button"
                       disabled={disabled}
                       onClick={() =>
@@ -708,8 +709,8 @@ export function AdminEscalationsWidget({
                       className="btn min-h-[44px] btn-tinted gap-1.5 px-3.5 text-footnote"
                     >
                       <span>{t("chat.widgets.replyEscalation", { defaultValue: "Reply" })}</span>
-                    </button>
-                    <button
+                    </ChatActionButton>
+                    <ChatActionButton
                       type="button"
                       disabled={disabled}
                       onClick={() =>
@@ -725,7 +726,7 @@ export function AdminEscalationsWidget({
                     >
                       <CheckIcon className="h-3.5 w-3.5 [stroke-width:2.5]" />
                       <span>{t("chat.widgets.resolveEscalation", { defaultValue: "Resolve" })}</span>
-                    </button>
+                    </ChatActionButton>
                   </div>
                 )}
               </li>
