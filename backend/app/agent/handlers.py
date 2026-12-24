@@ -6016,7 +6016,10 @@ async def prepare_admin_fix_stuck_download(
     norm_action = (action or "").strip().lower()
     if norm_action not in {"blocklist_and_research", "resume_torrent", "reannounce_torrent"}:
         return {
-            "error": "action must be 'blocklist_and_research' or 'resume_torrent'."
+            "error": (
+                "action must be 'blocklist_and_research', 'resume_torrent', "
+                "or 'reannounce_torrent'."
+            )
         }
 
     if norm_action in {"resume_torrent", "reannounce_torrent"} and not qbittorrent.configured:

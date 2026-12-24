@@ -426,14 +426,14 @@ ADMIN_TOOL_DECLARATIONS: list[dict] = [
     {
         "type": "function",
         "name": "admin_fix_stuck_download",
-        "description": "Fix a stuck download (blocklist_and_research or resume_torrent).",
+        "description": "Fix a stuck download (blocklist_and_research, resume_torrent, or reannounce_torrent).",
         "parameters": {
             "type": "object",
             "properties": {
                 "title": {"type": "string", "description": "Title."},
                 "action": {
                     "type": "string",
-                    "enum": ["blocklist_and_research", "resume_torrent"],
+                    "enum": ["blocklist_and_research", "resume_torrent", "reannounce_torrent"],
                     "description": "Action.",
                 },
                 "media_type": {

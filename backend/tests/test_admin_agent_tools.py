@@ -559,9 +559,11 @@ async def test_prepare_admin_fix_stuck_download_guards_and_paths(
     assert "title is required" in (
         await prepare_admin_fix_stuck_download(ctx, " ", "resume_torrent")
     )["error"]
-    assert "action must be" in (
+    invalid_action_err = (
         await prepare_admin_fix_stuck_download(ctx, "Dune", "delete_all")
     )["error"]
+    assert "action must be" in invalid_action_err
+    assert "reannounce_torrent" in invalid_action_err
 
     monkeypatch.setattr(
         type(handlers.qbittorrent), "configured", property(lambda self: False)

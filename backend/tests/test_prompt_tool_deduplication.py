@@ -386,7 +386,7 @@ def test_shared_parameter_schemas_unchanged():
     assert by_name["fix_subtitle_timing"]["parameters"]["properties"]["amount_ms"]["minimum"] == 50
     assert by_name["fix_subtitle_timing"]["parameters"]["properties"]["amount_ms"]["maximum"] == 60000
     assert by_name["admin_fix_stuck_download"]["parameters"]["properties"]["action"]["enum"] == [
-        "blocklist_and_research", "resume_torrent",
+        "blocklist_and_research", "resume_torrent", "reannounce_torrent",
     ]
 
 
