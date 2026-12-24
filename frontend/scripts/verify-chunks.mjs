@@ -445,6 +445,11 @@ if (!fs.existsSync(assetsDir)) {
     failures.push(`Monolithic ui-shared chunk must not be emitted (${legacyUiShared})`);
   }
 
+  const legacyMediaShared = files.find((f) => /^media-shared-[^.]+\.js$/.test(f));
+  if (legacyMediaShared) {
+    failures.push(`Monolithic media-shared chunk must not be emitted (${legacyMediaShared})`);
+  }
+
   const uiDomainChunks = [
     "ui-primitives",
     "ui-notifications",
@@ -452,6 +457,12 @@ if (!fs.existsSync(assetsDir)) {
     "Toast",
     "PWAInstallPrompt",
     "PWAInstallModal",
+  ];
+
+  const mediaDomainChunks = [
+    "media-posters",
+    "media-requests",
+    "QuotaMeterRow",
   ];
 
   const requiredAsyncChunks = [
@@ -462,7 +473,7 @@ if (!fs.existsSync(assetsDir)) {
     "ChatConfirmationCards",
     "ChatHistorySheet",
     ...uiDomainChunks,
-    "media-shared",
+    ...mediaDomainChunks,
     ...adminTabModules,
     "InteractiveGuideViewer",
     ...requestsLazyModules,
@@ -498,7 +509,7 @@ if (!fs.existsSync(assetsDir)) {
       "ChatConfirmationCards",
       "ChatHistorySheet",
       ...uiDomainChunks,
-      "media-shared",
+      ...mediaDomainChunks,
     ]) {
       checkNoStaticChunkEdge(`Chat chunk ${foundChunks.Chat}`, chatCode, name, foundChunks[name]);
     }
@@ -512,7 +523,12 @@ if (!fs.existsSync(assetsDir)) {
     ["PWAInstallPrompt", 4 * 1024],
     ["PWAInstallModal", 4 * 1024],
   ];
-  for (const [name, maxBytes] of uiChunkCeilings) {
+  const mediaChunkCeilings = [
+    ["media-posters", 8 * 1024],
+    ["media-requests", 12 * 1024],
+    ["QuotaMeterRow", 4 * 1024],
+  ];
+  for (const [name, maxBytes] of [...uiChunkCeilings, ...mediaChunkCeilings]) {
     if (!foundChunks[name]) continue;
     const bytes = fs.statSync(path.join(assetsDir, foundChunks[name])).size;
     if (bytes > maxBytes) {
@@ -605,12 +621,18 @@ if (!fs.existsSync(assetsDir)) {
 
   if (foundChunks.Subtitles) {
     const subtitlesCode = fs.readFileSync(path.join(assetsDir, foundChunks.Subtitles), "utf8");
-    checkNoStaticChunkEdge(
-      `Subtitles chunk ${foundChunks.Subtitles}`,
-      subtitlesCode,
+    for (const name of [
       "SubtitleLibraryPicker",
-      foundChunks.SubtitleLibraryPicker,
-    );
+      "media-requests",
+      "QuotaMeterRow",
+    ]) {
+      checkNoStaticChunkEdge(
+        `Subtitles chunk ${foundChunks.Subtitles}`,
+        subtitlesCode,
+        name,
+        foundChunks[name],
+      );
+    }
   }
 
   if (foundChunks.Admin) {
@@ -622,9 +644,21 @@ if (!fs.existsSync(assetsDir)) {
       "Toast",
       "PWAInstallPrompt",
       "PWAInstallModal",
+      ...mediaDomainChunks,
     ]) {
       checkNoStaticChunkEdge(`Admin chunk ${foundChunks.Admin}`, adminCode, name, foundChunks[name]);
     }
+  }
+
+  for (const lazyName of ["ChatConfirmationCards", "IntegrationsTab", "UsersTab"]) {
+    if (!foundChunks[lazyName]) continue;
+    const lazyCode = fs.readFileSync(path.join(assetsDir, foundChunks[lazyName]), "utf8");
+    checkNoStaticChunkEdge(
+      `${lazyName} chunk ${foundChunks[lazyName]}`,
+      lazyCode,
+      "ui-primitives",
+      foundChunks["ui-primitives"],
+    );
   }
 
   if (foundChunks.Account) {
@@ -720,5 +754,5 @@ if (failures.length > 0) {
 }
 
 console.log(
-  "Chunk split verification passed: Chat, Login, Markdown (<=25 kB raw), ChatWidgets (<=38 kB raw), AdminChatWidgets, ChatConfirmationCards, ui-primitives (<=10 kB), ui-notifications (<=10 kB), ui-sheet (<=12 kB), Toast (<=13 kB), PWAInstallPrompt (<=4 kB), PWAInstallModal (<=4 kB), media-shared, Admin + 8 lazy tabs, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks, and all lazy routes stay within 6 non-vendor chunks.",
+  "Chunk split verification passed: Chat, Login, Markdown (<=25 kB raw), ChatWidgets (<=38 kB raw), AdminChatWidgets, ChatConfirmationCards, ui-primitives (<=10 kB), ui-notifications (<=10 kB), ui-sheet (<=12 kB), Toast (<=13 kB), PWAInstallPrompt (<=4 kB), PWAInstallModal (<=4 kB), media-posters (<=8 kB), media-requests (<=12 kB), QuotaMeterRow (<=4 kB), Admin + 8 lazy tabs, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks, and all lazy routes stay within 6 non-vendor chunks.",
 );

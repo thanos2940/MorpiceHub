@@ -12,7 +12,7 @@ import {
 import { EmptyState } from "../../components/EmptyState";
 import { Poster } from "../../components/Poster";
 import { ServiceStatusNotice } from "../../components/ServiceStatusNotice";
-import { SearchRowsSkeleton } from "../../components/Skeleton";
+import { SearchRowsSkeleton } from "../../components/MediaSkeletons";
 import {
   DISCOVER_STATUS_BADGE,
   buildDiscoverStatusIndex,

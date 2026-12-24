@@ -14,7 +14,7 @@ import { EmptyState } from "../../components/EmptyState";
 import { InlineErrorBanner } from "../../components/InlineErrorBanner";
 import { Poster } from "../../components/Poster";
 import { ServiceStatusNotice } from "../../components/ServiceStatusNotice";
-import { LeavingSoonCardSkeleton } from "../../components/Skeleton";
+import { LeavingSoonCardSkeleton } from "../../components/MediaSkeletons";
 
 export interface LeavingSoonTabProps {
   loading: boolean;

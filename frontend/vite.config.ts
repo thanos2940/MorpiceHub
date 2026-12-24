@@ -40,19 +40,22 @@ const UI_PRIMITIVES_MODULES = new Set([
   "src/components/InlineErrorBanner.tsx",
   "src/components/ServiceStatusNotice.tsx",
   "src/components/ScrollFadeStrip.tsx",
+  "src/components/FilterStripSkeleton.tsx",
   "src/components/PullToRefresh.tsx",
   "src/components/Motion.tsx",
 ]);
 
-const MEDIA_SHARED_MODULES = new Set([
+const MEDIA_POSTERS_MODULES = new Set([
   "src/components/Poster.tsx",
-  "src/components/Skeleton.tsx",
-  "src/components/QuotaMeterRow.tsx",
+  "src/components/FadeImage.tsx",
+  "src/utils/tmdbImage.ts",
+  "src/components/MediaSkeletons.tsx",
+]);
+
+const MEDIA_REQUESTS_MODULES = new Set([
   "src/components/StuckNotice.tsx",
   "src/utils/media.ts",
   "src/utils/statusMappers.ts",
-  "src/utils/tmdbImage.ts",
-  "src/utils/maintenanceDegraded.ts",
 ]);
 
 // Tiny dependency-free helpers and icon/platform utilities shared by entry and
@@ -61,10 +64,12 @@ const MEDIA_SHARED_MODULES = new Set([
 const CORE_SHARED_MODULES = new Set([
   "src/hooks/useModalDialog.ts",
   "src/hooks/useTransitionFocus.ts",
+  "src/hooks/useUndoableDelete.ts",
   "src/utils/focusable.ts",
   "src/utils/haptics.ts",
   "src/utils/dateFormat.ts",
   "src/utils/undo.ts",
+  "src/utils/maintenanceDegraded.ts",
   "src/hooks/usePresence.ts",
   "src/components/MarkdownTableScroll.tsx",
   "src/components/Icons.tsx",
@@ -123,8 +128,10 @@ export default defineConfig({
     rollupOptions: {
       output: {
         // Keep Rollup from hoisting entry-chunk dependencies (api, Icons,
-        // appConfig, haptics, etc.) into domain chunks or media-shared.
+        // appConfig, haptics, etc.) into domain chunks or media chunks, and
+        // avoid bare transitive static imports on lazy tabs (e.g. Admin tabs).
         onlyExplicitManualChunks: true,
+        hoistTransitiveImports: false,
         manualChunks(id) {
           const cleanId = id.replace(/\\/g, "/").split("?")[0];
 
@@ -147,8 +154,11 @@ export default defineConfig({
           if (UI_PRIMITIVES_MODULES.has(srcPath)) {
             return "ui-primitives";
           }
-          if (MEDIA_SHARED_MODULES.has(srcPath)) {
-            return "media-shared";
+          if (MEDIA_POSTERS_MODULES.has(srcPath)) {
+            return "media-posters";
+          }
+          if (MEDIA_REQUESTS_MODULES.has(srcPath)) {
+            return "media-requests";
           }
           if (CORE_SHARED_MODULES.has(srcPath)) {
             return "core-shared";

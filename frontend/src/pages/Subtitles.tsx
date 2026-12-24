@@ -55,17 +55,14 @@ import {
 import { EmptyState } from "../components/EmptyState";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { ServiceStatusNotice } from "../components/ServiceStatusNotice";
-import { formatServiceNames } from "../utils/statusMappers";
+import { formatServiceNames } from "../utils/maintenanceDegraded";
 import { useReportIssue } from "../components/Layout";
 import { BarButton, NavBar } from "../components/NavBar";
 import { Poster } from "../components/Poster";
-import {
-  FilterStripSkeleton,
-  RecentWatchedSkeleton,
-  RequestCardSkeleton,
-  RowsSkeleton,
-  SearchRowsSkeleton,
-} from "../components/Skeleton";
+import { FilterStripSkeleton } from "../components/FilterStripSkeleton";
+import { RequestCardSkeleton, SearchRowsSkeleton } from "../components/MediaSkeletons";
+import { RowsSkeleton } from "../components/RowsSkeleton";
+import { RecentWatchedSkeleton } from "./subtitles/RecentWatchedSkeleton";
 import { PullToRefresh } from "../components/PullToRefresh";
 import { isTouchDevice } from "../utils/platform";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";

@@ -57,7 +57,8 @@ import { PullToRefresh } from "../components/PullToRefresh";
 import { isTouchDevice } from "../utils/platform";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { SidebarSlot } from "../components/SidebarSlot";
-import { AdminCardSkeleton, RowsSkeleton, StatusGridSkeleton } from "../components/Skeleton";
+import { RowsSkeleton } from "../components/RowsSkeleton";
+import { AdminCardSkeleton, StatusGridSkeleton } from "./admin/AdminSkeletons";
 import type { ToastData } from "../components/Toast";
 
 const ConfirmSheet = retryableLazy(() =>

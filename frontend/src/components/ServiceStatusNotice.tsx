@@ -54,6 +54,7 @@ export function ServiceStatusNotice({
 }: ServiceStatusNoticeProps) {
   const { t } = useTranslation();
   const isMaintenance = kind === "maintenance";
+  const StatusIcon = isMaintenance ? WrenchIcon : AlertIcon;
 
   if (variant === "banner") {
     if (!isMaintenance && onRetry) {
@@ -78,11 +79,7 @@ export function ServiceStatusNotice({
         }${className ? ` ${className}` : ""}`}
       >
         <div className="flex min-w-0 items-start gap-2.5 text-subhead text-label sm:items-center">
-          {isMaintenance ? (
-            <WrenchIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning sm:mt-0" />
-          ) : (
-            <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning sm:mt-0" />
-          )}
+          <StatusIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning sm:mt-0" />
           <span className="min-w-0 break-words">{message}</span>
         </div>
         {onRetry && (
@@ -125,13 +122,7 @@ export function ServiceStatusNotice({
       <EmptyState
         framed={framed}
         tone="amber"
-        icon={
-          isMaintenance ? (
-            <WrenchIcon className="h-7 w-7" />
-          ) : (
-            <AlertIcon className="h-7 w-7" />
-          )
-        }
+        icon={<StatusIcon className="h-7 w-7" />}
         title={title ?? message}
         blurb={title ? message : undefined}
         action={action}

@@ -72,14 +72,16 @@ import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { Poster } from "../components/Poster";
 import { PullToRefresh } from "../components/PullToRefresh";
 import { isTouchDevice } from "../utils/platform";
+import { FilterStripSkeleton } from "../components/FilterStripSkeleton";
 import {
-  FilterStripSkeleton,
   LeavingSoonCardSkeleton,
-  MobileAlertStripSkeleton,
   RequestCardSkeleton,
   SearchRowsSkeleton,
+} from "../components/MediaSkeletons";
+import {
+  MobileAlertStripSkeleton,
   type MobileAlertStripSkeletonVariant,
-} from "../components/Skeleton";
+} from "./requests/MobileAlertStripSkeleton";
 import { StuckBanner, StuckReasonBlock } from "../components/StuckNotice";
 import type { ToastData, ToastDiagnostic } from "../components/Toast";
 

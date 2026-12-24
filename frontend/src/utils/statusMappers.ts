@@ -2,18 +2,22 @@ import type { TFunction } from "i18next";
 
 import type { ArrHealthSummary, ArrServiceState, ServerLoad, TelemetryState } from "../api";
 import {
+  ADMIN_SERVICE_LABELS,
   COMPOSITE_DEGRADED_GROUPS,
   INTEGRATION_DISPLAY_NAMES,
   formatDegradedSourceName,
   formatIntegrationName,
+  formatServiceNames,
   isCompositeDegradedKeyInMaintenance,
 } from "./maintenanceDegraded";
 
 export {
+  ADMIN_SERVICE_LABELS,
   COMPOSITE_DEGRADED_GROUPS,
   INTEGRATION_DISPLAY_NAMES,
   formatDegradedSourceName,
   formatIntegrationName,
+  formatServiceNames,
   isCompositeDegradedKeyInMaintenance,
 };
 
@@ -33,57 +37,6 @@ export function filterDegradedForMaintenance(
         !isCompositeDegradedKeyInMaintenance(key, services),
     ),
   );
-}
-
-const ADMIN_SERVICE_LABELS: Record<string, string> = {
-  ...INTEGRATION_DISPLAY_NAMES,
-  plex_discover: "Plex Discover",
-  downloads: "Downloads",
-  availability: "Library",
-};
-
-/**
- * Format a degraded map or maintenance service array into a comma-separated
- * label list: technical integration names for admins, plain localized labels
- * for standard members (deduplicated).
- */
-export function formatServiceNames(
-  services: Record<string, string> | readonly string[] | null | undefined,
-  isAdmin: boolean,
-  t: TFunction,
-): string {
-  if (!services) return "";
-  const keys = Array.isArray(services) ? services : Object.keys(services);
-  if (keys.length === 0) return "";
-
-  if (isAdmin) {
-    const labels = keys
-      .map((k) => {
-        const normalized = k.trim().toLowerCase();
-        return ADMIN_SERVICE_LABELS[normalized] ?? formatIntegrationName(k);
-      })
-      .filter(Boolean);
-    return Array.from(new Set(labels)).join(", ");
-  }
-
-  const userLabels: Record<string, string> = {
-    qbittorrent: t("requests.degradedServices.downloads"),
-    downloads: t("requests.degradedServices.downloads"),
-    radarr: t("requests.degradedServices.movies"),
-    sonarr: t("requests.degradedServices.shows"),
-    pulsarr: t("requests.degradedServices.requests"),
-    plex: t("requests.degradedServices.library"),
-    availability: t("requests.degradedServices.library"),
-    plex_discover: t("requests.degradedServices.search"),
-    maintainerr: t("requests.degradedServices.cleanup"),
-    tautulli: t("requests.degradedServices.playback"),
-    omnisub: t("requests.degradedServices.subtitles"),
-  };
-
-  const labels = keys.map(
-    (k) => userLabels[k.trim().toLowerCase()] ?? t("requests.degradedServices.fallback"),
-  );
-  return Array.from(new Set(labels)).join(", ");
 }
 
 /**

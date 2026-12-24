@@ -66,16 +66,20 @@ export function attachPullToRefresh({
     });
   };
 
+  const clearRaf = () => {
+    if (rafId !== null) {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+  };
+
   const resetPull = () => {
     startX = null;
     startY = null;
     locked = false;
     armed = false;
     current = 0;
-    if (rafId !== null) {
-      window.cancelAnimationFrame(rafId);
-      rafId = null;
-    }
+    clearRaf();
     applyVisual(0, false);
     setPhase("idle");
   };
@@ -166,13 +170,7 @@ export function attachPullToRefresh({
       if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, remaining));
       busy = false;
     }
-    current = 0;
-    if (rafId !== null) {
-      window.cancelAnimationFrame(rafId);
-      rafId = null;
-    }
-    applyVisual(0, false);
-    setPhase("idle");
+    resetPull();
   };
 
   const onCancel = () => {
@@ -181,17 +179,21 @@ export function attachPullToRefresh({
     resetPull();
   };
 
-  scroller.addEventListener("touchstart", onStart, { passive: true });
-  scroller.addEventListener("touchmove", onMove, { passive: true });
-  scroller.addEventListener("touchend", onEnd, { passive: true });
-  scroller.addEventListener("touchcancel", onCancel, { passive: true });
+  const listeners: ReadonlyArray<[keyof HTMLElementEventMap, EventListener]> = [
+    ["touchstart", onStart as EventListener],
+    ["touchmove", onMove as EventListener],
+    ["touchend", onEnd as EventListener],
+    ["touchcancel", onCancel as EventListener],
+  ];
+  for (const [type, handler] of listeners) {
+    scroller.addEventListener(type, handler, { passive: true });
+  }
   return () => {
     releaseGestureLock("vertical");
-    if (rafId !== null) window.cancelAnimationFrame(rafId);
-    scroller.removeEventListener("touchstart", onStart);
-    scroller.removeEventListener("touchmove", onMove);
-    scroller.removeEventListener("touchend", onEnd);
-    scroller.removeEventListener("touchcancel", onCancel);
+    clearRaf();
+    for (const [type, handler] of listeners) {
+      scroller.removeEventListener(type, handler);
+    }
   };
 }
 

@@ -35,7 +35,7 @@ import {
 } from "./Icons";
 import { formatDaysLeft } from "../utils/statusMappers";
 import { NotifyPrompt } from "./Notifications";
-import { FadeImage } from "./Skeleton";
+import { FadeImage } from "./FadeImage";
 import { isKnownStuckReason, useStuckCopy } from "./StuckNotice";
 
 export interface Confirmation {

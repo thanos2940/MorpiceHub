@@ -57,13 +57,18 @@ globalThis.window.sessionStorage = {
 
 const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
 const i18n = i18nMod.default;
-const {
-  FilterStripSkeleton,
-  LeavingSoonCardSkeleton,
-  MobileAlertStripSkeleton,
-  RecentWatchedSkeleton,
-  RequestCardSkeleton,
-} = await server.ssrLoadModule("./src/components/Skeleton.tsx");
+const { FilterStripSkeleton } = await server.ssrLoadModule(
+  "./src/components/FilterStripSkeleton.tsx",
+);
+const { LeavingSoonCardSkeleton, RequestCardSkeleton } = await server.ssrLoadModule(
+  "./src/components/MediaSkeletons.tsx",
+);
+const { MobileAlertStripSkeleton } = await server.ssrLoadModule(
+  "./src/pages/requests/MobileAlertStripSkeleton.tsx",
+);
+const { RecentWatchedSkeleton } = await server.ssrLoadModule(
+  "./src/pages/subtitles/RecentWatchedSkeleton.tsx",
+);
 const {
   readRequestsAlertHint,
   writeRequestsAlertHint,

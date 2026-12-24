@@ -1,7 +1,7 @@
 import { useState } from "react";
 
 import { FilmIcon } from "./Icons";
-import { FadeImage } from "./Skeleton";
+import { FadeImage } from "./FadeImage";
 
 export function Poster({
   src,
