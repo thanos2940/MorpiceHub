@@ -556,6 +556,7 @@ function loadStatusMappers(): Promise<StatusMapperHelpers> {
 export interface ChatComposerHandle {
   focus: () => void;
   clear: () => void;
+  setDraft: (text: string) => void;
 }
 
 const COMPOSER_MIN_HEIGHT = 44;
@@ -934,6 +935,21 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const [imageError, setImageError] = useState<string | null>(null);
   const userDetachedRef = useRef(false);
   const externalStreamHandoffRef = useRef(false);
+  const pendingSubtitleContextRef = useRef<{
+    subtitleRequestId: number | null;
+    context: Record<string, unknown> | null;
+  } | null>(null);
+  const pendingDraftRef = useRef<string | null>(null);
+
+  const notifyOfflineAction = useCallback(() => {
+    setToast({
+      id: `offline-action-${Date.now()}`,
+      type: "warning",
+      title: t("common.offline"),
+      message: t("common.offlineBanner"),
+    });
+    announce(t("common.offlineBanner"), "polite");
+  }, [announce, t]);
 
   const { activeSession, activeDownloads, streamMaintenance } = useChatTelemetry({
     active,
@@ -1553,6 +1569,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     resetPaginationState();
     threadLoadErrorRef.current = null;
     pushedChatEntryRef.current = false;
+    pendingSubtitleContextRef.current = null;
     messagesRef.current = [];
     setLiveAnnouncement("");
     setLoadingConversation(false);
@@ -1811,7 +1828,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       const hasImage = Boolean(
         imageToUse?.base64 || (chatOptions?.imageBase64 && chatOptions?.imageMimeType),
       );
-      if (offlineRef.current) return;
+      if (offlineRef.current) {
+        notifyOfflineAction();
+        return;
+      }
       const forceNew = Boolean(extra?.forceNewConversation);
       if ((!trimmed && !hasImage) || (isBusy() && !forceNew)) return;
 
@@ -1955,6 +1975,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       flushPendingText,
       cancelScheduledTextFlush,
       resetPaginationState,
+      notifyOfflineAction,
     ],
   );
 
@@ -2099,6 +2120,8 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   const openConversation = useCallback(async (id: number) => {
     clearReconcilingConfirmations();
+    pendingSubtitleContextRef.current = null;
+    pendingDraftRef.current = null;
     const { epoch } = beginRequest({ busy: false });
     resetPaginationState();
     cancelScheduledTextFlush();
@@ -2177,6 +2200,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   const loadEarlierMessages = useCallback(async () => {
     if (loadingEarlierRef.current) return;
+    if (offlineRef.current) {
+      notifyOfflineAction();
+      return;
+    }
     const targetConvId = conversationIdRef.current;
     const cursor = nextBeforeIdRef.current;
     if (targetConvId == null || cursor == null || !hasMoreMessagesRef.current) {
@@ -2256,7 +2283,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         }
       }
     }
-  }, [announce, captureTrigger, clearPendingTransition, reconcileConfirmation, scheduleFocus, t]);
+  }, [announce, captureTrigger, clearPendingTransition, notifyOfflineAction, reconcileConfirmation, scheduleFocus, t]);
 
   useEffect(
     () => () => {
@@ -2488,6 +2515,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   const removeConversation = useCallback(
     (id: number) => {
+      if (offlineRef.current) {
+        notifyOfflineAction();
+        return;
+      }
       const currentHistory = historyRef.current;
       const index = currentHistory.findIndex((c) => c.id === id);
       if (index === -1) return;
@@ -2528,7 +2559,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         onUndo: () => undoConversationDelete(id),
       });
     },
-    [scheduleConversationDelete, startNewChat, t, undoConversationDelete],
+    [notifyOfflineAction, scheduleConversationDelete, startNewChat, t, undoConversationDelete],
   );
 
   const handleToastClose = useCallback(() => {
@@ -2542,6 +2573,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   const resolveConfirmation = useCallback(
     async (messageId: string, token: string, ratingKey?: string) => {
       if (isBusy()) return;
+      if (offlineRef.current) {
+        notifyOfflineAction();
+        return;
+      }
       const target = messagesRef.current.find((m) => m.id === messageId);
       const targetConfirm = target?.confirmations?.find((c) => c.token === token);
       if (!targetConfirm) return;
@@ -2713,11 +2748,15 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         );
       }
     },
-    [getRequestEpoch, isBusy, isCurrentRequest, reconcileConfirmation, stopReconcilingToken, t],
+    [getRequestEpoch, isBusy, isCurrentRequest, notifyOfflineAction, reconcileConfirmation, stopReconcilingToken, t],
   );
 
   const checkConfirmationStatus = useCallback(
     (messageId: string, token: string) => {
+      if (offlineRef.current) {
+        notifyOfflineAction();
+        return;
+      }
       const convId = conversationIdRef.current;
       if (convId == null) {
         stopReconcilingToken(token);
@@ -2761,12 +2800,16 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       );
       void reconcileConfirmation(convId, messageId, token);
     },
-    [reconcileConfirmation, stopReconcilingToken, t],
+    [notifyOfflineAction, reconcileConfirmation, stopReconcilingToken, t],
   );
 
   const cancelConfirmation = useCallback(
     async (messageId: string, token: string) => {
       if (isBusy()) return;
+      if (offlineRef.current) {
+        notifyOfflineAction();
+        return;
+      }
       const snapshotConversationId = conversationIdRef.current;
       const snapshotEpoch = getRequestEpoch();
       stopReconcilingToken(token);
@@ -2815,7 +2858,17 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     } catch {
       /* keep local cancelled state so the card stays dismissed */
     }
-  }, [getRequestEpoch, isBusy, isCurrentRequest, stopReconcilingToken]);
+  }, [getRequestEpoch, isBusy, isCurrentRequest, notifyOfflineAction, stopReconcilingToken]);
+
+  const isLandingVisible =
+    !loadingConversation && threadLoadError === null && messages.length === 0;
+  useEffect(() => {
+    if (!isLandingVisible || pendingDraftRef.current == null) return;
+    if (!landingComposerRef.current) return;
+    const draft = pendingDraftRef.current;
+    pendingDraftRef.current = null;
+    landingComposerRef.current.setDraft(draft);
+  }, [isLandingVisible]);
 
   // Handle incoming contextual navigation state (prompt, subtitleContext, attachedStream).
   // Contextual jumps from other pages always start a clean new conversation.
@@ -2845,16 +2898,37 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
       userDetachedRef.current = false;
     }
 
+    const subtitleDraftContext =
+      state.subtitleRequestId != null || state.subtitleContext != null
+        ? {
+            subtitleRequestId: state.subtitleRequestId ?? null,
+            context: state.subtitleContext ?? null,
+          }
+        : null;
+
     if (state.prompt) {
-      const options: StreamChatOptions | undefined =
-        state.subtitleRequestId != null || state.subtitleContext != null
-          ? {
-              subtitleRequestId: state.subtitleRequestId ?? null,
-              context: state.subtitleContext ?? null,
-            }
-          : undefined;
+      if (offlineRef.current) {
+        resetChatLocal();
+        pendingSubtitleContextRef.current = subtitleDraftContext;
+        if (landingComposerRef.current) {
+          pendingDraftRef.current = null;
+          landingComposerRef.current.setDraft(state.prompt);
+        } else {
+          pendingDraftRef.current = state.prompt;
+        }
+        clearNavState();
+        setToast({
+          id: `offline-draft-${Date.now()}`,
+          type: "info",
+          title: t("chat.offlineDraftTitle"),
+          message: t("chat.offlineDraftMessage"),
+        });
+        return;
+      }
+      pendingSubtitleContextRef.current = null;
+      pendingDraftRef.current = null;
       clearNavState();
-      void send(state.prompt, state.attachedStream ?? null, options, {
+      void send(state.prompt, state.attachedStream ?? null, subtitleDraftContext ?? undefined, {
         forceNewConversation: true,
       });
       return;
@@ -2862,6 +2936,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
     // Arrived with attachedStream or subtitleContext only (no immediate prompt)
     resetChatLocal();
+    pendingSubtitleContextRef.current = subtitleDraftContext;
     clearNavState();
   }, [
     location.key,
@@ -2869,6 +2944,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
     send,
     resetChatLocal,
     clearNavState,
+    t,
   ]);
 
   const handleReportSubmitted = useCallback(
@@ -2898,6 +2974,10 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
 
   const openChatReportSheet = useCallback(
     (summaryOverride?: string) => {
+      if (offlineRef.current) {
+        notifyOfflineAction();
+        return;
+      }
       let initialSummary = summaryOverride;
       if (initialSummary === undefined) {
         if (conversationIdRef.current != null) {
@@ -2916,7 +2996,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
         onSubmitted: handleReportSubmitted,
       });
     },
-    [handleReportSubmitted, openReportIssue],
+    [handleReportSubmitted, notifyOfflineAction, openReportIssue],
   );
 
   const handleSelectOption = useCallback(
@@ -3040,7 +3120,11 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
   }, []);
   const handleComposerSubmit = useCallback(
     (text: string) => {
-      void send(text);
+      const savedSubtitleCtx = pendingSubtitleContextRef.current;
+      if (!offlineRef.current && savedSubtitleCtx) {
+        pendingSubtitleContextRef.current = null;
+      }
+      void send(text, undefined, savedSubtitleCtx ?? undefined);
     },
     [send],
   );
@@ -3141,6 +3225,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
           history={history}
           loading={historyLoading}
           error={historyError}
+          offline={offline}
           onRetry={retryHistory}
           conversationId={conversationId}
           lang={lang}
@@ -3182,6 +3267,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   history={history}
                   loading={historyLoading}
                   error={historyError}
+                  offline={offline}
                   onRetry={retryHistory}
                   conversationId={conversationId}
                   lang={lang}
@@ -3262,6 +3348,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                       session={activeSession}
                       downloads={activeDownloads}
                       streamMaintenance={streamMaintenance}
+                      offline={offline}
                       lang={lang}
                       onAsk={(prompt, stream) => {
                         const streamOverride = resolveStatusCardAskStream(stream);
@@ -3503,10 +3590,15 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                   )}
                   <button
                     type="button"
-                    disabled={loadingEarlier}
+                    disabled={loadingEarlier || offline}
                     aria-busy={loadingEarlier}
+                    aria-label={
+                      offline
+                        ? `${loadEarlierError ? t("chat.retryLoadEarlier") : t("chat.loadEarlier")} — ${t("common.offlineBanner")}`
+                        : undefined
+                    }
                     onClick={() => void loadEarlierMessages()}
-                    className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-full bg-surface-2 px-4 py-2 text-footnote font-medium text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.12),inset_0_0_0_1px_rgb(255_255_255/0.08)] backdrop-blur-md transition-[transform,background-color,opacity] duration-300 ease-spring hover:bg-surface-3 active:scale-95 disabled:pointer-events-none disabled:opacity-60"
+                    className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-full bg-surface-2 px-4 py-2 text-footnote font-medium text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.12),inset_0_0_0_1px_rgb(255_255_255/0.08)] backdrop-blur-md transition-[transform,background-color,opacity] duration-300 ease-spring hover:bg-surface-3 active:scale-95 disabled:pointer-events-none disabled:opacity-45"
                   >
                     {loadingEarlier ? (
                       <>
@@ -3563,6 +3655,7 @@ const ChatPage = memo(function ChatPage({ active = true }: { active?: boolean })
                       Boolean(message.widgets?.length) ||
                       Boolean(message.confirmations?.some((c) => c.state === "pending")))
                   }
+                  offline={offline}
                 />
               ))}
             </div>
@@ -3808,6 +3901,24 @@ export const ChatComposer = memo(
       setTextareaOverflow((prev) => (prev ? false : prev));
     }, [cancelPendingAutosize]);
 
+    const setDraft = useCallback(
+      (text: string) => {
+        cancelPendingAutosize();
+        prevInputRef.current = text;
+        appliedHeightRef.current = null;
+        setInput(text);
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => {
+            const el = textareaRef.current;
+            if (el) {
+              syncAutosize(el, true);
+            }
+          });
+        }
+      },
+      [cancelPendingAutosize, syncAutosize],
+    );
+
     useImperativeHandle(
       ref,
       () => ({
@@ -3815,8 +3926,9 @@ export const ChatComposer = memo(
           textareaRef.current?.focus();
         },
         clear,
+        setDraft,
       }),
-      [clear],
+      [clear, setDraft],
     );
 
     const submitCurrent = useCallback(() => {
@@ -3991,6 +4103,7 @@ export const ChatHistorySidebar = memo(function ChatHistorySidebar({
   history,
   loading = false,
   error = false,
+  offline = false,
   onRetry = NOOP_RETRY,
   conversationId,
   lang,
@@ -4001,6 +4114,7 @@ export const ChatHistorySidebar = memo(function ChatHistorySidebar({
   history: ChatHistoryItem[];
   loading?: boolean;
   error?: boolean;
+  offline?: boolean;
   onRetry?: () => void;
   conversationId: number | null;
   lang: "el" | "en";
@@ -4090,9 +4204,18 @@ export const ChatHistorySidebar = memo(function ChatHistorySidebar({
                   </button>
                   <button
                     type="button"
+                    disabled={offline}
                     onClick={() => onRemoveConversation(conversation.id)}
-                    className="hit-44 shrink-0 rounded-lg p-2 text-label-3 opacity-0 transition-all hover:text-danger focus-visible:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100"
-                    aria-label={`${t("chat.delete", { defaultValue: lang === "el" ? "Διαγραφή" : "Delete" })} ${conversation.title}`}
+                    className={`hit-44 shrink-0 rounded-lg p-2 text-label-3 transition-all ${
+                      offline
+                        ? "cursor-not-allowed opacity-0 focus-visible:opacity-35 group-hover:opacity-35 [@media(hover:none)]:opacity-35"
+                        : "opacity-0 hover:text-danger focus-visible:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100"
+                    }`}
+                    aria-label={
+                      offline
+                        ? t("chat.deleteOffline", { title: conversation.title })
+                        : `${t("chat.delete", { defaultValue: lang === "el" ? "Διαγραφή" : "Delete" })} ${conversation.title}`
+                    }
                   >
                     <TrashIcon className="h-4 w-4" />
                   </button>
@@ -4196,12 +4319,14 @@ export function StatusCard({
   session,
   downloads,
   streamMaintenance = false,
+  offline = false,
   lang,
   onAsk,
 }: {
   session: PlaybackSession | null;
   downloads: DownloadItem[];
   streamMaintenance?: boolean;
+  offline?: boolean;
   lang: "el" | "en";
   onAsk: (prompt: string, stream?: PlaybackSession | null) => void;
 }) {
@@ -4266,14 +4391,21 @@ export function StatusCard({
           </span>
           <button
             type="button"
-            onClick={() =>
+            disabled={offline}
+            aria-label={
+              offline
+                ? `${struggling ? t("home.fix") : t("home.ask")} — ${t("common.offlineBanner")}`
+                : undefined
+            }
+            onClick={() => {
+              if (offline) return;
               onAsk(
                 struggling
                   ? t("triage.streamFixPrompt", { title: session.title || "Plex" })
                   : t("triage.whyTranscodingPrompt"),
                 session,
-              )
-            }
+              );
+            }}
             className={`btn min-h-[44px] min-w-[44px] shrink-0 px-4 py-2 text-subhead ${struggling ? "btn-filled" : "btn-gray"}`}
           >
             {struggling && (
@@ -4302,7 +4434,14 @@ export function StatusCard({
       {lead && (
         <button
           type="button"
-          onClick={() =>
+          disabled={offline}
+          aria-label={
+            offline
+              ? `${downloads.length === 1 ? leadTitle : t("now.downloadingMany", { count: downloads.length })} — ${t("common.offlineBanner")}`
+              : undefined
+          }
+          onClick={() => {
+            if (offline) return;
             onAsk(
               downloadPromptKey === "chat.downloadsStuckPrompt"
                 ? t("chat.downloadsStuckPrompt", {
@@ -4324,9 +4463,9 @@ export function StatusCard({
                           ? "Πότε θα είναι έτοιμα αυτά που κατεβαίνουν;"
                           : "When will the things being downloaded be ready?",
                     }),
-            )
-          }
-          className={`row-press flex min-h-[44px] w-full flex-col justify-center gap-1.5 px-4 py-3 text-left sm:pr-5 ${session ? "sm:pl-[68px]" : "sm:pl-5"}`}
+            );
+          }}
+          className={`row-press flex min-h-[44px] w-full flex-col justify-center gap-1.5 disabled:pointer-events-none disabled:opacity-45 px-4 py-3 text-left sm:pr-5 ${session ? "sm:pl-[68px]" : "sm:pl-5"}`}
         >
           <span className="flex w-full flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 text-footnote">
             <span
@@ -4403,6 +4542,7 @@ export const MessageBubble = memo(function MessageBubble({
   resolvedEscalations,
   canRequest = false,
   isBusy,
+  offline = false,
 }: {
   message: ChatMessage;
   username: string;
@@ -4420,6 +4560,7 @@ export const MessageBubble = memo(function MessageBubble({
   resolvedEscalations?: ReadonlyMap<string, ResolvedEscalationState>;
   canRequest?: boolean;
   isBusy?: boolean;
+  offline?: boolean;
 }) {
   const { t } = useTranslation();
   const [mediaHelpers, setMediaHelpers] = useState<MediaHelpers | null>(() => cachedMediaHelpers);
@@ -4637,7 +4778,7 @@ export const MessageBubble = memo(function MessageBubble({
               resolvedApprovalIds={resolvedApprovalIds}
               resolvedEscalations={resolvedEscalations}
               canRequest={canRequest}
-              disabled={isBusy}
+              disabled={Boolean(isBusy || offline)}
             />
           </Suspense>
         </ChunkErrorBoundary>
@@ -4664,11 +4805,17 @@ export const MessageBubble = memo(function MessageBubble({
               ) : resolvedIntent === "failed" ? (
                 <AlertIcon className="h-4 w-4 shrink-0" />
               ) : null;
+            const chipDisabled = Boolean(isBusy) || (Boolean(offline) && resolvedIntent !== "other");
             return (
               <button
                 key={`${label}-${i}`}
                 type="button"
-                disabled={isBusy}
+                disabled={chipDisabled}
+                aria-label={
+                  offline && resolvedIntent !== "other"
+                    ? `${label} — ${t("common.offlineBanner")}`
+                    : undefined
+                }
                 onClick={() => onSelectOption?.(option, resolvedIntent)}
                 className={[
                   "btn h-auto min-h-[44px] whitespace-normal px-4 py-2.5 text-left shadow-[inset_0_0_0_1px_rgb(255_255_255/0.07)]",
@@ -4688,7 +4835,7 @@ export const MessageBubble = memo(function MessageBubble({
           code={message.error}
           rawMessage={message.errorText}
           onRetry={canRetry ? handleRetry : undefined}
-          disabled={Boolean(isBusy)}
+          disabled={Boolean(isBusy || offline)}
         />
       )}
 
@@ -4710,6 +4857,7 @@ export const MessageBubble = memo(function MessageBubble({
               confirmation={confirmation}
               username={username}
               isBusy={Boolean(isBusy)}
+              offline={Boolean(offline)}
               onConfirm={(ratingKey) => onConfirm(message.id, confirmation.token, ratingKey)}
               onCancel={() => onCancel(message.id, confirmation.token)}
               onCheckStatus={

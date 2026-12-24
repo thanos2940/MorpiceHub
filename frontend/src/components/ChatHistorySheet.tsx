@@ -29,6 +29,7 @@ export interface ChatHistoryContentProps {
   history: ChatHistoryItem[];
   loading?: boolean;
   error?: boolean;
+  offline?: boolean;
   onRetry?: () => void;
   conversationId: number | null;
   lang: "el" | "en";
@@ -60,6 +61,7 @@ export const ChatHistorySheet = memo(
       history,
       loading = false,
       error = false,
+      offline = false,
       onRetry = NOOP,
       conversationId,
       lang,
@@ -89,6 +91,7 @@ export const ChatHistorySheet = memo(
           history={history}
           loading={loading}
           error={error}
+          offline={offline}
           onRetry={onRetry}
           conversationId={conversationId}
           lang={lang}
@@ -111,6 +114,7 @@ export const ChatHistoryContent = memo(function ChatHistoryContent({
   history,
   loading = false,
   error = false,
+  offline = false,
   onRetry = NOOP,
   conversationId,
   lang,
@@ -193,9 +197,14 @@ export const ChatHistoryContent = memo(function ChatHistoryContent({
                 {/* Always visible: the only way to delete here, for touch, keyboard and screen readers alike. */}
                 <button
                   type="button"
+                  disabled={offline}
                   onClick={() => onRemoveConversation(conversation.id)}
-                  className="flex h-12 w-12 shrink-0 items-center justify-center rounded-[14px] text-label-3 transition-colors hover:text-danger active:bg-danger/[0.14] active:text-danger-text"
-                  aria-label={`${t("chat.delete", { defaultValue: lang === "el" ? "Διαγραφή" : "Delete" })} ${conversation.title}`}
+                  className="flex h-12 w-12 shrink-0 items-center justify-center rounded-[14px] text-label-3 transition-colors hover:text-danger active:bg-danger/[0.14] active:text-danger-text disabled:pointer-events-none disabled:opacity-35"
+                  aria-label={
+                    offline
+                      ? t("chat.deleteOffline", { title: conversation.title })
+                      : `${t("chat.delete", { defaultValue: lang === "el" ? "Διαγραφή" : "Delete" })} ${conversation.title}`
+                  }
                 >
                   <TrashIcon className="h-[18px] w-[18px]" />
                 </button>
