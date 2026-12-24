@@ -2862,18 +2862,6 @@ async def cancel_request(
 
         # Reject only when no active queue download exists and the item/season is complete
         if not has_active_queue:
-            if audit_result_norm == "approved":
-                with open_session() as session:
-                    db_audit = session.get(RequestAudit, audit_id)
-                    if db_audit is not None:
-                        db_audit.result = "completed"
-                        session.add(db_audit)
-                        session.commit()
-                raise StructuredHTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    error_code="request_already_completed",
-                    detail="Cannot cancel an already completed request.",
-                )
             is_complete = await is_media_complete_on_server(
                 title=audit_title,
                 year=parsed_year,

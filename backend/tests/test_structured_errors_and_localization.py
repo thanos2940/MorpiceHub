@@ -278,14 +278,14 @@ def test_cancel_request_errors_return_structured_codes_without_leaks(
     assert body_forbidden_audit["error_code"] == "cancel_forbidden"
     _assert_no_leaks(body_forbidden_audit["detail"])
 
-    # 2. request_already_completed (400) on approved/completed audit
+    # 2. request_already_completed (400) on completed audit
     completed_audit = RequestAudit(
         user_id=viewer.id,
         media_type="movie",
         title="Arrival",
         external_id="rk-arrival",
         backend="pulsarr",
-        result="approved",
+        result="completed",
     )
     db.add(completed_audit)
     db.commit()
