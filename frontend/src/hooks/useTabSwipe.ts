@@ -6,7 +6,6 @@ import {
   type MutableRefObject,
   type RefObject,
 } from "react";
-import { flushSync } from "react-dom";
 
 import {
   claimGestureLock,
@@ -15,7 +14,7 @@ import {
   resetGestureLock,
 } from "../utils/gestureLock";
 import { haptic } from "../utils/haptics";
-import { isModalOpen } from "../utils/platform";
+import { isModalOpen, isTouchDevice } from "../utils/platform";
 import { prefersReducedMotion } from "../utils/scroll";
 
 /** A quarter of the screen commits, as does a quick flick past 40 px. */
@@ -91,8 +90,7 @@ function scrollsSideways(target: Element | null, boundary: Element): boolean {
 
 export function shouldIgnoreTabSwipeStart(target: EventTarget | null, boundary: Element): boolean {
   if (!(target instanceof Element) || !boundary.contains(target)) return true;
-  if (target.closest(IGNORE_SELECTOR)) return true;
-  return scrollsSideways(target, boundary);
+  return Boolean(target.closest(IGNORE_SELECTOR));
 }
 
 /** Whether the user currently has a non-collapsed text selection. */
@@ -138,6 +136,8 @@ export function attachTabSwipe({
   getState,
   leading,
 }: AttachTabSwipeOptions): () => void {
+  if (!isTouchDevice()) return () => {};
+
   const narrow = window.matchMedia("(max-width: 1023px)");
 
   type Mode = "pending" | "pager" | "leading" | "done";
@@ -145,6 +145,7 @@ export function attachTabSwipe({
     x: number;
     y: number;
     t: number;
+    target: Element;
     mode: Mode;
     /** Began on a swipe row, which owns swipes to the left. */
     onRow: boolean;
@@ -153,17 +154,23 @@ export function attachTabSwipe({
     pillTransform: string;
   } | null = null;
 
-  let cancelSettle: (() => void) | null = null;
+  let cachedWidth = 0;
+  let resizeObserver: ResizeObserver | null = null;
+  let activeAnimation: Animation | null = null;
+  let pendingSettleRaf: number | null = null;
+  let listenersAttached = false;
 
-  const clearPendingSettle = (clearTransition = false) => {
-    if (cancelSettle) {
-      const cancel = cancelSettle;
-      cancelSettle = null;
-      cancel();
+  const clearPendingSettle = () => {
+    if (pendingSettleRaf !== null) {
+      window.cancelAnimationFrame(pendingSettleRaf);
+      pendingSettleRaf = null;
     }
-    if (clearTransition) {
-      main.style.transition = "";
+    if (activeAnimation) {
+      const anim = activeAnimation;
+      activeAnimation = null;
+      anim.cancel();
     }
+    main.style.transition = "";
   };
 
   const pillAt = (position: number) => {
@@ -182,37 +189,32 @@ export function attachTabSwipe({
 
   const settleMain = (from: number | null) => {
     clearPendingSettle();
-    if (from === null || prefersReducedMotion()) {
-      main.style.transition = "";
-      main.style.transform = "";
+    main.style.transition = "";
+    main.style.transform = "";
+    if (from === null || prefersReducedMotion() || typeof main.animate !== "function") {
       return;
     }
-    main.style.transition = "none";
-    main.style.transform = `translate3d(${from}px, 0, 0)`;
-    void main.offsetWidth; // commit the start position before animating
-    main.style.transition = `transform ${SETTLE_MS}ms ${TAB_SWIPE_EASE}`;
-    main.style.transform = "";
-
-    let timeoutId: number | null = null;
-    const cleanup = () => {
-      main.removeEventListener("transitionend", onTransitionEnd);
-      if (timeoutId !== null) {
-        window.clearTimeout(timeoutId);
-        timeoutId = null;
-      }
-      if (cancelSettle === cleanup) cancelSettle = null;
+    const animation = main.animate(
+      [
+        { transform: `translate3d(${from}px, 0, 0)` },
+        { transform: "translate3d(0, 0, 0)" },
+      ],
+      {
+        duration: SETTLE_MS,
+        easing: TAB_SWIPE_EASE,
+      },
+    );
+    activeAnimation = animation;
+    const clearIfCurrent = () => {
+      if (activeAnimation === animation) activeAnimation = null;
     };
-    const finish = () => {
-      cleanup();
-      main.style.transition = "";
-    };
-    const onTransitionEnd = (event: TransitionEvent) => {
-      if (event.target !== main || event.propertyName !== "transform") return;
-      finish();
-    };
-    cancelSettle = cleanup;
-    main.addEventListener("transitionend", onTransitionEnd);
-    timeoutId = window.setTimeout(finish, SETTLE_MS + 80);
+    if (typeof animation.addEventListener === "function") {
+      animation.addEventListener("finish", clearIfCurrent, { once: true });
+      animation.addEventListener("cancel", clearIfCurrent, { once: true });
+    } else {
+      animation.onfinish = clearIfCurrent;
+      animation.oncancel = clearIfCurrent;
+    }
   };
 
   const onCancel = () => {
@@ -235,9 +237,6 @@ export function attachTabSwipe({
       return;
     }
     resetGestureLock();
-    if (!narrow.matches) return;
-    if (isModalOpen()) return;
-    if (hasActiveTextSelection()) return;
     const touch = event.touches[0];
     if (
       touch.clientX < TAB_SWIPE_EDGE_PX ||
@@ -246,16 +245,18 @@ export function attachTabSwipe({
       return;
     }
     if (shouldIgnoreTabSwipeStart(event.target, main)) return;
-    clearPendingSettle(true);
+    clearPendingSettle();
+    const target = event.target as Element;
     g = {
       x: touch.clientX,
       y: touch.clientY,
       t: performance.now(),
+      target,
       mode: "pending",
-      onRow: Boolean((event.target as Element).closest(SWIPE_ROW_SELECTOR)),
+      onRow: Boolean(target.closest(SWIPE_ROW_SELECTOR)),
       dx: 0,
-      width: main.clientWidth || window.innerWidth,
-      pillTransform: getPill()?.style.transform ?? "",
+      width: 0,
+      pillTransform: "",
     };
   };
 
@@ -272,24 +273,26 @@ export function attachTabSwipe({
     const { routes: tabs, index: at, prefetch: warm } = getState();
 
     if (g.mode === "pending") {
-      if (hasActiveTextSelection()) {
-        g = null;
-        return;
-      }
       if (Math.abs(dx) < TAB_SWIPE_LOCK_PX && Math.abs(dy) < TAB_SWIPE_LOCK_PX) return;
       if (Math.abs(dy) >= Math.abs(dx) || (g.onRow && dx < 0)) {
         g = null; // a scroll, or a swipe row revealing its action
+        return;
+      }
+      if (isModalOpen() || hasActiveTextSelection() || scrollsSideways(g.target, main)) {
+        g = null;
         return;
       }
       if (!claimGestureLock("horizontal")) {
         g = null;
         return;
       }
+      g.width = cachedWidth > 0 ? cachedWidth : main.clientWidth || window.innerWidth || 1;
       if (at === 0 && dx > 0 && leading.current) {
         g.mode = "leading";
         leading.current.start();
       } else {
         g.mode = "pager";
+        g.pillTransform = getPill()?.style.transform ?? "";
         clearPendingSettle();
         main.style.transition = "none";
         const next = at + (dx < 0 ? 1 : -1);
@@ -297,7 +300,6 @@ export function attachTabSwipe({
       }
     }
 
-    event.preventDefault();
     g.dx = dx;
 
     if (g.mode === "leading") {
@@ -336,27 +338,76 @@ export function attachTabSwipe({
     }
 
     haptic();
-    // Render the next tab now, then start it where a pager would have it:
-    // just past the edge the current page was dragged away from.
-    flushSync(() => go(tabs[next]));
+    // Navigate asynchronously, then settle the next tab into place on the
+    // following animation frame without forcing synchronous layout.
+    go(tabs[next]);
     releasePill(null);
     const from = gesture.dx < 0 ? gesture.width + gesture.dx : gesture.dx - gesture.width;
-    settleMain(from);
-  };
-
-  document.addEventListener("touchstart", onStart, { passive: true });
-  document.addEventListener("touchmove", onMove, { passive: false });
-  document.addEventListener("touchend", onEnd, { passive: true });
-  document.addEventListener("touchcancel", onCancel, { passive: true });
-  return () => {
     clearPendingSettle();
-    releaseGestureLock("horizontal");
-    document.removeEventListener("touchstart", onStart);
-    document.removeEventListener("touchmove", onMove);
-    document.removeEventListener("touchend", onEnd);
-    document.removeEventListener("touchcancel", onCancel);
     main.style.transition = "";
     main.style.transform = "";
+    if (prefersReducedMotion()) return;
+    pendingSettleRaf = window.requestAnimationFrame(() => {
+      pendingSettleRaf = null;
+      settleMain(from);
+    });
+  };
+
+  const attachListeners = () => {
+    if (listenersAttached) return;
+    listenersAttached = true;
+    if (typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver((entries) => {
+        const width = entries[0]?.contentRect?.width;
+        if (width && width > 0) cachedWidth = width;
+      });
+      resizeObserver.observe(main);
+    }
+    main.addEventListener("touchstart", onStart, { passive: true });
+    main.addEventListener("touchmove", onMove, { passive: true });
+    main.addEventListener("touchend", onEnd, { passive: true });
+    main.addEventListener("touchcancel", onCancel, { passive: true });
+  };
+
+  const detachListeners = () => {
+    if (!listenersAttached) return;
+    listenersAttached = false;
+    g = null;
+    cachedWidth = 0;
+    resizeObserver?.disconnect();
+    resizeObserver = null;
+    clearPendingSettle();
+    releaseGestureLock("horizontal");
+    main.removeEventListener("touchstart", onStart);
+    main.removeEventListener("touchmove", onMove);
+    main.removeEventListener("touchend", onEnd);
+    main.removeEventListener("touchcancel", onCancel);
+    main.style.transition = "";
+    main.style.transform = "";
+  };
+
+  const syncListeners = () => {
+    if (narrow.matches) {
+      attachListeners();
+    } else {
+      detachListeners();
+    }
+  };
+
+  syncListeners();
+  if (typeof narrow.addEventListener === "function") {
+    narrow.addEventListener("change", syncListeners);
+  } else if (typeof narrow.addListener === "function") {
+    narrow.addListener(syncListeners);
+  }
+
+  return () => {
+    if (typeof narrow.removeEventListener === "function") {
+      narrow.removeEventListener("change", syncListeners);
+    } else if (typeof narrow.removeListener === "function") {
+      narrow.removeListener(syncListeners);
+    }
+    detachListeners();
   };
 }
 

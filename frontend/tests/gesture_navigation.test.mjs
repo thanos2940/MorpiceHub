@@ -135,7 +135,21 @@ test("new gesture strings exist in English and Greek", () => {
   }
 });
 
-function createGestureTestEnv({ selection = null, reducedMotion = false } = {}) {
+function createGestureTestEnv({
+  selection = null,
+  reducedMotion = false,
+  narrow = true,
+  touch = true,
+  modalOpen = false,
+} = {}) {
+  const counters = {
+    getComputedStyle: 0,
+    querySelector: 0,
+    scrollWidth: 0,
+    clientWidth: 0,
+    offsetWidth: 0,
+  };
+
   class FakeEventTarget {
     constructor() {
       this._listeners = new Map();
@@ -149,9 +163,39 @@ function createGestureTestEnv({ selection = null, reducedMotion = false } = {}) 
     removeEventListener(type, fn) {
       this._listeners.get(type)?.delete(fn);
     }
+    listenerCount(type) {
+      if (type) return this._listeners.get(type)?.size ?? 0;
+      let total = 0;
+      for (const set of this._listeners.values()) total += set.size;
+      return total;
+    }
     dispatch(event) {
       const fns = [...(this._listeners.get(event.type) ?? [])];
       for (const fn of fns) fn(event);
+    }
+  }
+
+  class FakeAnimation extends FakeEventTarget {
+    constructor(keyframes, options) {
+      super();
+      this.keyframes = keyframes;
+      this.options = options;
+      this.cancelled = false;
+      this.finished = false;
+      this.onfinish = null;
+      this.oncancel = null;
+    }
+    cancel() {
+      if (this.cancelled) return;
+      this.cancelled = true;
+      this.oncancel?.();
+      this.dispatch({ type: "cancel" });
+    }
+    finish() {
+      if (this.finished) return;
+      this.finished = true;
+      this.onfinish?.();
+      this.dispatch({ type: "finish" });
     }
   }
 
@@ -160,12 +204,36 @@ function createGestureTestEnv({ selection = null, reducedMotion = false } = {}) 
       super();
       this.parentElement = parent;
       this.style = { transform: "", transition: "", opacity: "0" };
-      this.clientWidth = 400;
-      this.offsetWidth = 400;
-      this.scrollWidth = 400;
+      this._clientWidth = 400;
+      this._offsetWidth = 400;
+      this._scrollWidth = 400;
       this.scrollTop = 0;
+      this._overflowX = "visible";
+      this._matchesSelectors = new Set();
       this._children = new Set();
+      this.animations = [];
       if (parent) parent._children.add(this);
+    }
+    get clientWidth() {
+      counters.clientWidth += 1;
+      return this._clientWidth;
+    }
+    set clientWidth(v) {
+      this._clientWidth = v;
+    }
+    get offsetWidth() {
+      counters.offsetWidth += 1;
+      return this._offsetWidth;
+    }
+    set offsetWidth(v) {
+      this._offsetWidth = v;
+    }
+    get scrollWidth() {
+      counters.scrollWidth += 1;
+      return this._scrollWidth;
+    }
+    set scrollWidth(v) {
+      this._scrollWidth = v;
     }
     contains(el) {
       let cur = el;
@@ -175,30 +243,67 @@ function createGestureTestEnv({ selection = null, reducedMotion = false } = {}) 
       }
       return false;
     }
-    closest() {
+    closest(selector) {
+      let cur = this;
+      while (cur) {
+        for (const token of cur._matchesSelectors) {
+          if (selector.includes(token)) return cur;
+        }
+        cur = cur.parentElement;
+      }
       return null;
+    }
+    animate(keyframes, options) {
+      const anim = new FakeAnimation(keyframes, options);
+      this.animations.push(anim);
+      return anim;
     }
   }
 
   const fakeDoc = new FakeEventTarget();
-  fakeDoc.querySelector = () => null;
+  let isModal = modalOpen;
+  fakeDoc.querySelector = () => {
+    counters.querySelector += 1;
+    return isModal ? {} : null;
+  };
 
   let nextTimerId = 1;
   const activeTimers = new Map();
   const clearedTimerIds = [];
   let nextRafId = 1;
   const activeRafs = new Map();
+  const cancelledRafIds = [];
+
+  const resizeObservers = [];
+  class FakeResizeObserver {
+    constructor(cb) {
+      this._cb = cb;
+      this.observed = new Set();
+      this.disconnected = false;
+      resizeObservers.push(this);
+    }
+    observe(target) {
+      this.observed.add(target);
+      this._cb([{ target, contentRect: { width: target._clientWidth } }]);
+    }
+    disconnect() {
+      this.disconnected = true;
+      this.observed.clear();
+    }
+  }
+
+  const narrowMql = new FakeEventTarget();
+  narrowMql.matches = narrow;
 
   let currentSelection = selection;
   const fakeWindow = {
     innerWidth: 400,
-    matchMedia: (query) => ({
-      matches: query.includes("max-width: 1023px")
-        ? true
-        : query.includes("prefers-reduced-motion: reduce")
-          ? reducedMotion
-          : false,
-    }),
+    matchMedia: (query) => {
+      if (query.includes("max-width: 1023px")) return narrowMql;
+      if (query.includes("pointer: coarse")) return { matches: touch };
+      if (query.includes("prefers-reduced-motion: reduce")) return { matches: reducedMotion };
+      return { matches: false };
+    },
     getSelection: () => currentSelection,
     setTimeout: (fn, ms) => {
       const id = nextTimerId++;
@@ -217,9 +322,15 @@ function createGestureTestEnv({ selection = null, reducedMotion = false } = {}) 
       return id;
     },
     cancelAnimationFrame: (id) => {
-      activeRafs.delete(id);
+      if (activeRafs.has(id)) {
+        activeRafs.delete(id);
+        cancelledRafIds.push(id);
+      }
     },
-    getComputedStyle: () => ({ overflowX: "visible" }),
+    getComputedStyle: (el) => {
+      counters.getComputedStyle += 1;
+      return { overflowX: el?._overflowX ?? "visible" };
+    },
   };
 
   const prev = {
@@ -227,11 +338,13 @@ function createGestureTestEnv({ selection = null, reducedMotion = false } = {}) 
     document: globalThis.document,
     Element: globalThis.Element,
     HTMLElement: globalThis.HTMLElement,
+    ResizeObserver: globalThis.ResizeObserver,
   };
   globalThis.window = fakeWindow;
   globalThis.document = fakeDoc;
   globalThis.Element = FakeElement;
   globalThis.HTMLElement = FakeElement;
+  globalThis.ResizeObserver = FakeResizeObserver;
 
   const main = new FakeElement();
   const content = new FakeElement(main);
@@ -267,11 +380,23 @@ function createGestureTestEnv({ selection = null, reducedMotion = false } = {}) 
     for (const [, fn] of entries) fn();
   };
 
+  const flushTimers = () => {
+    const entries = [...activeTimers.entries()];
+    activeTimers.clear();
+    for (const [, entry] of entries) entry.fn();
+  };
+
+  const setNarrow = (matches) => {
+    narrowMql.matches = matches;
+    narrowMql.dispatch({ type: "change", matches });
+  };
+
   const restore = () => {
     globalThis.window = prev.window;
     globalThis.document = prev.document;
     globalThis.Element = prev.Element;
     globalThis.HTMLElement = prev.HTMLElement;
+    globalThis.ResizeObserver = prev.ResizeObserver;
   };
 
   return {
@@ -283,13 +408,22 @@ function createGestureTestEnv({ selection = null, reducedMotion = false } = {}) 
     pill,
     indicator,
     arrow,
+    counters,
+    resizeObservers,
     activeTimers,
     clearedTimerIds,
+    activeRafs,
+    cancelledRafIds,
     setSelection: (next) => {
       currentSelection = next;
     },
+    setModalOpen: (next) => {
+      isModal = next;
+    },
+    setNarrow,
     dispatchTouch,
     flushRafs,
+    flushTimers,
     restore,
   };
 }
@@ -354,16 +488,17 @@ test("horizontal diagonal swipe claims horizontal lock and suppresses PullToRefr
   });
 
   try {
-    // Verify PullToRefresh keeps all touch listeners passive.
+    // Verify PullToRefresh and useTabSwipe keep all touch listeners passive on <main>, with zero on document.
+    assert.equal(env.fakeDoc.listenerCount(), 0, "neither PullToRefresh nor useTabSwipe may register document touch listeners");
     for (const entry of env.main.listenerOptions) {
-      assert.equal(entry.options?.passive, true, `PullToRefresh ${entry.type} listener must remain passive`);
+      assert.equal(entry.options?.passive, true, `${entry.type} listener on <main> must remain passive`);
     }
 
     // 1. Diagonal horizontal swipe at scrollTop === 0: dx = -30, dy = 12, then drifts down dx = -50, dy = 80
     env.dispatchTouch("touchstart", [{ clientX: 200, clientY: 100 }]);
     const move1 = env.dispatchTouch("touchmove", [{ clientX: 170, clientY: 112 }]);
     assert.equal(getGestureLock(), "horizontal");
-    assert.equal(move1.defaultPrevented, true);
+    assert.equal(move1.defaultPrevented, false, "passive touchmove listener must not call preventDefault()");
     assert.equal(env.main.style.transform, "translate3d(-30px, 0, 0)");
 
     env.dispatchTouch("touchmove", [{ clientX: 150, clientY: 180 }]);
@@ -375,6 +510,7 @@ test("horizontal diagonal swipe claims horizontal lock and suppresses PullToRefr
     assert.equal(getGestureLock(), null, "touchend must release the gesture lock");
     assert.equal(refreshed, 0);
     assert.equal(navigated, "/subtitles", "diagonal horizontal flick should commit tab navigation");
+    env.flushRafs();
 
     // 2. Vertical pull at scrollTop === 0: dx = 4, dy = 24, then drifts horizontally dx = 40, dy = 140
     env.main.style.transform = "";
@@ -524,7 +660,7 @@ test("useTabSwipe bypasses horizontal drags when window.getSelection() has a non
     // 1. Selection active on touchstart
     env.dispatchTouch("touchstart", [{ clientX: 250, clientY: 150 }]);
     const move1 = env.dispatchTouch("touchmove", [{ clientX: 120, clientY: 152 }]);
-    assert.equal(move1.defaultPrevented, false, "must not call preventDefault() when text is selected at start");
+    assert.equal(move1.defaultPrevented, false);
     assert.equal(getGestureLock(), null);
     assert.equal(env.main.style.transform, "");
 
@@ -534,7 +670,7 @@ test("useTabSwipe bypasses horizontal drags when window.getSelection() has a non
     env.dispatchTouch("touchstart", [{ clientX: 250, clientY: 150 }]);
     env.setSelection({ isCollapsed: false, rangeCount: 1, toString: () => "dragged selection" });
     const move2 = env.dispatchTouch("touchmove", [{ clientX: 120, clientY: 152 }]);
-    assert.equal(move2.defaultPrevented, false, "must not call preventDefault() when selection becomes active before lock");
+    assert.equal(move2.defaultPrevented, false);
     assert.equal(getGestureLock(), null);
     assert.equal(env.main.style.transform, "");
   } finally {
@@ -544,72 +680,299 @@ test("useTabSwipe bypasses horizontal drags when window.getSelection() has a non
   }
 });
 
-test("settleMain ignores bubbling child and non-transform transitionend events and cancels pending fallback timers", async () => {
-  const { attachTabSwipe } = await server.ssrLoadModule("./src/hooks/useTabSwipe.ts");
+test("useTabSwipe settles with Web Animations API without flushSync or offsetWidth, respects reduced motion, and cancels cleanly", async () => {
+  const { attachTabSwipe, TAB_SWIPE_EASE } = await server.ssrLoadModule("./src/hooks/useTabSwipe.ts");
   const { resetGestureLock } = await server.ssrLoadModule("./src/utils/gestureLock.ts");
+
+  const tabSwipeSrc = readSrc("hooks/useTabSwipe.ts");
+  assert.doesNotMatch(tabSwipeSrc, /\bflushSync\b/, "useTabSwipe must not use flushSync");
+  assert.doesNotMatch(tabSwipeSrc, /\.offsetWidth\b/, "useTabSwipe must not force layout via offsetWidth");
+  assert.doesNotMatch(tabSwipeSrc, /document\.addEventListener/, "useTabSwipe must not attach listeners to document");
+  assert.doesNotMatch(tabSwipeSrc, /passive:\s*false/, "useTabSwipe must not register non-passive listeners");
+  assert.doesNotMatch(tabSwipeSrc, /preventDefault\(/, "useTabSwipe must not call preventDefault()");
 
   const env = createGestureTestEnv({ reducedMotion: false });
   resetGestureLock();
+  const navigated = [];
   const detachSwipe = attachTabSwipe({
     main: env.main,
     getPill: () => env.pill,
     getState: () => ({
       routes: ["/", "/requests", "/subtitles"],
       index: 1,
-      navigate: () => {},
+      navigate: (to) => navigated.push(to),
     }),
     leading: { current: null },
   });
 
   try {
-    // Drag short of commit threshold and release -> triggers settleMain
-    env.dispatchTouch("touchstart", [{ clientX: 200, clientY: 120 }]);
-    env.dispatchTouch("touchmove", [{ clientX: 170, clientY: 122 }]);
+    // 1. Committed swipe navigates asynchronously and settles via rAF + main.animate with zero offsetWidth reads
+    env.dispatchTouch("touchstart", [{ clientX: 300, clientY: 120 }]);
+    env.dispatchTouch("touchmove", [{ clientX: 140, clientY: 122 }]);
     env.dispatchTouch("touchend", []);
 
-    assert.match(env.main.style.transition, /^transform 380ms /, "settleMain must set 380ms transform transition");
-    assert.equal(env.activeTimers.size, 1, "settleMain must register one fallback timeout");
-    const [firstTimerId] = [...env.activeTimers.keys()];
+    assert.deepEqual(navigated, ["/subtitles"]);
+    assert.equal(env.counters.offsetWidth, 0, "committed swipe must not read main.offsetWidth");
+    assert.equal(env.main.style.transform, "");
+    assert.equal(env.main.animations.length, 0, "committed settle animation must wait until next animation frame");
+    assert.equal(env.activeRafs.size, 1);
 
-    // Child bubbling transitionend for transform -> must be ignored
-    env.main.dispatch({ type: "transitionend", target: env.content, propertyName: "transform" });
-    assert.match(env.main.style.transition, /^transform 380ms /, "child transitionend must not clear main.style.transition");
-    assert.equal(env.activeTimers.size, 1);
+    env.flushRafs();
+    assert.equal(env.main.animations.length, 1, "committed swipe must trigger main.animate after render frame");
+    const commitAnim = env.main.animations[0];
+    assert.deepEqual(commitAnim.keyframes, [
+      { transform: "translate3d(240px, 0, 0)" },
+      { transform: "translate3d(0, 0, 0)" },
+    ]);
+    assert.deepEqual(commitAnim.options, { duration: 380, easing: TAB_SWIPE_EASE });
 
-    // Main transitionend for non-transform property -> must be ignored
-    env.main.dispatch({ type: "transitionend", target: env.main, propertyName: "opacity" });
-    assert.match(env.main.style.transition, /^transform 380ms /, "non-transform transitionend must not clear main.style.transition");
-    assert.equal(env.activeTimers.size, 1);
-
-    // Main transitionend for transform -> clears transition and cancels fallback timer
-    env.main.dispatch({ type: "transitionend", target: env.main, propertyName: "transform" });
-    assert.equal(env.main.style.transition, "");
-    assert.equal(env.activeTimers.size, 0);
-    assert.ok(env.clearedTimerIds.includes(firstTimerId));
-
-    // Start another settle, then start a new swipe -> must cancel previous fallback timeout
+    // 2. Starting a new gesture cancels the in-flight WAAPI animation cleanly
     env.dispatchTouch("touchstart", [{ clientX: 200, clientY: 120 }]);
+    assert.equal(commitAnim.cancelled, true, "starting a new gesture must cancel any in-flight WAAPI settle animation");
+
+    // 3. Spring-back settle starts main.animate immediately and cancels on unmount
     env.dispatchTouch("touchmove", [{ clientX: 160, clientY: 122 }]);
     env.dispatchTouch("touchend", []);
-    assert.equal(env.activeTimers.size, 1);
-    const [secondTimerId] = [...env.activeTimers.keys()];
-
-    env.dispatchTouch("touchstart", [{ clientX: 200, clientY: 120 }]);
-    assert.equal(env.activeTimers.size, 0, "starting a new swipe must cancel the previous fallback timeout");
-    assert.ok(env.clearedTimerIds.includes(secondTimerId));
-
-    // Start one more settle, then unmount/cleanup -> must cancel pending fallback timeout
-    env.dispatchTouch("touchmove", [{ clientX: 160, clientY: 122 }]);
-    env.dispatchTouch("touchend", []);
-    assert.equal(env.activeTimers.size, 1);
-    const [thirdTimerId] = [...env.activeTimers.keys()];
+    assert.equal(env.main.animations.length, 2);
+    const springAnim = env.main.animations[1];
+    assert.equal(springAnim.cancelled, false);
 
     detachSwipe();
-    assert.equal(env.activeTimers.size, 0, "effect cleanup must cancel any pending settle timeout");
-    assert.ok(env.clearedTimerIds.includes(thirdTimerId));
+    assert.equal(springAnim.cancelled, true, "unmount/cleanup must cancel in-flight WAAPI animation");
   } finally {
     detachSwipe();
     env.restore();
     resetGestureLock();
+  }
+
+  // 4. Reduced motion skips WAAPI settle animation completely
+  const rmEnv = createGestureTestEnv({ reducedMotion: true });
+  resetGestureLock();
+  const rmNavigated = [];
+  const detachRm = attachTabSwipe({
+    main: rmEnv.main,
+    getPill: () => rmEnv.pill,
+    getState: () => ({
+      routes: ["/", "/requests", "/subtitles"],
+      index: 1,
+      navigate: (to) => rmNavigated.push(to),
+    }),
+    leading: { current: null },
+  });
+
+  try {
+    rmEnv.dispatchTouch("touchstart", [{ clientX: 300, clientY: 120 }]);
+    rmEnv.dispatchTouch("touchmove", [{ clientX: 140, clientY: 122 }]);
+    rmEnv.dispatchTouch("touchend", []);
+    rmEnv.flushRafs();
+    assert.deepEqual(rmNavigated, ["/subtitles"]);
+    assert.equal(rmEnv.main.animations.length, 0, "reduced motion must skip WAAPI settle animation");
+    assert.equal(rmEnv.activeRafs.size, 0);
+    assert.equal(rmEnv.main.style.transform, "");
+  } finally {
+    detachRm();
+    rmEnv.restore();
+    resetGestureLock();
+  }
+});
+
+test("useTabSwipe gates listeners on narrow viewports and touch capability and responds to viewport changes", async () => {
+  const { attachTabSwipe } = await server.ssrLoadModule("./src/hooks/useTabSwipe.ts");
+  const { resetGestureLock } = await server.ssrLoadModule("./src/utils/gestureLock.ts");
+
+  // 1. Non-touch device registers zero listeners on <main> or document
+  const nonTouchEnv = createGestureTestEnv({ touch: false, narrow: true });
+  resetGestureLock();
+  const detachNonTouch = attachTabSwipe({
+    main: nonTouchEnv.main,
+    getPill: () => nonTouchEnv.pill,
+    getState: () => ({ routes: ["/", "/requests"], index: 0, navigate: () => {} }),
+    leading: { current: null },
+  });
+  try {
+    assert.equal(nonTouchEnv.main.listenerCount(), 0, "non-touch device must register zero listeners on <main>");
+    assert.equal(nonTouchEnv.fakeDoc.listenerCount(), 0, "non-touch device must register zero listeners on document");
+    assert.equal(nonTouchEnv.resizeObservers.length, 0);
+  } finally {
+    detachNonTouch();
+    nonTouchEnv.restore();
+  }
+
+  // 2. Desktop viewport (>= 1024px) registers zero listeners initially, attaches when resized narrow, detaches when wide
+  const desktopEnv = createGestureTestEnv({ touch: true, narrow: false });
+  resetGestureLock();
+  const detachDesktop = attachTabSwipe({
+    main: desktopEnv.main,
+    getPill: () => desktopEnv.pill,
+    getState: () => ({ routes: ["/", "/requests"], index: 0, navigate: () => {} }),
+    leading: { current: null },
+  });
+  try {
+    assert.equal(desktopEnv.main.listenerCount(), 0, "desktop viewport must register zero touch listeners on <main>");
+    assert.equal(desktopEnv.fakeDoc.listenerCount(), 0, "desktop viewport must register zero touch listeners on document");
+
+    desktopEnv.setNarrow(true);
+    assert.equal(desktopEnv.main.listenerCount(), 4, "resizing to narrow viewport must attach the 4 passive touch listeners");
+    assert.equal(desktopEnv.fakeDoc.listenerCount(), 0);
+    assert.equal(desktopEnv.resizeObservers.length, 1);
+
+    desktopEnv.setNarrow(false);
+    assert.equal(desktopEnv.main.listenerCount(), 0, "resizing back to desktop must detach all touch listeners");
+    assert.equal(desktopEnv.resizeObservers[0].disconnected, true, "resizing back to desktop must disconnect ResizeObserver");
+  } finally {
+    detachDesktop();
+    desktopEnv.restore();
+    resetGestureLock();
+  }
+});
+
+test("ordinary taps and vertical scrolls execute zero layout reads or modal DOM queries in useTabSwipe", async () => {
+  const { attachTabSwipe } = await server.ssrLoadModule("./src/hooks/useTabSwipe.ts");
+  const { resetGestureLock } = await server.ssrLoadModule("./src/utils/gestureLock.ts");
+
+  const env = createGestureTestEnv({ touch: true, narrow: true });
+  resetGestureLock();
+  const detachSwipe = attachTabSwipe({
+    main: env.main,
+    getPill: () => env.pill,
+    getState: () => ({ routes: ["/", "/requests", "/subtitles"], index: 1, navigate: () => {} }),
+    leading: { current: null },
+  });
+
+  try {
+    // 1. Ordinary tap (touchstart -> touchend)
+    env.dispatchTouch("touchstart", [{ clientX: 200, clientY: 200 }]);
+    env.dispatchTouch("touchend", []);
+    assert.equal(env.counters.getComputedStyle, 0, "tap must not call getComputedStyle");
+    assert.equal(env.counters.querySelector, 0, "tap must not call isModalOpen / document.querySelector");
+    assert.equal(env.counters.scrollWidth, 0, "tap must not read scrollWidth");
+    assert.equal(env.counters.clientWidth, 0, "tap must not read clientWidth");
+
+    // 2. Vertical scroll (touchstart -> vertical touchmove -> touchend)
+    env.dispatchTouch("touchstart", [{ clientX: 200, clientY: 200 }]);
+    env.dispatchTouch("touchmove", [{ clientX: 202, clientY: 230 }]);
+    env.dispatchTouch("touchmove", [{ clientX: 204, clientY: 300 }]);
+    env.dispatchTouch("touchend", []);
+    assert.equal(env.counters.getComputedStyle, 0, "vertical scroll must not call getComputedStyle");
+    assert.equal(env.counters.querySelector, 0, "vertical scroll must not call isModalOpen / document.querySelector");
+    assert.equal(env.counters.scrollWidth, 0, "vertical scroll must not read scrollWidth");
+    assert.equal(env.counters.clientWidth, 0, "vertical scroll must not read clientWidth");
+  } finally {
+    detachSwipe();
+    env.restore();
+    resetGestureLock();
+  }
+});
+
+test("deferred horizontal checks respect IGNORE_SELECTOR, open modals, SwipeRow left-swipes, and scrollsSideways containers", async () => {
+  const { attachTabSwipe } = await server.ssrLoadModule("./src/hooks/useTabSwipe.ts");
+  const { resetGestureLock } = await server.ssrLoadModule("./src/utils/gestureLock.ts");
+
+  const env = createGestureTestEnv({ touch: true, narrow: true });
+  resetGestureLock();
+  const navigated = [];
+  const detachSwipe = attachTabSwipe({
+    main: env.main,
+    getPill: () => env.pill,
+    getState: () => ({
+      routes: ["/", "/requests", "/subtitles"],
+      index: 1,
+      navigate: (to) => navigated.push(to),
+    }),
+    leading: { current: null },
+  });
+
+  try {
+    // 1. IGNORE_SELECTOR target
+    const ignored = new env.FakeElement(env.main);
+    ignored._matchesSelectors.add("[data-no-tab-swipe]");
+    env.dispatchTouch("touchstart", [{ clientX: 300, clientY: 120 }], { target: ignored });
+    env.dispatchTouch("touchmove", [{ clientX: 120, clientY: 122 }], { target: ignored });
+    env.dispatchTouch("touchend", [], { target: ignored });
+    assert.equal(navigated.length, 0, "IGNORE_SELECTOR must block tab swipe");
+
+    // 2. Open modal (deferred check on horizontal lock)
+    env.setModalOpen(true);
+    env.dispatchTouch("touchstart", [{ clientX: 300, clientY: 120 }]);
+    env.dispatchTouch("touchmove", [{ clientX: 120, clientY: 122 }]);
+    env.dispatchTouch("touchend", []);
+    assert.equal(navigated.length, 0, "open modal must block horizontal tab swipe");
+    env.setModalOpen(false);
+
+    // 3. Closed SwipeRow owns left swipes (dx < 0) but yields right swipes (dx > 0) to previous tab
+    const row = new env.FakeElement(env.main);
+    row._matchesSelectors.add("[data-swipe-row]");
+    env.dispatchTouch("touchstart", [{ clientX: 300, clientY: 120 }], { target: row });
+    env.dispatchTouch("touchmove", [{ clientX: 120, clientY: 122 }], { target: row });
+    env.dispatchTouch("touchend", [], { target: row });
+    assert.equal(navigated.length, 0, "SwipeRow must keep left swipes");
+
+    env.dispatchTouch("touchstart", [{ clientX: 100, clientY: 120 }], { target: row });
+    env.dispatchTouch("touchmove", [{ clientX: 280, clientY: 122 }], { target: row });
+    env.dispatchTouch("touchend", [], { target: row });
+    assert.deepEqual(navigated, ["/"], "SwipeRow must still allow right swipe to previous tab");
+    env.flushRafs();
+
+    // 4. Horizontal scroller ancestor (scrollsSideways) yields cleanly to native scrolling
+    const strip = new env.FakeElement(env.main);
+    strip._scrollWidth = 900;
+    strip._clientWidth = 360;
+    strip._overflowX = "auto";
+    const chip = new env.FakeElement(strip);
+    env.dispatchTouch("touchstart", [{ clientX: 300, clientY: 120 }], { target: chip });
+    env.dispatchTouch("touchmove", [{ clientX: 120, clientY: 122 }], { target: chip });
+    env.dispatchTouch("touchend", [], { target: chip });
+    assert.deepEqual(navigated, ["/"], "scrollsSideways container must keep horizontal pan");
+  } finally {
+    detachSwipe();
+    env.restore();
+    resetGestureLock();
+  }
+});
+
+test("useSwipeBack attaches passive listeners to targetRef.current instead of document and navigates back on commit", async () => {
+  const swipeBackSrc = readSrc("hooks/useSwipeBack.ts");
+  assert.doesNotMatch(swipeBackSrc, /document\.addEventListener/, "useSwipeBack must not attach listeners to document");
+  assert.doesNotMatch(swipeBackSrc, /passive:\s*false/, "useSwipeBack must not register non-passive listeners");
+  assert.doesNotMatch(swipeBackSrc, /preventDefault\(/, "useSwipeBack must not call preventDefault()");
+
+  const { attachSwipeBack } = await server.ssrLoadModule("./src/hooks/useSwipeBack.ts");
+  const env = createGestureTestEnv();
+  const page = new env.FakeElement();
+  let backCalls = 0;
+
+  const detach = attachSwipeBack({
+    target: page,
+    onBack: () => {
+      backCalls += 1;
+    },
+  });
+
+  try {
+    assert.equal(env.fakeDoc.listenerCount(), 0, "attachSwipeBack must not register document listeners");
+    assert.equal(page.listenerCount(), 4, "attachSwipeBack must attach 4 touch listeners to target");
+    for (const entry of page.listenerOptions) {
+      assert.equal(entry.options?.passive, true, `useSwipeBack ${entry.type} listener must be passive`);
+    }
+
+    // Touch away from left edge does not query modal or track
+    page.dispatch({ type: "touchstart", touches: [{ clientX: 100, clientY: 100 }] });
+    assert.equal(env.counters.querySelector, 0, "non-edge touch must not call isModalOpen");
+
+    // Left-edge horizontal swipe past commit fraction calls onBack without calling preventDefault
+    const startEv = { type: "touchstart", touches: [{ clientX: 12, clientY: 150 }], defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+    const moveEv = { type: "touchmove", touches: [{ clientX: 200, clientY: 154 }], defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+    page.dispatch(startEv);
+    page.dispatch(moveEv);
+    assert.equal(moveEv.defaultPrevented, false);
+    assert.equal(page.style.transform, "translate3d(188px, 0, 0)");
+
+    page.dispatch({ type: "touchend", touches: [] });
+    env.flushTimers();
+    env.flushRafs();
+    assert.equal(backCalls, 1, "left-edge swipe past threshold must invoke onBack");
+  } finally {
+    detach();
+    env.restore();
   }
 });
