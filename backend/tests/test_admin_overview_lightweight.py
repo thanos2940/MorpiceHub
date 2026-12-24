@@ -713,7 +713,7 @@ def test_admin_attention_skips_unconfigured_or_maintenance_and_degrades_on_error
     assert resp.json() == {"open_escalations": 0, "pending_approvals": 0}
     assert fail_pulsarr.await_count == 0
 
-    # 2. Maintenance mode -> skips Pulsarr and returns 0 without warning logs.
+    # 2. Maintenance mode -> skips Pulsarr, reports maintenance metadata, and emits no warning logs.
     monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test:3003")
     monkeypatch.setattr(pulsarr, "api_key", "pulsarr-key")
     set_service_maintenance("pulsarr", True)
@@ -722,13 +722,17 @@ def test_admin_attention_skips_unconfigured_or_maintenance_and_degrades_on_error
         with caplog.at_level("WARNING", logger="app.services.admin_ops"):
             resp = as_owner.get("/api/admin/attention")
         assert resp.status_code == 200
-        assert resp.json() == {"open_escalations": 0, "pending_approvals": 0}
+        assert resp.json() == {
+            "open_escalations": 0,
+            "pending_approvals": 0,
+            "maintenance": ["pulsarr"],
+        }
         assert fail_pulsarr.await_count == 0
         assert not [r for r in caplog.records if r.levelname == "WARNING"]
     finally:
         set_service_maintenance("pulsarr", False)
 
-    # 3. Upstream error -> degrades safely to 0 with a sanitized warning.
+    # 3. Upstream error -> degrades safely to 0 with sanitized degraded metadata and warning.
     monkeypatch.setattr(
         pulsarr,
         "get_approval_stats",
@@ -743,7 +747,11 @@ def test_admin_attention_skips_unconfigured_or_maintenance_and_degrades_on_error
     with caplog.at_level("WARNING", logger="app.services.admin_ops"):
         resp = as_owner.get("/api/admin/attention")
     assert resp.status_code == 200
-    assert resp.json() == {"open_escalations": 0, "pending_approvals": 0}
+    body = resp.json()
+    assert body["open_escalations"] == 0
+    assert body["pending_approvals"] == 0
+    assert "pulsarr" in body["degraded"]
+    assert "supersecret123" not in body["degraded"]["pulsarr"]
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert warnings, "Expected a sanitized warning log when Pulsarr fails"
     assert "supersecret123" not in warnings[0]

@@ -78,8 +78,14 @@ export function resolvePlexLibrariesError(
   const errorCode = error.error_code?.trim() || undefined;
   const rawDetail =
     typeof error.detail === "string" && error.detail.trim() ? error.detail.trim() : undefined;
+  const retryAfterSeconds =
+    typeof error.retry_after === "number" &&
+    Number.isFinite(error.retry_after) &&
+    error.retry_after >= 0
+      ? Math.floor(error.retry_after)
+      : undefined;
   const message = errorCode
-    ? t(`admin.errors.${errorCode}`, { defaultValue: fallback })
+    ? resolveApiErrorCodeMessage(errorCode, retryAfterSeconds, t, "admin.errors", fallback)
     : fallback;
   return {
     message,

@@ -1640,21 +1640,15 @@ async def test_chat_confirm_escalate_and_prepare_escalation_hold_zero_pool_conne
     monkeypatch.setattr(discord, "webhook_url", "https://discord.example/webhook")
 
     samples: dict[str, list[int]] = {
-        "tautulli_sessions": [],
-        "tautulli_load": [],
+        "tautulli_activity": [],
         "discord": [],
         "push_admins": [],
     }
 
-    async def fake_user_sessions(user_id: str):
+    async def fake_activity():
         await asyncio.sleep(0.01)
-        samples["tautulli_sessions"].append(app_engine.pool.checkedout())
-        return []
-
-    async def fake_server_load():
-        await asyncio.sleep(0.01)
-        samples["tautulli_load"].append(app_engine.pool.checkedout())
-        return {"stream_count": 0, "total_bandwidth_kbps": 0}
+        samples["tautulli_activity"].append(app_engine.pool.checkedout())
+        return {"stream_count": 0, "total_bandwidth": 0, "sessions": []}
 
     async def fake_send_escalation(**kwargs):
         await asyncio.sleep(0.01)
@@ -1665,8 +1659,7 @@ async def test_chat_confirm_escalate_and_prepare_escalation_hold_zero_pool_conne
         samples["push_admins"].append(app_engine.pool.checkedout())
         return 1
 
-    monkeypatch.setattr(tautulli, "get_user_sessions", fake_user_sessions)
-    monkeypatch.setattr(tautulli, "get_server_load", fake_server_load)
+    monkeypatch.setattr(tautulli, "get_activity", fake_activity)
     monkeypatch.setattr(discord, "send_escalation", fake_send_escalation)
     monkeypatch.setattr(push_module, "notify_admins", fake_notify_admins)
 
@@ -1700,8 +1693,7 @@ async def test_chat_confirm_escalate_and_prepare_escalation_hold_zero_pool_conne
         assert r_esc.json()["ok"] is True
         assert app_engine.pool.checkedout() == 0
 
-    assert samples["tautulli_sessions"] == [0, 0]
-    assert samples["tautulli_load"] == [0, 0]
+    assert samples["tautulli_activity"] == [0, 0]
     assert samples["discord"] == [0, 0]
     assert samples["push_admins"] == [0, 0]
 
@@ -2301,23 +2293,17 @@ async def test_refactored_requests_and_chat_routes_hold_zero_pool_connections(
         checkedout["plex_metadata"] = app_engine.pool.checkedout()
         return {"title": "Blade Runner 2049", "media_type": "movie"}
 
-    async def fake_user_sessions(user_id: str):
+    async def fake_activity():
         await asyncio.sleep(0.01)
-        checkedout["tautulli_sessions"] = app_engine.pool.checkedout()
-        return []
-
-    async def fake_server_load():
-        await asyncio.sleep(0.01)
-        checkedout["tautulli_load"] = app_engine.pool.checkedout()
-        return {"stream_count": 1, "total_bandwidth_kbps": 8000}
+        checkedout["tautulli_activity"] = app_engine.pool.checkedout()
+        return {"stream_count": 1, "total_bandwidth": 8000, "sessions": []}
 
     monkeypatch.setattr(plex_discover, "add_to_watchlist", fake_add_to_watchlist)
     monkeypatch.setattr(requests_router, "is_media_complete_on_server", fake_is_complete)
     monkeypatch.setattr(pulsarr, "get_user_limit_summary", fake_limit_summary)
     monkeypatch.setattr(maintainerr, "rescue_item", fake_rescue_item)
     monkeypatch.setattr(plex, "get_metadata", fake_get_metadata)
-    monkeypatch.setattr(tautulli, "get_user_sessions", fake_user_sessions)
-    monkeypatch.setattr(tautulli, "get_server_load", fake_server_load)
+    monkeypatch.setattr(tautulli, "get_activity", fake_activity)
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(
@@ -2367,8 +2353,7 @@ async def test_refactored_requests_and_chat_routes_hold_zero_pool_connections(
         "pulsarr_quota": 0,
         "maintainerr_rescue": 0,
         "plex_metadata": 0,
-        "tautulli_sessions": 0,
-        "tautulli_load": 0,
+        "tautulli_activity": 0,
     }
 
     with open_session() as s:
@@ -2603,10 +2588,7 @@ async def test_twenty_concurrent_requests_to_refactored_routes_do_not_exhaust_sq
     prev_all_entered = asyncio.Event()
     prev_checkedout: list[int] = []
 
-    async def fast_user_sessions(uid: str):
-        return []
-
-    async def slow_server_load():
+    async def slow_activity():
         nonlocal prev_entered
         prev_entered += 1
         if prev_entered == concurrency:
@@ -2614,10 +2596,9 @@ async def test_twenty_concurrent_requests_to_refactored_routes_do_not_exhaust_sq
         await asyncio.wait_for(prev_all_entered.wait(), timeout=3.0)
         prev_checkedout.append(app_engine.pool.checkedout())
         await asyncio.sleep(0.3)
-        return {"stream_count": 0, "total_bandwidth_kbps": 0}
+        return {"stream_count": 0, "total_bandwidth": 0, "sessions": []}
 
-    monkeypatch.setattr(tautulli, "get_user_sessions", fast_user_sessions)
-    monkeypatch.setattr(tautulli, "get_server_load", slow_server_load)
+    monkeypatch.setattr(tautulli, "get_activity", slow_activity)
 
     async with httpx.AsyncClient(
         transport=transport,

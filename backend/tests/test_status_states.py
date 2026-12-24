@@ -132,7 +132,7 @@ def test_server_status_tautulli_error_owner(as_owner: TestClient, monkeypatch):
     monkeypatch.setattr(tautulli, "api_key", "tautulli-key")
     monkeypatch.setattr(
         tautulli,
-        "get_server_load",
+        "get_activity",
         AsyncMock(side_effect=IntegrationError("tautulli", "connection refused")),
     )
 
@@ -165,21 +165,24 @@ def test_server_status_tautulli_error_viewer_privacy(as_viewer: TestClient, monk
 def test_server_status_tautulli_online_and_degraded(as_owner: TestClient, monkeypatch):
     monkeypatch.setattr(tautulli, "base_url", "http://tautulli.test:8181")
     monkeypatch.setattr(tautulli, "api_key", "tautulli-key")
-    monkeypatch.setattr(tautulli, "get_activity", AsyncMock(return_value={"sessions": []}))
 
-    base_load = {
+    light_activity = {
         "stream_count": 1,
-        "transcode_count": 0,
-        "direct_play_count": 1,
-        "direct_stream_count": 0,
-        "buffering_count": 0,
-        "paused_count": 0,
-        "total_bandwidth_mbps": 12.5,
-        "lan_bandwidth_mbps": 12.5,
-        "wan_bandwidth_mbps": 0.0,
-        "load": "light",
+        "stream_count_direct_play": 1,
+        "stream_count_direct_stream": 0,
+        "total_bandwidth": 12500,
+        "lan_bandwidth": 12500,
+        "wan_bandwidth": 0,
+        "sessions": [
+            {
+                "session_key": "1",
+                "state": "playing",
+                "transcode_decision": "direct play",
+                "title": "Dune",
+            }
+        ],
     }
-    monkeypatch.setattr(tautulli, "get_server_load", AsyncMock(return_value=base_load))
+    monkeypatch.setattr(tautulli, "get_activity", AsyncMock(return_value=light_activity))
 
     online_resp = as_owner.get("/api/status")
     assert online_resp.status_code == 200
@@ -188,8 +191,15 @@ def test_server_status_tautulli_online_and_degraded(as_owner: TestClient, monkey
     assert online_data["is_online"] is True
     assert online_data["telemetry_state"] == "online"
 
-    heavy_load = {**base_load, "transcode_count": 3, "load": "heavy"}
-    monkeypatch.setattr(tautulli, "get_server_load", AsyncMock(return_value=heavy_load))
+    heavy_activity = {
+        **light_activity,
+        "stream_count": 3,
+        "sessions": [
+            {"session_key": str(i), "state": "playing", "transcode_decision": "transcode"}
+            for i in range(3)
+        ],
+    }
+    monkeypatch.setattr(tautulli, "get_activity", AsyncMock(return_value=heavy_activity))
 
     degraded_resp = as_owner.get("/api/status")
     assert degraded_resp.status_code == 200
@@ -269,18 +279,6 @@ async def test_server_status_admin_probes_run_concurrently(
             "low": False,
         }
     ]
-    base_load = {
-        "stream_count": 1,
-        "transcode_count": 0,
-        "direct_play_count": 1,
-        "direct_stream_count": 0,
-        "buffering_count": 0,
-        "paused_count": 0,
-        "total_bandwidth_mbps": 12.0,
-        "lan_bandwidth_mbps": 12.0,
-        "wan_bandwidth_mbps": 0.0,
-        "load": "light",
-    }
 
     async def delayed_arr_health():
         _enter_probe()
@@ -298,11 +296,11 @@ async def test_server_status_admin_probes_run_concurrently(
         finally:
             _leave_probe()
 
-    load_called = False
+    activity_calls = 0
 
-    async def delayed_server_load():
-        nonlocal load_called
-        load_called = True
+    async def delayed_activity():
+        nonlocal activity_calls
+        activity_calls += 1
         _enter_probe()
         try:
             await asyncio.sleep(delay_s)
@@ -310,17 +308,22 @@ async def test_server_status_admin_probes_run_concurrently(
                 raise IntegrationError("tautulli", "timeout")
             if scenario == "maintenance_exc":
                 raise ServiceMaintenanceError("tautulli")
-            return base_load
+            return {
+                "stream_count": 1,
+                "stream_count_direct_play": 1,
+                "stream_count_direct_stream": 0,
+                "total_bandwidth": 12000,
+                "lan_bandwidth": 12000,
+                "wan_bandwidth": 0,
+                "sessions": [],
+            }
         finally:
             _leave_probe()
-
-    activity_mock = AsyncMock(return_value={"sessions": []})
 
     monkeypatch.setattr(status_router, "get_arr_health_summary", delayed_arr_health)
     monkeypatch.setattr(status_router, "get_disk_metrics", delayed_disk_metrics)
     monkeypatch.setattr(status_router, "is_service_in_maintenance", lambda _name: False)
-    monkeypatch.setattr(tautulli, "get_server_load", delayed_server_load)
-    monkeypatch.setattr(tautulli, "get_activity", activity_mock)
+    monkeypatch.setattr(tautulli, "get_activity", delayed_activity)
 
     if scenario == "unconfigured":
         monkeypatch.setattr(tautulli, "base_url", "")
@@ -350,16 +353,14 @@ async def test_server_status_admin_probes_run_concurrently(
         assert result["available"] is True
         assert result["is_online"] is True
         assert result["stream_count"] == 1
-        assert load_called is True
-        activity_mock.assert_awaited_once()
+        assert activity_calls == 1
     else:
         assert result["available"] is False
         assert result["is_online"] is False
-        activity_mock.assert_not_awaited()
         if scenario in {"unconfigured", "maintenance_flag"}:
-            assert load_called is False
+            assert activity_calls == 0
         else:
-            assert load_called is True
+            assert activity_calls == 1
         if scenario in {"maintenance_flag", "maintenance_exc"}:
             assert result["maintenance"] is True
 
@@ -384,17 +385,10 @@ async def test_server_status_admin_reraises_unexpected_probe_errors(
     monkeypatch.setattr(status_router, "is_service_in_maintenance", lambda _name: False)
 
     if failing_probe == "load":
-        monkeypatch.setattr(
-            tautulli,
-            "get_server_load",
-            AsyncMock(side_effect=RuntimeError("unexpected load failure")),
-        )
+        activity_mock = AsyncMock(side_effect=RuntimeError("unexpected load failure"))
     else:
-        monkeypatch.setattr(
-            tautulli,
-            "get_server_load",
-            AsyncMock(return_value={"load": "light"}),
-        )
+        activity_mock = AsyncMock(return_value={"sessions": []})
+    monkeypatch.setattr(tautulli, "get_activity", activity_mock)
 
     if failing_probe == "arr":
         monkeypatch.setattr(
@@ -418,14 +412,11 @@ async def test_server_status_admin_reraises_unexpected_probe_errors(
     else:
         monkeypatch.setattr(status_router, "get_disk_metrics", lambda: [])
 
-    activity_mock = AsyncMock(return_value={"sessions": []})
-    monkeypatch.setattr(tautulli, "get_activity", activity_mock)
-
     admin_user = User(id=1, username="admin", plex_id="1", role=Role.ADMIN)
     expected_exc = OSError if failing_probe == "disks" else RuntimeError
     with pytest.raises(expected_exc):
         await server_status(user=admin_user)
-    activity_mock.assert_not_awaited()
+    activity_mock.assert_awaited_once()
 
 
 @pytest.mark.asyncio

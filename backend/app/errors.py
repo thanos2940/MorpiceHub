@@ -7,7 +7,9 @@ breaking callers that expect `detail` to be a string.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import logging
+from typing import Any
 
 from fastapi import HTTPException, status
 from fastapi.responses import JSONResponse
@@ -16,6 +18,8 @@ from app.integrations.base import (
     CircuitBreakerOpenError,
     IntegrationError,
     ServiceMaintenanceError,
+    format_service_unavailable_reason,
+    sanitize_error_message,
 )
 
 
@@ -34,11 +38,79 @@ class StructuredHTTPException(HTTPException):
         self.error_code = error_code
 
 
+def retry_after_seconds(exc: BaseException | None) -> int | None:
+    """Return non-negative retry-after seconds for open circuit breakers, else None."""
+    if isinstance(exc, CircuitBreakerOpenError):
+        return max(0, int(exc.retry_after))
+    return None
+
+
 def retry_after_headers(exc: BaseException | None) -> dict[str, str] | None:
     """Return a `Retry-After` header dict for open circuit breakers, else None."""
-    if isinstance(exc, CircuitBreakerOpenError):
-        return {"Retry-After": str(max(0, int(exc.retry_after)))}
+    retry_s = retry_after_seconds(exc)
+    if retry_s is not None:
+        return {"Retry-After": str(retry_s)}
     return None
+
+
+@dataclass(frozen=True, slots=True)
+class DegradationMetadata:
+    """Normalized degradation diagnostics extracted from an upstream failure."""
+
+    reason: str
+    maintenance: bool = False
+    retry_after: int | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"reason": self.reason}
+        if self.maintenance:
+            payload["maintenance"] = True
+        if self.retry_after is not None:
+            payload["retry_after"] = self.retry_after
+        return payload
+
+
+def extract_degradation_metadata(
+    exc: BaseException,
+    *,
+    service_label: str | None = None,
+) -> DegradationMetadata:
+    """Extract sanitized ``reason``, ``maintenance``, and ``retry_after`` from an error.
+
+    Handles ``ServiceMaintenanceError``, ``CircuitBreakerOpenError``,
+    ``IntegrationError``, and generic exceptions without leaking secrets or
+    raw stack traces.
+    """
+    if isinstance(exc, ServiceMaintenanceError):
+        reason = (
+            format_service_unavailable_reason(service_label, exc)
+            if service_label
+            else sanitize_error_message(exc.public_message)
+        )
+        return DegradationMetadata(reason=reason, maintenance=True, retry_after=None)
+
+    if isinstance(exc, CircuitBreakerOpenError):
+        retry_s = retry_after_seconds(exc)
+        reason = (
+            format_service_unavailable_reason(service_label, exc)
+            if service_label
+            else sanitize_error_message(exc.public_message)
+        )
+        return DegradationMetadata(reason=reason, maintenance=False, retry_after=retry_s)
+
+    if isinstance(exc, IntegrationError):
+        reason = (
+            format_service_unavailable_reason(service_label, exc)
+            if service_label
+            else sanitize_error_message(exc)
+        )
+        return DegradationMetadata(reason=reason, maintenance=False, retry_after=None)
+
+    return DegradationMetadata(
+        reason=sanitize_error_message(exc),
+        maintenance=False,
+        retry_after=None,
+    )
 
 
 def map_integration_error(

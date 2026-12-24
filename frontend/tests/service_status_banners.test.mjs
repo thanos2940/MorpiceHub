@@ -350,7 +350,7 @@ test("api.ts, Subtitles.tsx, Requests.tsx, and Chat.tsx wire shared service stat
   );
   assert.match(
     apiSrc,
-    /myStatus:[\s\S]*?request<\{ available: boolean; sessions: PlaybackSession\[\]; maintenance\?: boolean \}>/,
+    /myStatus:[\s\S]*?request<\{\s*available: boolean;\s*sessions: PlaybackSession\[\];\s*maintenance\?: boolean;\s*reason\?: string;\s*retry_after\?: number;\s*\}>/,
   );
   assert.match(apiSrc, /myRequests:[\s\S]*?\} & ServiceHealthMeta/);
   assert.match(apiSrc, /leavingSoon:[\s\S]*?\} & ServiceHealthMeta/);
