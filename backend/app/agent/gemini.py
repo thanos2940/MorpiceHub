@@ -10,12 +10,13 @@ diagnostics while isolating Gemini's HTTP pool from LAN integrations.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
 import threading
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -523,7 +524,7 @@ class GeminiClient:
         previous_interaction_id: str | None = None,
         previous_interaction_model: str | None = None,
         thinking_level: str | None = None,
-        fallback_input_builder: Callable[[], str | list[dict]] | None = None,
+        fallback_input_builder: Callable[[], str | list[dict] | Awaitable[str | list[dict]]] | None = None,
     ) -> AsyncIterator[Event]:
         """Run one interaction, yielding text/thinking events as they arrive.
 
@@ -590,7 +591,10 @@ class GeminiClient:
                     and fallback_input_builder is not None
                 ):
                     if fallback_input is None:
-                        fallback_input = fallback_input_builder()
+                        built_fallback = fallback_input_builder()
+                        if inspect.isawaitable(built_fallback):
+                            built_fallback = await built_fallback
+                        fallback_input = built_fallback
                     active_input = fallback_input
 
                 async for event in self._stream_once(

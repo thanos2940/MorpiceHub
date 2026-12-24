@@ -1371,7 +1371,7 @@ async def housekeeping_loop() -> None:
                 if radarr.configured or sonarr.configured:
                     await ensure_arr_searchable_tags_once()
                 try:
-                    prune_old_rate_limit_events(days=7)
+                    await asyncio.to_thread(prune_old_rate_limit_events, days=7)
                 except Exception as exc:  # noqa: BLE001
                     log.warning("RateLimitEvent pruning failed: %s", exc)
             except asyncio.CancelledError:

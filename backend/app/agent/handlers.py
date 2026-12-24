@@ -21,7 +21,7 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx
 from sqlmodel import Session, col, desc, select
@@ -81,6 +81,7 @@ from app.services import admin_ops
 from app.services.admin_ops import AdminOpsError
 
 log = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 
 @dataclass
@@ -119,6 +120,20 @@ class ToolContext:
 
         with Session(engine, expire_on_commit=False) as session:
             yield session
+
+    async def run_db(self, fn: Callable[[Session], _T]) -> _T:
+        """Run a synchronous SQLModel callable without blocking the event loop.
+
+        When ``self.session`` is explicitly provided (e.g. unit-test fixtures),
+        execute inline so the caller-owned session is never shared across
+        threads. Otherwise offload to a worker thread via ``app.db.run_db``,
+        respecting ``self.session_factory`` if set.
+        """
+        if self.session is not None:
+            return fn(self.session)
+        from app.db import run_db as _run_db
+
+        return await _run_db(fn, session_factory=self.session_factory)
 
 
 # --------------------------------------------------------------------------

@@ -1557,13 +1557,8 @@ def _route_injects_get_session(route) -> bool:
 
 
 def test_audited_async_routes_do_not_inject_get_session():
-    """AST route guard: no async FastAPI route containing an await may inject Depends(get_session),
-    except explicitly documented manual-close routes (stream_chat and get_my_requests).
-    """
-    exempt_manual_close_routes: dict[tuple[str, str], str] = {
-        ("POST", "/api/chat/stream"): "stream_chat",
-        ("GET", "/api/requests/me"): "get_my_requests",
-    }
+    """AST route guard: no async FastAPI route containing an await may inject Depends(get_session)."""
+    exempt_manual_close_routes: dict[tuple[str, str], str] = {}
     expected_migrated_routes = {
         # Migrated in PR #237
         ("POST", "/api/chat/confirm"),
@@ -1574,13 +1569,16 @@ def test_audited_async_routes_do_not_inject_get_session():
         ("POST", "/api/requests/watchlist/remove"),
         ("POST", "/api/auth/claim"),
         ("POST", "/api/admin/shared-mutations/{audit_id}/revert"),
-        # Migrated in this change
+        # Migrated in follow-up scoping pass
         ("POST", "/api/requests/create"),
         ("POST", "/api/requests/leaving-soon/rescue"),
         ("GET", "/api/chat/escalation-preview"),
         ("PATCH", "/api/admin/escalations/{escalation_id}"),
         ("POST", "/api/admin/integrations/{service}/reset-breaker"),
         ("PATCH", "/api/admin/integrations/{service}"),
+        # Offloaded via run_db
+        ("POST", "/api/chat/stream"),
+        ("GET", "/api/requests/me"),
     }
 
     found_migrated: set[tuple[str, str]] = set()
@@ -1616,6 +1614,65 @@ def test_audited_async_routes_do_not_inject_get_session():
     assert not violations, (
         "Async routes with await expressions must not inject Depends(get_session): "
         + ", ".join(sorted(violations))
+    )
+
+
+def test_no_zero_await_async_routes_in_routers():
+    """AST guard: every async def route in backend/app/routers must contain at least one await.
+
+    Pure-DB and synchronous routes must use ``def`` so FastAPI dispatches them
+    to AnyIO worker threads instead of blocking the main asyncio event loop.
+    """
+    routers_dir = Path(__file__).resolve().parents[1] / "app" / "routers"
+    route_methods = {"get", "post", "put", "patch", "delete", "api_route"}
+    violations: list[str] = []
+    sync_route_names: set[tuple[str, str]] = set()
+
+    for path in sorted(routers_dir.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in tree.body:
+            if not isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)):
+                continue
+            is_route = any(
+                isinstance(dec, ast.Call)
+                and isinstance(dec.func, ast.Attribute)
+                and dec.func.attr in route_methods
+                for dec in node.decorator_list
+            )
+            if not is_route:
+                continue
+            if isinstance(node, ast.FunctionDef):
+                sync_route_names.add((path.name, node.name))
+                continue
+            has_await = any(
+                isinstance(child, (ast.Await, ast.AsyncFor, ast.AsyncWith))
+                for child in ast.walk(node)
+            )
+            if not has_await:
+                violations.append(f"{path.name}:{node.lineno} async def {node.name}")
+
+    expected_sync_db_routes = {
+        ("admin.py", "escalations"),
+        ("admin.py", "request_audit"),
+        ("admin.py", "users"),
+        ("admin.py", "update_user"),
+        ("admin.py", "admin_shared_mutations"),
+        ("auth.py", "update_me"),
+        ("chat.py", "cancel_confirm"),
+        ("chat.py", "list_conversations"),
+        ("chat.py", "conversation_detail"),
+        ("chat.py", "delete_conversation"),
+        ("push.py", "subscribe"),
+        ("push.py", "unsubscribe"),
+        ("status.py", "my_escalations"),
+        ("subtitles.py", "unseen_subtitle_requests"),
+    }
+    assert expected_sync_db_routes <= sync_route_names, (
+        f"Expected pure-DB routes to be sync def: {sorted(expected_sync_db_routes - sync_route_names)}"
+    )
+    assert not violations, (
+        "async def routes with zero await expressions block the event loop; convert to sync def: "
+        + ", ".join(violations)
     )
 
 

@@ -693,16 +693,18 @@ async def run_turn(
         else:
             s.merge(conversation)
 
-    def _persist_cleared_interaction_state() -> None:
+    async def _persist_cleared_interaction_state() -> None:
         if not (conversation_committed and conversation.id is not None):
             return
         try:
-            with ctx.db_session() as s:
+            def _clear(s: Session) -> None:
                 db_conv = s.get(Conversation, conversation.id)
                 if db_conv is not None:
                     _clear_interaction_state(db_conv)
                     s.add(db_conv)
                     s.commit()
+
+            await ctx.run_db(_clear)
         except Exception:
             log.warning(
                 "Failed to persist cleared interaction state for conversation %s",
@@ -795,16 +797,21 @@ async def run_turn(
     # When interaction state was reset (e.g. after a mid-turn abort or stale
     # interaction), replay recent DB history including confirmation outcomes.
     if not conversation.gemini_interaction_id and conversation.id:
-        with ctx.db_session() as s:
+        def _maybe_load_replay_input(s: Session) -> str | list[dict] | None:
             if _has_synced_history(
                 s, conversation.id, exclude_message_id=persisted_user_msg_id
             ):
-                current_input = _build_stale_retry_input(
+                return _build_stale_retry_input(
                     s,
                     conversation.id,
                     base_input,
                     exclude_message_id=persisted_user_msg_id,
                 )
+            return None
+
+        replayed_input = await ctx.run_db(_maybe_load_replay_input)
+        if replayed_input is not None:
+            current_input = replayed_input
 
     collected_text: list[str] = []
     collected_widgets: list[dict] = []
@@ -825,8 +832,8 @@ async def run_turn(
 
     round_index = 0
 
-    def _build_fallback_input() -> list[dict]:
-        with ctx.db_session() as s:
+    async def _build_fallback_input() -> list[dict]:
+        def _build(s: Session) -> list[dict]:
             if round_index == 0:
                 # Seed with the bare prompt: queued confirmation deltas are already
                 # in the DB transcript this rebuilds from.
@@ -857,6 +864,8 @@ async def run_turn(
                 image=retry_image,
                 image_notice=retry_image_notice,
             )
+
+        return await ctx.run_db(_build)
 
     async def _stream_with_stale_retry(
         *,
@@ -911,8 +920,8 @@ async def run_turn(
                                 conversation.id,
                             )
                         _clear_interaction_state(conversation)
-                        _persist_cleared_interaction_state()
-                        stream_input = _build_fallback_input()
+                        await _persist_cleared_interaction_state()
+                        stream_input = await _build_fallback_input()
                         outcome.user_input = stream_input
                         break
                     error_code = event.text
@@ -1247,7 +1256,7 @@ async def run_turn(
             text = fallback
             yield {"type": "text", "text": fallback}
 
-        with ctx.db_session() as s:
+        def _persist_turn_completion(s: Session) -> None:
             _materialize_turn_state(s, commit=False, include_rate_limit=True)
 
             if text or collected_widgets or confirmations_summary or emitted_options:
@@ -1289,6 +1298,8 @@ async def run_turn(
             conversation.updated_at = utcnow()
             _persist_conversation(s)
             s.commit()
+
+        await ctx.run_db(_persist_turn_completion)
         conversation_committed = True
         turn_finished = True
 
@@ -1322,7 +1333,7 @@ async def run_turn(
                 conversation.id,
             )
             _clear_interaction_state(conversation)
-            _persist_cleared_interaction_state()
+            await asyncio.shield(_persist_cleared_interaction_state())
         elif not turn_finished and not conversation_committed:
             if ctx.session is not None:
                 try:
@@ -1590,10 +1601,13 @@ async def execute_confirmation(
 
     bound_conversation_id: int | None = None
     if conversation_id is not None and ctx.user.id is not None:
-        with ctx.db_session() as db_session:
+        def _load_bound_conversation_id(db_session: Session) -> int | None:
             conversation = db_session.get(Conversation, conversation_id)
             if conversation is not None and conversation.user_id == ctx.user.id:
-                bound_conversation_id = conversation.id
+                return conversation.id
+            return None
+
+        bound_conversation_id = await ctx.run_db(_load_bound_conversation_id)
 
     previous_conversation_id = ctx.conversation_id
     ctx.conversation_id = bound_conversation_id

@@ -12,7 +12,7 @@ from sqlmodel import Session, col, desc, select
 
 from app import updater
 from app.auth.deps import require_admin
-from app.db import get_session, open_session
+from app.db import get_session, run_db
 from app.errors import StructuredHTTPException, map_integration_error
 from app.integrations import onboarding
 from app.integrations.base import (
@@ -114,7 +114,7 @@ class IntegrationMaintenanceUpdate(BaseModel):
 
 
 @router.get("/escalations")
-async def escalations(
+def escalations(
     _: User = Depends(require_admin),
     session: Session = Depends(get_session),
 ) -> dict:
@@ -170,7 +170,7 @@ async def update_escalation(
 
 
 @router.get("/requests")
-async def request_audit(
+def request_audit(
     _: User = Depends(require_admin),
     session: Session = Depends(get_session),
 ) -> dict:
@@ -198,7 +198,7 @@ async def request_audit(
 
 
 @router.get("/users")
-async def users(
+def users(
     _: User = Depends(require_admin),
     session: Session = Depends(get_session),
 ) -> dict:
@@ -228,7 +228,7 @@ async def users(
 
 
 @router.patch("/users/{user_id}")
-async def update_user(
+def update_user(
     user_id: int,
     payload: AdminUserUpdate,
     _: User = Depends(require_admin),
@@ -437,9 +437,11 @@ async def admin_reset_integration_breaker(
                 }
             ),
         )
-        with open_session() as session:
+        def _record_breaker_reset(session: Session) -> None:
             session.add(audit)
             session.commit()
+
+        await run_db(_record_breaker_reset)
 
     fresh_status = await probe_single_integration(key)
     return {
@@ -473,7 +475,7 @@ async def admin_update_integration(
             detail=f"Integration is not configured: {key}",
         )
 
-    with open_session() as session:
+    def _update_maintenance(session: Session) -> None:
         previous = set_service_maintenance(
             key,
             payload.maintenance,
@@ -496,6 +498,8 @@ async def admin_update_integration(
             )
             session.add(audit)
             session.commit()
+
+    await run_db(_update_maintenance)
 
     # Clear cached client and service-tagged module responses and refresh diagnostic cache.
     if not payload.maintenance:
@@ -615,7 +619,7 @@ async def admin_remediate_download(
 
 
 @router.get("/shared-mutations")
-async def admin_shared_mutations(
+def admin_shared_mutations(
     _: User = Depends(require_admin),
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:

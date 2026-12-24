@@ -22,7 +22,7 @@ from sqlmodel import Session, and_, col, desc, or_, select
 
 from app.auth.deps import get_current_user
 from app.config import settings
-from app.db import engine, get_session, open_session
+from app.db import run_db
 from app.errors import StructuredHTTPException, map_integration_error
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
@@ -599,9 +599,11 @@ async def rescue_leaving_soon(
             ensure_ascii=False,
         ),
     )
-    with open_session() as session:
+    def _persist_rescue(session: Session) -> None:
         session.add(mutation)
         session.commit()
+
+    await run_db(_persist_rescue)
 
     log.info(
         "User %s rescued Maintainerr item %s (collection %s, title=%r)",
@@ -1023,7 +1025,6 @@ async def get_my_requests(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     user: User = Depends(get_current_user),
-    session: Session | None = Depends(get_session),
 ) -> dict[str, Any]:
     """Return paginated media requests belonging to the authenticated user.
 
@@ -1045,38 +1046,27 @@ async def get_my_requests(
         str(user.pulsarr_user_id) if getattr(user, "pulsarr_user_id", None) else None
     )
 
-    # 1. Paginate lightweight RequestAudit projections, hydrate only the final
-    #    page slice, and release the SQLite connection before upstream awaits.
-    #    Reusing FastAPI's injected session (shared with get_current_user) avoids
-    #    checking out a second QueuePool connection concurrently, while
-    #    expunge_all() + close() immediately returns the connection to the pool
-    #    before asyncio.gather.
+    # 1. Paginate lightweight RequestAudit projections on a worker thread,
+    #    hydrate only the final page slice, and release the SQLite connection
+    #    before upstream awaits.
     older_non_terminal_audits: list[_AuditProjection] = []
-    if isinstance(session, Session):
-        audit_records, has_more, all_audit_titles, all_audit_external_ids = (
-            _fetch_paginated_audit_records(
-                session,
-                user_id=user.id,
-                effective_limit=effective_limit,
-                effective_offset=effective_offset,
-                older_non_terminal=older_non_terminal_audits,
-            )
+
+    def _load_initial_audits(
+        db_session: Session,
+    ) -> tuple[list[RequestAudit], bool, set[str], set[str]]:
+        result = _fetch_paginated_audit_records(
+            db_session,
+            user_id=user.id,
+            effective_limit=effective_limit,
+            effective_offset=effective_offset,
+            older_non_terminal=older_non_terminal_audits,
         )
-        ensure_maintenance_state_loaded(session=session)
-        session.expunge_all()
-        session.close()
-    else:
-        with Session(engine, expire_on_commit=False) as db_session:
-            audit_records, has_more, all_audit_titles, all_audit_external_ids = (
-                _fetch_paginated_audit_records(
-                    db_session,
-                    user_id=user.id,
-                    effective_limit=effective_limit,
-                    effective_offset=effective_offset,
-                    older_non_terminal=older_non_terminal_audits,
-                )
-            )
-            ensure_maintenance_state_loaded(session=db_session)
+        ensure_maintenance_state_loaded(session=db_session)
+        return result
+
+    audit_records, has_more, all_audit_titles, all_audit_external_ids = await run_db(
+        _load_initial_audits
+    )
 
     if effective_offset > 0 and not audit_records:
         return {"requests": [], "quota": None, "has_more": False, "degraded": {}, "maintenance": []}
@@ -1691,13 +1681,14 @@ async def get_my_requests(
     # active, importing, or stuck download or Radarr/Sonarr queue entry so live
     # progress and stuck status stay visible without loading older pages.
     if pinned_older_ids:
-        with Session(engine, expire_on_commit=False) as db_session:
-            pinned_by_id = {
+        pinned_by_id = await run_db(
+            lambda db_session: {
                 row.id: row
                 for row in db_session.exec(
                     select(RequestAudit).where(col(RequestAudit.id).in_(pinned_older_ids))
                 ).all()
             }
+        )
         for older_id in pinned_older_ids:
             older_audit = pinned_by_id.get(older_id)
             if older_audit is None:
@@ -1728,10 +1719,12 @@ async def get_my_requests(
                 )
 
     if resolved_pulsarr_uid or completed_audit_ids:
-        with Session(engine, expire_on_commit=False) as db_session:
+        if resolved_pulsarr_uid:
+            user.pulsarr_user_id = resolved_pulsarr_uid
+
+        def _persist_request_updates(db_session: Session) -> None:
             try:
                 if resolved_pulsarr_uid:
-                    user.pulsarr_user_id = resolved_pulsarr_uid
                     db_user = db_session.get(User, user.id)
                     if db_user is not None:
                         db_user.pulsarr_user_id = resolved_pulsarr_uid
@@ -1754,6 +1747,8 @@ async def get_my_requests(
                     db_session.rollback()
                 except Exception:  # noqa: BLE001
                     pass
+
+        await run_db(_persist_request_updates)
 
     if effective_offset == 0:
         # Include all historical audit titles so synthetic page-1 items never
@@ -2639,7 +2634,9 @@ async def cancel_request(
     audit_external_id: str | None = None
     audit_detail: str | None = None
     if audit_lookup_id is not None:
-        with open_session() as session:
+        def _load_audit(
+            session: Session,
+        ) -> tuple[int | None, str, str | None, str | None, str | None, str | None]:
             audit = session.get(RequestAudit, audit_lookup_id)
             if audit is not None:
                 if audit.user_id != user.id:
@@ -2648,12 +2645,24 @@ async def cancel_request(
                         error_code="cancel_forbidden",
                         detail="You cannot cancel another user's request.",
                     )
-                audit_id = audit.id
-                audit_title = audit.title
-                audit_media_type = audit.media_type
-                audit_result = audit.result
-                audit_external_id = audit.external_id
-                audit_detail = audit.detail
+                return (
+                    audit.id,
+                    audit.title,
+                    audit.media_type,
+                    audit.result,
+                    audit.external_id,
+                    audit.detail,
+                )
+            return None, "", None, None, None, None
+
+        (
+            audit_id,
+            audit_title,
+            audit_media_type,
+            audit_result,
+            audit_external_id,
+            audit_detail,
+        ) = await run_db(_load_audit)
 
     if audit_id is not None:
         audit_result_norm = (audit_result or "").strip().lower()
@@ -2726,12 +2735,14 @@ async def cancel_request(
         # Reject only when no active queue download exists and the item/season is complete
         if not has_active_queue:
             if audit_result_norm == "approved":
-                with open_session() as session:
+                def _mark_approved_completed(session: Session) -> None:
                     db_audit = session.get(RequestAudit, audit_id)
                     if db_audit is not None:
                         db_audit.result = "completed"
                         session.add(db_audit)
                         session.commit()
+
+                await run_db(_mark_approved_completed)
                 raise StructuredHTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     error_code="request_already_completed",
@@ -2747,12 +2758,14 @@ async def cancel_request(
             )
             if is_complete:
                 if audit_result_norm != "completed":
-                    with open_session() as session:
+                    def _mark_audit_completed(session: Session) -> None:
                         db_audit = session.get(RequestAudit, audit_id)
                         if db_audit is not None:
                             db_audit.result = "completed"
                             session.add(db_audit)
                             session.commit()
+
+                    await run_db(_mark_audit_completed)
                 raise StructuredHTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     error_code="request_already_completed",
@@ -2865,12 +2878,14 @@ async def cancel_request(
             else:
                 failed_services.append("plex_watchlist")
 
-        with open_session() as session:
+        def _mark_audit_cancelled(session: Session) -> None:
             db_audit = session.get(RequestAudit, audit_id)
             if db_audit is not None:
                 db_audit.result = "cancelled"
                 session.add(db_audit)
                 session.commit()
+
+        await run_db(_mark_audit_cancelled)
 
         return _build_cancel_response(
             request_id=str(audit_id),
@@ -3022,10 +3037,12 @@ async def cancel_request(
 
         if cancelled_something:
             if titles_to_cancel and user.id is not None:
-                with open_session() as session:
+                def _cancel_synth_audits(session: Session) -> None:
                     for title_to_cancel in titles_to_cancel:
                         _cancel_matching_audits(session, user.id, title_to_cancel)
                     session.commit()
+
+                await run_db(_cancel_synth_audits)
             return _build_cancel_response(
                 request_id=request_id,
                 failed_services=failed_services,
@@ -3243,10 +3260,12 @@ async def cancel_request(
 
         if cancelled_something:
             if titles_to_cancel and user.id is not None:
-                with open_session() as session:
+                def _cancel_dl_audits(session: Session) -> None:
                     for title_to_cancel in titles_to_cancel:
                         _cancel_matching_audits(session, user.id, title_to_cancel)
                     session.commit()
+
+                await run_db(_cancel_dl_audits)
             return _build_cancel_response(request_id=request_id)
 
         if upstream_errors:
@@ -3283,16 +3302,21 @@ async def cancel_request(
 
         # Fetch matching user audits first so we can fall back to their title/media_type
         # if the watchlist lookup fails or the item is missing from the watchlist snapshot.
-        with open_session() as session:
+        def _load_wl_audits(session: Session) -> tuple[list[int], str, str | None]:
             matching_audits = session.exec(
                 select(RequestAudit)
                 .where(RequestAudit.user_id == user.id)
                 .where(RequestAudit.external_id == rating_key)
                 .order_by(desc(col(RequestAudit.created_at)))
             ).all()
-            matching_audit_ids = [a.id for a in matching_audits if a.id is not None]
-            fallback_title = (matching_audits[0].title or "").strip() if matching_audits else ""
-            fallback_media_type = matching_audits[0].media_type if matching_audits else None
+            ids = [a.id for a in matching_audits if a.id is not None]
+            fb_title = (matching_audits[0].title or "").strip() if matching_audits else ""
+            fb_media_type = matching_audits[0].media_type if matching_audits else None
+            return ids, fb_title, fb_media_type
+
+        matching_audit_ids, fallback_title, fallback_media_type = await run_db(
+            _load_wl_audits
+        )
 
         wl_title = ""
         wl_media_type: str | None = None
@@ -3399,7 +3423,7 @@ async def cancel_request(
                 failed_services.append("plex_watchlist")
 
         # Mark matching user audits cancelled by both external_id and title match
-        with open_session() as session:
+        def _cancel_wl_audits(session: Session) -> None:
             for audit_pk in matching_audit_ids:
                 db_audit = session.get(RequestAudit, audit_pk)
                 if db_audit is not None:
@@ -3408,6 +3432,8 @@ async def cancel_request(
             if wl_title:
                 _cancel_matching_audits(session, user.id, wl_title)
             session.commit()
+
+        await run_db(_cancel_wl_audits)
 
         return _build_cancel_response(
             request_id=request_id,

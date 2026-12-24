@@ -42,7 +42,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from sqlmodel import Session, col, select
 
 from app.config import settings
-from app.db import engine
+from app.db import engine, run_db
 from app.integrations.base import (
     CircuitBreakerOpenError,
     ServiceMaintenanceError,
@@ -300,12 +300,17 @@ async def notify_user(
     message = {"title": title, "body": body, "url": url, "tag": tag}
     delivered = 0
     try:
-        with Session(engine, expire_on_commit=False) as session:
-            subscriptions = list(
+        def _load_subscriptions(session: Session) -> list[PushSubscription]:
+            return list(
                 session.exec(
                     select(PushSubscription).where(PushSubscription.user_id == user_id)
                 ).all()
             )
+
+        subscriptions = await run_db(
+            _load_subscriptions,
+            session_factory=lambda: Session(engine, expire_on_commit=False),
+        )
         if not subscriptions:
             return 0
 
@@ -347,7 +352,8 @@ async def notify_user(
 
         if delete_ids or succeeded_ids:
             now = utcnow()
-            with Session(engine, expire_on_commit=False) as session:
+
+            def _update_subscriptions(session: Session) -> None:
                 if delete_ids:
                     to_delete = session.exec(
                         select(PushSubscription).where(col(PushSubscription.id).in_(delete_ids))
@@ -362,6 +368,11 @@ async def notify_user(
                         sub.last_success_at = now
                         session.add(sub)
                 session.commit()
+
+            await run_db(
+                _update_subscriptions,
+                session_factory=lambda: Session(engine, expire_on_commit=False),
+            )
     except Exception:  # notifications are best-effort
         log.exception("Could not send notifications to user %s", user_id)
     return delivered
@@ -865,11 +876,14 @@ async def check_ready_once() -> int:
     now = utcnow()
     cutoff = now - READY_WATCH_WINDOW
 
-    # Phase 1: short read session — load everything needed, then close before I/O.
-    with Session(engine, expire_on_commit=False) as session:
+    # Phase 1: short read session on worker thread — load everything needed,
+    # then close before I/O.
+    def _load_ready_candidates(
+        session: Session,
+    ) -> tuple[list[RequestAudit], dict[int, ReadyWatch], dict[int, str | None]] | None:
         user_ids = set(session.exec(select(PushSubscription.user_id)).all())
         if not user_ids:
-            return 0
+            return None
 
         audits = list(
             session.exec(
@@ -883,35 +897,44 @@ async def check_ready_once() -> int:
             ).all()
         )
         if not audits:
-            return 0
+            return None
 
         audit_ids = [a.id for a in audits if a.id is not None]
-        watches = {
+        loaded_watches = {
             w.audit_id: w
             for w in session.exec(
                 select(ReadyWatch).where(col(ReadyWatch.audit_id).in_(audit_ids))
             ).all()
         }
-        pending = [
+        loaded_pending = [
             a
             for a in audits
             if a.id is not None
             and (
-                (a.id not in watches and a.result != "completed")
-                or (a.id in watches and watches[a.id].state == "waiting")
+                (a.id not in loaded_watches and a.result != "completed")
+                or (a.id in loaded_watches and loaded_watches[a.id].state == "waiting")
             )
         ]
-        if not pending:
-            return 0
+        if not loaded_pending:
+            return None
 
-        pending_user_ids = {a.user_id for a in pending}
-        user_locales: dict[int, str | None] = {
+        pending_user_ids = {a.user_id for a in loaded_pending}
+        loaded_locales: dict[int, str | None] = {
             u.id: u.locale
             for u in session.exec(
                 select(User).where(col(User.id).in_(pending_user_ids))
             ).all()
             if u.id is not None
         }
+        return loaded_pending, loaded_watches, loaded_locales
+
+    loaded = await run_db(
+        _load_ready_candidates,
+        session_factory=lambda: Session(engine, expire_on_commit=False),
+    )
+    if loaded is None:
+        return 0
+    pending, watches, user_locales = loaded
 
     # Phase 2: external I/O (zero open SQLite sessions).
     try:
@@ -1058,38 +1081,28 @@ async def check_ready_once() -> int:
 
     sent = 0
     if to_notify:
-        notify_sem = asyncio.Semaphore(_CHECK_CONCURRENCY)
-
-        async def _deliver_ready(
-            audit: RequestAudit, available_since: Any, has_subs: bool
-        ) -> tuple[RequestAudit, Any, int | None]:
+        delivery_results: list[tuple[RequestAudit, Any, int | None]] = []
+        for audit, available_since, has_subs in to_notify:
             copy = _copy_for_locale(user_locales.get(audit.user_id))
             title_key = "ready_subs_title" if has_subs else "ready_title"
             body_key = "ready_subs_body" if has_subs else "ready_body"
-            async with notify_sem:
-                try:
-                    delivered = await notify_user(
-                        audit.user_id,
-                        copy[title_key],
-                        _fmt(copy[body_key], title=audit.title),
-                        "/requests",
-                        f"ready-{audit.id}",
-                    )
-                    return audit, available_since, delivered
-                except Exception as exc:  # noqa: BLE001 - isolate per item
-                    log.info(
-                        "Ready watcher: notification failed for %r: %s",
-                        audit.title,
-                        exc,
-                    )
-                    return audit, available_since, None
+            try:
+                delivered = await notify_user(
+                    audit.user_id,
+                    copy[title_key],
+                    _fmt(copy[body_key], title=audit.title),
+                    "/requests",
+                    f"ready-{audit.id}",
+                )
+                delivery_results.append((audit, available_since, delivered))
+            except Exception as exc:  # noqa: BLE001 - isolate per item
+                log.info(
+                    "Ready watcher: notification failed for %r: %s",
+                    audit.title,
+                    exc,
+                )
+                delivery_results.append((audit, available_since, None))
 
-        delivery_results = await asyncio.gather(
-            *(
-                _deliver_ready(audit, avail_since, has_subs)
-                for audit, avail_since, has_subs in to_notify
-            )
-        )
         for audit, available_since, delivered in delivery_results:
             if delivered is None or audit.id is None:
                 continue
@@ -1105,9 +1118,9 @@ async def check_ready_once() -> int:
                 ),
             }
 
-    # Phase 3: short write session — batch all inserts and updates in one commit.
+    # Phase 3: short write session on worker thread — batch all inserts and updates in one commit.
     if new_watches or watch_updates:
-        with Session(engine, expire_on_commit=False) as session:
+        def _persist_ready_watches(session: Session) -> None:
             if new_watches:
                 new_ids = [audit_id for audit_id, _ in new_watches]
                 existing_audit_ids = set(
@@ -1176,6 +1189,11 @@ async def check_ready_once() -> int:
                     session.add(watch)
 
             session.commit()
+
+        await run_db(
+            _persist_ready_watches,
+            session_factory=lambda: Session(engine, expire_on_commit=False),
+        )
 
     return sent
 

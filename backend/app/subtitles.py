@@ -39,7 +39,7 @@ from typing import Any
 from sqlmodel import Session, col, select
 
 from app.config import settings
-from app.db import engine
+from app.db import engine, run_db
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
     CircuitBreakerOpenError,
@@ -1334,10 +1334,15 @@ async def poll_once() -> int:
             omnisub.breaker.retry_after(),
         )
         return 0
-    with Session(engine, expire_on_commit=False) as session:
-        rows = list(session.exec(
-            select(SubtitleRequest).where(col(SubtitleRequest.status).in_(ACTIVE_REQUEST_STATUSES))
-        ).all())
+    rows = await run_db(
+        lambda session: list(
+            session.exec(
+                select(SubtitleRequest).where(
+                    col(SubtitleRequest.status).in_(ACTIVE_REQUEST_STATUSES)
+                )
+            ).all()
+        )
+    )
     if not rows:
         _last_refresh_degraded = False
         return 0

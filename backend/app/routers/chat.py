@@ -30,7 +30,7 @@ from app.agent.loop import (
 )
 from app.auth.deps import get_current_user
 from app.config import settings
-from app.db import engine, get_session, open_session
+from app.db import get_session, open_session, run_db
 from app.errors import StructuredHTTPException
 from app.models import (
     Conversation,
@@ -254,7 +254,6 @@ def _resolve_conversation(
 async def stream_chat(
     payload: ChatRequest,
     user: User = Depends(get_current_user),
-    session: Session = Depends(get_session),
 ) -> StreamingResponse:
     """Run one turn and stream it back as Server-Sent Events.
 
@@ -274,24 +273,28 @@ async def stream_chat(
             status.HTTP_400_BAD_REQUEST, "Message or image is required."
         )
 
-    if wait := check_rate_limit(session, user):
-        raise HTTPException(
-            status.HTTP_429_TOO_MANY_REQUESTS,
-            detail={"code": "rate_limited", "retry_after": wait},
-        )
+    def _prepare_stream(session: Session) -> tuple[str | None, int | None]:
+        if wait := check_rate_limit(session, user):
+            raise HTTPException(
+                status.HTTP_429_TOO_MANY_REQUESTS,
+                detail={"code": "rate_limited", "retry_after": wait},
+            )
+        ctx_text = _format_request_context(session, user, payload)
+        conv_id: int | None = None
+        if payload.conversation_id is not None:
+            conversation = session.get(Conversation, payload.conversation_id)
+            if conversation is None or conversation.user_id != user.id:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
+            conv_id = conversation.id
+        return ctx_text, conv_id
 
-    model_context = _format_request_context(session, user, payload)
-    existing_conversation_id: int | None = None
-    if payload.conversation_id is not None:
-        conversation = session.get(Conversation, payload.conversation_id)
-        if conversation is None or conversation.user_id != user.id:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
-        existing_conversation_id = conversation.id
+    model_context, existing_conversation_id = await run_db(
+        _prepare_stream, session_factory=open_session
+    )
     user_id = user.id
 
     if gemini.configured and breaker.is_open:
         retry_after = breaker.retry_after()
-        session.close()
 
         async def unavailable_generator() -> AsyncIterator[str]:
             yield _sse({"type": "error", "code": f"assistant_unavailable:{retry_after}"})
@@ -307,28 +310,24 @@ async def stream_chat(
             },
         )
 
-    # Release the dependency-scoped SQLite session back to QueuePool before
-    # entering the long-lived SSE stream.
-    session.close()
-
     async def generator() -> AsyncIterator[str]:
-        # Load detached User/Conversation snapshots in a short-lived session
-        # that closes before any Gemini, tool, or keepalive await.
-        with Session(engine, expire_on_commit=False) as init_session:
-            own_user = init_session.get(User, user_id)
-            if own_user is None:
-                yield _sse({"type": "error", "code": "assistant_error"})
-                return
-
+        # Load detached User/Conversation snapshots in a worker-thread short-lived
+        # session that closes before any Gemini, tool, or keepalive await.
+        def _load_snapshots(init_session: Session) -> tuple[User | None, Conversation | None]:
+            loaded_user = init_session.get(User, user_id)
+            if loaded_user is None:
+                return None, None
             if existing_conversation_id is not None:
-                own_conversation = init_session.get(
-                    Conversation, existing_conversation_id
-                )
-                if own_conversation is None:
-                    yield _sse({"type": "error", "code": "assistant_error"})
-                    return
-            else:
-                own_conversation = Conversation(user_id=own_user.id or 0)
+                loaded_conv = init_session.get(Conversation, existing_conversation_id)
+                return loaded_user, loaded_conv
+            return loaded_user, Conversation(user_id=loaded_user.id or 0)
+
+        own_user, own_conversation = await run_db(
+            _load_snapshots, session_factory=open_session
+        )
+        if own_user is None or own_conversation is None:
+            yield _sse({"type": "error", "code": "assistant_error"})
+            return
 
         ctx = ToolContext(
             user=own_user,
@@ -418,7 +417,7 @@ async def confirm(
     confirmation_kind = result.pop("_confirmation_kind", None)
     is_terminal = bool(result.get("ok")) or result.get("retryable") is False
     if conversation_id is not None and is_terminal:
-        with open_session() as session:
+        def _persist_confirm_outcome(session: Session) -> None:
             conversation = session.get(Conversation, conversation_id)
             if conversation is not None and conversation.user_id == user.id:
                 if result.get("ok"):
@@ -461,11 +460,13 @@ async def confirm(
                 session.add(conversation)
                 session.commit()
 
+        await run_db(_persist_confirm_outcome, session_factory=open_session)
+
     return result
 
 
 @router.post("/confirm/cancel")
-async def cancel_confirm(
+def cancel_confirm(
     payload: CancelConfirmRequest,
     user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
@@ -624,7 +625,7 @@ async def submit_escalation(
     """Submit a user-authored issue report directly without creating a ghost thread."""
     conversation_id: int | None = None
     if payload.conversation_id is not None:
-        with open_session() as session:
+        def _verify_conversation(session: Session) -> int | None:
             conversation = session.get(Conversation, payload.conversation_id)
             if conversation is None or conversation.user_id != user.id:
                 raise StructuredHTTPException(
@@ -632,7 +633,11 @@ async def submit_escalation(
                     error_code="conversation_not_found",
                     detail="Conversation not found",
                 )
-            conversation_id = conversation.id
+            return conversation.id
+
+        conversation_id = await run_db(
+            _verify_conversation, session_factory=open_session
+        )
 
     ctx = ToolContext(
         user=user,
@@ -643,7 +648,7 @@ async def submit_escalation(
     result = await execute_contact_owner(ctx, prepared["confirmation"])
 
     if conversation_id is not None:
-        with open_session() as session:
+        def _record_escalation_outcome(session: Session) -> None:
             conversation = session.get(Conversation, conversation_id)
             if conversation is not None and conversation.user_id == user.id:
                 outcome = result.get("message")
@@ -665,6 +670,8 @@ async def submit_escalation(
                 session.add(conversation)
                 session.commit()
 
+        await run_db(_record_escalation_outcome, session_factory=open_session)
+
     return {
         "ok": bool(result.get("ok", True)),
         "message": result.get("message", ""),
@@ -678,12 +685,17 @@ async def prepare_escalation(
     user: User = Depends(get_current_user),
 ) -> dict:
     """Prepares an immediate 1-tap Discord escalation card for the user."""
-    with open_session() as session:
+    def _prepare_conv_and_summary(session: Session) -> tuple[int | None, str]:
         conversation = _resolve_conversation(session, user, payload.conversation_id)
-        conversation_id = conversation.id
-        summary = _resolve_escalation_summary(
-            session, conversation_id, payload.summary, user.locale
+        conv_id = conversation.id
+        resolved_summary = _resolve_escalation_summary(
+            session, conv_id, payload.summary, user.locale
         )
+        return conv_id, resolved_summary
+
+    conversation_id, summary = await run_db(
+        _prepare_conv_and_summary, session_factory=open_session
+    )
 
     ctx = ToolContext(user=user, session=None, conversation_id=conversation_id)
     result = await prepare_contact_owner(ctx, summary)
@@ -698,7 +710,7 @@ async def prepare_escalation(
             "state": "pending",
         }
     ]
-    with open_session() as session:
+    def _persist_escalation_card(session: Session) -> None:
         conversation = session.get(Conversation, conversation_id)
         if conversation is not None and conversation.user_id == user.id:
             session.add(
@@ -715,6 +727,8 @@ async def prepare_escalation(
             session.add(conversation)
             session.commit()
 
+    await run_db(_persist_escalation_card, session_factory=open_session)
+
     return {
         "token": token,
         "kind": confirmation["kind"],
@@ -724,7 +738,7 @@ async def prepare_escalation(
 
 
 @router.get("/conversations")
-async def list_conversations(
+def list_conversations(
     user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
 ) -> dict:
@@ -747,7 +761,7 @@ async def list_conversations(
 
 
 @router.get("/conversations/{conversation_id}")
-async def conversation_detail(
+def conversation_detail(
     conversation_id: int,
     limit: int = Query(default=40, ge=1, le=100),
     before_id: int | None = Query(default=None, ge=1),
@@ -813,7 +827,7 @@ async def conversation_detail(
 
 
 @router.delete("/conversations/{conversation_id}")
-async def delete_conversation(
+def delete_conversation(
     conversation_id: int,
     user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
