@@ -39,6 +39,16 @@ from app.integrations.base import (
     is_service_in_maintenance,
     log_integration_failure,
 )
+from app.integrations.download_health import (
+    diagnose as diagnose_download_health,
+    diagnose_arr_record,
+    queue_record_identity,
+    reason_severity,
+)
+from app.integrations.downloads import (
+    is_arr_record_downloading,
+    is_arr_record_importing,
+)
 from app.integrations.plex import plex
 from app.integrations.plex_discover import plex_discover
 from app.integrations.pulsarr import ensure_pulsarr_user_id, is_limited_for, pulsarr
@@ -897,6 +907,405 @@ async def _resolve_plex_url(
         if rk := item.get("rating_key"):
             return plex.build_plex_web_url(str(rk))
     return None
+
+
+# ---------------------------------------------------------------------------
+# Shared download / Arr queue matching & completion resolution
+# ---------------------------------------------------------------------------
+
+
+def _progress(record: dict) -> float:
+    size = float(record.get("size") or 0)
+    left = float(record.get("sizeleft") or 0)
+    if size <= 0:
+        return 0.0
+    return round(max(0.0, min(100.0, (size - left) / size * 100)), 1)
+
+
+def _queue_stuck_info(
+    record: dict | None,
+    *,
+    media_type: str | None = None,
+) -> dict[str, Any] | None:
+    """Turn a *arr queue record diagnosis into a `_stuck_fields`-compatible dict."""
+    if not record:
+        return None
+    inferred_type = (
+        "movie"
+        if (media_type or ("movie" if record.get("movie") else "show")).strip().lower() == "movie"
+        else "show"
+    )
+    identity = queue_record_identity(record, inferred_type)
+    verdict = diagnose_download_health(identity=identity, arr_record=record)
+    if not verdict:
+        return None
+    info: dict[str, Any] = {
+        "stuck": True,
+        "stuck_reason": verdict["reason"],
+        "stuck_message": verdict["message"],
+        "stuck_for_seconds": verdict["stuck_for_seconds"],
+        "needs_owner": bool(verdict["needs_owner"]),
+    }
+    if verdict.get("detail"):
+        info["stuck_detail"] = verdict["detail"]
+    return info
+
+
+def _is_active_queue_record(record: dict[str, Any] | None, *, media_type: str | None = None) -> bool:
+    """Return True when a Radarr/Sonarr queue record is actively downloading, importing, or stuck."""
+    if not record:
+        return False
+    return bool(
+        _queue_stuck_info(record, media_type=media_type)
+        or is_arr_record_importing(record)
+        or is_arr_record_downloading(record)
+    )
+
+
+def _select_best_queue_match(
+    matches: list[dict],
+    *,
+    diagnose_fn: Callable[[dict], Any] | None = None,
+) -> dict | None:
+    """Pick the highest-severity diagnosed record, then active/importing, else first."""
+    if not matches:
+        return None
+    diag = diagnose_fn or diagnose_arr_record
+    worst_record: dict | None = None
+    worst_severity: int | None = None
+    for m in matches:
+        verdict = diag(m)
+        if verdict:
+            sev = reason_severity(verdict[0])
+            if worst_severity is None or sev < worst_severity:
+                worst_record = m
+                worst_severity = sev
+    if worst_record is not None:
+        return worst_record
+    return (
+        next(
+            (m for m in matches if is_arr_record_downloading(m) or is_arr_record_importing(m)),
+            None,
+        )
+        or matches[0]
+    )
+
+
+class _DownloadIndex:
+    """Index active downloads by normalized match title and title tokens."""
+
+    def __init__(self, active_downloads: list[dict[str, Any]] | None) -> None:
+        self._entries: list[tuple[dict[str, Any], str, str]] = []
+        self._consumed: set[int] = set()
+        self._by_norm_title: dict[str, list[int]] = {}
+        self._by_token: dict[str, list[int]] = {}
+        for idx, dl in enumerate(active_downloads or ()):
+            dl_raw_name = dl.get("clean_title") or dl.get("title") or dl.get("name") or ""
+            dl_match_name = (
+                dl.get("base_title") or _strip_episode_suffix(dl_raw_name) or dl_raw_name
+            )
+            norm = _normalize_title(dl_match_name)
+            self._entries.append((dl, dl_match_name, norm))
+            if norm:
+                self._by_norm_title.setdefault(norm, []).append(idx)
+            seen_tokens: set[str] = set()
+            for tok in _title_tokens(dl_match_name):
+                if tok in seen_tokens:
+                    continue
+                seen_tokens.add(tok)
+                self._by_token.setdefault(tok, []).append(idx)
+
+    def _find_match_index(self, title: str) -> int | None:
+        norm = _normalize_title(title)
+        if not norm:
+            return None
+        cand_indices: set[int] = set()
+        for idx in self._by_norm_title.get(norm, ()):
+            if idx not in self._consumed:
+                cand_indices.add(idx)
+        for tok in _title_tokens(title):
+            for idx in self._by_token.get(tok, ()):
+                if idx not in self._consumed:
+                    cand_indices.add(idx)
+        for idx in sorted(cand_indices):
+            _, match_name, dl_norm = self._entries[idx]
+            if dl_norm == norm or _matches_title(title, match_name):
+                return idx
+        return None
+
+    def has_match(self, title: str) -> bool:
+        return self._find_match_index(title) is not None
+
+    def find_match(self, title: str) -> dict[str, Any] | None:
+        idx = self._find_match_index(title)
+        if idx is None:
+            return None
+        return self._entries[idx][0]
+
+    def pop_match(self, title: str) -> dict[str, Any] | None:
+        idx = self._find_match_index(title)
+        if idx is None:
+            return None
+        self._consumed.add(idx)
+        return self._entries[idx][0]
+
+    def remaining(self) -> list[dict[str, Any]]:
+        return [
+            dl
+            for idx, (dl, _, _) in enumerate(self._entries)
+            if idx not in self._consumed
+        ]
+
+
+class _QueueIndex:
+    """Index Radarr/Sonarr queue records separately by normalized title and title tokens."""
+
+    def __init__(
+        self,
+        user_radarr_queue: list[dict[str, Any]] | None,
+        user_sonarr_queue: list[dict[str, Any]] | None,
+    ) -> None:
+        self._movie_entries, self._movie_by_norm, self._movie_by_token = self._build_bucket(
+            user_radarr_queue or (),
+            entity_key="movie",
+        )
+        self._show_entries, self._show_by_norm, self._show_by_token = self._build_bucket(
+            user_sonarr_queue or (),
+            entity_key="series",
+        )
+
+    @staticmethod
+    def _build_bucket(
+        records: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+        *,
+        entity_key: str,
+    ) -> tuple[
+        list[tuple[dict[str, Any], str, str]],
+        dict[str, list[int]],
+        dict[str, list[int]],
+    ]:
+        entries: list[tuple[dict[str, Any], str, str]] = []
+        by_norm: dict[str, list[int]] = {}
+        by_token: dict[str, list[int]] = {}
+        for idx, rec in enumerate(records):
+            rec_title = (rec.get(entity_key) or {}).get("title") or rec.get("title") or ""
+            norm = _normalize_title(rec_title)
+            entries.append((rec, rec_title, norm))
+            if norm:
+                by_norm.setdefault(norm, []).append(idx)
+            seen_tokens: set[str] = set()
+            for tok in _title_tokens(rec_title):
+                if tok in seen_tokens:
+                    continue
+                seen_tokens.add(tok)
+                by_token.setdefault(tok, []).append(idx)
+        return entries, by_norm, by_token
+
+    def find_matches(self, title: str, media_type: str | None) -> list[dict[str, Any]]:
+        norm = _normalize_title(title)
+        if not norm:
+            return []
+        is_movie = (media_type or "movie").strip().lower() == "movie"
+        if is_movie:
+            entries, by_norm, by_token = (
+                self._movie_entries,
+                self._movie_by_norm,
+                self._movie_by_token,
+            )
+        else:
+            entries, by_norm, by_token = (
+                self._show_entries,
+                self._show_by_norm,
+                self._show_by_token,
+            )
+        if not entries:
+            return []
+        cand_indices: set[int] = set(by_norm.get(norm, ()))
+        for tok in _title_tokens(title):
+            cand_indices.update(by_token.get(tok, ()))
+        matches: list[dict[str, Any]] = []
+        for idx in sorted(cand_indices):
+            rec, rec_title, rec_norm = entries[idx]
+            if rec_norm == norm or _matches_title(title, rec_title):
+                matches.append(rec)
+        return matches
+
+    def find(self, title: str, media_type: str | None) -> dict[str, Any] | None:
+        return _select_best_queue_match(self.find_matches(title, media_type))
+
+
+def _match_queue_record(
+    title: str,
+    media_type: str | None,
+    user_radarr_queue: list[dict],
+    user_sonarr_queue: list[dict],
+    *,
+    queue_index: _QueueIndex | None = None,
+) -> dict | None:
+    """Find the most relevant Radarr/Sonarr queue record for a title.
+
+    Prefers the highest-severity diagnosed record over healthy downloading or
+    importing ones, and active records over queued ones, so a severe failure on
+    one episode in a multi-episode queue is never shadowed.
+    """
+    if queue_index is not None:
+        return queue_index.find(title, media_type)
+
+    is_movie = (media_type or "movie").strip().lower() == "movie"
+    matches: list[dict] = []
+    if is_movie:
+        for r in user_radarr_queue:
+            m_title = (r.get("movie") or {}).get("title") or r.get("title") or ""
+            if _matches_title(title, m_title):
+                matches.append(r)
+    else:
+        for s in user_sonarr_queue:
+            s_title = (s.get("series") or {}).get("title") or s.get("title") or ""
+            if _matches_title(title, s_title):
+                matches.append(s)
+
+    return _select_best_queue_match(matches)
+
+
+async def resolve_media_completion_and_queue_status(
+    *,
+    title: str,
+    year: int | None = None,
+    media_type: str | None = None,
+    availability: _AvailabilityIndex | None = None,
+    on_server: bool | None = None,
+    season: int | None = None,
+    tmdb_id: int | None = None,
+    tvdb_id: int | None = None,
+    download_index: _DownloadIndex | None = None,
+    queue_index: _QueueIndex | None = None,
+    user_radarr_queue: list[dict[str, Any]] | None = None,
+    user_sonarr_queue: list[dict[str, Any]] | None = None,
+    consume_download: bool = False,
+    fallback_status: str = "queued",
+    completed_status: str = "completed",
+) -> dict[str, Any]:
+    """Resolve server availability, completion, and live download/queue state for a title.
+
+    Shared between the Requests router and the AI concierge so partial TV shows
+    never appear as complete/available and live downloading, importing, or stuck
+    states take precedence consistently.
+    """
+    is_show = (media_type or "").strip().lower() in {"show", "series"}
+    if on_server is None:
+        is_available = (
+            await is_media_available_on_server(
+                title=title,
+                year=year,
+                media_type=media_type,
+                index=availability,
+                tmdb_id=tmdb_id,
+                tvdb_id=tvdb_id,
+            )
+            if title or tmdb_id is not None or tvdb_id is not None
+            else False
+        )
+    else:
+        is_available = bool(on_server)
+
+    if is_show:
+        is_complete = (
+            await is_media_complete_on_server(
+                title=title,
+                year=year,
+                media_type=media_type,
+                index=availability,
+                season=season,
+                tmdb_id=tmdb_id,
+                tvdb_id=tvdb_id,
+            )
+            if title or tmdb_id is not None or tvdb_id is not None
+            else False
+        )
+    else:
+        is_complete = bool(is_available)
+
+    matched_dl: dict[str, Any] | None = None
+    matched_queue: dict[str, Any] | None = None
+    stuck_info: dict[str, Any] | None = None
+    progress_val: float | None = None
+    download_speed: str | None = None
+    eta_val: str | None = None
+
+    if not is_show and is_complete:
+        status_val = completed_status
+        progress_val = 100.0
+    else:
+        if download_index is not None and title:
+            matched_dl = (
+                download_index.pop_match(title)
+                if consume_download
+                else download_index.find_match(title)
+            )
+        if matched_dl is not None:
+            dl_state = str(matched_dl.get("state") or "").strip().lower()
+            if matched_dl.get("stuck"):
+                status_val = "stuck"
+                stuck_info = matched_dl
+            elif dl_state in {"importing", "importpending"}:
+                status_val = "importing"
+            else:
+                status_val = "downloading"
+            progress_val = round(float(matched_dl.get("progress", 0.0)), 1)
+            download_speed = matched_dl.get("download_speed_human")
+            eta_val = matched_dl.get("eta_human")
+        else:
+            if title and (
+                queue_index is not None or user_radarr_queue or user_sonarr_queue
+            ):
+                matched_queue = _match_queue_record(
+                    title,
+                    media_type,
+                    user_radarr_queue or [],
+                    user_sonarr_queue or [],
+                    queue_index=queue_index,
+                )
+            if matched_queue is not None:
+                stuck_info = _queue_stuck_info(matched_queue, media_type=media_type)
+                if stuck_info:
+                    status_val = "stuck"
+                elif is_arr_record_importing(matched_queue):
+                    status_val = "importing"
+                elif is_arr_record_downloading(matched_queue):
+                    status_val = "downloading"
+                else:
+                    status_val = "queued"
+                progress_val = _progress(matched_queue)
+                eta_val = matched_queue.get("timeleft")
+            elif is_complete:
+                status_val = completed_status
+                progress_val = 100.0
+            else:
+                status_val = fallback_status
+
+    stuck_reason = stuck_info.get("stuck_reason") if stuck_info else None
+    stuck_explanation = (
+        (stuck_info.get("stuck_message") or stuck_info.get("stuck_explanation"))
+        if stuck_info
+        else None
+    )
+    needs_owner = bool(stuck_info.get("needs_owner")) if stuck_info else False
+
+    return {
+        "on_server": bool(is_available),
+        "is_complete": bool(is_complete),
+        "status": status_val,
+        "matched_live": bool(matched_dl is not None or matched_queue is not None),
+        "matched_download": matched_dl,
+        "matched_queue": matched_queue,
+        "progress": progress_val,
+        "download_speed": download_speed,
+        "eta": eta_val,
+        "stuck_info": stuck_info,
+        "stuck_reason": stuck_reason,
+        "stuck_explanation": stuck_explanation,
+        "needs_owner": needs_owner,
+    }
 
 
 # ---------------------------------------------------------------------------

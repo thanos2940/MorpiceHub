@@ -49,6 +49,7 @@ const {
 const {
   WIDGET_LIST_PREVIEW_LIMIT,
   mergeEscalationState,
+  resolveQuotaWatchlistStatus,
   sliceWidgetItems,
 } = await server.ssrLoadModule("./src/utils/chatWidgets.ts");
 const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
@@ -626,6 +627,85 @@ test("MediaStatusWidget and DownloadsWidget wrap download ETA and speed metadata
     downloadsSrc,
     /<span className=\{`shrink-0 font-semibold tabular-nums/,
     "DownloadsWidget percentage readout should remain shrink-0",
+  );
+});
+
+test("resolveQuotaWatchlistStatus prioritizes held, stuck, importing, and downloading over on_server", () => {
+  assert.deepEqual(
+    resolveQuotaWatchlistStatus({ status: "downloading", on_server: true, is_complete: false }),
+    {
+      resolvedStatus: "downloading",
+      statusTone: "tag-orange",
+      isHeld: false,
+      isStuck: false,
+      isImporting: false,
+      isDownloading: true,
+      isPartialOnServer: true,
+    },
+  );
+
+  assert.deepEqual(
+    resolveQuotaWatchlistStatus({ status: "importpending", on_server: true, is_complete: false }),
+    {
+      resolvedStatus: "importing",
+      statusTone: "tag-blue",
+      isHeld: false,
+      isStuck: false,
+      isImporting: true,
+      isDownloading: false,
+      isPartialOnServer: true,
+    },
+  );
+
+  assert.deepEqual(
+    resolveQuotaWatchlistStatus({
+      status: "queued",
+      on_server: true,
+      is_complete: false,
+      stuck_reason: "no_seeders",
+    }),
+    {
+      resolvedStatus: "stuck",
+      statusTone: "tag-amber",
+      isHeld: false,
+      isStuck: true,
+      isImporting: false,
+      isDownloading: false,
+      isPartialOnServer: true,
+    },
+  );
+
+  assert.deepEqual(
+    resolveQuotaWatchlistStatus({ status: "pending_approval", on_server: true, is_complete: true }),
+    {
+      resolvedStatus: "pending_approval",
+      statusTone: "tag-amber",
+      isHeld: true,
+      isStuck: false,
+      isImporting: false,
+      isDownloading: false,
+      isPartialOnServer: false,
+    },
+  );
+
+  // Partial TV show queued on disk never flips to available
+  assert.equal(
+    resolveQuotaWatchlistStatus({ status: "queued", on_server: true, is_complete: false })
+      .resolvedStatus,
+    "queued",
+  );
+
+  // Fully complete item resolves to available
+  assert.equal(
+    resolveQuotaWatchlistStatus({ status: "watchlisted", on_server: true, is_complete: true })
+      .resolvedStatus,
+    "available",
+  );
+
+  // Backwards compatibility: older saved messages omitting is_complete still use on_server
+  assert.equal(
+    resolveQuotaWatchlistStatus({ status: "watchlisted", on_server: true }).resolvedStatus,
+    "available",
   );
 });
 

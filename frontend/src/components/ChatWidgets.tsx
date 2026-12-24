@@ -22,6 +22,7 @@ import {
   isIdleDownloadState,
 } from "../utils/media";
 import {
+  resolveQuotaWatchlistStatus,
   sliceWidgetItems,
   type ResolvedEscalationState,
 } from "../utils/chatWidgets";
@@ -138,7 +139,14 @@ export const ChatWidgets = memo(function ChatWidgets({
               />
             );
           case "quota_watchlist":
-            return <QuotaWatchlistWidget key={key} widget={widget} disabled={disabled} />;
+            return (
+              <QuotaWatchlistWidget
+                key={key}
+                widget={widget}
+                onEscalate={onEscalate}
+                disabled={disabled}
+              />
+            );
           case "downloads":
             return (
               <DownloadsWidget
@@ -461,12 +469,16 @@ function MediaStatusWidget({
 
 function QuotaWatchlistWidget({
   widget,
+  onEscalate,
   disabled,
 }: {
   widget: QuotaWatchlistData;
+  onEscalate?: (summary: string) => void;
   disabled: boolean;
 }) {
   const { t, i18n } = useTranslation();
+  const { owner_name: ownerName } = useAppConfig();
+  const getStuckCopy = useStuckCopy();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
 
   const [quotaState, setQuotaState] = useState<{
@@ -592,33 +604,33 @@ function QuotaWatchlistWidget({
             const isRemoving = Boolean(removingKeys[itemKey]);
             const isRemoved = Boolean(removedKeys[itemKey]);
             const errMsg = errorMap[itemKey];
-            const normalizedStatus = (item.status || "").trim().toLowerCase();
-            const isHeldStatus =
-              normalizedStatus === "pending_approval" ||
-              normalizedStatus === "held" ||
-              normalizedStatus === "quota_exceeded" ||
-              normalizedStatus === "watchlist_cap";
-            const isStuckStatus = normalizedStatus === "stuck";
-            const isImportingStatus =
-              normalizedStatus === "importing" || normalizedStatus === "importpending";
-            const resolvedStatus =
-              !isHeldStatus &&
-              !isStuckStatus &&
-              (item.on_server || normalizedStatus === "completed")
-                ? "available"
-                : isImportingStatus
-                  ? "importing"
-                  : normalizedStatus || "watchlisted";
-            const statusTone =
-              isHeldStatus || isStuckStatus
-                ? "tag-amber"
-                : resolvedStatus === "available"
-                  ? "tag-green"
-                  : resolvedStatus === "importing"
-                    ? "tag-blue"
-                    : resolvedStatus === "downloading"
-                      ? "tag-orange"
-                      : "tag-gray";
+            const {
+              resolvedStatus,
+              statusTone,
+              isStuck,
+              isImporting,
+              isDownloading,
+              isPartialOnServer,
+            } = resolveQuotaWatchlistStatus(item);
+            const hasProgress =
+              typeof item.progress === "number" && Number.isFinite(item.progress);
+            const pct = hasProgress ? Math.max(0, Math.min(100, item.progress!)) : null;
+            const eta = item.eta ? humanEtaLabel(item.eta, lang) : null;
+            const activeSpeed = getActiveDownloadSpeed(item.download_speed);
+            const showTelemetry =
+              !isRemoved && (isDownloading || isImporting || isStuck);
+            const telemetrySummary = isImporting
+              ? t("requests.importingToLibrary")
+              : [eta ? t("now.timeLeft", { time: eta }) : null, activeSpeed]
+                  .filter(Boolean)
+                  .join(" · ");
+            const stuckBlurb =
+              !isRemoved && (isStuck || item.stuck_reason || item.stuck_explanation)
+                ? getStuckCopy(
+                    item.stuck_reason as StuckReason | null | undefined,
+                    item.stuck_explanation,
+                  ).blurb
+                : null;
 
             return (
               <li key={itemKey} className="px-3.5 py-2.5">
@@ -650,51 +662,113 @@ function QuotaWatchlistWidget({
                             {t("chat.widgets.removed")}
                           </span>
                         ) : (
-                          <span className={`tag tag-wrap ${statusTone}`}>
-                            {t(`chat.widgets.itemStatus.${resolvedStatus}`, {
-                              defaultValue: t("chat.widgets.itemStatus.watchlisted"),
-                            })}
-                          </span>
+                          <>
+                            <span className={`tag tag-wrap ${statusTone}`}>
+                              {t(`chat.widgets.itemStatus.${resolvedStatus}`, {
+                                defaultValue: t("chat.widgets.itemStatus.watchlisted"),
+                              })}
+                            </span>
+                            {isPartialOnServer && (
+                              <span className="text-footnote text-label-3">
+                                {t("chat.widgets.partialEpisodes")}
+                              </span>
+                            )}
+                          </>
                         )}
                       </div>
                     </div>
                   </div>
 
-                  {!isRemoved && (item.on_server && item.plex_url || item.rating_key) && (
-                    <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
-                      {item.on_server && item.plex_url && (
-                        <a
-                          href={item.plex_url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          aria-label={`${t("chat.widgets.watchOnPlex")} — ${item.title}`}
-                          className="btn btn-sm btn-filled btn-wrap gap-1.5 px-3.5"
+                  {!isRemoved &&
+                    ((item.on_server && item.plex_url) ||
+                      item.rating_key ||
+                      (item.needs_owner && onEscalate)) && (
+                      <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
+                        {item.on_server && item.plex_url && (
+                          <a
+                            href={item.plex_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            aria-label={`${t("chat.widgets.watchOnPlex")} — ${item.title}`}
+                            className="btn btn-sm btn-filled btn-wrap gap-1.5 px-3.5"
+                          >
+                            <PlayIcon className="h-3.5 w-3.5 shrink-0 fill-current" />
+                            <span>{t("chat.widgets.watchOnPlex")}</span>
+                          </a>
+                        )}
+                        {item.needs_owner && onEscalate && (
+                          <button
+                            type="button"
+                            disabled={disabled}
+                            onClick={() =>
+                              onEscalate(
+                                t("chat.widgets.downloadStuckPrompt", { title: item.title }),
+                              )
+                            }
+                            aria-label={`${t("chat.widgets.notifyOwner", { owner: ownerName })} — ${item.title}`}
+                            className="btn btn-sm btn-gray btn-wrap gap-1.5 px-3.5"
+                          >
+                            <SendIcon className="h-3.5 w-3.5 shrink-0" />
+                            <span>{t("chat.widgets.notifyOwner", { owner: ownerName })}</span>
+                          </button>
+                        )}
+                        {item.rating_key && (
+                          <button
+                            type="button"
+                            disabled={disabled || isRemoving}
+                            onClick={() => void handleRemove(item, itemKey)}
+                            aria-label={`${t("chat.widgets.remove")} ${item.title}`}
+                            className="btn btn-sm btn-destructive-tinted btn-wrap gap-1.5 px-3.5"
+                          >
+                            {isRemoving ? (
+                              <Spinner className="h-3.5 w-3.5 shrink-0" />
+                            ) : (
+                              <TrashIcon className="h-3.5 w-3.5 shrink-0" />
+                            )}
+                            <span>
+                              {isRemoving ? t("chat.widgets.removing") : t("chat.widgets.remove")}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+                </div>
+                {showTelemetry && (pct !== null || telemetrySummary) && (
+                  <div className="mt-2">
+                    <div className="flex items-baseline justify-between gap-3 text-footnote">
+                      <span className="min-w-0 whitespace-normal break-words text-label-2">
+                        {telemetrySummary}
+                      </span>
+                      {pct !== null && (
+                        <span
+                          className={`shrink-0 font-semibold tabular-nums ${
+                            isImporting ? "text-info" : "text-label"
+                          }`}
                         >
-                          <PlayIcon className="h-3.5 w-3.5 shrink-0 fill-current" />
-                          <span>{t("chat.widgets.watchOnPlex")}</span>
-                        </a>
-                      )}
-                      {item.rating_key && (
-                        <button
-                          type="button"
-                          disabled={disabled || isRemoving}
-                          onClick={() => void handleRemove(item, itemKey)}
-                          aria-label={`${t("chat.widgets.remove")} ${item.title}`}
-                          className="btn btn-sm btn-destructive-tinted btn-wrap gap-1.5 px-3.5"
-                        >
-                          {isRemoving ? (
-                            <Spinner className="h-3.5 w-3.5 shrink-0" />
-                          ) : (
-                            <TrashIcon className="h-3.5 w-3.5 shrink-0" />
-                          )}
-                          <span>
-                            {isRemoving ? t("chat.widgets.removing") : t("chat.widgets.remove")}
-                          </span>
-                        </button>
+                          {Math.round(pct)}%
+                        </span>
                       )}
                     </div>
-                  )}
-                </div>
+                    {pct !== null && (
+                      <ProgressBar
+                        className="mt-1"
+                        toneClass={
+                          isStuck
+                            ? "hub-progress-warn"
+                            : isImporting
+                              ? "hub-progress-info"
+                              : ""
+                        }
+                        value={pct}
+                        max={100}
+                        ariaLabel={`${item.title} ${Math.round(pct)}%`}
+                      />
+                    )}
+                  </div>
+                )}
+                {stuckBlurb && (
+                  <p className="mt-1.5 text-footnote text-warning">{stuckBlurb}</p>
+                )}
                 {errMsg && <p role="alert" className="mt-1.5 text-footnote text-danger">{errMsg}</p>}
               </li>
             );

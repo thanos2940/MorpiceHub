@@ -2626,7 +2626,14 @@ export type ChatWidget =
         status: string;
         thumb: string | null;
         on_server?: boolean;
+        is_complete?: boolean;
         plex_url?: string | null;
+        progress?: number | null;
+        download_speed?: string | null;
+        eta?: string | null;
+        stuck_reason?: StuckReason | string | null;
+        stuck_explanation?: string | null;
+        needs_owner?: boolean;
       }[];
     }
   | {
