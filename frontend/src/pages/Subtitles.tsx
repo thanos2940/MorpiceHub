@@ -57,8 +57,8 @@ import {
 } from "../components/DebouncedSearchInput";
 import { EmptyState } from "../components/EmptyState";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
-import { ServiceStatusNotice } from "../components/ServiceStatusNotice";
-import { formatServiceNames } from "../utils/maintenanceDegraded";
+import { ServiceStatusNotice, resolveStatusBanner } from "../components/ServiceStatusNotice";
+import { excludeMaintenanceFromDegraded, formatServiceNames } from "../utils/maintenanceDegraded";
 import { useReportIssue } from "../components/Layout";
 import { BarButton, NavBar } from "../components/NavBar";
 import { Poster } from "../components/Poster";
@@ -358,6 +358,7 @@ export default function SubtitlesPage() {
   const [recentLoading, setRecentLoading] = useState(
     () => peekApiCache<{ items: SubtitleCandidate[] }>("/subtitles/recent") === undefined,
   );
+  const [recentRetrying, setRecentRetrying] = useState(false);
 
   const [cancelTarget, setCancelTarget] = useState<SubtitleRequestItem | null>(null);
   const [hasOpenedCancel, setHasOpenedCancel] = useState(false);
@@ -624,6 +625,7 @@ export default function SubtitlesPage() {
   const fetchRecent = useCallback(async (forceOrSignal?: boolean | AbortSignal) => {
     const force = forceOrSignal === true;
     const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
+    if (force) setRecentRetrying(true);
     try {
       const res = await api.recentSubtitles(force || signal ? { force, signal } : undefined);
       if (signal?.aborted) return;
@@ -635,6 +637,7 @@ export default function SubtitlesPage() {
       /* Recent watched quick-pick is supplementary. */
     } finally {
       if (!signal?.aborted) setRecentLoading(false);
+      if (force) setRecentRetrying(false);
     }
   }, []);
 
@@ -1118,7 +1121,10 @@ export default function SubtitlesPage() {
 
   const showUnifiedUnconfigured = !configured && mine !== null && allRequests.length === 0;
   const mineMaintenance = useMemo(() => mine?.maintenance ?? [], [mine]);
-  const mineDegraded = useMemo(() => mine?.degraded ?? {}, [mine]);
+  const mineDegraded = useMemo(
+    () => excludeMaintenanceFromDegraded(mine?.degraded ?? {}, mineMaintenance),
+    [mine, mineMaintenance],
+  );
   const mineRetryAfter =
     typeof mine?.retry_after === "number" && mine.retry_after > 0 ? mine.retry_after : null;
   const hasMineMaintenance = mineMaintenance.length > 0;
@@ -1131,26 +1137,53 @@ export default function SubtitlesPage() {
     () => formatServiceNames(mineDegraded, isAdmin, t),
     [mineDegraded, isAdmin, t],
   );
+  const effectiveSearchDegraded = useMemo(
+    () => excludeMaintenanceFromDegraded(searchDegraded, searchMaintenance),
+    [searchDegraded, searchMaintenance],
+  );
   const hasSearchMaintenance = searchMaintenance.length > 0;
-  const hasSearchDegraded = Object.keys(searchDegraded).length > 0;
+  const hasSearchDegraded = Object.keys(effectiveSearchDegraded).length > 0;
   const searchMaintenanceServices = useMemo(
     () => formatServiceNames(searchMaintenance, isAdmin, t),
     [searchMaintenance, isAdmin, t],
   );
   const searchDegradedServices = useMemo(
-    () => formatServiceNames(searchDegraded, isAdmin, t),
-    [searchDegraded, isAdmin, t],
+    () => formatServiceNames(effectiveSearchDegraded, isAdmin, t),
+    [effectiveSearchDegraded, isAdmin, t],
+  );
+  const effectiveRecentDegraded = useMemo(
+    () => excludeMaintenanceFromDegraded(recentDegraded, recentMaintenance),
+    [recentDegraded, recentMaintenance],
   );
   const hasRecentMaintenance = recentMaintenance.length > 0;
-  const hasRecentDegraded = Object.keys(recentDegraded).length > 0;
+  const hasRecentDegraded = Object.keys(effectiveRecentDegraded).length > 0;
   const recentMaintenanceServices = useMemo(
     () => formatServiceNames(recentMaintenance, isAdmin, t),
     [recentMaintenance, isAdmin, t],
   );
   const recentDegradedServices = useMemo(
-    () => formatServiceNames(recentDegraded, isAdmin, t),
-    [recentDegraded, isAdmin, t],
+    () => formatServiceNames(effectiveRecentDegraded, isAdmin, t),
+    [effectiveRecentDegraded, isAdmin, t],
   );
+  const recentBanner = resolveStatusBanner({
+    hasMaintenance: hasRecentMaintenance,
+    hasDegraded: hasRecentDegraded,
+    maintenanceServices: recentMaintenanceServices,
+    degradedServices: recentDegradedServices,
+    maintenanceMessage: t("requests.statusBanner.maintenance", {
+      services: recentMaintenanceServices,
+    }),
+    maintenanceSubmessage: t("requests.statusBanner.showingAvailable"),
+    degradedMessage: t("requests.statusBanner.degraded", {
+      services: recentDegradedServices,
+    }),
+    degradedSubmessage: t("requests.statusBanner.showingAvailable"),
+    mixedMessage: t("requests.statusBanner.mixed", {
+      maintenance: recentMaintenanceServices,
+      degraded: recentDegradedServices,
+    }),
+    mixedSubmessage: t("requests.statusBanner.showingAvailable"),
+  });
   const retrySearch = useCallback(() => {
     skipNextDebounceRef.current = null;
     setSearchNonce((n) => n + 1);
@@ -1356,23 +1389,13 @@ export default function SubtitlesPage() {
               </div>
               {recentItems.length > 0 ? (
                 <div className="space-y-3">
-                  {hasRecentMaintenance && (
+                  {recentBanner && (
                     <ServiceStatusNotice
-                      kind="maintenance"
+                      kind={recentBanner.kind}
                       variant="banner"
-                      message={t("subtitles.recentMaintenanceBanner", {
-                        services: recentMaintenanceServices,
-                      })}
-                      onRetry={() => void fetchRecent(true)}
-                    />
-                  )}
-                  {hasRecentDegraded && (
-                    <ServiceStatusNotice
-                      kind="degraded"
-                      variant="banner"
-                      message={t("subtitles.recentDegradedBanner", {
-                        services: recentDegradedServices,
-                      })}
+                      message={recentBanner.message}
+                      submessage={recentBanner.submessage}
+                      retrying={recentRetrying}
                       onRetry={() => void fetchRecent(true)}
                     />
                   )}

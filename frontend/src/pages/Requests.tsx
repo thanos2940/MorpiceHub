@@ -73,9 +73,16 @@ import {
   type DebouncedSearchInputHandle,
 } from "../components/DebouncedSearchInput";
 import { EmptyState } from "../components/EmptyState";
-import { InlineErrorBanner } from "../components/InlineErrorBanner";
-import { ServiceStatusNotice, resolveEmptyStatePrecedence } from "../components/ServiceStatusNotice";
-import { formatDegradedServices, formatServiceNames } from "../utils/statusMappers";
+import {
+  ServiceStatusNotice,
+  resolveEmptyStatePrecedence,
+  resolveStatusBanner,
+} from "../components/ServiceStatusNotice";
+import {
+  excludeMaintenanceFromDegraded,
+  formatDegradedServices,
+  formatServiceNames,
+} from "../utils/statusMappers";
 import { useReportIssue } from "../components/Layout";
 import { AnimatedProgress } from "../components/Motion";
 import { BarButton, NavBar } from "../components/NavBar";
@@ -1432,6 +1439,8 @@ export default function RequestsPage() {
     return readRequestsAlertHint();
   });
   const [refreshing, setRefreshing] = useState(false);
+  const [requestsRetrying, setRequestsRetrying] = useState(false);
+  const [leavingRetrying, setLeavingRetrying] = useState(false);
   const [activeTab, setActiveTab] = useState<TabKey>(() => {
     const param = searchParams.get("tab");
     return param === "leaving" || param === "watchlist" ? param : "all";
@@ -1716,6 +1725,7 @@ export default function RequestsPage() {
     const force = forceOrSignal === true;
     const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
     const seq = ++leavingSeqRef.current;
+    if (force) setLeavingRetrying(true);
     try {
       const res = await api.leavingSoon(force || signal ? { force, signal } : undefined);
       if (signal?.aborted || seq !== leavingSeqRef.current) return;
@@ -1730,6 +1740,7 @@ export default function RequestsPage() {
       setLeavingLoadFailed(true);
     } finally {
       if (!signal?.aborted && seq === leavingSeqRef.current) setLeavingLoading(false);
+      if (force && seq === leavingSeqRef.current) setLeavingRetrying(false);
     }
   }, []);
 
@@ -2622,19 +2633,27 @@ export default function RequestsPage() {
     [stuckRequests, t],
   );
 
-  const hasRequestsDegraded = Object.keys(requestsDegraded).length > 0;
+  const effectiveRequestsDegraded = useMemo(
+    () => excludeMaintenanceFromDegraded(requestsDegraded, requestsMaintenance),
+    [requestsDegraded, requestsMaintenance],
+  );
+  const effectiveLeavingDegraded = useMemo(
+    () => excludeMaintenanceFromDegraded(leavingDegraded, leavingMaintenance),
+    [leavingDegraded, leavingMaintenance],
+  );
+  const hasRequestsDegraded = Object.keys(effectiveRequestsDegraded).length > 0;
   const hasRequestsMaintenance = requestsMaintenance.length > 0;
   const requestsEmptyState = resolveEmptyStatePrecedence({
     hasError: loadFailed,
     maintenance: requestsMaintenance,
-    degraded: requestsDegraded,
+    degraded: effectiveRequestsDegraded,
   });
   const hasRenderedItems = requests.length > 0 || filteredRequests.length > 0;
-  const hasLeavingDegraded = Object.keys(leavingDegraded).length > 0;
+  const hasLeavingDegraded = Object.keys(effectiveLeavingDegraded).length > 0;
   const hasLeavingMaintenance = leavingMaintenance.length > 0;
   const requestsDegradedServices = useMemo(
-    () => formatDegradedServices(requestsDegraded, isAdmin, t),
-    [requestsDegraded, isAdmin, t],
+    () => formatDegradedServices(effectiveRequestsDegraded, isAdmin, t),
+    [effectiveRequestsDegraded, isAdmin, t],
   );
   const requestsMaintenanceServices = useMemo(
     () => formatServiceNames(requestsMaintenance, isAdmin, t),
@@ -2644,6 +2663,31 @@ export default function RequestsPage() {
     () => formatServiceNames(leavingMaintenance, isAdmin, t),
     [leavingMaintenance, isAdmin, t],
   );
+  const leavingDegradedServices = useMemo(
+    () => formatDegradedServices(effectiveLeavingDegraded, isAdmin, t),
+    [effectiveLeavingDegraded, isAdmin, t],
+  );
+  const requestsBanner = resolveStatusBanner({
+    hasError: loadFailed,
+    errorMessage: t("requests.loadFailed"),
+    hasMaintenance: hasRequestsMaintenance,
+    hasDegraded: hasRequestsDegraded,
+    maintenanceServices: requestsMaintenanceServices,
+    degradedServices: requestsDegradedServices,
+    maintenanceMessage: t("requests.statusBanner.maintenance", {
+      services: requestsMaintenanceServices,
+    }),
+    maintenanceSubmessage: t("requests.statusBanner.showingAvailable"),
+    degradedMessage: t("requests.statusBanner.degraded", {
+      services: requestsDegradedServices,
+    }),
+    degradedSubmessage: t("requests.statusBanner.showingAvailable"),
+    mixedMessage: t("requests.statusBanner.mixed", {
+      maintenance: requestsMaintenanceServices,
+      degraded: requestsDegradedServices,
+    }),
+    mixedSubmessage: t("requests.statusBanner.showingAvailable"),
+  });
 
   const tabs = useMemo<{ key: TabKey; label: string; count: number; live?: boolean }[]>(
     () => [
@@ -2989,7 +3033,9 @@ export default function RequestsPage() {
                       loadFailed={leavingLoadFailed}
                       offline={offline}
                       maintenanceServices={hasLeavingMaintenance ? leavingMaintenanceServices : null}
+                      degradedServices={hasLeavingDegraded ? leavingDegradedServices : null}
                       hasDegraded={hasLeavingDegraded}
+                      retrying={leavingRetrying}
                       rescuingIds={rescuingIds}
                       snapshotSavedAt={offline ? leavingSnapshotAt : null}
                       onRetry={() => void fetchLeavingSoon(true)}
@@ -3002,30 +3048,18 @@ export default function RequestsPage() {
                 <RequestCardSkeleton variant="compact" />
               ) : (
                 <>
-                  {!offline && loadFailed && hasRenderedItems && (
-                    <InlineErrorBanner
-                      message={t("requests.loadFailed")}
-                      onRetry={() => void fetchMyRequests(true)}
-                      className="mb-4"
-                    />
-                  )}
-                  {!offline && !loadFailed && hasRequestsMaintenance && hasRenderedItems && (
+                  {!offline && hasRenderedItems && requestsBanner && (
                     <ServiceStatusNotice
-                      kind="maintenance"
+                      kind={requestsBanner.kind}
                       variant="banner"
-                      message={t("requests.maintenanceWarning", {
-                        services: requestsMaintenanceServices,
-                      })}
-                      onRetry={() => void fetchMyRequests(true)}
-                      className="mb-4"
-                    />
-                  )}
-                  {!offline && !loadFailed && hasRequestsDegraded && hasRenderedItems && (
-                    <InlineErrorBanner
-                      message={t("requests.degradedWarning", {
-                        services: requestsDegradedServices,
-                      })}
-                      onRetry={() => void fetchMyRequests(true)}
+                      message={requestsBanner.message}
+                      submessage={requestsBanner.submessage}
+                      retrying={requestsRetrying}
+                      onRetry={() => {
+                        if (requestsRetrying) return;
+                        setRequestsRetrying(true);
+                        void fetchMyRequests(true).finally(() => setRequestsRetrying(false));
+                      }}
                       className="mb-4"
                     />
                   )}

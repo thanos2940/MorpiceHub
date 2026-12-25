@@ -476,6 +476,23 @@
     @apply bg-danger/[0.12] text-danger-text hover:bg-danger/[0.18] active:bg-danger/[0.24];
   }
 
+  /* Compact inline service-status strip primitives (44x44px mobile retry target). */
+  .status-banner {
+    @apply flex items-center justify-between gap-2.5 rounded-card px-3.5 py-2.5 ring-1 ring-inset;
+  }
+  .status-banner-icon {
+    @apply flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-warning/[0.12] ring-1 ring-inset ring-warning/20;
+  }
+  .status-banner-msg {
+    @apply break-words text-footnote font-medium leading-snug text-label;
+  }
+  .status-banner-sub {
+    @apply mt-0.5 break-words text-caption leading-snug text-label-2;
+  }
+  .status-banner-retry {
+    @apply btn btn-gray min-h-[44px] min-w-[44px] shrink-0 whitespace-nowrap px-3.5 py-2 text-footnote font-semibold;
+  }
+
   /* --- Surfaces ---------------------------------------------------------- */
   .card {
     @apply rounded-card bg-surface;
