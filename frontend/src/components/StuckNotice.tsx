@@ -195,7 +195,10 @@ export function StuckBanner({
   if (count < 1) return null;
 
   return (
-    <div className="mb-4 rounded-card bg-surface p-4 ring-1 ring-inset ring-warning/25 animate-fade-down sm:p-5">
+    <div
+      role="status"
+      className="mb-4 rounded-card bg-surface p-4 ring-1 ring-inset ring-warning/25 animate-fade-down sm:p-5"
+    >
       <div className="flex flex-col gap-4">
         <div className="flex items-start gap-3">
           <span className="icon-tile tile-amber">
