@@ -30,8 +30,8 @@ test("index.css defines explicit active: background states on .btn-gray, .btn-de
   );
   assert.match(
     css,
-    /\.btn-destructive-tinted\s*\{[^}]*hover:bg-danger\/\[0\.18\][^}]*active:bg-danger\/\[0\.24\]/,
-    ".btn-destructive-tinted must define active:bg-danger/[0.24]",
+    /\.btn-destructive-tinted\s*\{[^}]*hover:bg-danger\/\[0\.16\][^}]*active:bg-danger\/\[0\.2\]/,
+    ".btn-destructive-tinted must define hover:bg-danger/[0.16] and active:bg-danger/[0.2]",
   );
 });
 
@@ -90,15 +90,15 @@ test("ChatHistorySheet mobile delete button and Admin warning banner buttons def
   const adminSrc = readSrc("pages/Admin.tsx");
   assert.match(
     adminSrc,
-    /onClick=\{\(\) => selectTab\("integrations"\)\}[\s\S]{0,220}active:bg-warning\/30/,
-    "Admin degraded banner button must define active:bg-warning/30",
+    /onClick=\{\(\) => selectTab\("integrations"\)\}[\s\S]{0,220}active:bg-warning\/25/,
+    "Admin degraded banner button must define active:bg-warning/25",
   );
 
   const usersTabSrc = readSrc("pages/admin/UsersTab.tsx");
   assert.match(
     usersTabSrc,
-    /onClick=\{onRetryLibraries\}[\s\S]{0,260}active:bg-warning\/25/,
-    "UsersTab retry libraries warning button must define active:bg-warning/25",
+    /onClick=\{onRetryLibraries\}[\s\S]{0,260}active:bg-warning\/20/,
+    "UsersTab retry libraries warning button must define active:bg-warning/20",
   );
 });
 
