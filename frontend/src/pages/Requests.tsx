@@ -36,6 +36,7 @@ import {
   resolveApiErrorCodeMessage,
   searchMediaCacheKey,
   subscribeApiCache,
+  subscribeApiTransport,
   type GetRequestOptions,
   type LeavingSoonItem,
   type RequestSearchCandidate,
@@ -1976,12 +1977,31 @@ export default function RequestsPage() {
     enabled: !sessionExpired,
   });
 
-  // Load supplementary subtitle badges and Leaving Soon items once on mount
-  // in parallel with usePolling's initial fetchMyRequests() run.
+  // Load supplementary subtitle badges and Leaving Soon items on mount
+  // in parallel with usePolling's initial fetchMyRequests() run, aborting
+  // on unmount and reloading after connectivity recovery while authenticated.
   useEffect(() => {
-    void fetchMySubtitles();
-    void fetchLeavingSoon();
-  }, [fetchMySubtitles, fetchLeavingSoon]);
+    if (sessionExpired) return;
+    let controller: AbortController | null = new AbortController();
+    const loadSupplementary = (signal: AbortSignal) => {
+      void fetchMySubtitles(signal);
+      void fetchLeavingSoon(signal);
+    };
+    loadSupplementary(controller.signal);
+
+    const unsubscribeTransport = subscribeApiTransport((event) => {
+      if (event.type !== "reconnect") return;
+      controller?.abort();
+      controller = new AbortController();
+      loadSupplementary(controller.signal);
+    });
+
+    return () => {
+      unsubscribeTransport();
+      controller?.abort();
+      controller = null;
+    };
+  }, [fetchMySubtitles, fetchLeavingSoon, sessionExpired]);
 
   const handleHasQueryChange = useCallback((nextHasQuery: boolean) => {
     setHasQuery(nextHasQuery);
