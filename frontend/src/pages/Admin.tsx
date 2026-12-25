@@ -59,7 +59,13 @@ import { isTouchDevice } from "../utils/platform";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { SidebarSlot } from "../components/SidebarSlot";
 import { RowsSkeleton } from "../components/RowsSkeleton";
-import { AdminCardSkeleton, StatusGridSkeleton } from "./admin/AdminSkeletons";
+import {
+  AdminCardSkeleton,
+  AdminEscalationsSkeleton,
+  AdminIntegrationsSkeleton,
+  AdminUsersSkeleton,
+  StatusGridSkeleton,
+} from "./admin/AdminSkeletons";
 import type { ToastData } from "../components/Toast";
 import { useToast } from "../components/ToastProvider";
 
@@ -180,6 +186,9 @@ function prefetchAdminTab(target: Tab) {
 
 function renderTabSkeleton(target: Tab) {
   if (target === "streams") return <StatusGridSkeleton />;
+  if (target === "escalations") return <AdminEscalationsSkeleton />;
+  if (target === "users") return <AdminUsersSkeleton />;
+  if (target === "integrations") return <AdminIntegrationsSkeleton />;
   if (CARD_TABS.has(target)) return <AdminCardSkeleton />;
   return <RowsSkeleton />;
 }
