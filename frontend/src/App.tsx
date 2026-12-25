@@ -225,17 +225,23 @@ export default function App() {
     () => location.pathname === "/",
   );
 
-  // Kick off the pathname-matched lazy chunk while GET /api/auth/me is in
-  // flight so the route bundle downloads in parallel instead of serially.
+  // Kick off the pathname-matched lazy chunk on boot (whether loading starts
+  // true or false via cached-user hydration) so the route bundle downloads in
+  // parallel with GET /api/auth/me instead of serially.
+  const hasPrefetchedBootChunkRef = useRef(false);
   useEffect(() => {
-    if (!loading) return;
+    if (!loading && hasPrefetchedBootChunkRef.current) return;
+    hasPrefetchedBootChunkRef.current = true;
     void prefetchRouteChunk(location.pathname);
   }, [loading, location.pathname]);
 
-  // Kick off public config and hinted route data fetches in parallel with
-  // GET /api/auth/me so mounted screens read warm cache or in-flight promises.
+  // Kick off public config and hinted route data fetches on boot in parallel
+  // with GET /api/auth/me so mounted screens read warm cache or in-flight
+  // promises even when loading starts as false.
+  const hasPrefetchedBootDataRef = useRef(false);
   useEffect(() => {
-    if (!loading) return;
+    if (!loading && hasPrefetchedBootDataRef.current) return;
+    hasPrefetchedBootDataRef.current = true;
     void prefetchBootData(location.pathname, location.search);
   }, [loading, location.pathname, location.search]);
 
