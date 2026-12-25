@@ -1703,6 +1703,19 @@ function attachCallerToInFlight<T>(
   });
 }
 
+const CHAT_CONVERSATION_DETAIL_RE = /^\/chat\/conversations\/(\d+)$/;
+
+function persistOfflineChatSnapshot(cacheKey: string, data: unknown): void {
+  if (cacheKey === "/chat/conversations") {
+    saveOfflineConversations(data);
+    return;
+  }
+  const match = CHAT_CONVERSATION_DETAIL_RE.exec(cacheKey);
+  if (match) {
+    saveOfflineConversation(Number(match[1]), data);
+  }
+}
+
 function fetchAndCache<T>(
   path: string,
   cacheKey: string,
@@ -1778,9 +1791,13 @@ function fetchAndCache<T>(
             changed = written.changed;
           }
         }
-        if (!degraded && isOfflineEligiblePath(cacheKey)) {
-          if (changed) saveOfflineApiResponse(cacheKey, result);
-          else touchOfflineApiResponse(cacheKey, result);
+        if (!degraded) {
+          if (isOfflineEligiblePath(cacheKey)) {
+            if (changed) saveOfflineApiResponse(cacheKey, result);
+            else touchOfflineApiResponse(cacheKey, result);
+          } else if (changed) {
+            persistOfflineChatSnapshot(cacheKey, result);
+          }
         }
         lastOfflineSnapshotAtByPath.delete(path);
         return result;
@@ -1803,9 +1820,13 @@ function fetchAndCache<T>(
           changed = written.changed;
         }
       }
-      if (!degraded && isOfflineEligiblePath(cacheKey)) {
-        if (changed) saveOfflineApiResponse(cacheKey, result);
-        else touchOfflineApiResponse(cacheKey, result);
+      if (!degraded) {
+        if (isOfflineEligiblePath(cacheKey)) {
+          if (changed) saveOfflineApiResponse(cacheKey, result);
+          else touchOfflineApiResponse(cacheKey, result);
+        } else if (changed) {
+          persistOfflineChatSnapshot(cacheKey, result);
+        }
       }
       lastOfflineSnapshotAtByPath.delete(path);
       return result;
@@ -2070,33 +2091,23 @@ export const api = {
   ): Promise<{
     conversations: { id: number; title: string; updated_at: string }[];
     fromOfflineCache?: boolean;
-  }> => {
-    const startedEpoch = cacheEpoch;
-    return request<{ conversations: { id: number; title: string; updated_at: string }[] }>(
+  }> =>
+    request<{ conversations: { id: number; title: string; updated_at: string }[] }>(
       "/chat/conversations",
       undefined,
       DEFAULT_TIMEOUT_MS,
       options,
-    ).then(
-      (data) => {
-        if (startedEpoch === cacheEpoch) {
-          saveOfflineConversations(data);
+    ).catch((error: unknown) => {
+      if (error instanceof NetworkError) {
+        const cached = readOfflineConversations<{
+          conversations: { id: number; title: string; updated_at: string }[];
+        }>();
+        if (cached !== null) {
+          return { ...cached, fromOfflineCache: true };
         }
-        return data;
-      },
-      (error: unknown) => {
-        if (error instanceof NetworkError) {
-          const cached = readOfflineConversations<{
-            conversations: { id: number; title: string; updated_at: string }[];
-          }>();
-          if (cached !== null) {
-            return { ...cached, fromOfflineCache: true };
-          }
-        }
-        throw error;
-      },
-    );
-  },
+      }
+      throw error;
+    }),
   conversation: (id: number, options?: ConversationDetailOptions) => {
     const params = new URLSearchParams();
     if (options?.limit != null) params.set("limit", String(options.limit));
@@ -2116,29 +2127,20 @@ export const api = {
           }
         : undefined;
     const isLatestPage = options?.beforeId == null;
-    const startedEpoch = cacheEpoch;
     return request<ConversationDetailResponse>(
       qs ? `/chat/conversations/${id}?${qs}` : `/chat/conversations/${id}`,
       undefined,
       DEFAULT_TIMEOUT_MS,
       requestOptions,
-    ).then(
-      (data) => {
-        if (isLatestPage && startedEpoch === cacheEpoch) {
-          saveOfflineConversation(id, data);
+    ).catch((error: unknown) => {
+      if (isLatestPage && !options?.skipOfflineCache && error instanceof NetworkError) {
+        const cached = readOfflineConversation<ConversationDetailResponse>(id);
+        if (cached !== null) {
+          return cached;
         }
-        return data;
-      },
-      (error: unknown) => {
-        if (isLatestPage && !options?.skipOfflineCache && error instanceof NetworkError) {
-          const cached = readOfflineConversation<ConversationDetailResponse>(id);
-          if (cached !== null) {
-            return cached;
-          }
-        }
-        throw error;
-      },
-    );
+      }
+      throw error;
+    });
   },
   deleteConversation: (id: number, options?: { keepalive?: boolean }) =>
     request<{ status: string }>(`/chat/conversations/${id}`, {
