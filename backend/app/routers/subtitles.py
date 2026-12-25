@@ -13,6 +13,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import timedelta
 from typing import Any, Literal
 
@@ -114,6 +116,33 @@ def _refuse(
         detail={"code": code, "message": subtitles.error_message(code, user.locale, extra)},
         headers=headers,
     )
+
+
+@contextmanager
+def _handle_omnisub_errors(
+    action: str,
+    user: User,
+    *,
+    log_failure: bool = True,
+) -> Iterator[None]:
+    try:
+        yield
+    except subtitles.SubtitleError as exc:
+        raise _refuse(exc.code, user, exc.extra) from exc
+    except OmnisubError as exc:
+        if exc.code == "maintenance" or isinstance(
+            exc, (ServiceMaintenanceError, CircuitBreakerOpenError)
+        ):
+            log.info("Subtitle %s by %s skipped: %s", action, user.username, exc)
+        elif log_failure:
+            log.warning("Subtitle %s by %s failed: %s", action, user.username, exc)
+        raise _refuse(exc.code, user, exc.extra, headers=retry_after_headers(exc)) from exc
+    except ServiceMaintenanceError as exc:
+        log.info("Subtitle %s by %s skipped: %s", action, user.username, exc)
+        raise _refuse("maintenance", user) from exc
+    except CircuitBreakerOpenError as exc:
+        log.info("Subtitle %s by %s skipped: %s", action, user.username, exc)
+        raise _refuse("unreachable", user, headers=retry_after_headers(exc)) from exc
 
 
 @router.get("/me")
@@ -327,14 +356,8 @@ async def lookup_subtitles(
     season = a per-season overview)."""
     if not omnisub.configured:
         raise _refuse("not_configured", user)
-    try:
+    with _handle_omnisub_errors("lookup", user, log_failure=False):
         result = await subtitles.lookup(_item(body), body.season, body.episodes)
-    except OmnisubError as exc:
-        if exc.code == "maintenance" or isinstance(
-            exc, (ServiceMaintenanceError, CircuitBreakerOpenError)
-        ):
-            log.info("Subtitle lookup by %s skipped: %s", user.username, exc)
-        raise _refuse(exc.code, user, exc.extra, headers=retry_after_headers(exc)) from exc
     return subtitles.public_lookup(result, subtitles.is_admin(user))
 
 
@@ -345,7 +368,7 @@ async def request_subtitles(
 ) -> dict[str, Any]:
     item = _item(body)
     admin = subtitles.is_admin(user)
-    try:
+    with _handle_omnisub_errors("request", user):
         if item["media_type"] == "show" and (body.season is None or body.seasons):
             rows, responses = await subtitles.submit_show(
                 None, user, item, body.retranslate, seasons=body.seasons,
@@ -359,16 +382,6 @@ async def request_subtitles(
         row, response = await subtitles.submit(
             None, user, item, body.season, body.episodes, body.retranslate,
         )
-    except subtitles.SubtitleError as exc:
-        raise _refuse(exc.code, user, exc.extra) from exc
-    except OmnisubError as exc:
-        if exc.code == "maintenance" or isinstance(
-            exc, (ServiceMaintenanceError, CircuitBreakerOpenError)
-        ):
-            log.info("Subtitle request by %s skipped: %s", user.username, exc)
-        else:
-            log.warning("Subtitle request by %s failed: %s", user.username, exc)
-        raise _refuse(exc.code, user, exc.extra, headers=retry_after_headers(exc)) from exc
 
     return {
         "ok": True,
@@ -429,24 +442,8 @@ async def cancel_subtitle_request(
 ) -> dict[str, Any]:
     """Cancel a pending/active subtitle request (owner or admin)."""
     row = await run_db(lambda session: _load_owned_request(session, request_id, user))
-    try:
+    with _handle_omnisub_errors("cancel", user):
         outcome = await subtitles.cancel_request(None, row, with_outcome=True)
-    except subtitles.SubtitleError as exc:
-        raise _refuse(exc.code, user, exc.extra) from exc
-    except OmnisubError as exc:
-        if exc.code == "maintenance" or isinstance(
-            exc, (ServiceMaintenanceError, CircuitBreakerOpenError)
-        ):
-            log.info("Subtitle cancel by %s skipped: %s", user.username, exc)
-        else:
-            log.warning("Subtitle cancel by %s failed: %s", user.username, exc)
-        raise _refuse(exc.code, user, exc.extra, headers=retry_after_headers(exc)) from exc
-    except ServiceMaintenanceError as exc:
-        log.info("Subtitle cancel by %s skipped: %s", user.username, exc)
-        raise _refuse("maintenance", user) from exc
-    except CircuitBreakerOpenError as exc:
-        log.info("Subtitle cancel by %s skipped: %s", user.username, exc)
-        raise _refuse("unreachable", user, headers=retry_after_headers(exc)) from exc
 
     if isinstance(outcome, subtitles.CancelResult):
         rows = outcome.rows
