@@ -67,7 +67,7 @@ import { RequestCardSkeleton, SearchRowsSkeleton } from "../components/MediaSkel
 import { RowsSkeleton } from "../components/RowsSkeleton";
 import { RecentWatchedSkeleton } from "./subtitles/RecentWatchedSkeleton";
 import { PullToRefresh } from "../components/PullToRefresh";
-import { isTouchDevice } from "../utils/platform";
+import { useLiveAnnouncer } from "../components/LiveAnnouncer";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import type { ToastDiagnostic } from "../components/Toast";
 import { useToast } from "../components/ToastProvider";
@@ -340,6 +340,7 @@ export default function SubtitlesPage() {
   const [redo, setRedo] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const { showToast, dismissToast } = useToast();
+  const { announce } = useLiveAnnouncer();
   const [recentItems, setRecentItems] = useState<SubtitleCandidate[]>(
     () =>
       peekApiCache<{ items: SubtitleCandidate[] } & ServiceHealthMeta>("/subtitles/recent")
@@ -532,6 +533,7 @@ export default function SubtitlesPage() {
   const handleManualRefresh = async () => {
     if (refreshing) return;
     setRefreshing(true);
+    announce(t("common.pullRefreshing", { defaultValue: "Refreshing…" }), "polite");
     try {
       await refreshActiveView();
     } finally {
@@ -1213,12 +1215,13 @@ export default function SubtitlesPage() {
         back={selected ? { label: t("subtitles.back"), onClick: closeSelection } : undefined}
         backButtonRef={backButtonRef}
         trailing={
-          // Touch screens pull the list down to refresh instead.
-          isTouchDevice() ? undefined : (
-            <BarButton label={t("requests.refresh")} onClick={() => void handleManualRefresh()}>
-              <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
-            </BarButton>
-          )
+          <BarButton
+            label={t("requests.refresh")}
+            busy={refreshing}
+            onClick={() => void handleManualRefresh()}
+          >
+            <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
+          </BarButton>
         }
       >
         {!selected && (

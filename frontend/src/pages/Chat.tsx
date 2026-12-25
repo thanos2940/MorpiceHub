@@ -945,6 +945,25 @@ function useIsDesktop(): boolean {
   return isDesktop;
 }
 
+function useIsSmUp(): boolean {
+  const [isSmUp, setIsSmUp] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(min-width: 640px)").matches
+      : false,
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(min-width: 640px)");
+    setIsSmUp(mq.matches);
+    const onChange = (event: MediaQueryListEvent) => setIsSmUp(event.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  return isSmUp;
+}
+
 export interface ChatPageProps {
   active?: boolean;
   location: Location;
@@ -998,6 +1017,7 @@ const ChatPage = memo(function ChatPage({
     finish: finishRequest,
   } = useChatRequestLifecycle();
   const isDesktop = useIsDesktop();
+  const isSmUp = useIsSmUp();
   const [conversationId, setConversationId] = useState<number | null>(null);
   const [history, setHistory] = useState<ChatHistoryItem[]>(
     () => peekApiCache<{ conversations: ChatHistoryItem[] }>("/chat/conversations")?.conversations ?? [],
@@ -3849,34 +3869,36 @@ const ChatPage = memo(function ChatPage({
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-center gap-2 sm:justify-start sm:gap-2.5">
-                    {quickAsks.map(({ key, label, prompt, stream }) => (
-                      <button
-                        key={key}
-                        type="button"
-                        disabled={offline}
-                        onClick={() => {
-                          if (offline) return;
-                          const streamOverride = resolveQuickAskStream(stream, activeSession);
-                          if (streamOverride) {
-                            externalStreamHandoffRef.current = false;
-                            userDetachedRef.current = false;
-                            attachedStreamRef.current = streamOverride;
-                            setAttachedStream(streamOverride);
-                          }
-                          void send(prompt, streamOverride);
-                        }}
-                        className={`inline-flex min-h-[44px] min-w-[44px] items-center gap-1.5 whitespace-nowrap rounded-full px-3.5 py-2 text-footnote font-medium transition-[transform,background-color,opacity] duration-500 ease-spring active:scale-95 disabled:opacity-45 sm:px-4 sm:py-2.5 sm:text-subhead ${
-                          key === "owner"
-                            ? "bg-accent/[0.14] text-accent-text shadow-[inset_0_0_0_1px_rgb(235_166_118/0.28)] hover:bg-accent/[0.2]"
-                            : "bg-surface-2 text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.12),inset_0_0_0_1px_rgb(255_255_255/0.08)] hover:bg-surface-3 disabled:hover:bg-surface-2"
-                        }`}
-                      >
-                        {key === "owner" && <SendIcon className="h-4 w-4 shrink-0" />}
-                        {label}
-                      </button>
-                    ))}
-                  </div>
+                  {(!offline || isSmUp) && (
+                    <div className="flex flex-wrap items-center justify-center gap-2 sm:justify-start sm:gap-2.5">
+                      {quickAsks.map(({ key, label, prompt, stream }) => (
+                        <button
+                          key={key}
+                          type="button"
+                          disabled={offline}
+                          onClick={() => {
+                            if (offline) return;
+                            const streamOverride = resolveQuickAskStream(stream, activeSession);
+                            if (streamOverride) {
+                              externalStreamHandoffRef.current = false;
+                              userDetachedRef.current = false;
+                              attachedStreamRef.current = streamOverride;
+                              setAttachedStream(streamOverride);
+                            }
+                            void send(prompt, streamOverride);
+                          }}
+                          className={`inline-flex min-h-[44px] min-w-[44px] items-center gap-1.5 whitespace-nowrap rounded-full px-3.5 py-2 text-footnote font-medium transition-[transform,background-color,opacity] duration-500 ease-spring active:scale-95 disabled:opacity-45 sm:px-4 sm:py-2.5 sm:text-subhead ${
+                            key === "owner"
+                              ? "bg-accent/[0.14] text-accent-text shadow-[inset_0_0_0_1px_rgb(235_166_118/0.28)] hover:bg-accent/[0.2]"
+                              : "bg-surface-2 text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.12),inset_0_0_0_1px_rgb(255_255_255/0.08)] hover:bg-surface-3 disabled:hover:bg-surface-2"
+                          }`}
+                        >
+                          {key === "owner" && <SendIcon className="h-4 w-4 shrink-0" />}
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
             </>
@@ -4131,6 +4153,7 @@ export const ChatComposer = memo(
     const [input, setInput] = useState("");
     const [focused, setFocused] = useState(false);
     const [textareaOverflow, setTextareaOverflow] = useState(false);
+    const [isMultiline, setIsMultiline] = useState(false);
     const textareaRef = useRef<HTMLTextAreaElement>(null);
     const prevInputRef = useRef("");
     const appliedHeightRef = useRef<number | null>(null);
@@ -4161,6 +4184,8 @@ export const ChatComposer = memo(
       appliedHeightRef.current = measured.height;
       const nextOverflow = measured.scrollHeight > COMPOSER_OVERFLOW_THRESHOLD;
       setTextareaOverflow((prev) => (prev === nextOverflow ? prev : nextOverflow));
+      const nextMultiline = measured.height > COMPOSER_MIN_HEIGHT;
+      setIsMultiline((prev) => (prev === nextMultiline ? prev : nextMultiline));
     }, []);
 
     const scheduleAutosize = useCallback(
@@ -4193,6 +4218,7 @@ export const ChatComposer = memo(
       }
       setInput("");
       setTextareaOverflow((prev) => (prev ? false : prev));
+      setIsMultiline((prev) => (prev ? false : prev));
     }, [cancelPendingAutosize]);
 
     const setDraft = useCallback(
@@ -4245,6 +4271,7 @@ export const ChatComposer = memo(
           : "idle";
 
     const isLanding = variant === "landing";
+    const isExpandedMultiline = input.length > 0 && isMultiline;
     const placeholderText = offline
       ? t("chat.offlinePlaceholder")
       : isLanding
@@ -4268,18 +4295,32 @@ export const ChatComposer = memo(
               setFocused(false);
             }
           }}
-          className={`relative z-[1] flex w-full flex-col gap-1.5 rounded-[28px] px-3.5 pb-2.5 pt-2 ring-1 ring-inset ring-control-border lg:flex-row lg:items-end lg:gap-1.5 ${
+          className={`relative z-[1] flex w-full rounded-[28px] ring-1 ring-inset ring-control-border ${
+            offline
+              ? `flex-row gap-1.5 ${isExpandedMultiline ? "items-end" : "items-center"}`
+              : `flex-col gap-1.5 px-3.5 pb-2.5 pt-2 lg:flex-row ${
+                  isExpandedMultiline ? "lg:items-end" : "lg:items-center"
+                } lg:gap-1.5`
+          } ${
             isLanding
-              ? "bg-surface-composer/[0.94] lg:min-h-[60px] lg:p-2"
-              : "bg-surface-composer/[0.94] lg:p-1.5"
+              ? `bg-surface-composer/[0.94] ${offline ? "min-h-[60px] p-2" : "lg:min-h-[60px] lg:p-2"}`
+              : `bg-surface-composer/[0.94] ${offline ? "p-1.5" : "lg:p-1.5"}`
           }`}
         >
-          <div className="w-full px-0.5 lg:order-2 lg:min-w-0 lg:flex-1 lg:px-0">
+          <div
+            className={
+              offline
+                ? "order-2 min-w-0 flex-1 px-0"
+                : "w-full px-0.5 lg:order-2 lg:min-w-0 lg:flex-1 lg:px-0"
+            }
+          >
             <div className="grid min-w-0 flex-1 grid-cols-1 items-center">
               {input.length === 0 && (
                 <span
                   aria-hidden="true"
-                  className="pointer-events-none col-start-1 row-start-1 min-w-0 select-none whitespace-normal break-words py-2.5 text-body text-label-3"
+                  className={`pointer-events-none col-start-1 row-start-1 min-w-0 select-none py-2.5 text-body text-label-3 ${
+                    offline ? "truncate" : "whitespace-normal break-words"
+                  }`}
                 >
                   {placeholderText}
                 </span>
@@ -4313,8 +4354,20 @@ export const ChatComposer = memo(
               />
             </div>
           </div>
-          <div className="flex items-center justify-between gap-2 lg:contents">
-            <div className="flex items-center gap-2 lg:order-1 lg:gap-1.5">
+          <div
+            className={
+              offline
+                ? "contents"
+                : "flex items-center justify-between gap-2 lg:contents"
+            }
+          >
+            <div
+              className={
+                offline
+                  ? "order-1 flex items-center gap-1.5"
+                  : "flex items-center gap-2 lg:order-1 lg:gap-1.5"
+              }
+            >
               <button
                 type="button"
                 disabled={offline}
@@ -4324,7 +4377,9 @@ export const ChatComposer = memo(
                 className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-[transform,background-color,color] duration-200 active:scale-90 disabled:opacity-40 ${
                   hasPendingImage
                     ? "bg-accent/[0.16] text-accent-text ring-1 ring-inset ring-accent/30 lg:ring-0"
-                    : "bg-surface-2 text-label-2 ring-1 ring-inset ring-sep hover:bg-surface-3 hover:text-label lg:bg-transparent lg:text-label-3 lg:ring-0 lg:hover:bg-transparent lg:hover:text-label"
+                    : offline
+                      ? "bg-transparent text-label-3 ring-0"
+                      : "bg-surface-2 text-label-2 ring-1 ring-inset ring-sep hover:bg-surface-3 hover:text-label lg:bg-transparent lg:text-label-3 lg:ring-0 lg:hover:bg-transparent lg:hover:text-label"
                 }`}
               >
                 <ImageAttachIcon className={iconSizeClass} />
@@ -4347,7 +4402,9 @@ export const ChatComposer = memo(
                   className={`relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-[transform,background-color,color] duration-300 active:scale-90 ${
                     attachedStream
                       ? "bg-warning/[0.14] text-warning ring-1 ring-inset ring-warning/30 hover:bg-warning/[0.2] lg:ring-0"
-                      : "bg-surface-2 text-label-2 ring-1 ring-inset ring-sep hover:bg-surface-3 hover:text-label active:bg-fill-2 lg:bg-transparent lg:text-label-3 lg:ring-0 lg:hover:bg-transparent lg:hover:text-label"
+                      : offline
+                        ? "bg-transparent text-label-3 ring-0 hover:text-label"
+                        : "bg-surface-2 text-label-2 ring-1 ring-inset ring-sep hover:bg-surface-3 hover:text-label active:bg-fill-2 lg:bg-transparent lg:text-label-3 lg:ring-0 lg:hover:bg-transparent lg:hover:text-label"
                   }`}
                 >
                   <FilmIcon className={iconSizeClass} />
@@ -4357,7 +4414,13 @@ export const ChatComposer = memo(
                 </button>
               )}
             </div>
-            <div className="flex items-center gap-2 lg:order-3 lg:gap-1.5">
+            <div
+              className={
+                offline
+                  ? "order-3 flex items-center gap-1.5"
+                  : "flex items-center gap-2 lg:order-3 lg:gap-1.5"
+              }
+            >
               {!isLanding && busy ? (
                 <button
                   type="button"
@@ -5059,14 +5122,14 @@ export const MessageBubble = memo(function MessageBubble({
           {message.tools.map((tool) => (
             <span
               key={tool.id}
-              className={`inline-flex h-7 items-center gap-1.5 rounded-full bg-fill px-3 text-footnote text-label-2 ${
+              className={`inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-2xl bg-fill px-3 py-1 text-footnote leading-snug text-label-2 ${
                 tool.status === "running" ? "animate-pulse-soft" : ""
               }`}
             >
               {tool.status === "running" ? (
-                <Spinner className="h-3.5 w-3.5 text-accent-text" />
+                <Spinner className="h-3.5 w-3.5 shrink-0 text-accent-text" />
               ) : (
-                <CheckIcon className="h-3.5 w-3.5 text-positive [stroke-width:2.4]" />
+                <CheckIcon className="h-3.5 w-3.5 shrink-0 text-positive [stroke-width:2.4]" />
               )}
               {t(`chat.tools.${tool.name}`, { defaultValue: t("chat.tools.generic") })}
             </span>

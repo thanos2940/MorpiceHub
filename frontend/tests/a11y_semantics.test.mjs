@@ -298,3 +298,22 @@ test("Toast Undo button and OfflineBanner Retry button meet 44px touch target fl
     "OfflineBanner Retry button must include hit-44 or 44px min-height",
   );
 });
+
+test("MarkdownTableScroll is keyboard focusable with localized region semantics and focus ring", () => {
+  const tableScroll = readSrc("components/MarkdownTableScroll.tsx");
+  assert.match(
+    tableScroll,
+    /t\("chat\.scrollableTable",\s*"Scrollable table"\)/,
+    "MarkdownTableScroll.tsx must localize chat.scrollableTable with an SSR fallback",
+  );
+  assert.match(
+    tableScroll,
+    /<div[\s\S]*?tabIndex=\{0\}[\s\S]*?role="region"[\s\S]*?aria-label=\{tableLabel\}[\s\S]*?prose-table-scroll[\s\S]*?focus-visible:ring-2[\s\S]*?focus-visible:ring-focus-ring/,
+    "MarkdownTableScroll.tsx scroll container must expose tabIndex={0}, role=region, localized aria-label, and focus-visible ring classes",
+  );
+
+  const i18n = readSrc("i18n.ts");
+  for (const token of ["Scrollable table", "Κυλιόμενος πίνακας"]) {
+    assert.ok(i18n.includes(token), `i18n.ts must contain bilingual string: ${token}`);
+  }
+});

@@ -703,8 +703,8 @@ test("Markdown wraps tables in a horizontal scroll container with edge fades and
 
   assert.match(
     streamingHtml,
-    /<div class="prose-table-wrap relative max-w-full"><div class="prose-table-scroll overflow-x-auto overscroll-x-contain scrollbar-none"><table>/,
-    "Table must be wrapped in .prose-table-wrap and .prose-table-scroll",
+    /<div class="prose-table-wrap relative max-w-full"><div tabindex="0" role="region" aria-label="Scrollable table" class="prose-table-scroll overflow-x-auto overscroll-x-contain scrollbar-none rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring focus-visible:ring-offset-2 focus-visible:ring-offset-canvas"><table>/,
+    "Table must be wrapped in .prose-table-wrap and keyboard-focusable .prose-table-scroll region",
   );
   assert.match(
     streamingHtml,
