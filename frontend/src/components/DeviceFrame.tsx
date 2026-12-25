@@ -26,6 +26,8 @@ interface DeviceFrameProps {
   scene?: PlexSceneId;
   schematicType?: SchematicType;
   screenshotSrc?: string;
+  screenshotWidth?: number;
+  screenshotHeight?: number;
   altText?: string;
   highlightLabel?: string;
   remoteTip?: string;
@@ -38,6 +40,8 @@ export default function DeviceFrame({
   scene,
   schematicType = "tv-quality",
   screenshotSrc,
+  screenshotWidth,
+  screenshotHeight,
   altText,
   highlightLabel,
   remoteTip,
@@ -74,6 +78,10 @@ export default function DeviceFrame({
       <img
         src={screenshotSrc}
         alt={resolvedAltText}
+        loading={expanded ? undefined : "lazy"}
+        decoding="async"
+        width={screenshotWidth}
+        height={screenshotHeight}
         onError={() => setImageFailed(true)}
         className={
           expanded
@@ -106,7 +114,9 @@ export default function DeviceFrame({
             />
 
             {/* Screen Viewport */}
-            <div className="relative w-full overflow-hidden rounded-xl sm:rounded-2xl border border-white/[0.08] bg-[#181A1C]">
+            <div
+              className={`relative w-full overflow-hidden rounded-xl sm:rounded-2xl border border-white/[0.08] bg-[#181A1C]${hasScreenshot ? " aspect-video" : ""}`}
+            >
               {renderScreenContent()}
             </div>
 
@@ -161,7 +171,9 @@ export default function DeviceFrame({
             </div>
 
             {/* Screen Viewport — fluid height so Greek text never clips */}
-            <div className="relative w-full overflow-hidden rounded-[28px] border border-white/[0.08] bg-[#181A1C] pt-4">
+            <div
+              className={`relative w-full overflow-hidden rounded-[28px] border border-white/[0.08] bg-[#181A1C] pt-4${hasScreenshot ? " aspect-[9/16]" : ""}`}
+            >
               {renderScreenContent()}
             </div>
 
@@ -210,7 +222,9 @@ export default function DeviceFrame({
             </div>
 
             {/* Viewport */}
-            <div className="relative w-full overflow-hidden rounded-b-2xl sm:rounded-b-3xl bg-[#181A1C]">
+            <div
+              className={`relative w-full overflow-hidden rounded-b-2xl sm:rounded-b-3xl bg-[#181A1C]${hasScreenshot ? " aspect-video" : ""}`}
+            >
               {renderScreenContent()}
             </div>
           </div>
