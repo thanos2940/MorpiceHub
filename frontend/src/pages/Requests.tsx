@@ -2355,7 +2355,6 @@ export default function RequestsPage() {
           message: isAdmin
             ? t("requests.cancelPartialWarningAdmin", { title: cancelledTitle })
             : t("requests.cancelPartialWarning", { title: cancelledTitle }),
-          durationMs: 10000,
           diagnostic: adminDiagnostic,
           action: isAdmin
             ? {
