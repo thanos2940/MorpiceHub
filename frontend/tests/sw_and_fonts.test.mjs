@@ -34,6 +34,19 @@ test("main.tsx defers production SW registration until window load with bounded 
     timeoutMs > 0 && timeoutMs < 8000,
     `Idle timeout (${timeoutMs} ms) must be well below push readyRegistration's 8000 ms bound`,
   );
+  const fallbackMatch = mainSrc.match(
+    /typeof window\.requestIdleCallback === ["']function["'][\s\S]*?else\s*\{[\s\S]*?(?:window\.)?setTimeout\(\s*registerServiceWorker\s*,\s*(\d+)\s*\)/,
+  );
+  assert(
+    fallbackMatch,
+    "Should defer SW registration with bounded setTimeout fallback when requestIdleCallback is unavailable",
+  );
+  const fallbackDelayMs = Number(fallbackMatch[1]);
+  assert.strictEqual(fallbackDelayMs, 1500, "setTimeout fallback delay should be 1500 ms");
+  assert(
+    fallbackDelayMs > 0 && fallbackDelayMs < 8000,
+    `Fallback delay (${fallbackDelayMs} ms) must be well below push readyRegistration's 8000 ms bound`,
+  );
   assert.match(mainSrc, /window\.addEventListener\(["']focus["'],\s*checkForUpdate\)/);
   assert.match(mainSrc, /document\.addEventListener\(["']visibilitychange["']/);
   assert.match(mainSrc, /navigator\.serviceWorker\.getRegistrations\(\)/);
@@ -144,20 +157,6 @@ test("sw.js uses build-hash placeholder, fetches index.html once with reload, po
       if (entry.url === "/hub/index.html") {
         return makeHtmlResponse(indexHtmlBody);
       }
-      if (entry.url === "/hub/precache-manifest.json") {
-        return {
-          ok: true,
-          status: 200,
-          async json() {
-            return {
-              assets: [
-                "assets/vendor-Bpfrarll.js",
-                "assets/lazy-route-11111111.js",
-              ],
-            };
-          },
-        };
-      }
       throw new Error(`Unexpected fetch during install: ${entry.url}`);
     },
     caches: {
@@ -199,11 +198,11 @@ test("sw.js uses build-hash placeholder, fetches index.html once with reload, po
     assert.strictEqual(shellAdded.has(excluded), false, `${excluded} should not be precached on install`);
   }
 
-  // index.html must be fetched exactly once with cache: "reload" and /hub/ must NOT be fetched over the network.
+  // index.html must be fetched exactly once with cache: "reload"; neither /hub/ nor precache-manifest.json may be fetched during install.
   assert.deepStrictEqual(
-    fetchedRequests.filter((r) => r.url !== "/hub/precache-manifest.json"),
+    fetchedRequests,
     [{ url: "/hub/index.html", cache: "reload" }],
-    "install must fetch /hub/index.html exactly once with cache: reload",
+    "install must fetch only /hub/index.html once with cache: reload (zero precache-manifest.json or lazy chunk requests)",
   );
   assert.strictEqual(
     shellAdded.has("/hub/"),
@@ -256,9 +255,9 @@ test("sw.js uses build-hash placeholder, fetches index.html once with reload, po
     "New discovered CSS bundle should be added to IMMUTABLE_ASSETS_CACHE",
   );
   assert.strictEqual(
-    assetsAdded.get("/hub/assets/lazy-route-11111111.js"),
-    "default",
-    "New manifest /assets/ chunk should be added to IMMUTABLE_ASSETS_CACHE",
+    assetsAdded.size,
+    2,
+    "install must precache only new entry bundles from index.html and zero lazy chunks",
   );
   // Regression: already-cached immutable bundle must NOT be re-downloaded on deploy.
   assert.strictEqual(
@@ -553,6 +552,224 @@ test("sw.js activate deletes prior shell caches, preserves IMMUTABLE_ASSETS_CACH
   assert.strictEqual(typeof withPreload.listeners.notificationclick, "function");
 });
 
+test("sw.js activate prunes stale /assets/ chunks using precache-manifest.json before FIFO eviction and preserves unchanged active lazy chunks", async () => {
+  const activeIndexHtml = () =>
+    new Response(
+      `<script type="module" src="/hub/assets/vendor-ACTIVE01.js"></script><link rel="stylesheet" href="/hub/assets/index-ACTIVE02.css">`,
+      { status: 200, headers: { "Content-Type": "text/html" } },
+    );
+
+  // 1. Over-cap cache with active lazy chunks + stale old-deploy chunks:
+  // stale entries are deleted first so all unchanged active lazy chunks survive without FIFO eviction.
+  const activeLazyNames = Array.from(
+    { length: 60 },
+    (_, i) => `assets/lazy-active-${String(i).padStart(2, "0")}.js`,
+  );
+  const staleNames = Array.from(
+    { length: 63 },
+    (_, i) => `assets/stale-old-${String(i).padStart(2, "0")}.js`,
+  );
+  const overCapEntries = [
+    ["/hub/assets/vendor-ACTIVE01.js", new Response("vendor")],
+    ["/hub/assets/index-ACTIVE02.css", new Response("css")],
+    // Place active lazy chunks BEFORE stale chunks to prove manifest pruning beats FIFO order.
+    ...activeLazyNames.map((name) => [`/hub/${name}`, new Response(name)]),
+    ...staleNames.map((name) => [`/hub/${name}`, new Response(name)]),
+  ];
+  const manifestAssets = [
+    "assets/vendor-ACTIVE01.js",
+    "assets/index-ACTIVE02.css",
+    ...activeLazyNames,
+  ];
+
+  const overCapEnv = createSwSandbox({
+    existingCaches: [SW_CACHE_PLACEHOLDER_TOKEN, IMMUTABLE_ASSETS_CACHE],
+    initialCaches: {
+      [SW_CACHE_PLACEHOLDER_TOKEN]: [["/hub/index.html", activeIndexHtml()]],
+      [IMMUTABLE_ASSETS_CACHE]: overCapEntries,
+    },
+    fetchImpl: async (url) => {
+      if (url === "/hub/precache-manifest.json") {
+        return new Response(JSON.stringify({ assets: manifestAssets }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unexpected fetch during activate: ${url}`);
+    },
+  });
+
+  let overCapPromise;
+  overCapEnv.listeners.activate({
+    waitUntil(p) {
+      overCapPromise = p;
+    },
+  });
+  await overCapPromise;
+
+  assert.strictEqual(overCapEnv.fetchCalls.length, 1);
+  assert.strictEqual(overCapEnv.fetchCalls[0].req, "/hub/precache-manifest.json");
+  assert.strictEqual(overCapEnv.fetchCalls[0].init?.cache, "reload");
+
+  const overCapRemaining = overCapEnv.cachesMap.get(IMMUTABLE_ASSETS_CACHE);
+  assert.strictEqual(
+    overCapRemaining.size,
+    62,
+    "All 63 stale chunks should be deleted while preserving all 62 active chunks",
+  );
+  for (const name of activeLazyNames) {
+    assert.strictEqual(
+      overCapRemaining.has(`https://example.test/hub/${name}`),
+      true,
+      `Unchanged active lazy chunk ${name} must survive activate pruning`,
+    );
+  }
+  for (const name of staleNames) {
+    assert.strictEqual(
+      overCapRemaining.has(`https://example.test/hub/${name}`),
+      false,
+      `Stale chunk ${name} absent from active manifest must be deleted`,
+    );
+  }
+
+  // 2. Under-cap cache still removes stale chunks from previous deploys.
+  const underCapEnv = createSwSandbox({
+    existingCaches: [SW_CACHE_PLACEHOLDER_TOKEN, IMMUTABLE_ASSETS_CACHE],
+    initialCaches: {
+      [SW_CACHE_PLACEHOLDER_TOKEN]: [["/hub/index.html", activeIndexHtml()]],
+      [IMMUTABLE_ASSETS_CACHE]: [
+        ["/hub/assets/vendor-ACTIVE01.js", new Response("vendor")],
+        ["/hub/assets/index-ACTIVE02.css", new Response("css")],
+        ["/hub/assets/Guide-KEEP01.js", new Response("keep")],
+        ["/hub/assets/Guide-OLD999.js", new Response("old")],
+      ],
+    },
+    fetchImpl: async (url) => {
+      if (url === "/hub/precache-manifest.json") {
+        return new Response(
+          JSON.stringify({
+            assets: [
+              "assets/vendor-ACTIVE01.js",
+              "assets/index-ACTIVE02.css",
+              "assets/Guide-KEEP01.js",
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    },
+  });
+  let underCapPromise;
+  underCapEnv.listeners.activate({
+    waitUntil(p) {
+      underCapPromise = p;
+    },
+  });
+  await underCapPromise;
+
+  const underCapRemaining = underCapEnv.cachesMap.get(IMMUTABLE_ASSETS_CACHE);
+  assert.strictEqual(underCapRemaining.size, 3);
+  assert.strictEqual(underCapRemaining.has("https://example.test/hub/assets/Guide-KEEP01.js"), true);
+  assert.strictEqual(underCapRemaining.has("https://example.test/hub/assets/Guide-OLD999.js"), false);
+
+  // 3. When active entries still exceed MAX_IMMUTABLE_ASSETS_ENTRIES after stale deletion,
+  // FIFO eviction applies only to the remaining excess while protecting index.html entry bundles.
+  const manyActiveNames = Array.from(
+    { length: 123 },
+    (_, i) => `assets/active-${String(i).padStart(3, "0")}.js`,
+  );
+  const fifoAfterStaleEnv = createSwSandbox({
+    existingCaches: [SW_CACHE_PLACEHOLDER_TOKEN, IMMUTABLE_ASSETS_CACHE],
+    initialCaches: {
+      [SW_CACHE_PLACEHOLDER_TOKEN]: [["/hub/index.html", activeIndexHtml()]],
+      [IMMUTABLE_ASSETS_CACHE]: [
+        ["/hub/assets/vendor-ACTIVE01.js", new Response("vendor")],
+        ["/hub/assets/index-ACTIVE02.css", new Response("css")],
+        ["/hub/assets/stale-REMOVED.js", new Response("stale")],
+        ...manyActiveNames.map((name) => [`/hub/${name}`, new Response(name)]),
+      ],
+    },
+    fetchImpl: async (url) => {
+      if (url === "/hub/precache-manifest.json") {
+        return new Response(
+          JSON.stringify({
+            assets: ["assets/vendor-ACTIVE01.js", "assets/index-ACTIVE02.css", ...manyActiveNames],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    },
+  });
+  let fifoAfterStalePromise;
+  fifoAfterStaleEnv.listeners.activate({
+    waitUntil(p) {
+      fifoAfterStalePromise = p;
+    },
+  });
+  await fifoAfterStalePromise;
+
+  const fifoRemaining = fifoAfterStaleEnv.cachesMap.get(IMMUTABLE_ASSETS_CACHE);
+  assert.strictEqual(fifoRemaining.size, 120);
+  assert.strictEqual(fifoRemaining.has("https://example.test/hub/assets/stale-REMOVED.js"), false);
+  assert.strictEqual(fifoRemaining.has("https://example.test/hub/assets/vendor-ACTIVE01.js"), true);
+  assert.strictEqual(fifoRemaining.has("https://example.test/hub/assets/index-ACTIVE02.css"), true);
+  assert.strictEqual(fifoRemaining.has("https://example.test/hub/assets/active-004.js"), false);
+  assert.strictEqual(fifoRemaining.has("https://example.test/hub/assets/active-005.js"), true);
+
+  // 4. Offline/failed manifest fetch preserves cached lazy chunks instead of wiping them.
+  const offlineManifestEnv = createSwSandbox({
+    existingCaches: [SW_CACHE_PLACEHOLDER_TOKEN, IMMUTABLE_ASSETS_CACHE],
+    initialCaches: {
+      [SW_CACHE_PLACEHOLDER_TOKEN]: [["/hub/index.html", activeIndexHtml()]],
+      [IMMUTABLE_ASSETS_CACHE]: [
+        ["/hub/assets/vendor-ACTIVE01.js", new Response("vendor")],
+        ["/hub/assets/Guide-CACHED.js", new Response("guide")],
+      ],
+    },
+    fetchImpl: async () => {
+      throw new TypeError("Failed to fetch");
+    },
+  });
+  let offlineManifestPromise;
+  offlineManifestEnv.listeners.activate({
+    waitUntil(p) {
+      offlineManifestPromise = p;
+    },
+  });
+  await offlineManifestPromise;
+  assert.strictEqual(
+    offlineManifestEnv.cachesMap.get(IMMUTABLE_ASSETS_CACHE).has("https://example.test/hub/assets/Guide-CACHED.js"),
+    true,
+    "Offline manifest failure must not wipe cached lazy chunks",
+  );
+
+  // 5. Cold install containing only index.html entry bundles skips fetching precache-manifest.json.
+  const coldInstallEnv = createSwSandbox({
+    existingCaches: [SW_CACHE_PLACEHOLDER_TOKEN, IMMUTABLE_ASSETS_CACHE],
+    initialCaches: {
+      [SW_CACHE_PLACEHOLDER_TOKEN]: [["/hub/index.html", activeIndexHtml()]],
+      [IMMUTABLE_ASSETS_CACHE]: [
+        ["/hub/assets/vendor-ACTIVE01.js", new Response("vendor")],
+        ["/hub/assets/index-ACTIVE02.css", new Response("css")],
+      ],
+    },
+    fetchImpl: async (url) => {
+      throw new Error(`Cold install activate should not fetch ${url}`);
+    },
+  });
+  let coldInstallPromise;
+  coldInstallEnv.listeners.activate({
+    waitUntil(p) {
+      coldInstallPromise = p;
+    },
+  });
+  await coldInstallPromise;
+  assert.strictEqual(coldInstallEnv.fetchCalls.length, 0);
+  assert.strictEqual(coldInstallEnv.cachesMap.get(IMMUTABLE_ASSETS_CACHE).size, 2);
+});
+
 test("stampServiceWorkerCacheVersion deterministically hashes fixture dist outputs, rotates on asset changes, and preserves IMMUTABLE_ASSETS_CACHE on activate", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "morpicehub-sw-stamp-"));
   const createFixture = (name, overrides = {}) => {
@@ -802,6 +1019,7 @@ test("sw.js bypasses /api/ and cross-origin requests and routes /assets/ vs unha
     headers: { "Content-Type": "image/x-icon" },
   });
 
+  let offline = false;
   const env = createSwSandbox({
     initialCaches: {
       [IMMUTABLE_ASSETS_CACHE]: [
@@ -812,6 +1030,9 @@ test("sw.js bypasses /api/ and cross-origin requests and routes /assets/ vs unha
       ],
     },
     fetchImpl: async (req) => {
+      if (offline) {
+        throw new TypeError("Failed to fetch");
+      }
       const url = typeof req === "string" ? req : req.url;
       if (url.includes("/assets/")) return fetchedNewAsset;
       return fetchedNewIcon;
@@ -923,6 +1144,29 @@ test("sw.js bypasses /api/ and cross-origin requests and routes /assets/ vs unha
     env.cachePutCalls.find((c) => c.key.includes("favicon.ico"))?.cacheName,
     SW_CACHE_PLACEHOLDER_TOKEN,
     "Unhashed icon must be written to CACHE_NAME",
+  );
+
+  // Revisiting the runtime-cached lazy /assets/ chunk offline must succeed from IMMUTABLE_ASSETS_CACHE with zero fetches
+  offline = true;
+  const fetchCountBeforeOffline = env.fetchCalls.length;
+  let offlineAssetPromise;
+  env.listeners.fetch({
+    request: {
+      url: "https://example.test/hub/assets/chunk-NEW999.js",
+      method: "GET",
+      mode: "cors",
+    },
+    respondWith(p) {
+      offlineAssetPromise = p;
+    },
+  });
+  const offlineAssetResult = await offlineAssetPromise;
+  assert.strictEqual(offlineAssetResult.status, 200);
+  assert.strictEqual(await offlineAssetResult.text(), "console.log('new');");
+  assert.strictEqual(
+    env.fetchCalls.length,
+    fetchCountBeforeOffline,
+    "Offline revisit of a runtime-cached /assets/ chunk must incur zero fetch() calls",
   );
 });
 
