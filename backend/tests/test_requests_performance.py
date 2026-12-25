@@ -2103,7 +2103,7 @@ def test_paginated_audit_projections_keyset_tiebreaker_and_cancelled_suppression
 ):
     """Strict (created_at, id) keyset pagination handles identical timestamps across batch
     boundaries without skipping or duplicating rows, preserves newest-first cancelled/rejected
-    suppression parity with _deduplicate_audit_rows, and uses ix_request_audit_user_id_created_at.
+    suppression semantics, and uses ix_request_audit_user_id_created_at.
     """
     # Force many small batches so identical timestamps span multiple cursor boundaries
     monkeypatch.setattr(requests_router, "_AUDIT_PROJECTION_MIN_BATCH", 15)
@@ -2174,7 +2174,7 @@ def test_paginated_audit_projections_keyset_tiebreaker_and_cancelled_suppression
     )
     db.commit()
 
-    # Build reference result using full-table _deduplicate_audit_rows
+    # Compute expected newest-first deduplicated IDs and non-terminal suppression sets
     all_rows = list(
         db.exec(
             select(RequestAudit)
@@ -2182,12 +2182,36 @@ def test_paginated_audit_projections_keyset_tiebreaker_and_cancelled_suppression
             .order_by(RequestAudit.created_at.desc(), RequestAudit.id.desc())
         ).all()
     )
-    ref_deduped, ref_titles, ref_ext_ids = requests_router._deduplicate_audit_rows(
-        all_rows,
-        max_unique=None,
-        collect_all_keys=True,
-    )
-    ref_ids = [r.id for r in ref_deduped]
+    ref_ids: list[int] = []
+    ref_titles: set[tuple[str | None, str]] = set()
+    ref_ext_ids: set[str] = set()
+    seen_audit_keys: set[tuple[str | None, str]] = set()
+    seen_norm_titles: set[tuple[str | None, str]] = set()
+    for audit in all_rows:
+        norm_title = requests_router._normalize_title(audit.title)
+        norm_mt = requests_router._normalize_media_type(audit.media_type)
+        title_key = (norm_mt, norm_title) if norm_title else None
+        ext_id = str(audit.external_id).strip() if audit.external_id else ""
+        dedup_key = (norm_mt, f"ext:{ext_id}") if ext_id else title_key
+
+        if (dedup_key and dedup_key in seen_audit_keys) or (
+            title_key and title_key in seen_norm_titles
+        ):
+            continue
+
+        if dedup_key:
+            seen_audit_keys.add(dedup_key)
+        if title_key:
+            seen_norm_titles.add(title_key)
+
+        result = (audit.result or "").strip().lower()
+        if result not in {"cancelled", "rejected", "completed"}:
+            if title_key:
+                ref_titles.add(title_key)
+            if ext_id:
+                ref_ext_ids.add(ext_id)
+
+        ref_ids.append(audit.id)
     assert len(ref_ids) == 82
 
     # Walk every page via _fetch_paginated_audit_records and assert exact parity

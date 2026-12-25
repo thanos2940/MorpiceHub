@@ -349,20 +349,6 @@ def _initial_elapsed_and_anchored(
     return max(0.0, now_wall - anchor), True
 
 
-def _initial_elapsed_seconds(
-    reason: str,
-    torrent: dict | None,
-    arr_record: dict | None,
-    *,
-    wall_now: float | None = None,
-) -> float:
-    """Derive initial elapsed seconds from upstream timestamps, clamping skew to 0."""
-    elapsed, _ = _initial_elapsed_and_anchored(
-        reason, torrent, arr_record, wall_now=wall_now
-    )
-    return elapsed
-
-
 _SOURCE_ARR = "arr"
 _SOURCE_TORRENT = "torrent"
 

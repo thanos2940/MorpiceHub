@@ -203,6 +203,8 @@ test("nested bg-surface-2 danger controls, focused .field placeholders, MediaTra
   const surface2OnSurface = composite(parseColor(colors.surface[2]), surface);
   const fill3OnSurface = composite(parseColor(colors.fill[3]), surface);
 
+  const accentRgb = parseColor(colors.accent.DEFAULT).slice(0, 3);
+  const accentText = parseColor(colors.accent.text);
   const dangerRgb = parseColor(colors.danger.DEFAULT).slice(0, 3);
   const dangerText = parseColor(colors.danger.text);
   const label2 = parseColor(colors.label[2]);
@@ -210,16 +212,24 @@ test("nested bg-surface-2 danger controls, focused .field placeholders, MediaTra
   const positive = parseColor(colors.positive);
 
   const tagRedNestedBg = composite([...dangerRgb, 0.14], surface2OnSurface);
+  const btnTintedRestBg = composite([...accentRgb, 0.12], surface2OnSurface);
+  const btnTintedHoverBg = composite([...accentRgb, 0.16], surface2OnSurface);
+  const btnTintedActiveBg = composite([...accentRgb, 0.2], surface2OnSurface);
   const btnDestructiveTintedRestBg = composite([...dangerRgb, 0.12], surface2OnSurface);
-  const btnDestructiveTintedHoverBg = composite([...dangerRgb, 0.18], surface2OnSurface);
+  const btnDestructiveTintedHoverBg = composite([...dangerRgb, 0.16], surface2OnSurface);
+  const btnDestructiveTintedActiveBg = composite([...dangerRgb, 0.2], surface2OnSurface);
   const btnDestructiveRestBg = composite([...dangerRgb, 0.16], surface2OnSurface);
   const btnDestructiveHoverBg = composite([...dangerRgb, 0.22], surface2OnSurface);
   const tagGrayNestedBg = composite(parseColor(colors.fill[2]), surface2OnSurface);
   const tagGreenNestedBg = composite([...positive.slice(0, 3), 0.14], surface2OnSurface);
 
   const tagRedNested = contrastRatio(dangerText, tagRedNestedBg);
+  const btnTintedRest = contrastRatio(accentText, btnTintedRestBg);
+  const btnTintedHover = contrastRatio(accentText, btnTintedHoverBg);
+  const btnTintedActive = contrastRatio(accentText, btnTintedActiveBg);
   const btnDestructiveTintedRest = contrastRatio(dangerText, btnDestructiveTintedRestBg);
   const btnDestructiveTintedHover = contrastRatio(dangerText, btnDestructiveTintedHoverBg);
+  const btnDestructiveTintedActive = contrastRatio(dangerText, btnDestructiveTintedActiveBg);
   const btnDestructiveRest = contrastRatio(dangerText, btnDestructiveRestBg);
   const btnDestructiveHover = contrastRatio(dangerText, btnDestructiveHoverBg);
   const focusedFieldPlaceholder = contrastRatio(composite(label2, fill3OnSurface), fill3OnSurface);
@@ -233,12 +243,28 @@ test("nested bg-surface-2 danger controls, focused .field placeholders, MediaTra
     `expected nested .tag-red >= 5.24, got ${tagRedNested.toFixed(2)}`,
   );
   assert.ok(
+    btnTintedRest >= 4.5 && Number(btnTintedRest.toFixed(2)) >= 5.22,
+    `expected nested .btn-tinted resting >= 5.22, got ${btnTintedRest.toFixed(2)}`,
+  );
+  assert.ok(
+    btnTintedHover >= 4.5 && Number(btnTintedHover.toFixed(2)) >= 4.89,
+    `expected nested .btn-tinted hover >= 4.89, got ${btnTintedHover.toFixed(2)}`,
+  );
+  assert.ok(
+    btnTintedActive >= 4.5 && Number(btnTintedActive.toFixed(2)) >= 4.57,
+    `expected nested .btn-tinted active >= 4.57, got ${btnTintedActive.toFixed(2)}`,
+  );
+  assert.ok(
     btnDestructiveTintedRest >= 4.5 && Number(btnDestructiveTintedRest.toFixed(2)) >= 5.43,
     `expected nested .btn-destructive-tinted resting >= 5.43, got ${btnDestructiveTintedRest.toFixed(2)}`,
   );
   assert.ok(
-    btnDestructiveTintedHover >= 4.5 && Number(btnDestructiveTintedHover.toFixed(2)) >= 4.86,
-    `expected nested .btn-destructive-tinted hover >= 4.86, got ${btnDestructiveTintedHover.toFixed(2)}`,
+    btnDestructiveTintedHover >= 4.5 && Number(btnDestructiveTintedHover.toFixed(2)) >= 5.04,
+    `expected nested .btn-destructive-tinted hover >= 5.04, got ${btnDestructiveTintedHover.toFixed(2)}`,
+  );
+  assert.ok(
+    btnDestructiveTintedActive >= 4.5 && Number(btnDestructiveTintedActive.toFixed(2)) >= 4.68,
+    `expected nested .btn-destructive-tinted active >= 4.68, got ${btnDestructiveTintedActive.toFixed(2)}`,
   );
   assert.ok(
     btnDestructiveRest >= 4.5,
@@ -272,8 +298,19 @@ test("nested bg-surface-2 danger controls, focused .field placeholders, MediaTra
 
 test("nested danger controls, focused .field, MediaTracksWidget, and Subtitles redoMode rows avoid contrast regressions", () => {
   const indexCss = fs.readFileSync(path.join(frontendDir, "src/index.css"), "utf8");
+  assert.match(indexCss, /\.btn-tinted\s*\{[^}]*bg-accent\/\[0\.12\][^}]*text-accent-text[^}]*hover:bg-accent\/\[0\.16\][^}]*active:bg-accent\/\[0\.2\]/);
+  assert.doesNotMatch(
+    indexCss,
+    /\.btn-tinted\s*\{[^}]*active:bg-accent\/\[0\.26\]/,
+    ".btn-tinted must not use active:bg-accent/[0.26] (drops below 4.5:1 on nested bg-surface-2)",
+  );
   assert.match(indexCss, /\.btn-destructive\s*\{[^}]*text-danger-text/);
-  assert.match(indexCss, /\.btn-destructive-tinted\s*\{[^}]*text-danger-text/);
+  assert.match(indexCss, /\.btn-destructive-tinted\s*\{[^}]*bg-danger\/\[0\.12\][^}]*text-danger-text[^}]*hover:bg-danger\/\[0\.16\][^}]*active:bg-danger\/\[0\.2\]/);
+  assert.doesNotMatch(
+    indexCss,
+    /\.btn-destructive-tinted\s*\{[^}]*active:bg-danger\/\[0\.24\]/,
+    ".btn-destructive-tinted must not use active:bg-danger/[0.24] (drops below 4.5:1 on nested bg-surface-2)",
+  );
   assert.match(indexCss, /\.tag-red\s*\{[^}]*text-danger-text/);
   assert.match(indexCss, /\.field\s*\{[^}]*(?:focus:)?placeholder:text-label-2/);
 
@@ -351,7 +388,7 @@ test("chat-stage-glow opacity keeps label, label-2, and bg-fill tool chips >= 4.
   }
 });
 
-test("Admin degraded-banner warning buttons stay >= 4.5:1 at rest and hover and reject hover:bg-warning/30", () => {
+test("Admin degraded-banner warning buttons stay >= 4.5:1 at rest, hover, and active and reject bg-warning/30", () => {
   const colors = tailwindConfig.theme.extend.colors;
   const canvas = parseColor(colors.canvas);
   const warning = parseColor(colors.warning);
@@ -359,10 +396,12 @@ test("Admin degraded-banner warning buttons stay >= 4.5:1 at rest and hover and 
 
   const bannerBg = composite([...warningRgb, 0.11], canvas);
   const restBg = composite([...warningRgb, 0.15], bannerBg);
-  const hoverBg = composite([...warningRgb, 0.25], bannerBg);
+  const hoverBg = composite([...warningRgb, 0.2], bannerBg);
+  const activeBg = composite([...warningRgb, 0.25], bannerBg);
 
   const restContrast = contrastRatio(warning, restBg);
   const hoverContrast = contrastRatio(warning, hoverBg);
+  const activeContrast = contrastRatio(warning, activeBg);
 
   assert.ok(
     restContrast >= 4.5,
@@ -370,7 +409,11 @@ test("Admin degraded-banner warning buttons stay >= 4.5:1 at rest and hover and 
   );
   assert.ok(
     hoverContrast >= 4.5,
-    `expected text-warning on bg-warning/25 over bg-warning/[0.11] >= 4.5, got ${hoverContrast.toFixed(2)}`,
+    `expected text-warning on bg-warning/20 over bg-warning/[0.11] >= 4.5, got ${hoverContrast.toFixed(2)}`,
+  );
+  assert.ok(
+    activeContrast >= 4.5,
+    `expected text-warning on bg-warning/25 over bg-warning/[0.11] >= 4.5, got ${activeContrast.toFixed(2)}`,
   );
 
   const adminSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Admin.tsx"), "utf8");
@@ -379,7 +422,12 @@ test("Admin degraded-banner warning buttons stay >= 4.5:1 at rest and hover and 
     /hover:bg-warning\/30/,
     "Admin.tsx must not stack hover:bg-warning/30 over bg-warning/[0.11] warning banners",
   );
-  assert.match(adminSrc, /bg-warning\/15[^\n"]*hover:bg-warning\/25/);
+  assert.doesNotMatch(
+    adminSrc,
+    /active:bg-warning\/30/,
+    "Admin.tsx must not stack active:bg-warning/30 over bg-warning/[0.11] warning banners",
+  );
+  assert.match(adminSrc, /bg-warning\/15[^\n"]*hover:bg-warning\/20[^\n"]*active:bg-warning\/25/);
 });
 
 test("all seven audited dark-theme surface stacks meet WCAG 2.1 AA across resting, thinking, hover, and active states", () => {

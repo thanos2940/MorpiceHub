@@ -574,58 +574,6 @@ _AUDIT_PROJECTION_MIN_BATCH = 64
 _AUDIT_PROJECTION_MAX_BATCH = 250
 
 
-def _deduplicate_audit_rows(
-    rows: list[RequestAudit],
-    *,
-    max_unique: int | None = None,
-    collect_all_keys: bool = False,
-) -> tuple[list[RequestAudit], set[tuple[str | None, str]], set[str]]:
-    """Deduplicate RequestAudit rows by media-scoped external_id or normalized title.
-
-    Expects ``rows`` ordered newest-first (``created_at DESC, id DESC``) and keeps
-    the newest row per key. When ``collect_all_keys`` is True, scans all rows to
-    return the complete sets of ``(media_type, norm_title)`` pairs and external IDs
-    across the user's history so page-1 synthetic items do not duplicate older audit rows.
-    """
-    deduped: list[RequestAudit] = []
-    seen_audit_keys: set[tuple[str | None, str]] = set()
-    seen_norm_titles: set[tuple[str | None, str]] = set()
-    all_audit_titles: set[tuple[str | None, str]] = set()
-    all_audit_external_ids: set[str] = set()
-
-    for audit in rows:
-        norm_title = _normalize_title(audit.title)
-        norm_mt = _normalize_media_type(audit.media_type)
-        title_key = (norm_mt, norm_title) if norm_title else None
-        ext_id = str(audit.external_id).strip() if audit.external_id else ""
-        dedup_key = (norm_mt, f"ext:{ext_id}") if ext_id else title_key
-
-        if (dedup_key and dedup_key in seen_audit_keys) or (
-            title_key and title_key in seen_norm_titles
-        ):
-            continue
-
-        if dedup_key:
-            seen_audit_keys.add(dedup_key)
-        if title_key:
-            seen_norm_titles.add(title_key)
-
-        if collect_all_keys:
-            result = (audit.result or "").strip().lower()
-            if result not in {"cancelled", "rejected", "completed"}:
-                if title_key:
-                    all_audit_titles.add(title_key)
-                if ext_id:
-                    all_audit_external_ids.add(ext_id)
-
-        if max_unique is None or len(deduped) < max_unique:
-            deduped.append(audit)
-        elif not collect_all_keys:
-            break
-
-    return deduped, all_audit_titles, all_audit_external_ids
-
-
 def _fetch_paginated_audit_records(
     db_session: Session,
     *,

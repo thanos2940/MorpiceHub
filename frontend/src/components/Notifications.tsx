@@ -310,7 +310,7 @@ export function NotifyPrompt({
                 <span>{t("push.failed")}</span>
               </p>
             )}
-            <div className="mt-3 flex flex-wrap items-center gap-1">
+            <div className="mt-3 flex flex-wrap items-center gap-3">
               <button
                 ref={enableButtonRef}
                 type="button"
@@ -321,7 +321,7 @@ export function NotifyPrompt({
                 {busy && <Spinner className="h-4 w-4" />}
                 <span>{failedAttempt ? t("push.retry") : t("push.enable")}</span>
               </button>
-              <button type="button" onClick={dismiss} className="btn btn-sm btn-plain text-label-2">
+              <button type="button" onClick={dismiss} className="btn btn-plain text-label-2">
                 {t("push.later")}
               </button>
             </div>

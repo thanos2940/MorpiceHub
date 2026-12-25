@@ -124,7 +124,7 @@ Core views (`frontend/src/pages/`):
   - **History drawer** (`components/Drawer.tsx`, used by `ChatHistorySheet`): Assistant is the first tab, so a swipe right there pulls chat History out from the left and it follows the finger. Swipe it left, tap the scrim, use the close button or press Escape to put it away. Its rows keep a visible delete button rather than swipe-to-delete, so a swipe left in the drawer always means close.
   - **Mobile header actions**: on phones and tablets, History sits in the `NavBar` `leading` slot and New chat sits in the `trailing` slot (when a thread is active) using 44px `BarButton` controls hidden from `lg` up where the desktop sidebar holds both. The owner is reached by asking the Assistant, starting from the accent-tinted "Message <owner>" chip; the interface never links to or names Discord, which only carries the owner's own notifications.
   - **Two-row composer**: below `lg` the text field takes the composer's full width, with a row under it holding Attach screenshot and the Plex stream toggle on the left and Send/Stop on the right (all `44×44px`). From `lg` it is a single inline row.
-  - **Pull to refresh** replaces the corner refresh button on touch screens (Requests, Subtitles, Admin). Mouse users keep the button.
+  - **Pull to refresh** works alongside the always-rendered corner refresh button on touch screens (Requests, Subtitles, Admin), keeping manual refresh accessible via single tap, keyboard, and screen reader.
   - **Swipe-to-cancel is not used on request cards**: they fill the Requests screen, so a sideways swipe there stays a tab swipe. Each card keeps its Cancel button.
   - **Reduced motion**: tabs switch and the drawer opens without sliding; the haptic tick stays.
 

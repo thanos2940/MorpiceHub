@@ -55,22 +55,22 @@ export function PlaybackWidget({ widget }: { widget: PlaybackData }) {
 
   return (
     <section className="rounded-card bg-surface p-4 animate-fade-up">
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex min-w-0 items-start gap-2.5">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between sm:gap-3">
+        <div className="flex min-w-0 flex-1 items-start gap-2.5">
           <span className={`icon-tile ${tileTone}`}>
             <TvIcon className="h-[18px] w-[18px]" />
           </span>
-          <div className="min-w-0">
-            <h2 className="truncate text-body font-semibold text-label" title={widget.title}>
+          <div className="min-w-0 flex-1">
+            <h2 className="line-clamp-2 break-words text-body font-semibold text-label" title={widget.title}>
               {widget.title}
             </h2>
-            <p className="mt-0.5 text-footnote text-label-2">
+            <p className="mt-0.5 break-words text-footnote text-label-2">
               {[widget.player, stateLabel].filter(Boolean).join(" · ")}
             </p>
           </div>
         </div>
 
-        <span className={`tag shrink-0 ${pillTone}`}>
+        <span className={`tag tag-wrap self-start sm:shrink-0 ${pillTone}`}>
           {widget.is_transcoding
             ? t("chat.widgets.transcoding")
             : t("chat.widgets.directPlay")}

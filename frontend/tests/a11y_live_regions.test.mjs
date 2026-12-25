@@ -142,6 +142,77 @@ test("All 13 error and loading banners across 8 files expose role=alert or role=
   assert.match(chatWidgets, /\{errMsg && <p role="alert"/);
 });
 
+test("EmptyState and split status views expose ARIA live-region roles without duplicating nested roles", () => {
+  // EmptyState accepts an optional role prop and forwards it without setting a default role
+  const emptyState = readSrc("components/EmptyState.tsx");
+  assert.match(emptyState, /role\?:\s*"status"\s*\|\s*"alert"/);
+  assert.match(emptyState, /<div\s+role=\{role\}/);
+  assert.doesNotMatch(
+    emptyState,
+    /\brole\s*=\s*"(?:status|alert)"/,
+    "EmptyState must keep role undefined by default so regular empty-list states stay silent",
+  );
+
+  // ServiceStatusNotice already wraps EmptyState in role="status" | "alert" and must not nest a duplicate role
+  const serviceStatusNotice = readSrc("components/ServiceStatusNotice.tsx");
+  const serviceEmptyBlock = serviceStatusNotice.match(
+    /<div role=\{isMaintenance \? "status" : "alert"\}>[\s\S]*?<EmptyState[\s\S]*?\/>[\s\S]*?<\/div>/,
+  );
+  assert.ok(
+    serviceEmptyBlock,
+    "ServiceStatusNotice must wrap EmptyState in role={isMaintenance ? 'status' : 'alert'}",
+  );
+  assert.doesNotMatch(
+    serviceEmptyBlock[0],
+    /<EmptyState[\s\S]*?\brole=/,
+    "ServiceStatusNotice must not pass role to EmptyState inside its live-region wrapper",
+  );
+
+  // Admin maintenance views (ApprovalsTab, QuotasTab) delegate to ServiceStatusNotice kind="maintenance"
+  const approvalsTab = readSrc("pages/admin/ApprovalsTab.tsx");
+  assert.match(approvalsTab, /approvalsMaintenance \? \(\s*<ServiceStatusNotice[\s\S]*?kind="maintenance"/);
+  const quotasTab = readSrc("pages/admin/QuotasTab.tsx");
+  assert.match(quotasTab, /quotasMaintenance \? \(\s*<ServiceStatusNotice[\s\S]*?kind="maintenance"/);
+
+  // LeavingSoonTab loadFailed || hasDegraded empty state exposes role="alert"
+  const leavingSoonTab = readSrc("pages/requests/LeavingSoonTab.tsx");
+  assert.match(
+    leavingSoonTab,
+    /if \(loadFailed \|\| hasDegraded\) \{\s*return \(\s*<EmptyState[\s\S]*?role="alert"[\s\S]*?\/>/,
+    "LeavingSoonTab must pass role='alert' to EmptyState on loadFailed || hasDegraded",
+  );
+
+  // Requests loadFailed empty state exposes role="alert"
+  const requests = readSrc("pages/Requests.tsx");
+  assert.match(
+    requests,
+    /requestsEmptyState === "error" \? \([\s\S]*?<EmptyState[\s\S]*?role="alert"[\s\S]*?\/>/,
+    "Requests.tsx must pass role='alert' to EmptyState on requestsEmptyState === 'error'",
+  );
+
+  // StuckBanner exposes role="status", while per-card StuckReasonBlock stays without a live-region role
+  const stuckNotice = readSrc("components/StuckNotice.tsx");
+  const stuckBannerMatch = stuckNotice.match(
+    /export function StuckBanner\([\s\S]*?return \([\s\S]*?\r?\n  \);\r?\n\}/,
+  );
+  assert.ok(stuckBannerMatch, "StuckNotice.tsx must export StuckBanner");
+  assert.match(
+    stuckBannerMatch[0],
+    /return \(\s*<div\s+role="status"/,
+    "StuckBanner root div must expose role='status'",
+  );
+
+  const stuckReasonMatch = stuckNotice.match(
+    /export function StuckReasonBlock\([\s\S]*?return \([\s\S]*?\r?\n  \);\r?\n\}/,
+  );
+  assert.ok(stuckReasonMatch, "StuckNotice.tsx must export StuckReasonBlock");
+  assert.doesNotMatch(
+    stuckReasonMatch[0],
+    /role="(?:status|alert)"/,
+    "StuckReasonBlock must not set a live-region role on individual cards",
+  );
+});
+
 test("i18n.ts includes English and Greek translations for all new accessibility strings", () => {
   const i18n = readSrc("i18n.ts");
   for (const key of [
