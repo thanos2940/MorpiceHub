@@ -288,7 +288,6 @@
   .animate-fade-down,
   .animate-fade-in,
   .animate-scale-in,
-  .animate-page-in,
   .animate-push-in {
     backface-visibility: hidden;
   }
@@ -300,9 +299,6 @@
 
 @layer components {
   /* --- Safe areas -------------------------------------------------------- */
-  .pt-safe {
-    padding-top: var(--safe-top);
-  }
   .pt-nav-safe {
     padding-top: var(--nav-safe-top, var(--safe-top));
   }
@@ -461,7 +457,7 @@
     @apply bg-accent text-accent-on shadow-[0_6px_20px_-6px_rgb(216_140_90/0.45)] hover:bg-accent-hover hover:shadow-[0_10px_26px_-6px_rgb(216_140_90/0.6)] active:bg-accent-active;
   }
   .btn-tinted {
-    @apply bg-accent/[0.14] text-accent-text hover:bg-accent/[0.2] active:bg-accent/[0.26];
+    @apply bg-accent/[0.12] text-accent-text hover:bg-accent/[0.16] active:bg-accent/[0.2];
   }
   .btn-gray {
     @apply bg-fill-2 text-label hover:bg-fill-3 active:bg-[rgb(255_246_236/0.2)];
@@ -473,7 +469,24 @@
     @apply bg-danger/[0.16] text-danger-text hover:bg-danger/[0.22] active:bg-danger/[0.28];
   }
   .btn-destructive-tinted {
-    @apply bg-danger/[0.12] text-danger-text hover:bg-danger/[0.18] active:bg-danger/[0.24];
+    @apply bg-danger/[0.12] text-danger-text hover:bg-danger/[0.16] active:bg-danger/[0.2];
+  }
+
+  /* Compact inline service-status strip primitives (44x44px mobile retry target). */
+  .status-banner {
+    @apply flex items-center justify-between gap-2.5 rounded-card px-3.5 py-2.5 ring-1 ring-inset;
+  }
+  .status-banner-icon {
+    @apply flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-warning/[0.12] ring-1 ring-inset ring-warning/20;
+  }
+  .status-banner-msg {
+    @apply break-words text-footnote font-medium leading-snug text-label;
+  }
+  .status-banner-sub {
+    @apply mt-0.5 break-words text-caption leading-snug text-label-2;
+  }
+  .status-banner-retry {
+    @apply btn btn-gray min-h-[44px] min-w-[44px] shrink-0 whitespace-nowrap px-3.5 py-2 text-footnote font-semibold;
   }
 
   /* --- Surfaces ---------------------------------------------------------- */
@@ -532,18 +545,6 @@
         transparent 100%
       );
   }
-
-  /* Children rise into place one after another. */
-  .stagger > * {
-    @apply animate-rise;
-  }
-  .stagger > *:nth-child(2) { animation-delay: 70ms; }
-  .stagger > *:nth-child(3) { animation-delay: 140ms; }
-  .stagger > *:nth-child(4) { animation-delay: 210ms; }
-  .stagger > *:nth-child(5) { animation-delay: 280ms; }
-  .stagger > *:nth-child(6) { animation-delay: 350ms; }
-  .stagger > *:nth-child(7) { animation-delay: 420ms; }
-  .stagger > *:nth-child(n + 8) { animation-delay: 490ms; }
 
   /* A light that passes over the most important button now and then. */
   .sheen {
@@ -1162,7 +1163,8 @@
   /* --- Controls ---------------------------------------------------------- */
   .search-field {
     @apply min-h-[48px] w-full rounded-[16px] bg-fill-2 py-2.5 pl-11 pr-11 text-body text-label placeholder:text-label-3
-           transition-[background-color,box-shadow] duration-500 ease-smooth focus:bg-fill-3;
+           transition-[background-color,box-shadow,opacity] duration-500 ease-smooth focus:bg-fill-3
+           disabled:cursor-not-allowed disabled:opacity-65;
     box-shadow: inset 0 0 0 1px var(--color-control-border);
   }
   .field {
@@ -1324,6 +1326,11 @@
 }
 .prose-hub pre {
   @apply overflow-x-auto rounded-[14px] bg-surface p-4 text-subhead;
+  touch-action: pan-x pan-y;
+}
+.overflow-x-auto,
+[data-horizontal-scroll] {
+  touch-action: pan-x pan-y;
 }
 .prose-hub pre code {
   @apply bg-transparent p-0;

@@ -44,6 +44,34 @@ function createStubDom() {
       this.isConnected = true;
       this.focused = false;
       this.attributes = new Map();
+      this.style = {};
+      this._textContent = "";
+    }
+    setAttribute(name, value) {
+      this.attributes.set(name, String(value));
+    }
+    getAttribute(name) {
+      return this.attributes.has(name) ? this.attributes.get(name) : null;
+    }
+    removeAttribute(name) {
+      this.attributes.delete(name);
+    }
+    get textContent() {
+      if (this.children.length === 0) return this._textContent;
+      return this.children
+        .map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent ?? ""))
+        .join("");
+    }
+    set textContent(val) {
+      this.children = [];
+      this._textContent = String(val ?? "");
+    }
+    insertBefore(child, ref) {
+      child.parentNode = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx === -1) this.children.push(child);
+      else this.children.splice(idx, 0, child);
+      return child;
     }
     appendChild(child) {
       child.parentNode = this;
@@ -101,9 +129,15 @@ function createStubDom() {
     HTMLIFrameElement: class extends StubNode {},
   };
 
+  const stubBody = new StubNode("body");
   const stubDocument = {
     nodeType: 9,
     createElement(tag) {
+      const node = new StubNode(tag);
+      node.ownerDocument = stubDocument;
+      return node;
+    },
+    createElementNS(_ns, tag) {
       const node = new StubNode(tag);
       node.ownerDocument = stubDocument;
       return node;
@@ -126,11 +160,12 @@ function createStubDom() {
     set activeElement(val) {
       activeElement = val;
     },
-    body: new StubNode("body"),
+    body: stubBody,
     defaultView: stubWindow,
     addEventListener() {},
     removeEventListener() {},
   };
+  stubBody.ownerDocument = stubDocument;
 
   return {
     StubNode,
@@ -639,4 +674,272 @@ test("shared 10-second undo duration governs default useUndoableDelete timing, T
   assert.match(sheetSrc, /import \{ UNDO_DELETE_DURATION_SECONDS \} from "\.\.\/utils\/undo"/);
   assert.match(sheetSrc, /seconds:\s*UNDO_DELETE_DURATION_SECONDS/);
   assert.doesNotMatch(sheetSrc, /5 seconds|5 δευτερόλεπτα/);
+});
+
+test("Toast Escape dismissal works on standard and action toasts and yields to inert modals unless focus is inside toast region", async () => {
+  const { Toast } = await server.ssrLoadModule("./src/components/Toast.tsx");
+  const { createRoot } = await import("react-dom/client");
+  const { act } = React;
+
+  await withStubDom(async (dom) => {
+    await withFakeClock(async (clock) => {
+      const container = dom.stubDocument.createElement("div");
+      const root = createRoot(container);
+
+      let closeCount = 0;
+      const onClose = () => {
+        closeCount += 1;
+      };
+
+      const dispatchKey = (key, extra = {}) => {
+        let prevented = false;
+        dom.stubWindow.dispatchEvent({
+          type: "keydown",
+          key,
+          repeat: false,
+          defaultPrevented: false,
+          ctrlKey: false,
+          metaKey: false,
+          altKey: false,
+          shiftKey: false,
+          ...extra,
+          preventDefault() {
+            prevented = true;
+            this.defaultPrevented = true;
+          },
+        });
+        return prevented;
+      };
+
+      // 1. Standard toast (no onUndo, no action) dismisses on Escape; Ctrl+Z is a no-op.
+      await act(async () => {
+        root.render(
+          React.createElement(Toast, {
+            toast: {
+              id: "std-1",
+              type: "info",
+              title: "Saved",
+              message: "Preferences updated",
+            },
+            onClose,
+          }),
+        );
+      });
+
+      assert.equal(dispatchKey("z", { ctrlKey: true }), false, "Ctrl+Z must not fire without onUndo");
+      assert.equal(closeCount, 0);
+
+      assert.equal(dispatchKey("Escape"), true, "Escape must dismiss standard toasts");
+      assert.equal(closeCount, 1);
+
+      // 2. Actionable toast (item.action, no onUndo) stays persistent by default and dismisses on Escape.
+      closeCount = 0;
+      await act(async () => {
+        root.render(
+          React.createElement(Toast, {
+            toast: {
+              id: "act-1",
+              type: "warning",
+              title: "Cleanup incomplete",
+              message: "Download still active.",
+              action: {
+                label: "Open Downloads",
+                onClick: () => {},
+              },
+            },
+            onClose,
+          }),
+        );
+      });
+
+      await act(async () => {
+        clock.advance(60_000);
+      });
+      assert.equal(closeCount, 0, "Actionable toast with omitted durationMs must not auto-dismiss");
+
+      assert.equal(dispatchKey("Escape"), true, "Escape must dismiss actionable toasts");
+      assert.equal(closeCount, 1);
+
+      // 3. When #root is inert (modal open) and focus is outside [data-toast-region='true'],
+      // Escape must NOT dismiss the toast so the modal owns Escape.
+      closeCount = 0;
+      dom.rootEl.inert = true;
+      const modalButton = dom.stubDocument.createElement("button");
+      dom.setActiveElement(modalButton);
+      assert.equal(
+        dispatchKey("Escape"),
+        false,
+        "Toast must ignore Escape when #root is inert and focus is inside the modal",
+      );
+      assert.equal(closeCount, 0);
+
+      // 4. When #root is inert and focus IS inside [data-toast-region='true'], Escape dismisses the toast.
+      const toastRegion = dom.stubDocument.createElement("div");
+      const toastActionBtn = dom.stubDocument.createElement("button");
+      toastRegion.appendChild(toastActionBtn);
+      dom.setToastRegions([toastRegion]);
+      dom.setActiveElement(toastActionBtn);
+      assert.equal(
+        dispatchKey("Escape"),
+        true,
+        "Toast must handle Escape when #root is inert and focus is inside [data-toast-region='true']",
+      );
+      assert.equal(closeCount, 1);
+
+      dom.rootEl.inert = false;
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  });
+});
+
+test("formatToastAnnouncement and Toast live announcements include action and undo labels with EN/EL localization and fallback", async () => {
+  const { Toast, formatToastAnnouncement } = await server.ssrLoadModule("./src/components/Toast.tsx");
+  const { LiveAnnouncerProvider } = await server.ssrLoadModule("./src/components/LiveAnnouncer.tsx");
+  const { default: i18n, en, el } = await server.ssrLoadModule("./src/i18n.ts");
+  const { createRoot } = await import("react-dom/client");
+  const { act } = React;
+
+  // Bilingual i18n keys exist and interpolate {{label}}.
+  assert.equal(en.common.toastActionAvailable, "Action available: {{label}}.");
+  assert.equal(el.common.toastActionAvailable, "Διαθέσιμη ενέργεια: {{label}}.");
+  assert.equal(
+    i18n.t("common.toastActionAvailable", { lng: "en", label: "Open Downloads" }),
+    "Action available: Open Downloads.",
+  );
+  assert.equal(
+    i18n.t("common.toastActionAvailable", { lng: "el", label: "Άνοιγμα Λήψεων" }),
+    "Διαθέσιμη ενέργεια: Άνοιγμα Λήψεων.",
+  );
+
+  // Standard toast without interactive controls remains unchanged.
+  assert.equal(
+    formatToastAnnouncement({ title: "Saved", message: "Done" }),
+    "Saved. Done",
+  );
+
+  // Action toast appends English fallback suffix by default and avoids double periods.
+  assert.equal(
+    formatToastAnnouncement({
+      title: "Cleanup incomplete",
+      message: "Download still active.",
+      action: { label: "Open Downloads", onClick: () => {} },
+    }),
+    "Cleanup incomplete. Download still active. Action available: Open Downloads.",
+  );
+
+  // Undo toast appends undoLabel when onUndo is present, and omits it when onUndo is absent.
+  assert.equal(
+    formatToastAnnouncement({
+      title: "Removed",
+      message: "Dune",
+      undoLabel: "Undo",
+      onUndo: () => {},
+    }),
+    "Removed. Dune. Action available: Undo.",
+  );
+  assert.equal(
+    formatToastAnnouncement({
+      title: "Removed",
+      message: "Dune",
+      undoLabel: "Undo",
+    }),
+    "Removed. Dune",
+  );
+
+  // Localized suffix (Greek) is respected via callback or preformatted string.
+  assert.equal(
+    formatToastAnnouncement(
+      {
+        title: "Αφαιρέθηκε",
+        message: "Dune",
+        undoLabel: "Αναίρεση",
+        onUndo: () => {},
+      },
+      (label) => i18n.t("common.toastActionAvailable", { lng: "el", label }),
+    ),
+    "Αφαιρέθηκε. Dune. Διαθέσιμη ενέργεια: Αναίρεση.",
+  );
+
+  // LiveAnnouncerProvider receives action.label and undoLabel from mounted Toast without raw keys.
+  await withStubDom(async (dom) => {
+    const container = dom.stubDocument.createElement("div");
+    dom.stubDocument.body.appendChild(container);
+    const root = createRoot(container);
+
+    const findByAttr = (node, attr, value) => {
+      const out = [];
+      if (node.getAttribute?.(attr) === value) out.push(node);
+      for (const child of node.children ?? []) {
+        out.push(...findByAttr(child, attr, value));
+      }
+      return out;
+    };
+
+    const renderWithAnnouncer = (toast) =>
+      React.createElement(
+        LiveAnnouncerProvider,
+        null,
+        React.createElement(Toast, { toast, onClose: () => {} }),
+      );
+
+    const prevLang = i18n.language;
+    try {
+      await act(async () => {
+        await i18n.changeLanguage("en");
+      });
+      await act(async () => {
+        root.render(
+          renderWithAnnouncer({
+            id: "ann-action",
+            type: "warning",
+            title: "Cleanup incomplete",
+            message: "Download still active.",
+            action: { label: "Report issue", onClick: () => {} },
+          }),
+        );
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 10));
+      });
+
+      const politeNode = findByAttr(dom.stubDocument.body, "data-live-announcer", "polite")[0];
+      assert.ok(politeNode, "Polite live region must be mounted");
+      assert.equal(
+        politeNode.textContent,
+        "Cleanup incomplete. Download still active. Action available: Report issue.",
+      );
+      assert.doesNotMatch(politeNode.textContent, /common\.toastActionAvailable/);
+
+      await act(async () => {
+        await i18n.changeLanguage("el");
+      });
+      await act(async () => {
+        root.render(
+          renderWithAnnouncer({
+            id: "ann-undo",
+            type: "info",
+            title: "Αφαιρέθηκε",
+            message: "Dune",
+            undoLabel: "Αναίρεση",
+            onUndo: () => {},
+          }),
+        );
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 10));
+      });
+      assert.equal(
+        politeNode.textContent,
+        "Αφαιρέθηκε. Dune. Διαθέσιμη ενέργεια: Αναίρεση.",
+      );
+      assert.doesNotMatch(politeNode.textContent, /common\.toastActionAvailable/);
+    } finally {
+      await act(async () => {
+        await i18n.changeLanguage(prevLang);
+        root.unmount();
+      });
+    }
+  });
 });

@@ -87,6 +87,7 @@ test("all non-text UI control pairings meet WCAG 2.1 AA SC 1.4.11 (>= 3.0:1)", (
   const warningAlertOnSurface = composite([...warningRgb, 0.1], surface);
   const warningBorder60 = [...warningRgb, 0.6];
   const warningHoverOnAlert = composite([...warningRgb, 0.15], warningAlertOnSurface);
+  const warningActiveOnAlert = composite([...warningRgb, 0.2], warningAlertOnSurface);
   const label = parseColor(colors.label.DEFAULT);
   const controlThumb = parseColor(colors.control.thumb);
   const controlBorder = parseColor(colors.control.border);
@@ -129,6 +130,7 @@ test("all non-text UI control pairings meet WCAG 2.1 AA SC 1.4.11 (>= 3.0:1)", (
 
   const retryRestTextRatio = contrastRatio(warning, warningAlertOnSurface);
   const retryHoverTextRatio = contrastRatio(warning, warningHoverOnAlert);
+  const retryActiveTextRatio = contrastRatio(warning, warningActiveOnAlert);
   assert.ok(
     retryRestTextRatio >= 4.5,
     `UsersTab Retry resting text contrast ${retryRestTextRatio.toFixed(2)}:1 is below 4.5:1`,
@@ -136,6 +138,10 @@ test("all non-text UI control pairings meet WCAG 2.1 AA SC 1.4.11 (>= 3.0:1)", (
   assert.ok(
     retryHoverTextRatio >= 4.5,
     `UsersTab Retry hover text contrast ${retryHoverTextRatio.toFixed(2)}:1 is below 4.5:1`,
+  );
+  assert.ok(
+    retryActiveTextRatio >= 4.5,
+    `UsersTab Retry active text contrast ${retryActiveTextRatio.toFixed(2)}:1 is below 4.5:1`,
   );
 });
 
@@ -182,6 +188,7 @@ test("interactive UI controls reference semantic control-border and focus-ring t
   assert.ok(retryBtnMatch, "Expected onRetryLibraries Retry button in UsersTab.tsx");
   assert.match(retryBtnMatch[1], /\bborder-warning\/60\b/);
   assert.match(retryBtnMatch[1], /\bhover:bg-warning\/15\b/);
+  assert.match(retryBtnMatch[1], /\bactive:bg-warning\/20\b/);
   assert.doesNotMatch(
     retryBtnMatch[1],
     /\bborder-warning\/45\b/,
@@ -191,5 +198,10 @@ test("interactive UI controls reference semantic control-border and focus-ring t
     retryBtnMatch[1],
     /\bhover:bg-warning\/25\b/,
     "UsersTab Retry button must not use hover:bg-warning/25 over bg-warning/[0.1]",
+  );
+  assert.doesNotMatch(
+    retryBtnMatch[1],
+    /\bactive:bg-warning\/25\b/,
+    "UsersTab Retry button must not use active:bg-warning/25 over bg-warning/[0.1]",
   );
 });

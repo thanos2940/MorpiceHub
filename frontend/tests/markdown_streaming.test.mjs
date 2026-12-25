@@ -641,7 +641,9 @@ test("Markdown renders Setext headings, indented code blocks, task list checkbox
 
   // Safe image rendered, unsafe image dropped
   assert.ok(
-    html.includes('<img src="/hub/poster.png" alt="Poster" title="Cover"/>'),
+    html.includes(
+      '<img src="/hub/poster.png" alt="Poster" title="Cover" loading="lazy" decoding="async" fetchpriority="low" class="max-w-full h-auto rounded-xl"/>',
+    ),
     `Missing safe image in: ${html}`,
   );
   assert.ok(!html.includes("Blocked"), "Unsafe image must be dropped");
@@ -703,8 +705,8 @@ test("Markdown wraps tables in a horizontal scroll container with edge fades and
 
   assert.match(
     streamingHtml,
-    /<div class="prose-table-wrap relative max-w-full"><div class="prose-table-scroll overflow-x-auto overscroll-x-contain scrollbar-none"><table>/,
-    "Table must be wrapped in .prose-table-wrap and .prose-table-scroll",
+    /<div class="prose-table-wrap relative max-w-full"><div tabindex="0" role="region" aria-label="Scrollable table" class="prose-table-scroll overflow-x-auto overscroll-x-contain scrollbar-none rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring focus-visible:ring-offset-2 focus-visible:ring-offset-canvas"><table>/,
+    "Table must be wrapped in .prose-table-wrap and keyboard-focusable .prose-table-scroll region",
   );
   assert.match(
     streamingHtml,

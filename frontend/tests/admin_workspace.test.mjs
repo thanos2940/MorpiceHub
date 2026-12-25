@@ -201,13 +201,13 @@ test("Admin.tsx merges server health & load metrics and gates usePolling to live
   );
   assert.match(
     admin,
-    /usePolling\(pollSummary,\s*\{\s*activeMs:\s*SUMMARY_POLL_MS,\s*enabled:\s*!sessionExpired,\s*\}\)/,
-    "Admin.tsx must poll lightweight summary via usePolling on a 60-second cadence and pause on sessionExpired",
+    /const pollShell = useCallback\([\s\S]*?if \(tabRef\.current === "streams"\) \{\s*await loadOverview\(false, signal, "await"\);\s*\} else \{\s*await loadSummary\(false, signal, "await"\);\s*\}/,
+    "Admin.tsx must unify shell polling so streams polls overview and all other tabs poll lightweight summary",
   );
   assert.match(
     admin,
-    /usePolling\(pollOverview,\s*\{\s*activeMs:\s*OVERVIEW_POLL_MS,\s*enabled:\s*tab === "streams" && !sessionExpired,\s*\}\)/,
-    "Admin.tsx must gate full overview polling strictly to StreamsTab and pause on sessionExpired",
+    /usePolling\(pollShell,\s*\{\s*activeMs:\s*SUMMARY_POLL_MS,\s*enabled:\s*!sessionExpired,\s*\}\)/,
+    "Admin.tsx must run a single 60-second shell poller via usePolling and pause on sessionExpired",
   );
 
   // Extract downloads and streams branches inside loadTab and verify neither calls api.adminOverview.
@@ -842,21 +842,16 @@ test("non-Streams Admin tabs and handlers never invoke api.adminOverview or load
   const prefetch = readSrc("prefetch.ts");
   const prefetchAdmin = readSrc("prefetchAdmin.ts");
 
-  // The /admin boot prefetch must call api.adminSummary, never api.adminOverview.
   assert.doesNotMatch(
     prefetch,
     /api\.adminOverview/,
-    "prefetch.ts must not call api.adminOverview on /admin boot",
+    "prefetch.ts must not call api.adminOverview directly",
   );
-  assert.doesNotMatch(
-    prefetchAdmin,
-    /api\.adminOverview/,
-    "prefetchAdmin.ts must not call api.adminOverview on /admin boot",
-  );
+  // Only tab === "streams" may prefetch api.adminOverview; all other Admin tabs prefetch api.adminSummary.
   assert.match(
     prefetchAdmin,
-    /function enqueueAdminTabDataTasks[^{]*\{\s*tasks\.push\(api\.adminSummary\(\)\.catch/,
-    "prefetchAdmin.ts must prefetch api.adminSummary() on /admin boot",
+    /function enqueueAdminTabDataTasks[^{]*\{\s*if \(tab === "streams"\) \{\s*tasks\.push\(\s*api\.adminOverview\(\)\.catch\(\(\) => undefined\),\s*api\.adminSessions\(\)\.catch\(\(\) => undefined\),\s*\);\s*return;\s*\}\s*tasks\.push\(api\.adminSummary\(\)\.catch/,
+    "prefetchAdmin.ts must prefetch api.adminOverview() + api.adminSessions() only for streams and api.adminSummary() for all other tabs",
   );
 
   // Every direct call to loadOverview in Admin.tsx must be gated to StreamsTab.

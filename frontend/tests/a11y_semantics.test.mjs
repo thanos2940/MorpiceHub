@@ -190,11 +190,11 @@ test("Zero raw behavior: smooth literals remain in frontend/src and scroll helpe
   assert.match(readSrc("components/DebouncedSearchInput.tsx"), /scrollElementIntoView\(/);
 });
 
-test("ChatHistorySidebar and ChatHistorySheet expose aria-current and touch-safe delete control", () => {
+test("ChatHistorySidebar and ChatHistoryContent expose aria-current and touch-safe delete control", () => {
   const chat = readSrc("pages/Chat.tsx");
   const sheet = readSrc("components/ChatHistorySheet.tsx");
   const sidebarStart = chat.indexOf("export const ChatHistorySidebar");
-  const sheetStart = sheet.indexOf("export const ChatHistorySheet");
+  const sheetStart = sheet.indexOf("export const ChatHistoryContent");
   assert.ok(sidebarStart !== -1 && sheetStart !== -1);
 
   const sidebarSrc = chat.slice(sidebarStart, sidebarStart + 6000);
@@ -213,7 +213,7 @@ test("ChatHistorySidebar and ChatHistorySheet expose aria-current and touch-safe
   assert.match(
     sheetSrc,
     /aria-current=\{current \? "(?:true|page)" : undefined\}/,
-    "ChatHistorySheet active conversation button must set aria-current",
+    "ChatHistoryContent active conversation button must set aria-current",
   );
 });
 
@@ -297,4 +297,23 @@ test("Toast Undo button and OfflineBanner Retry button meet 44px touch target fl
     /(?:\bhit-44\b|\bmin-h-11\b|\bmin-h-\[44px\])/,
     "OfflineBanner Retry button must include hit-44 or 44px min-height",
   );
+});
+
+test("MarkdownTableScroll is keyboard focusable with localized region semantics and focus ring", () => {
+  const tableScroll = readSrc("components/MarkdownTableScroll.tsx");
+  assert.match(
+    tableScroll,
+    /t\("chat\.scrollableTable",\s*"Scrollable table"\)/,
+    "MarkdownTableScroll.tsx must localize chat.scrollableTable with an SSR fallback",
+  );
+  assert.match(
+    tableScroll,
+    /<div[\s\S]*?tabIndex=\{0\}[\s\S]*?role="region"[\s\S]*?aria-label=\{tableLabel\}[\s\S]*?prose-table-scroll[\s\S]*?focus-visible:ring-2[\s\S]*?focus-visible:ring-focus-ring/,
+    "MarkdownTableScroll.tsx scroll container must expose tabIndex={0}, role=region, localized aria-label, and focus-visible ring classes",
+  );
+
+  const i18n = readSrc("i18n.ts");
+  for (const token of ["Scrollable table", "Κυλιόμενος πίνακας"]) {
+    assert.ok(i18n.includes(token), `i18n.ts must contain bilingual string: ${token}`);
+  }
 });

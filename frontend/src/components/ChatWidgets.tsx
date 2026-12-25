@@ -1,6 +1,7 @@
 import { memo, Suspense, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Link } from "react-router-dom";
+
+import { ChatLink } from "./ChatNavigationContext";
 
 import {
   api,
@@ -915,22 +916,22 @@ function PlaybackWidget({ widget }: { widget: PlaybackData }) {
 
   return (
     <section className="rounded-card bg-surface p-4 animate-fade-up">
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex min-w-0 items-start gap-2.5">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between sm:gap-3">
+        <div className="flex min-w-0 flex-1 items-start gap-2.5">
           <span className={`icon-tile ${tileTone}`}>
             <TvIcon className="h-[18px] w-[18px]" />
           </span>
-          <div className="min-w-0">
-            <h2 className="truncate text-body font-semibold text-label" title={widget.title}>
+          <div className="min-w-0 flex-1">
+            <h2 className="line-clamp-2 break-words text-body font-semibold text-label" title={widget.title}>
               {widget.title}
             </h2>
-            <p className="mt-0.5 text-footnote text-label-2">
+            <p className="mt-0.5 break-words text-footnote text-label-2">
               {[widget.player, stateLabel].filter(Boolean).join(" · ")}
             </p>
           </div>
         </div>
 
-        <span className={`tag shrink-0 ${pillTone}`}>
+        <span className={`tag tag-wrap self-start sm:shrink-0 ${pillTone}`}>
           {widget.is_transcoding
             ? t("chat.widgets.transcoding")
             : t("chat.widgets.directPlay")}
@@ -957,14 +958,14 @@ function PlaybackWidget({ widget }: { widget: PlaybackData }) {
       )}
 
       {widget.guide_id && (
-        <Link
+        <ChatLink
           to={`/guides/${widget.guide_id}`}
           aria-label={`${t("chat.widgets.openGuide")} — ${widget.title}`}
           className="btn btn-sm btn-tinted mt-3 inline-flex gap-1.5"
         >
           <span>{t("chat.widgets.openGuide")}</span>
           <ChevronRight className="h-3.5 w-3.5" />
-        </Link>
+        </ChatLink>
       )}
     </section>
   );
@@ -1559,13 +1560,13 @@ function PlaybackHistoryWidget({
                 })}
               </p>
               {checkup.guide_id && (
-                <Link
+                <ChatLink
                   to={`/guides/${checkup.guide_id}`}
                   className="btn mt-2 inline-flex min-h-[44px] gap-1 bg-warning/15 px-3 text-footnote text-warning hover:bg-warning/[0.18] active:bg-warning/20"
                 >
                   <span>{t("chat.widgets.openGuide", { defaultValue: "View fix guide" })}</span>
                   <ChevronRight className="h-3.5 w-3.5" />
-                </Link>
+                </ChatLink>
               )}
             </div>
           </div>

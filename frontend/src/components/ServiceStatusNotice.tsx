@@ -1,11 +1,15 @@
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
+import {
+  resolveStatusBanner,
+  type ResolvedStatusBanner,
+  type ServiceNoticeKind,
+} from "../utils/maintenanceDegraded";
 import { EmptyState } from "./EmptyState";
 import { AlertIcon, WrenchIcon } from "./Icons";
-import { InlineErrorBanner } from "./InlineErrorBanner";
 
-export type ServiceNoticeKind = "maintenance" | "degraded";
+export { resolveStatusBanner, type ResolvedStatusBanner, type ServiceNoticeKind };
 export type ServiceNoticePrecedence = "error" | "maintenance" | "degraded" | "empty";
 
 /**
@@ -32,6 +36,7 @@ export interface ServiceStatusNoticeProps {
   variant: "banner" | "empty";
   title?: string;
   message: string;
+  submessage?: string;
   onRetry?: () => void;
   retryLabel?: string;
   retrying?: boolean;
@@ -45,6 +50,7 @@ export function ServiceStatusNotice({
   variant,
   title,
   message,
+  submessage,
   onRetry,
   retryLabel,
   retrying = false,
@@ -55,39 +61,33 @@ export function ServiceStatusNotice({
   const { t } = useTranslation();
   const isMaintenance = kind === "maintenance";
   const StatusIcon = isMaintenance ? WrenchIcon : AlertIcon;
+  const BannerIcon = kind === "maintenance" || kind === "mixed" ? WrenchIcon : AlertIcon;
 
   if (variant === "banner") {
-    if (!isMaintenance && onRetry) {
-      return (
-        <InlineErrorBanner
-          message={message}
-          onRetry={onRetry}
-          retryLabel={retryLabel}
-          retrying={retrying}
-          className={className}
-        />
-      );
-    }
-
     return (
       <div
         role={isMaintenance ? "status" : "alert"}
-        className={`flex flex-col items-stretch gap-3 rounded-card px-4 py-3 ring-1 ring-inset sm:flex-row sm:items-center sm:justify-between ${
+        className={`status-banner ${
           isMaintenance
             ? "bg-warning/[0.08] ring-warning/20"
             : "bg-warning/[0.1] ring-warning/25"
         }${className ? ` ${className}` : ""}`}
       >
-        <div className="flex min-w-0 items-start gap-2.5 text-subhead text-label sm:items-center">
-          <StatusIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning sm:mt-0" />
-          <span className="min-w-0 break-words">{message}</span>
+        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+          <span aria-hidden="true" className="status-banner-icon">
+            <BannerIcon className="h-4 w-4 text-warning" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="status-banner-msg">{message}</p>
+            {submessage && <p className="status-banner-sub">{submessage}</p>}
+          </div>
         </div>
         {onRetry && (
           <button
             type="button"
             disabled={retrying}
             onClick={onRetry}
-            className="btn btn-sm btn-gray shrink-0 w-full sm:w-auto"
+            className="status-banner-retry"
           >
             {retryLabel ?? t("common.retry")}
           </button>

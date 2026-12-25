@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from datetime import timedelta
 
 import pytest
@@ -11,7 +12,11 @@ from fastapi.testclient import TestClient
 from sqlmodel import Session
 
 from app import subtitles
-from app.integrations.base import set_service_maintenance
+from app.integrations.base import (
+    CircuitBreakerOpenError,
+    ServiceMaintenanceError,
+    set_service_maintenance,
+)
 from app.integrations.omnisub import (
     OmnisubCircuitBreakerOpenError,
     OmnisubError,
@@ -343,3 +348,143 @@ def test_post_cancel_all_fail_maintenance_returns_503_and_no_db_changes(
     db.expire_all()
     for r in rows:
         assert db.get(SubtitleRequest, r.id).status == "queued"
+
+
+# --------------------------------------------------------------------------
+# 3. Consolidated router error handling: warning logs & bare fallback errors
+# --------------------------------------------------------------------------
+
+
+def test_omnisub_error_warning_logging_differs_between_lookup_and_mutations(
+    as_viewer: TestClient,
+    viewer: User,
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    monkeypatch.setattr(omnisub, "base_url", "http://omnisub.test:8000")
+
+    async def fail_lookup(*_args, **_kwargs):
+        raise OmnisubError("upstream_boom", "lookup exploded", status_code=500)
+
+    async def fail_submit(*_args, **_kwargs):
+        raise OmnisubError("upstream_boom", "request exploded", status_code=500)
+
+    async def fail_cancel(*_args, **_kwargs):
+        raise OmnisubError("upstream_boom", "cancel exploded", status_code=500)
+
+    monkeypatch.setattr(subtitles, "lookup", fail_lookup)
+    monkeypatch.setattr(subtitles, "submit", fail_submit)
+    monkeypatch.setattr(subtitles, "cancel_request", fail_cancel)
+
+    payload = {
+        "media_type": "movie",
+        "title": "Arrival",
+        "year": 2016,
+        "tmdb_id": 329865,
+    }
+    row = _stale_row(viewer, "od-warn-1", season=None, status="queued")
+    row.media_type = "movie"
+    row.tmdb_id = 329865
+    row.tvdb_id = None
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+
+    with caplog.at_level(logging.WARNING, logger="app.routers.subtitles"):
+        r_lookup = as_viewer.post("/api/subtitles/lookup", json=payload)
+        assert r_lookup.status_code == 502
+        assert r_lookup.json()["detail"]["code"] == "upstream_boom"
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+        caplog.clear()
+        r_req = as_viewer.post("/api/subtitles/request", json=payload)
+        assert r_req.status_code == 502
+        assert r_req.json()["detail"]["code"] == "upstream_boom"
+        req_warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(req_warnings) == 1
+        assert "Subtitle request by" in req_warnings[0].getMessage()
+
+        caplog.clear()
+        r_cancel = as_viewer.post(f"/api/subtitles/{row.id}/cancel")
+        assert r_cancel.status_code == 502
+        assert r_cancel.json()["detail"]["code"] == "upstream_boom"
+        cancel_warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(cancel_warnings) == 1
+        assert "Subtitle cancel by" in cancel_warnings[0].getMessage()
+
+
+def test_bare_maintenance_and_breaker_errors_map_to_503_across_routes(
+    as_viewer: TestClient,
+    viewer: User,
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    monkeypatch.setattr(omnisub, "base_url", "http://omnisub.test:8000")
+
+    payload = {
+        "media_type": "movie",
+        "title": "Arrival",
+        "year": 2016,
+        "tmdb_id": 329865,
+    }
+    row = _stale_row(viewer, "od-bare-1", season=None, status="queued")
+    row.media_type = "movie"
+    row.tmdb_id = 329865
+    row.tvdb_id = None
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+
+    async def bare_maintenance(*_args, **_kwargs):
+        raise ServiceMaintenanceError("omnisub")
+
+    monkeypatch.setattr(subtitles, "lookup", bare_maintenance)
+    monkeypatch.setattr(subtitles, "submit", bare_maintenance)
+    monkeypatch.setattr(subtitles, "cancel_request", bare_maintenance)
+
+    with caplog.at_level(logging.INFO, logger="app.routers.subtitles"):
+        for path, body in (
+            ("/api/subtitles/lookup", payload),
+            ("/api/subtitles/request", payload),
+            (f"/api/subtitles/{row.id}/cancel", None),
+        ):
+            res = as_viewer.post(path, json=body) if body is not None else as_viewer.post(path)
+            assert res.status_code == 503
+            assert res.json()["detail"]["code"] == "maintenance"
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+        info_messages = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+        assert any("Subtitle lookup by" in m and "skipped:" in m for m in info_messages)
+        assert any("Subtitle request by" in m and "skipped:" in m for m in info_messages)
+        assert any("Subtitle cancel by" in m and "skipped:" in m for m in info_messages)
+
+    async def bare_breaker(*_args, **_kwargs):
+        raise CircuitBreakerOpenError("omnisub", retry_after=23)
+
+    monkeypatch.setattr(subtitles, "lookup", bare_breaker)
+    monkeypatch.setattr(subtitles, "submit", bare_breaker)
+    monkeypatch.setattr(subtitles, "cancel_request", bare_breaker)
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="app.routers.subtitles"):
+        for path, body in (
+            ("/api/subtitles/lookup", payload),
+            ("/api/subtitles/request", payload),
+            (f"/api/subtitles/{row.id}/cancel", None),
+        ):
+            res = as_viewer.post(path, json=body) if body is not None else as_viewer.post(path)
+            assert res.status_code == 503
+            assert res.headers.get("retry-after") == "23"
+            assert res.json()["detail"]["code"] == "unreachable"
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+def test_lookup_and_request_item_validation_422_passes_through(
+    as_viewer: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(omnisub, "base_url", "http://omnisub.test:8000")
+    missing_tmdb = {"media_type": "movie", "title": "Arrival"}
+    assert as_viewer.post("/api/subtitles/lookup", json=missing_tmdb).status_code == 422
+    assert as_viewer.post("/api/subtitles/request", json=missing_tmdb).status_code == 422
