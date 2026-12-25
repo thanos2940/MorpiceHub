@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * Generates `frontend/dist/precache-manifest.json` listing all built assets
- * under `dist/assets` so the service worker can precache every lazy route,
- * shared chunk, widget chunk, guide scene, and guide locale for full offline use.
+ * under `dist/assets` so the service worker can use it as an active-asset
+ * allowlist when pruning stale chunks from `IMMUTABLE_ASSETS_CACHE` on activate.
  *
  * Emits scope-relative paths (`assets/<file>`) so the manifest stays
  * subpath-agnostic under both `/` and `/hub/`.

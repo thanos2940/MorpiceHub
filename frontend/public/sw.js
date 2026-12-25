@@ -48,7 +48,7 @@ function normalizePathname(urlOrPath) {
   }
 }
 
-// Install: precache core app shell in CACHE_NAME and hashed Vite bundles in IMMUTABLE_ASSETS_CACHE.
+// Install: precache core app shell in CACHE_NAME and entry bundles from index.html in IMMUTABLE_ASSETS_CACHE.
 self.addEventListener("install", (event) => {
   event.waitUntil(
     Promise.all([caches.open(CACHE_NAME), caches.open(IMMUTABLE_ASSETS_CACHE)]).then(
@@ -81,17 +81,16 @@ self.addEventListener("install", (event) => {
           })
         );
 
-        // 2. Discover and precache entry JS/CSS bundles referenced in index.html
+        // 2. Discover and precache entry JS/CSS bundles referenced in index.html.
         // Store content-hashed /assets/ bundles in IMMUTABLE_ASSETS_CACHE and skip
-        // entries already cached from a previous deploy.
-        const cachedBundleUrls = new Set();
+        // entries already cached from a previous deploy. Lazy route, widget, and
+        // guide chunks are cached on demand by the runtime cache-first fetch handler.
         try {
           if (indexResponse && indexResponse.ok) {
             const htmlText = await indexResponse.clone().text();
             const bundleUrls = extractBundleUrls(htmlText);
             await Promise.all(
               Array.from(bundleUrls).map(async (bundleUrl) => {
-                cachedBundleUrls.add(bundleUrl);
                 try {
                   const existing = await assetsCache.match(bundleUrl);
                   if (!existing) {
@@ -105,50 +104,6 @@ self.addEventListener("install", (event) => {
           }
         } catch (err) {
           console.warn("[SW] Could not parse index.html for bundle precaching", err);
-        }
-
-        // 3. Precache all remaining lazy route, shared, widget, and guide chunks
-        // listed in the build-generated precache-manifest.json so every tab and guide
-        // works offline without having been visited online first.
-        try {
-          if (typeof fetch === "function") {
-            const manifestRes = await fetch(`${SCOPE_PATH}/precache-manifest.json`, {
-              cache: "reload",
-            });
-            if (manifestRes && manifestRes.ok) {
-              const manifest = await manifestRes.json();
-              const entries = Array.isArray(manifest)
-                ? manifest
-                : manifest && Array.isArray(manifest.assets)
-                  ? manifest.assets
-                  : [];
-              const toCache = entries
-                .filter((entry) => typeof entry === "string" && entry.length > 0)
-                .map((entry) =>
-                  entry.startsWith("/") ? entry : `${SCOPE_PATH}/${entry.replace(/^\.?\//, "")}`
-                )
-                .filter((url) => !cachedBundleUrls.has(url));
-
-              await Promise.all(
-                toCache.map(async (assetUrl) => {
-                  try {
-                    if (isImmutableAssetPath(assetUrl)) {
-                      const existing = await assetsCache.match(assetUrl);
-                      if (!existing) {
-                        await assetsCache.add(assetUrl);
-                      }
-                    } else {
-                      await cache.add(assetUrl);
-                    }
-                  } catch (err) {
-                    console.warn("[SW] Could not precache manifest asset", assetUrl, err);
-                  }
-                })
-              );
-            }
-          }
-        } catch (err) {
-          console.warn("[SW] Could not load precache-manifest.json", err);
         }
       }
     )
@@ -167,13 +122,15 @@ self.addEventListener("activate", (event) => {
           .map((key) => caches.delete(key))
       );
 
-      // Bound IMMUTABLE_ASSETS_CACHE size by pruning oldest entries while keeping active entry bundles.
+      // Prune stale IMMUTABLE_ASSETS_CACHE entries absent from the active build
+      // manifest and index.html first so unchanged lazy chunks survive across
+      // deploys, then apply FIFO eviction only if remaining entries exceed cap.
       try {
         const assetsCache = await caches.open(IMMUTABLE_ASSETS_CACHE);
         if (assetsCache && typeof assetsCache.keys === "function") {
           const cachedRequests = await assetsCache.keys();
-          if (cachedRequests.length > MAX_IMMUTABLE_ASSETS_ENTRIES) {
-            const activeBundlePaths = new Set();
+          if (cachedRequests.length > 0) {
+            const activeIndexPaths = new Set();
             try {
               const shellCache = await caches.open(CACHE_NAME);
               const cachedIndex =
@@ -182,25 +139,80 @@ self.addEventListener("activate", (event) => {
               if (cachedIndex && typeof cachedIndex.clone === "function") {
                 const htmlText = await cachedIndex.clone().text();
                 for (const bundleUrl of extractBundleUrls(htmlText)) {
-                  activeBundlePaths.add(normalizePathname(bundleUrl));
+                  activeIndexPaths.add(normalizePathname(bundleUrl));
                 }
               }
             } catch (err) {
               console.warn("[SW] Could not read active bundles for pruning", err);
             }
 
-            let excess = cachedRequests.length - MAX_IMMUTABLE_ASSETS_ENTRIES;
-            const toDelete = [];
-            for (const req of cachedRequests) {
-              if (excess <= 0) break;
+            const hasNonEntryCachedAssets = cachedRequests.some((req) => {
               const reqUrl = typeof req === "string" ? req : req.url;
-              if (activeBundlePaths.has(normalizePathname(reqUrl))) {
-                continue;
+              return !activeIndexPaths.has(normalizePathname(reqUrl));
+            });
+
+            const activeManifestPaths = new Set();
+            if (hasNonEntryCachedAssets && typeof fetch === "function") {
+              try {
+                const manifestRes = await fetch(`${SCOPE_PATH}/precache-manifest.json`, {
+                  cache: "reload",
+                });
+                if (manifestRes && manifestRes.ok) {
+                  const manifest = await manifestRes.json();
+                  const entries = Array.isArray(manifest)
+                    ? manifest
+                    : manifest && Array.isArray(manifest.assets)
+                      ? manifest.assets
+                      : [];
+                  for (const entry of entries) {
+                    if (typeof entry !== "string" || entry.length === 0) continue;
+                    const resolvedUrl = entry.startsWith("/")
+                      ? entry
+                      : `${SCOPE_PATH}/${entry.replace(/^\.?\//, "")}`;
+                    activeManifestPaths.add(normalizePathname(resolvedUrl));
+                  }
+                }
+              } catch (err) {
+                console.warn("[SW] Could not load precache-manifest.json for pruning", err);
               }
-              toDelete.push(req);
-              excess -= 1;
             }
-            await Promise.all(toDelete.map((req) => assetsCache.delete(req)));
+
+            let remainingRequests = cachedRequests;
+            if (activeManifestPaths.size > 0) {
+              const activeAssetPaths = new Set([...activeIndexPaths, ...activeManifestPaths]);
+              const staleToDelete = [];
+              const kept = [];
+              for (const req of cachedRequests) {
+                const reqUrl = typeof req === "string" ? req : req.url;
+                const reqPath = normalizePathname(reqUrl);
+                if (isImmutableAssetPath(reqPath) && !activeAssetPaths.has(reqPath)) {
+                  staleToDelete.push(req);
+                } else {
+                  kept.push(req);
+                }
+              }
+              if (staleToDelete.length > 0) {
+                await Promise.all(staleToDelete.map((req) => assetsCache.delete(req)));
+              }
+              remainingRequests = kept;
+            }
+
+            if (remainingRequests.length > MAX_IMMUTABLE_ASSETS_ENTRIES) {
+              let excess = remainingRequests.length - MAX_IMMUTABLE_ASSETS_ENTRIES;
+              const fifoToDelete = [];
+              for (const req of remainingRequests) {
+                if (excess <= 0) break;
+                const reqUrl = typeof req === "string" ? req : req.url;
+                if (activeIndexPaths.has(normalizePathname(reqUrl))) {
+                  continue;
+                }
+                fifoToDelete.push(req);
+                excess -= 1;
+              }
+              if (fifoToDelete.length > 0) {
+                await Promise.all(fifoToDelete.map((req) => assetsCache.delete(req)));
+              }
+            }
           }
         }
       } catch (err) {
