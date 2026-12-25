@@ -20,8 +20,8 @@ const chatPageSrc = fs.readFileSync(
   path.resolve(__dirname, "../src/pages/Chat.tsx"),
   "utf8",
 );
-const chatWidgetsSrc = fs.readFileSync(
-  path.resolve(__dirname, "../src/components/ChatWidgets.tsx"),
+const chatMediaStatusWidgetsSrc = fs.readFileSync(
+  path.resolve(__dirname, "../src/components/chat/ChatMediaStatusWidgets.tsx"),
   "utf8",
 );
 
@@ -42,7 +42,8 @@ const {
   stripDiacritics,
 } = await server.ssrLoadModule("./src/utils/media.ts");
 const { default: i18n } = await server.ssrLoadModule("./src/i18n.ts");
-const { ChatWidgets } = await server.ssrLoadModule("./src/components/ChatWidgets.tsx");
+const { ChatWidgets, preloadAllUserChatWidgets } = await server.ssrLoadModule("./src/components/ChatWidgets.tsx");
+await preloadAllUserChatWidgets();
 const { classifyOptionIntent, isOtherOption, matchesOwnerOption, resolveEscalationPrompt } =
   await server.ssrLoadModule("./src/utils/chatOptions.ts");
 const {
@@ -588,10 +589,10 @@ test("appendUniqueWidget suppresses exact duplicates across key orders and prese
 });
 
 test("MediaStatusWidget and DownloadsWidget wrap download ETA and speed metadata without truncating", () => {
-  const mediaStatusStart = chatWidgetsSrc.indexOf("function MediaStatusWidget(");
-  const mediaStatusEnd = chatWidgetsSrc.indexOf("function QuotaWatchlistWidget(");
-  assert.ok(mediaStatusStart !== -1 && mediaStatusEnd > mediaStatusStart, "MediaStatusWidget block must exist");
-  const mediaStatusSrc = chatWidgetsSrc.slice(mediaStatusStart, mediaStatusEnd);
+  const mediaStatusStart = chatMediaStatusWidgetsSrc.indexOf("function MediaStatusWidget(");
+  const downloadsStart = chatMediaStatusWidgetsSrc.indexOf("function DownloadsWidget(");
+  assert.ok(mediaStatusStart !== -1 && downloadsStart > mediaStatusStart, "MediaStatusWidget block must exist");
+  const mediaStatusSrc = chatMediaStatusWidgetsSrc.slice(mediaStatusStart, downloadsStart);
 
   assert.match(
     mediaStatusSrc,
@@ -609,10 +610,8 @@ test("MediaStatusWidget and DownloadsWidget wrap download ETA and speed metadata
     "MediaStatusWidget percentage readout should remain shrink-0",
   );
 
-  const downloadsStart = chatWidgetsSrc.indexOf("function DownloadsWidget(");
-  const downloadsEnd = chatWidgetsSrc.indexOf("function PlaybackWidget(");
-  assert.ok(downloadsStart !== -1 && downloadsEnd > downloadsStart, "DownloadsWidget block must exist");
-  const downloadsSrc = chatWidgetsSrc.slice(downloadsStart, downloadsEnd);
+  assert.ok(downloadsStart !== -1, "DownloadsWidget block must exist");
+  const downloadsSrc = chatMediaStatusWidgetsSrc.slice(downloadsStart);
 
   assert.match(
     downloadsSrc,

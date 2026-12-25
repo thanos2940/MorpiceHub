@@ -126,6 +126,27 @@ const warmConfirmationCards = () =>
   void import("../components/ChatConfirmationCards").catch(() => undefined);
 const warmChatHistorySheet = () =>
   void import("../components/ChatHistorySheet").catch(() => undefined);
+
+function warmOverlayChunksForMessages(items: ReadonlyArray<{ widgets?: ChatWidget[]; confirmations?: Confirmation[] }>) {
+  let hasWidgets = false;
+  let hasAdminWidgets = false;
+  let hasConfirmations = false;
+  for (const item of items) {
+    if (item.widgets && item.widgets.length > 0) {
+      hasWidgets = true;
+      if (!hasAdminWidgets && item.widgets.some((w) => w.kind.startsWith("admin_"))) {
+        hasAdminWidgets = true;
+      }
+    }
+    if (item.confirmations && item.confirmations.length > 0) {
+      hasConfirmations = true;
+    }
+    if (hasWidgets && hasAdminWidgets && hasConfirmations) break;
+  }
+  if (hasWidgets) warmChatWidgets();
+  if (hasAdminWidgets) warmAdminChatWidgets();
+  if (hasConfirmations) warmConfirmationCards();
+}
 import {
   ChunkErrorBoundary,
   retryableLazy,
@@ -1885,6 +1906,8 @@ const ChatPage = memo(function ChatPage({
           break;
 
         case "widget":
+          warmChatWidgets();
+          if (event.widget.kind.startsWith("admin_")) warmAdminChatWidgets();
           flushPendingText(assistantMessageId);
           targetPatch((m) => {
             const existing = m.widgets ?? [];
@@ -1903,6 +1926,7 @@ const ChatPage = memo(function ChatPage({
           break;
 
         case "confirmation":
+          warmConfirmationCards();
           flushPendingText(assistantMessageId);
           targetPatch((m) => {
             const existing = m.confirmations ?? [];
@@ -2082,9 +2106,6 @@ const ChatPage = memo(function ChatPage({
       setShowHistory(false);
       scrollFollowRef.current = requestFollowState(scrollFollowRef.current);
       warmMarkdown();
-      warmChatWidgets();
-      if (isAdminRef.current) warmAdminChatWidgets();
-      warmConfirmationCards();
       void loadMediaHelpers().catch(() => undefined);
 
       const assistantId = extra?.retryMessageId ?? nextId();
@@ -2412,9 +2433,6 @@ const ChatPage = memo(function ChatPage({
     scrollFollowRef.current = openConversationScrollState();
     syncChatUrl(id);
     warmMarkdown();
-    warmChatWidgets();
-    if (isAdminRef.current) warmAdminChatWidgets();
-    warmConfirmationCards();
     void loadMediaHelpers().catch(() => undefined);
 
     const historyNotices: HydrateConfirmationNotices = {
@@ -2433,6 +2451,7 @@ const ChatPage = memo(function ChatPage({
       const hydratedMessages = conversation.messages.map((m) =>
         mapHistoryMessage(m, historyNotices),
       );
+      warmOverlayChunksForMessages(hydratedMessages);
       messagesRef.current = hydratedMessages;
       setMessages(hydratedMessages);
       return hydratedMessages;
@@ -2557,6 +2576,7 @@ const ChatPage = memo(function ChatPage({
       setHasMoreMessages(nextHasMore);
       setNextBeforeId(page.next_before_id ?? null);
       if (earlierMessages.length > 0) {
+        warmOverlayChunksForMessages(earlierMessages);
         messagesRef.current = [...earlierMessages, ...messagesRef.current];
         setMessages((prev) => [...earlierMessages, ...prev]);
         for (const { messageId, token } of collectReconcilingConfirmations(earlierMessages)) {
