@@ -84,10 +84,12 @@ import {
   HistoryIcon,
   LightbulbIcon,
   PlayIcon,
+  PulseDots,
   SendIcon,
   SparklesIcon,
   Spinner,
   StopIcon,
+  SubtitlesIcon,
   TrashIcon,
   WrenchIcon,
   XIcon,
@@ -167,6 +169,7 @@ import {
 } from "../utils/chatErrors";
 import {
   appendUniqueWidget,
+  buildResolvedApprovalIdsSet,
   buildResolvedEscalationsMap,
   type ResolvedEscalationState,
 } from "../utils/chatEscalations";
@@ -259,6 +262,8 @@ interface PendingImage {
   mimeType: "image/jpeg" | "image/png" | "image/webp";
   previewUrl: string;
   name: string;
+  width?: number;
+  height?: number;
 }
 
 interface RetryPayload {
@@ -266,6 +271,8 @@ interface RetryPayload {
   stream?: PlaybackSession | null;
   options?: StreamChatOptions;
   imagePreviewUrl?: string;
+  imageWidth?: number;
+  imageHeight?: number;
 }
 
 export type ThreadLoadErrorKind = "not_found" | "load_failed";
@@ -297,6 +304,8 @@ interface ChatMessage {
   errorText?: string;
   attachedStream?: PlaybackSession;
   imagePreviewUrl?: string;
+  imageWidth?: number;
+  imageHeight?: number;
   retryPayload?: RetryPayload;
 }
 
@@ -358,7 +367,7 @@ function loadImageElement(src: string): Promise<HTMLImageElement> {
   });
 }
 
-async function compressImageFile(file: File): Promise<PendingImage> {
+export async function compressImageFile(file: File): Promise<PendingImage> {
   if (!ALLOWED_IMAGE_MIMES.has(file.type)) {
     throw new Error("unsupported_type");
   }
@@ -379,6 +388,8 @@ async function compressImageFile(file: File): Promise<PendingImage> {
           mimeType: file.type as "image/png" | "image/webp",
           previewUrl: dataUrl,
           name: file.name || "screenshot",
+          width,
+          height,
         };
       }
     }
@@ -409,6 +420,8 @@ async function compressImageFile(file: File): Promise<PendingImage> {
       mimeType: "image/jpeg",
       previewUrl: dataUrl,
       name: file.name || "screenshot.jpg",
+      width: canvas.width,
+      height: canvas.height,
     };
   } finally {
     URL.revokeObjectURL(objectUrl);
@@ -1973,6 +1986,8 @@ const ChatPage = memo(function ChatPage({
         forceNewConversation?: boolean;
         retryMessageId?: string;
         imagePreviewUrl?: string;
+        imageWidth?: number;
+        imageHeight?: number;
       },
     ) => {
       const trimmed = text.trim();
@@ -1985,6 +2000,8 @@ const ChatPage = memo(function ChatPage({
                 mimeType: chatOptions.imageMimeType as PendingImage["mimeType"],
                 previewUrl: extra?.imagePreviewUrl ?? "",
                 name: "screenshot",
+                width: extra?.imageWidth,
+                height: extra?.imageHeight,
               }
             : pendingImageRef.current;
 
@@ -2043,12 +2060,16 @@ const ChatPage = memo(function ChatPage({
         imageMimeType: chatOptions?.imageMimeType ?? imageToUse?.mimeType ?? null,
       };
       const previewUrl = extra?.imagePreviewUrl ?? imageToUse?.previewUrl;
+      const imageWidth = extra?.imageWidth ?? imageToUse?.width;
+      const imageHeight = extra?.imageHeight ?? imageToUse?.height;
 
       const retryPayload: RetryPayload = {
         text: trimmed,
         stream: streamToAttach ?? null,
         options: effectiveOptions,
         imagePreviewUrl: previewUrl,
+        imageWidth,
+        imageHeight,
       };
 
       syncChatUrl(forceNew || conversationIdRef.current == null ? "new" : conversationIdRef.current);
@@ -2090,6 +2111,8 @@ const ChatPage = memo(function ChatPage({
           tools: [],
           attachedStream: streamToAttach ? { ...streamToAttach } : undefined,
           imagePreviewUrl: previewUrl,
+          imageWidth,
+          imageHeight,
         };
         const assistantMsg: ChatMessage = {
           id: assistantId,
@@ -3368,6 +3391,8 @@ const ChatPage = memo(function ChatPage({
         void send(rp.text, rp.stream, rp.options, {
           retryMessageId: message.id,
           imagePreviewUrl: rp.imagePreviewUrl,
+          imageWidth: rp.imageWidth,
+          imageHeight: rp.imageHeight,
         });
       }
     },
@@ -3478,46 +3503,31 @@ const ChatPage = memo(function ChatPage({
   );
   const stageActive = stagePhase === "thinking" || stagePhase === "answering";
 
+  const prevResolvedApprovalIdsRef = useRef<Set<string>>(new Set());
   const resolvedApprovalIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const msg of messages) {
-      for (const conf of msg.confirmations ?? []) {
-        if (
-          conf.kind === "admin_review_pulsarr_approval" &&
-          conf.state === "resolved" &&
-          conf.approval?.request_id
-        ) {
-          ids.add(String(conf.approval.request_id));
-        }
-      }
-    }
-    return ids;
+    const next = buildResolvedApprovalIdsSet(messages, prevResolvedApprovalIdsRef.current);
+    prevResolvedApprovalIdsRef.current = next;
+    return next;
   }, [messages]);
 
-  const resolvedEscalations = useMemo(
-    () => buildResolvedEscalationsMap(messages),
-    [messages],
-  );
+  const prevResolvedEscalationsRef = useRef<Map<string, ResolvedEscalationState>>(new Map());
+  const resolvedEscalations = useMemo(() => {
+    const next = buildResolvedEscalationsMap(messages, prevResolvedEscalationsRef.current);
+    prevResolvedEscalationsRef.current = next;
+    return next;
+  }, [messages]);
 
   // Three quick starts under the question. Everything else the person says
   // in their own words: the old four-row menu asked them to read and choose
   // before they had said anything.
-  const quickAsks = [
-    { key: "stuck", label: t("home.chipStuck"), prompt: t("triage.bufferingPrompt"), stream: true },
-    { key: "subs", label: t("home.chipSubs"), prompt: t("triage.subtitlesPrompt"), stream: true },
-    { key: "request", label: t("home.chipRequest"), prompt: t("triage.requestPrompt"), stream: false },
-    {
-      key: "owner",
-      label: t("home.chipMessageOwner", { owner: ownerName }),
-      prompt: t("triage.messageOwnerPrompt", { owner: ownerName }),
-      stream: false,
-    },
-  ];
-  const canStartNewChat = messages.length > 0 || loadingConversation || threadLoadError !== null;
-
-  const hour = new Date().getHours();
-  const greeting = t(hour < 12 ? "home.morning" : hour < 18 ? "home.afternoon" : "home.evening", {
-    name: user?.username || "",
+  const isHomeVisible = !loadingConversation && threadLoadError === null && messages.length === 0;
+  const canStartNewChat = !isHomeVisible;
+  const { quickAsks, greeting } = useChatHomePrompts({
+    isHomeVisible,
+    lang,
+    ownerName,
+    username: user?.username || "",
+    t,
   });
 
   return (
@@ -3527,29 +3537,11 @@ const ChatPage = memo(function ChatPage({
           composer gets the full horizontal width (especially while a Plex stream
           is attached or the soft keyboard is open). On desktop (`lg`+), the
           sidebar hosts both actions and these BarButtons stay hidden. */}
-      <NavBar
-        title={t("chat.title")}
-        scrolled={!atTop}
-        leading={
-          <BarButton
-            label={t("chat.history")}
-            onClick={openHistory}
-            className="lg:hidden"
-          >
-            <HistoryIcon className="h-[22px] w-[22px]" />
-          </BarButton>
-        }
-        trailing={
-          canStartNewChat ? (
-            <BarButton
-              label={t("chat.newChat")}
-              onClick={startNewChat}
-              className="lg:hidden"
-            >
-              <ComposeIcon className="h-[21px] w-[21px]" />
-            </BarButton>
-          ) : undefined
-        }
+      <ChatNavBar
+        atTop={atTop}
+        canStartNewChat={canStartNewChat}
+        openHistory={openHistory}
+        startNewChat={startNewChat}
       />
 
       {/* Conversation history lives in the desktop sidebar rather than behind
@@ -3574,45 +3566,23 @@ const ChatPage = memo(function ChatPage({
           renders null and adds zero DOM nodes, while the inner list chunk
           loads lazily inside. */}
       {!isDesktop && (
-        <Drawer
-          ref={attachHistoryDrawer}
-          open={showHistory}
-          peeking={historyPeeking}
-          onClose={closeHistory}
-          title={t("chat.history")}
-          footer={
-            <p className="pb-1 text-center text-footnote text-label-3 [@media(hover:hover)]:hidden">
-              {t("chat.historySwipeClose")}
-            </p>
-          }
-        >
-          {hasOpenedHistory && (
-            <ChunkErrorBoundary
-              variant="card"
-              active={showHistory || historyPeeking}
-              resetKey={showHistory || historyPeeking ? "open" : "closed"}
-              title={t("chat.errors.chunk_history_failed")}
-              onRetry={ChatHistoryContent.reset}
-              onDismiss={closeHistory}
-            >
-              <Suspense fallback={<ChatHistoryBodySkeleton />}>
-                <ChatHistoryContent
-                  onClose={closeHistory}
-                  history={history}
-                  loading={historyLoading}
-                  error={historyError}
-                  offline={offline}
-                  onRetry={retryHistory}
-                  conversationId={conversationId}
-                  lang={lang}
-                  onNewChat={startNewChat}
-                  onOpenConversation={openConversation}
-                  onRemoveConversation={removeConversation}
-                />
-              </Suspense>
-            </ChunkErrorBoundary>
-          )}
-        </Drawer>
+        <ChatHistoryDrawer
+          attachHistoryDrawer={attachHistoryDrawer}
+          showHistory={showHistory}
+          historyPeeking={historyPeeking}
+          hasOpenedHistory={hasOpenedHistory}
+          closeHistory={closeHistory}
+          history={history}
+          historyLoading={historyLoading}
+          historyError={historyError}
+          offline={offline}
+          retryHistory={retryHistory}
+          conversationId={conversationId}
+          lang={lang}
+          startNewChat={startNewChat}
+          openConversation={openConversation}
+          removeConversation={removeConversation}
+        />
       )}
 
       <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
@@ -3670,7 +3640,7 @@ const ChatPage = memo(function ChatPage({
                 <div className="mx-auto flex w-full max-w-3xl flex-col gap-3.5 px-4 pb-11 pt-1.5 sm:gap-7 sm:px-0 sm:pb-0 sm:pt-0">
                   <div className="min-w-0 px-0.5">
                     <p className="break-words [overflow-wrap:anywhere] text-subhead text-label-2 sm:text-body">{greeting}</p>
-                    <h2 className="headline-gradient mt-1 text-[calc(31px*var(--dt,1))] font-bold leading-[1.15] tracking-[-0.026em] sm:mt-1.5 sm:text-large md:text-[calc(44px*var(--dt,1))]">
+                    <h2 className="headline-gradient mt-1 break-words [overflow-wrap:anywhere] text-[calc(31px*var(--dt,1))] font-bold leading-[1.15] tracking-[-0.026em] sm:mt-1.5 sm:text-large md:text-[calc(44px*var(--dt,1))]">
                       {t("home.question")}
                     </h2>
                   </div>
@@ -3875,7 +3845,7 @@ const ChatPage = memo(function ChatPage({
                   </div>
 
                   {(!offline || isSmUp) && (
-                    <div className="flex flex-wrap items-center justify-center gap-2 sm:justify-start sm:gap-2.5">
+                    <div className="chat-landing-chips flex flex-wrap items-center justify-center gap-2 sm:justify-start sm:gap-2.5">
                       {quickAsks.map(({ key, label, prompt, stream }) => (
                         <button
                           key={key}
@@ -3892,14 +3862,23 @@ const ChatPage = memo(function ChatPage({
                             }
                             void send(prompt, streamOverride);
                           }}
-                          className={`inline-flex min-h-[44px] min-w-[44px] items-center gap-1.5 whitespace-nowrap rounded-full px-3.5 py-2 text-footnote font-medium transition-[transform,background-color,opacity] duration-500 ease-spring active:scale-95 disabled:opacity-45 sm:px-4 sm:py-2.5 sm:text-subhead ${
+                          className={`inline-flex min-h-[44px] min-w-[44px] max-w-full items-center gap-1.5 whitespace-nowrap rounded-full px-3.5 py-2 text-footnote font-medium transition-[transform,background-color,opacity] duration-500 ease-spring active:scale-95 disabled:opacity-45 sm:px-4 sm:py-2.5 sm:text-subhead ${
                             key === "owner"
                               ? "bg-accent/[0.14] text-accent-text shadow-[inset_0_0_0_1px_rgb(235_166_118/0.28)] hover:bg-accent/[0.2]"
                               : "bg-surface-2 text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.12),inset_0_0_0_1px_rgb(255_255_255/0.08)] hover:bg-surface-3 disabled:hover:bg-surface-2"
                           }`}
                         >
+                          {key === "stuck" && (
+                            <WrenchIcon className="h-4 w-4 shrink-0 text-accent-text/90" />
+                          )}
+                          {key === "subs" && (
+                            <SubtitlesIcon className="h-4 w-4 shrink-0 text-accent-text/90" />
+                          )}
+                          {key === "request" && (
+                            <FilmIcon className="h-4 w-4 shrink-0 text-accent-text/90" />
+                          )}
                           {key === "owner" && <SendIcon className="h-4 w-4 shrink-0" />}
-                          {label}
+                          <span className="truncate">{label}</span>
                         </button>
                       ))}
                     </div>
@@ -4648,6 +4627,9 @@ function ImageAttachmentPreview({
               defaultValue:
                 lang === "el" ? "Προεπισκόπηση συνημμένης εικόνας" : "Attached screenshot preview",
             })}
+            width={44}
+            height={44}
+            decoding="async"
             className="h-11 w-11 shrink-0 rounded-[10px] object-cover ring-1 ring-white/10"
           />
           <span className="min-w-0 max-w-[180px] truncate text-footnote font-medium text-label-2">
@@ -4955,6 +4937,174 @@ export function StatusCard({
   );
 }
 
+export interface ChatQuickAsk {
+  key: string;
+  label: string;
+  prompt: string;
+  stream: boolean;
+}
+
+export function useChatHomePrompts({
+  isHomeVisible,
+  lang,
+  ownerName,
+  username,
+  t,
+}: {
+  isHomeVisible: boolean;
+  lang: "el" | "en";
+  ownerName: string;
+  username: string;
+  t: TFunction;
+}): { quickAsks: ChatQuickAsk[]; greeting: string } {
+  const quickAsks = useMemo<ChatQuickAsk[]>(
+    () =>
+      isHomeVisible
+        ? [
+            { key: "stuck", label: t("home.chipStuck"), prompt: t("triage.bufferingPrompt"), stream: true },
+            { key: "subs", label: t("home.chipSubs"), prompt: t("triage.subtitlesPrompt"), stream: true },
+            { key: "request", label: t("home.chipRequest"), prompt: t("triage.requestPrompt"), stream: false },
+            {
+              key: "owner",
+              label: t("home.chipMessageOwner", { owner: ownerName }),
+              prompt: t("triage.messageOwnerPrompt", { owner: ownerName }),
+              stream: false,
+            },
+          ]
+        : [],
+    [isHomeVisible, lang, ownerName, t],
+  );
+
+  const greeting = useMemo(() => {
+    if (!isHomeVisible) return "";
+    const hour = new Date().getHours();
+    return t(hour < 12 ? "home.morning" : hour < 18 ? "home.afternoon" : "home.evening", {
+      name: username,
+    });
+  }, [isHomeVisible, lang, t, username]);
+
+  return { quickAsks, greeting };
+}
+
+export const ChatNavBar = memo(function ChatNavBar({
+  atTop,
+  canStartNewChat,
+  openHistory,
+  startNewChat,
+}: {
+  atTop: boolean;
+  canStartNewChat: boolean;
+  openHistory: () => void;
+  startNewChat: () => void;
+}) {
+  const { t } = useTranslation();
+
+  return (
+    <NavBar
+      title={t("chat.title")}
+      scrolled={!atTop}
+      leading={
+        <BarButton
+          label={t("chat.history")}
+          onClick={openHistory}
+          className="lg:hidden"
+        >
+          <HistoryIcon className="h-[22px] w-[22px]" />
+        </BarButton>
+      }
+      trailing={
+        canStartNewChat ? (
+          <BarButton
+            label={t("chat.newChat")}
+            onClick={startNewChat}
+            className="lg:hidden"
+          >
+            <ComposeIcon className="h-[21px] w-[21px]" />
+          </BarButton>
+        ) : undefined
+      }
+    />
+  );
+});
+
+export const ChatHistoryDrawer = memo(function ChatHistoryDrawer({
+  attachHistoryDrawer,
+  showHistory,
+  historyPeeking,
+  hasOpenedHistory,
+  closeHistory,
+  history,
+  historyLoading,
+  historyError,
+  offline,
+  retryHistory,
+  conversationId,
+  lang,
+  startNewChat,
+  openConversation,
+  removeConversation,
+}: {
+  attachHistoryDrawer: (handle: DrawerHandle | null) => void;
+  showHistory: boolean;
+  historyPeeking: boolean;
+  hasOpenedHistory: boolean;
+  closeHistory: () => void;
+  history: ChatHistoryItem[];
+  historyLoading: boolean;
+  historyError: boolean;
+  offline: boolean;
+  retryHistory: () => void;
+  conversationId: number | null;
+  lang: "el" | "en";
+  startNewChat: () => void;
+  openConversation: (id: number) => void;
+  removeConversation: (id: number) => void;
+}) {
+  const { t } = useTranslation();
+
+  return (
+    <Drawer
+      ref={attachHistoryDrawer}
+      open={showHistory}
+      peeking={historyPeeking}
+      onClose={closeHistory}
+      title={t("chat.history")}
+      footer={
+        <p className="pb-1 text-center text-footnote text-label-3 [@media(hover:hover)]:hidden">
+          {t("chat.historySwipeClose")}
+        </p>
+      }
+    >
+      {hasOpenedHistory && (
+        <ChunkErrorBoundary
+          variant="card"
+          active={showHistory || historyPeeking}
+          resetKey={showHistory || historyPeeking ? "open" : "closed"}
+          title={t("chat.errors.chunk_history_failed")}
+          onRetry={ChatHistoryContent.reset}
+          onDismiss={closeHistory}
+        >
+          <Suspense fallback={<ChatHistoryBodySkeleton />}>
+            <ChatHistoryContent
+              onClose={closeHistory}
+              history={history}
+              loading={historyLoading}
+              error={historyError}
+              offline={offline}
+              onRetry={retryHistory}
+              conversationId={conversationId}
+              lang={lang}
+              onNewChat={startNewChat}
+              onOpenConversation={openConversation}
+              onRemoveConversation={removeConversation}
+            />
+          </Suspense>
+        </ChunkErrorBoundary>
+      )}
+    </Drawer>
+  );
+});
+
 /**
  * Memoised: a streaming answer re-renders this list on every token, and
  * without a bail-out each token re-parsed the Markdown and re-ran the option
@@ -5089,7 +5239,11 @@ export const MessageBubble = memo(function MessageBubble({
           <img
             src={message.imagePreviewUrl}
             alt={t("chat.attachedImageAlt", { defaultValue: "Attached screenshot" })}
-            className="max-h-56 max-w-[75%] rounded-[18px] object-contain ring-1 ring-white/10 shadow-[0_4px_16px_-6px_rgb(0_0_0/0.4)]"
+            loading="lazy"
+            decoding="async"
+            width={message.imageWidth}
+            height={message.imageHeight}
+            className="h-auto w-auto max-h-56 max-w-[75%] rounded-[18px] object-contain ring-1 ring-white/10 shadow-[0_4px_16px_-6px_rgb(0_0_0/0.4)]"
           />
         )}
         {message.content && (
@@ -5127,16 +5281,20 @@ export const MessageBubble = memo(function MessageBubble({
           {message.tools.map((tool) => (
             <span
               key={tool.id}
-              className={`inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-2xl bg-fill px-3 py-1 text-footnote leading-snug text-label-2 ${
-                tool.status === "running" ? "animate-pulse-soft" : ""
+              className={`inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-2xl border px-3 py-1 text-footnote leading-snug transition-colors duration-200 ${
+                tool.status === "running"
+                  ? "border-accent/25 bg-accent/[0.08] text-label"
+                  : "border-transparent bg-fill text-label-2"
               }`}
             >
               {tool.status === "running" ? (
-                <Spinner className="h-3.5 w-3.5 shrink-0 text-accent-text" />
+                <PulseDots className="shrink-0 text-accent-text" />
               ) : (
-                <CheckIcon className="h-3.5 w-3.5 shrink-0 text-positive [stroke-width:2.4]" />
+                <CheckIcon className="h-3.5 w-3.5 shrink-0 text-positive [stroke-width:2.4] animate-pop-in" />
               )}
-              {t(`chat.tools.${tool.name}`, { defaultValue: t("chat.tools.generic") })}
+              <span className={tool.status === "running" ? "chat-thinking-label" : undefined}>
+                {t(`chat.tools.${tool.name}`, { defaultValue: t("chat.tools.generic") })}
+              </span>
             </span>
           ))}
         </div>
@@ -5378,11 +5536,12 @@ function CopyMessageButton({ text }: { text: string }) {
       <button
         type="button"
         onClick={() => void handleCopy()}
+        data-copied={status === "copied" ? "true" : undefined}
         aria-label={t("chat.copyMessage", { defaultValue: "Copy reply" })}
-        className="btn btn-sm gap-1.5 bg-fill px-3 text-footnote font-medium text-label-2 hover:bg-fill-2 hover:text-label active:bg-fill-3 active:text-label"
+        className="btn btn-sm gap-1.5 bg-fill px-3 text-footnote font-medium text-label-2 hover:bg-fill-2 hover:text-label data-[copied=true]:bg-positive/[0.12] data-[copied=true]:text-positive active:bg-fill-3 active:text-label"
       >
         {status === "copied" ? (
-          <CheckIcon className="h-3.5 w-3.5 text-positive [stroke-width:2.5]" />
+          <CheckIcon className="h-3.5 w-3.5 text-positive [stroke-width:2.5] animate-pop-in" />
         ) : (
           <CopyIcon className="h-3.5 w-3.5" />
         )}

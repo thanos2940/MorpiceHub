@@ -43,11 +43,11 @@ export function PWAInstallBanner() {
   return (
     <>
       {!isStandalone && visible && (
-        <div className="flex items-center gap-3 rounded-card bg-surface py-3 pl-4 pr-2 animate-fade-up lg:hidden">
+        <div className="flex flex-wrap items-center gap-3 rounded-card bg-surface py-3 pl-4 pr-2 animate-fade-up lg:hidden">
           <span className="icon-tile tile-orange">
             <PhoneIcon className="h-[18px] w-[18px] [stroke-width:2]" />
           </span>
-          <span className="min-w-0 flex-1">
+          <span className="min-w-[min(100%,10rem)] flex-1">
             <span className="block text-subhead font-semibold text-label">
               {t("pwa.bannerTitle")}
             </span>
@@ -58,7 +58,7 @@ export function PWAInstallBanner() {
           <button
             type="button"
             onClick={openModal}
-            className="btn btn-sm btn-tinted"
+            className="btn btn-sm btn-tinted shrink-0"
           >
             {t("pwa.bannerHow")}
           </button>

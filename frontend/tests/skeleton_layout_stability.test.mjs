@@ -111,7 +111,7 @@ test("FilterStripSkeleton wraps pill placeholders in ScrollFadeStrip with access
   }
 });
 
-test("RecentWatchedSkeleton renders heading and two .row entries inside .group-list with accessible status role", async () => {
+test("RecentWatchedSkeleton renders heading and horizontal poster shelf cards inside ScrollFadeStrip with accessible status role", async () => {
   for (const lang of ["en", "el"]) {
     const html = await renderEl(React.createElement(RecentWatchedSkeleton), lang);
     const loadingLabel = i18n.getFixedT(lang)("common.loading");
@@ -120,11 +120,12 @@ test("RecentWatchedSkeleton renders heading and two .row entries inside .group-l
       html.includes(`aria-label="${loadingLabel}"`),
       `Expected localized aria-label "${loadingLabel}" in ${lang}`,
     );
-    assert.match(html, /class="group-list"/, "Expected .group-list wrapper");
-    const rows = html.match(/class="row gap-3\.5 py-2\.5"/g) ?? [];
-    assert.equal(rows.length, 2, "Expected 2 .row entries matching recently watched list");
-    const posters = html.match(/skeleton h-14 w-9 shrink-0 rounded-md/g) ?? [];
-    assert.equal(posters.length, 2, "Expected 2 poster placeholders matching h-14 w-9");
+    assert.ok(html.includes('data-no-tab-swipe=""'), "Expected ScrollFadeStrip with data-no-tab-swipe");
+    assert.ok(html.includes('data-scroll-fade="right"'), "Expected ScrollFadeStrip right fade overlay");
+    const cards = html.match(/w-\[118px\] shrink-0 rounded-\[14px\] bg-surface p-2 sm:w-\[132px\]/g) ?? [];
+    assert.equal(cards.length, 4, "Expected 4 compact poster card placeholders");
+    const posters = html.match(/skeleton aspect-\[2\/3\] w-full rounded-\[9px\]/g) ?? [];
+    assert.equal(posters.length, 4, "Expected 4 aspect-[2/3] poster placeholders");
   }
 });
 

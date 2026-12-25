@@ -1,3 +1,4 @@
+import type { CSSProperties } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate } from "react-router-dom";
 
@@ -141,9 +142,21 @@ export default function StreamsTab({
       {/* Server Health Summary */}
       <div
         role={heroIsAlert ? "alert" : "status"}
-        className="rounded-card bg-surface p-4 sm:p-5"
+        className="dot-field-corner relative overflow-hidden rounded-card bg-surface p-4 sm:p-5"
+        style={
+          {
+            "--dot-field-color":
+              tone === "red"
+                ? "var(--danger)"
+                : tone === "amber"
+                  ? "var(--warning)"
+                  : tone === "gray"
+                    ? "var(--label-3)"
+                    : "var(--positive)",
+          } as CSSProperties
+        }
       >
-        <div className="flex items-center gap-4">
+        <div className="relative z-[1] flex items-center gap-4">
           <span className={`icon-tile h-12 w-12 rounded-[14px] ${toneTile}`}>
             {isUnconfigured ? (
               <InfoIcon className="h-6 w-6 [stroke-width:2]" />
@@ -171,10 +184,10 @@ export default function StreamsTab({
           </div>
         </div>
 
-        <p className="mt-3 text-subhead text-label-2">{heroSubtext}</p>
+        <p className="relative z-[1] mt-3 text-subhead text-label-2">{heroSubtext}</p>
 
         {(heroIsAlert || isMaintenance) && (
-          <div className="mt-4">
+          <div className="relative z-[1] mt-4">
             <button
               type="button"
               disabled={retrying}
@@ -187,7 +200,7 @@ export default function StreamsTab({
         )}
 
         {serviceEntries.length > 0 && (
-          <div className="mt-4 flex flex-wrap gap-2 border-t border-sep pt-3.5">
+          <div className="relative z-[1] mt-4 flex flex-wrap gap-2 border-t border-sep pt-3.5">
             {serviceEntries.map(([name, state]) => {
               const displayName = formatIntegrationName(name);
               const statusKey = !state.configured
@@ -202,7 +215,7 @@ export default function StreamsTab({
                 <span
                   key={name}
                   title={`${displayName} — ${statusText}`}
-                  className={`tag h-7 gap-1.5 px-2.5 ${
+                  className={`tag min-h-7 gap-1.5 px-2.5 ${
                     !state.configured
                       ? "tag-gray"
                       : state.maintenance
@@ -398,7 +411,8 @@ export default function StreamsTab({
           <div className="flex min-w-0 items-center gap-2">
             <h2 className="section-title pb-0">{t("status.allStreamsTitle")}</h2>
             {(sessionsData?.sessions.length ?? 0) > 0 && (
-              <span className="tag tag-orange shrink-0 tabular-nums">
+              <span className="tag tag-orange shrink-0 gap-1.5 tabular-nums">
+                <span aria-hidden="true" className="dot-live h-1.5 w-1.5 rounded-full bg-current" />
                 {sessionsData?.sessions.length}
               </span>
             )}
@@ -444,7 +458,7 @@ export default function StreamsTab({
             return (
               <article
                 key={session.session_key}
-                className={`rounded-card bg-surface p-4 sm:p-5 ${
+                className={`card-interactive rounded-card bg-surface p-4 sm:p-5 ${
                   isDirect ? "" : "ring-1 ring-inset ring-warning/25"
                 }`}
               >
@@ -495,6 +509,7 @@ export default function StreamsTab({
                 </div>
                 <ProgressBar
                   className="mt-3"
+                  active
                   toneClass={isDirect ? "hub-progress-ok" : "hub-progress-warn"}
                   value={Math.max(0, Math.min(100, session.progress_percent))}
                   max={100}
@@ -548,7 +563,7 @@ function ServerStatCard({
   subtext?: string;
 }) {
   return (
-    <div className="min-w-0 rounded-card bg-surface p-4">
+    <div className="card-interactive min-w-0 rounded-card bg-surface p-4">
       <p className="break-words text-footnote font-medium text-label-2">{label}</p>
       <p className={`mt-1 break-words text-title1 font-bold tabular-nums ${tone ?? "text-label"}`}>
         {value}

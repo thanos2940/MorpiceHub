@@ -65,7 +65,7 @@ export const ChatHistoryContent = memo(function ChatHistoryContent({
           onClose();
           onNewChat();
         }}
-        className="btn btn-filled flex h-12 w-full items-center justify-center gap-2 text-body font-semibold"
+        className="btn btn-filled flex min-h-12 w-full items-center justify-center gap-2 text-body font-semibold"
       >
         <ComposeIcon className="h-5 w-5 shrink-0" />
         <span>{t("chat.newChat")}</span>

@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 
 import { useAuth } from "../auth";
-import { AlertIcon, BookIcon, CheckIcon, Spinner } from "../components/Icons";
+import { AlertIcon, BookIcon, CheckIcon, PulseDots } from "../components/Icons";
 import { BrandMark } from "../components/Layout";
 import { useLiveAnnouncer } from "../components/LiveAnnouncer";
 import { Segmented } from "../components/Segmented";
@@ -145,11 +145,12 @@ export default function LoginPage() {
   }, [phase, offline, sessionExpired, unavailableMessage, t, announce]);
 
   return (
-    <div className="mx-auto flex min-h-full w-full max-w-md flex-col px-6 pb-[calc(var(--safe-bottom)+24px)] pt-[calc(var(--nav-safe-top,var(--safe-top))+40px)] sm:justify-center sm:py-12">
+    <div className="mx-auto flex min-h-full w-full max-w-md shrink-0 flex-col px-6 pb-[calc(var(--safe-bottom)+24px)] pt-[calc(var(--nav-safe-top,var(--safe-top))+24px)] sm:py-12">
+      <div className="my-auto w-full">
       {/* Welcome */}
-      <div className="flex flex-1 flex-col items-center justify-center text-center sm:flex-none">
+      <div className="dot-field-halo relative flex flex-col items-center py-4 text-center">
         <BrandMark size={84} />
-        <h1 className="mt-7 text-large font-bold text-label">
+        <h1 className="mt-5 text-large font-bold text-label sm:mt-7">
           Morpice<span className="text-accent-text">Hub</span>
         </h1>
         <p className="mt-2 text-title3 font-semibold text-label">{t("login.tagline")}</p>
@@ -157,7 +158,7 @@ export default function LoginPage() {
       </div>
 
       {/* Actions, within thumb reach */}
-      <div className="mt-10 w-full animate-fade-up [animation-delay:80ms]">
+      <div className="mt-8 w-full animate-fade-up [animation-delay:80ms] sm:mt-10">
         {sessionExpired && phase === "idle" && (
           <div className="mb-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4 text-left animate-fade-down">
             <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
@@ -213,8 +214,8 @@ export default function LoginPage() {
         ) : phase === "waiting" ? (
           <div className="flex flex-col items-center gap-3 text-center">
             <div className="flex items-center gap-2.5 py-2 text-body font-semibold text-label">
-              <Spinner className="h-5 w-5 text-accent-text" />
-              <span>{t("login.connecting")}</span>
+              <PulseDots className="text-accent-text" />
+              <span className="chat-thinking-label">{t("login.connecting")}</span>
             </div>
             <p className="text-subhead text-label-2">
               {t(getWaitingMessageKey(onCallback, authUrl))}
@@ -255,7 +256,7 @@ export default function LoginPage() {
                 ref={signInButtonRef}
                 type="button"
                 onClick={() => void signIn()}
-                className="btn btn-lg btn-filled w-full"
+                className="btn btn-lg btn-filled sheen w-full"
               >
                 <svg viewBox="0 0 24 24" className="h-4 w-4 fill-current" aria-hidden="true">
                   <path d="M8 5l11 7-11 7z" />
@@ -277,7 +278,7 @@ export default function LoginPage() {
         </div>
 
         <Segmented
-          className="mx-auto mt-6 max-w-[260px]"
+          className="mx-auto mt-6 max-w-[280px]"
           label={t("account.language")}
           value={lang}
           onChange={(code) => void i18n.changeLanguage(code)}
@@ -286,6 +287,7 @@ export default function LoginPage() {
             { value: "en", label: "English" },
           ]}
         />
+      </div>
       </div>
     </div>
   );

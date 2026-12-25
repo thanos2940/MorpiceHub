@@ -258,6 +258,10 @@ function renderInlineTokens(
               src={classified.href}
               alt={decodeHtmlEntities(imgToken.text)}
               title={imgToken.title || undefined}
+              loading="lazy"
+              decoding="async"
+              {...({ fetchpriority: "low" } as Record<string, string>)}
+              className="max-w-full h-auto rounded-xl"
             />,
           );
         }
