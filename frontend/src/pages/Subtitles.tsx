@@ -3,7 +3,6 @@ import {
   memo,
   useCallback,
   useEffect,
-  useId,
   useMemo,
   useRef,
   useState,
@@ -31,6 +30,7 @@ import {
 } from "../api";
 import { useAppConfig } from "../appConfig";
 import { useAuth } from "../auth";
+import { useOfflineActionGuard } from "../hooks/useOfflineActionGuard";
 import {
   AlertIcon,
   ChatIcon,
@@ -301,9 +301,9 @@ export default function SubtitlesPage() {
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const { user, sessionExpired } = useAuth();
-  const { offline } = useAuth();
-  const offlineActionHint = offline ? t("requests.offlineAction") : undefined;
-  const sheetOfflineHintId = useId();
+  const recentOfflineGuard = useOfflineActionGuard({ hintKey: "subtitles.recentOfflineHint" });
+  const sheetOfflineGuard = useOfflineActionGuard();
+  const offline = sheetOfflineGuard.offline;
   const offlineRef = useRef(offline);
   offlineRef.current = offline;
   const isAdmin = user?.role === "admin";
@@ -791,6 +791,7 @@ export default function SubtitlesPage() {
 
   const chooseFromUi = useCallback(
     (candidate: SubtitleCandidate) => {
+      if (offlineRef.current) return;
       captureTrigger();
       lastSelectedKeyRef.current = candidate.key;
       choose(candidate);
@@ -1237,8 +1238,11 @@ export default function SubtitlesPage() {
                 ref={searchInputRef}
                 initialValue={committedQuery}
                 searching={searching}
+                offline={offline}
                 debounceMs={400}
-                placeholder={t("subtitles.searchPlaceholder")}
+                placeholder={
+                  offline ? t("subtitles.offlinePlaceholder") : t("subtitles.searchPlaceholder")
+                }
                 clearLabel={t("subtitles.clear")}
                 className="mt-4"
                 onHasQueryChange={handleHasQueryChange}
@@ -1353,6 +1357,14 @@ export default function SubtitlesPage() {
               <div className="mb-2.5">
                 <h2 className="section-title mb-0">{t("subtitles.recentTitle")}</h2>
                 <p className="mt-0.5 text-footnote text-label-2">{t("subtitles.recentSub")}</p>
+                {offline && (
+                  <p
+                    id={recentOfflineGuard.hintId}
+                    className="mt-1 text-footnote font-medium text-warning"
+                  >
+                    {recentOfflineGuard.hintText}
+                  </p>
+                )}
               </div>
               {recentItems.length > 0 ? (
                 <div className="space-y-3">
@@ -1385,10 +1397,15 @@ export default function SubtitlesPage() {
                             else candidateButtonRefs.current.delete(item.key);
                           }}
                           type="button"
-                          onMouseEnter={prefetchSubtitlePicker}
-                          onFocus={prefetchSubtitlePicker}
+                          {...recentOfflineGuard.getActionProps()}
+                          onMouseEnter={offline ? undefined : prefetchSubtitlePicker}
+                          onFocus={offline ? undefined : prefetchSubtitlePicker}
                           onClick={() => chooseFromUi(item)}
-                          className="row row-press gap-3.5 py-2.5"
+                          className={
+                            offline
+                              ? "row cursor-not-allowed gap-3.5 py-2.5 opacity-50"
+                              : "row row-press gap-3.5 py-2.5"
+                          }
                         >
                           <Poster src={item.poster} className="h-14 w-9 rounded-md" />
                           <span className="min-w-0 flex-1">
@@ -1404,7 +1421,11 @@ export default function SubtitlesPage() {
                                 .join(" · ")}
                             </span>
                           </span>
-                          <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
+                          <ChevronRight
+                            className={`h-5 w-5 shrink-0 text-label-3 ${
+                              offline ? "opacity-40" : ""
+                            }`}
+                          />
                         </button>
                       </li>
                     ))}
@@ -1623,6 +1644,7 @@ export default function SubtitlesPage() {
                 <StaggerItem key={r.batch_id ?? r.id} index={index}>
                   <RequestCard
                     request={r}
+                    offline={offline}
                     retrying={retryingId === r.id}
                     onRetry={handleRetryRequest}
                     onCancel={handleCancelRequest}
@@ -1690,13 +1712,14 @@ export default function SubtitlesPage() {
             {activeSheetRequest && (
               <div className="flex flex-col gap-2.5 pt-1">
                 {offline && (
-                  <p id={sheetOfflineHintId} className="px-1 text-footnote text-label-2">
-                    {t("requests.offlineAction")}
+                  <p id={sheetOfflineGuard.hintId} className="px-1 text-footnote text-label-2">
+                    {sheetOfflineGuard.hintText}
                   </p>
                 )}
                 {activeSheetIsFailure && (
                   <button
                     type="button"
+                    {...sheetOfflineGuard.getActionProps()}
                     onClick={() => {
                       const target = activeSheetRequest;
                       closeCardActions();
@@ -1710,9 +1733,7 @@ export default function SubtitlesPage() {
                 )}
                 <button
                   type="button"
-                  disabled={offline}
-                  title={offlineActionHint}
-                  aria-describedby={offline ? sheetOfflineHintId : undefined}
+                  {...sheetOfflineGuard.getActionProps()}
                   onClick={() => {
                     const target = activeSheetRequest;
                     closeCardActions();
@@ -1728,9 +1749,7 @@ export default function SubtitlesPage() {
                 {activeSheetCanCancel && (
                   <button
                     type="button"
-                    disabled={offline}
-                    title={offlineActionHint}
-                    aria-describedby={offline ? sheetOfflineHintId : undefined}
+                    {...sheetOfflineGuard.getActionProps()}
                     onClick={() => {
                       const target = activeSheetRequest;
                       closeCardActions();
@@ -1872,8 +1891,9 @@ export async function resolveRetryEpisodeNumbers(
     .map((e) => e.episode as number);
 }
 
-const RequestCard = memo(function RequestCard({
+export const RequestCard = memo(function RequestCard({
   request,
+  offline: offlineOverride,
   retrying = false,
   onRetry,
   onCancel,
@@ -1882,6 +1902,7 @@ const RequestCard = memo(function RequestCard({
   onOpenActions,
 }: {
   request: SubtitleRequestItem;
+  offline?: boolean;
   retrying?: boolean;
   onRetry: (req: SubtitleRequestItem) => void;
   onCancel: (req: SubtitleRequestItem) => void;
@@ -1899,9 +1920,8 @@ const RequestCard = memo(function RequestCard({
         ? Math.round((request.done / request.total) * 100)
         : 0;
   const canCancel = request.can_cancel ?? working;
-  const { offline } = useAuth();
-  const offlineHintId = useId();
-  const offlineHint = offline ? t("requests.offlineAction") : undefined;
+  const offlineGuard = useOfflineActionGuard({ offline: offlineOverride });
+  const { offline } = offlineGuard;
 
   const scope = request.whole_show
     ? t("subtitles.wholeShow")
@@ -2096,8 +2116,8 @@ const RequestCard = memo(function RequestCard({
       {(canCancel || hasProblem) && (
         <div className="mt-3 flex flex-wrap items-stretch gap-2 border-t border-sep pt-3">
           {offline && (
-            <span id={offlineHintId} className="sr-only">
-              {t("requests.offlineAction")}
+            <span id={offlineGuard.hintId} className="sr-only">
+              {offlineGuard.hintText}
             </span>
           )}
           {hasProblem ? (
@@ -2105,9 +2125,7 @@ const RequestCard = memo(function RequestCard({
               {isFailure ? (
                 <button
                   type="button"
-                  disabled={retrying || offline}
-                  title={offlineHint}
-                  aria-describedby={offline ? offlineHintId : undefined}
+                  {...offlineGuard.getActionProps(retrying)}
                   onClick={() => onRetry(request)}
                   aria-label={`${t("common.retry")} — ${request.title}`}
                   className="btn btn-filled btn-wrap min-w-0 flex-1 gap-1.5 px-4"
@@ -2122,6 +2140,7 @@ const RequestCard = memo(function RequestCard({
               ) : (
                 <button
                   type="button"
+                  {...offlineGuard.getActionProps()}
                   onClick={() => onAskAi(request)}
                   className="btn btn-tinted btn-wrap min-w-0 flex-1 gap-1.5 px-4"
                 >
@@ -2144,9 +2163,7 @@ const RequestCard = memo(function RequestCard({
           ) : canCancel ? (
             <button
               type="button"
-              disabled={offline}
-              title={offlineHint}
-              aria-describedby={offline ? offlineHintId : undefined}
+              {...offlineGuard.getActionProps()}
               onClick={() => onCancel(request)}
               className="btn btn-destructive btn-wrap gap-1.5 px-4"
             >

@@ -83,6 +83,7 @@ const LAZY_SHARED_MODULES = new Set([
   "src/components/NavBar.tsx",
   "src/components/SnapshotFreshnessNotice.tsx",
   "src/hooks/useSnapshotSavedAt.ts",
+  "src/hooks/useOfflineActionGuard.ts",
   "src/components/LayoutReportHost.tsx",
 ]);
 

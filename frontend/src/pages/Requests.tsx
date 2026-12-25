@@ -3,7 +3,6 @@ import {
   memo,
   useCallback,
   useEffect,
-  useId,
   useMemo,
   useRef,
   useState,
@@ -13,6 +12,7 @@ import type { TFunction } from "i18next";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
 import { useAuth } from "../auth";
+import { useOfflineActionGuard } from "../hooks/useOfflineActionGuard";
 import { usePolling } from "../hooks/usePolling";
 import { useSnapshotSavedAt } from "../hooks/useSnapshotSavedAt";
 import { useUndoableDelete } from "../hooks/useUndoableDelete";
@@ -1329,10 +1329,10 @@ export function resolveQuotaAlertsFallbackVariant(
 
 export default function RequestsPage() {
   const { t, i18n } = useTranslation();
-  const { user, offline, sessionExpired } = useAuth();
-  const offlineActionHint = offline ? t("requests.offlineAction") : undefined;
-  const loadOlderOfflineHintId = useId();
-  const sheetOfflineHintId = useId();
+  const { user, sessionExpired } = useAuth();
+  const loadOlderOfflineGuard = useOfflineActionGuard();
+  const sheetOfflineGuard = useOfflineActionGuard();
+  const offline = sheetOfflineGuard.offline;
   const offlineRef = useRef(offline);
   offlineRef.current = offline;
   const isAdmin = user?.role === "admin";
@@ -2842,6 +2842,7 @@ export default function RequestsPage() {
         <DebouncedSearchInput
           ref={searchInputRef}
           searching={searching}
+          offline={offline}
           debounceMs={350}
           placeholder={offline ? t("requests.offlinePlaceholder") : t("requests.searchPlaceholder")}
           clearLabel={t("requests.clearSearch")}
@@ -3084,8 +3085,8 @@ export default function RequestsPage() {
                       {canLoadOlderInTab && (
                         <div className="mt-4 flex flex-col items-center gap-2">
                           {offline && (
-                            <span id={loadOlderOfflineHintId} className="sr-only">
-                              {t("requests.offlineAction")}
+                            <span id={loadOlderOfflineGuard.hintId} className="sr-only">
+                              {loadOlderOfflineGuard.hintText}
                             </span>
                           )}
                           {loadMoreError && (
@@ -3096,9 +3097,7 @@ export default function RequestsPage() {
                           <button
                             type="button"
                             onClick={() => void handleLoadOlder()}
-                            disabled={loadingMore || offline}
-                            title={offlineActionHint}
-                            aria-describedby={offline ? loadOlderOfflineHintId : undefined}
+                            {...loadOlderOfflineGuard.getActionProps(loadingMore)}
                             className="btn btn-gray min-w-[200px]"
                           >
                             {loadingMore ? (
@@ -3193,8 +3192,8 @@ export default function RequestsPage() {
                         canLoadOlderInTab ? (
                           <div className="flex flex-col items-center gap-2.5">
                             {offline && (
-                              <span id={loadOlderOfflineHintId} className="sr-only">
-                                {t("requests.offlineAction")}
+                              <span id={loadOlderOfflineGuard.hintId} className="sr-only">
+                                {loadOlderOfflineGuard.hintText}
                               </span>
                             )}
                             {loadMoreError && (
@@ -3206,9 +3205,7 @@ export default function RequestsPage() {
                               <button
                                 type="button"
                                 onClick={() => void handleLoadOlder()}
-                                disabled={loadingMore || offline}
-                                title={offlineActionHint}
-                                aria-describedby={offline ? loadOlderOfflineHintId : undefined}
+                                {...loadOlderOfflineGuard.getActionProps(loadingMore)}
                                 className="btn btn-filled min-w-[200px]"
                               >
                                 {loadingMore ? (
@@ -3312,16 +3309,14 @@ export default function RequestsPage() {
                   </Link>
                 )}
                 {offline && (activeSheetShowRemoveWatchlist || activeSheetShowCancel) && (
-                  <p id={sheetOfflineHintId} className="px-1 text-footnote text-label-2">
-                    {t("requests.offlineAction")}
+                  <p id={sheetOfflineGuard.hintId} className="px-1 text-footnote text-label-2">
+                    {sheetOfflineGuard.hintText}
                   </p>
                 )}
                 {activeSheetShowRemoveWatchlist ? (
                   <button
                     type="button"
-                    disabled={activeSheetRemovingWatchlist || offline}
-                    title={offlineActionHint}
-                    aria-describedby={offline ? sheetOfflineHintId : undefined}
+                    {...sheetOfflineGuard.getActionProps(activeSheetRemovingWatchlist)}
                     onClick={() => {
                       const target = activeSheetItem;
                       const rk = activeSheetRatingKey;
@@ -3340,9 +3335,7 @@ export default function RequestsPage() {
                 ) : activeSheetShowCancel ? (
                   <button
                     type="button"
-                    disabled={offline}
-                    title={offlineActionHint}
-                    aria-describedby={offline ? sheetOfflineHintId : undefined}
+                    {...sheetOfflineGuard.getActionProps()}
                     onClick={() => {
                       const target = activeSheetItem;
                       closeCardActions();
@@ -3438,8 +3431,7 @@ export const RequestCard = memo(function RequestCard({
   const { t } = useTranslation();
   const { openReportIssue } = useReportIssue();
   const { owner_name: owner } = useAppConfig();
-  const offlineHintId = useId();
-  const offlineHint = offline ? t("requests.offlineAction") : undefined;
+  const offlineGuard = useOfflineActionGuard({ offline });
   const isDownloading = item.status === "downloading";
   const isImporting = item.status === "importing";
   const downloadPresentation = isDownloading
@@ -3684,17 +3676,15 @@ export const RequestCard = memo(function RequestCard({
           {hasStuckActions && (
             <div className="mt-4 space-y-2 border-t border-sep pt-3">
               {offline && (needsOwner || canSearchNow) && (
-                <p id={offlineHintId} className="text-footnote text-label-2">
-                  {t("requests.offlineAction")}
+                <p id={offlineGuard.hintId} className="text-footnote text-label-2">
+                  {offlineGuard.hintText}
                 </p>
               )}
               <div className="flex flex-wrap items-stretch gap-2">
                 {needsOwner && (
                   <button
                     type="button"
-                    disabled={offline}
-                    title={offlineHint}
-                    aria-describedby={offline ? offlineHintId : undefined}
+                    {...offlineGuard.getActionProps()}
                     onClick={() => openReportIssue({ initialSummary: stuckSummary })}
                     className="btn btn-filled btn-wrap min-w-[180px] flex-1 px-4"
                   >
@@ -3705,9 +3695,7 @@ export const RequestCard = memo(function RequestCard({
                 {!needsOwner && canSearchNow && (
                   <button
                     type="button"
-                    disabled={searchingNow || kickstartCooldown || offline}
-                    title={offlineHint}
-                    aria-describedby={offline ? offlineHintId : undefined}
+                    {...offlineGuard.getActionProps(searchingNow || kickstartCooldown)}
                     onClick={() => onSearchNow(item, ratingKey)}
                     aria-label={`${t("requests.searchNow")} — ${item.title}`}
                     className="btn btn-filled btn-wrap min-w-[180px] flex-1 px-4"
@@ -3745,9 +3733,9 @@ export const RequestCard = memo(function RequestCard({
 
       {!isStuck && hasActions && (
         <div className="mt-3 space-y-2 border-t border-sep pt-3">
-          {offline && (canSearchNow || showRemoveWatchlist || showCancel) && (
-            <p id={offlineHintId} className="text-footnote text-label-2">
-              {t("requests.offlineAction")}
+          {offline && (canSearchNow || showAskAssistant || showRemoveWatchlist || showCancel) && (
+            <p id={offlineGuard.hintId} className="text-footnote text-label-2">
+              {offlineGuard.hintText}
             </p>
           )}
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3768,9 +3756,7 @@ export const RequestCard = memo(function RequestCard({
               {canSearchNow && (
                 <button
                   type="button"
-                  disabled={searchingNow || kickstartCooldown || offline}
-                  title={offlineHint}
-                  aria-describedby={offline ? offlineHintId : undefined}
+                  {...offlineGuard.getActionProps(searchingNow || kickstartCooldown)}
                   onClick={() => onSearchNow(item, ratingKey)}
                   aria-label={`${t("requests.searchNow")} — ${item.title}`}
                   className="btn btn-sm btn-gray btn-wrap"
@@ -3811,6 +3797,7 @@ export const RequestCard = memo(function RequestCard({
               {showAskAssistant && (
                 <button
                   type="button"
+                  {...offlineGuard.getActionProps()}
                   onClick={() => onAskAssistant(item)}
                   aria-label={`${t("requests.askAssistant")} — ${item.title}`}
                   className="btn btn-sm btn-tinted btn-wrap gap-1.5"
@@ -3823,9 +3810,7 @@ export const RequestCard = memo(function RequestCard({
             {showRemoveWatchlist ? (
               <button
                 type="button"
-                disabled={removingWatchlist || offline}
-                title={offlineHint}
-                aria-describedby={offline ? offlineHintId : undefined}
+                {...offlineGuard.getActionProps(removingWatchlist)}
                 onClick={() => {
                   if (ratingKey) onRemoveWatchlist(item, ratingKey);
                 }}
@@ -3838,9 +3823,7 @@ export const RequestCard = memo(function RequestCard({
             ) : showCancel ? (
               <button
                 type="button"
-                disabled={offline}
-                title={offlineHint}
-                aria-describedby={offline ? offlineHintId : undefined}
+                {...offlineGuard.getActionProps()}
                 onClick={() => onCancel(item)}
                 aria-label={`${t("requests.cancelRequest")} — ${item.title}`}
                 className="btn btn-sm btn-wrap -mr-2 px-3 text-danger"

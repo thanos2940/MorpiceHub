@@ -1162,7 +1162,8 @@
   /* --- Controls ---------------------------------------------------------- */
   .search-field {
     @apply min-h-[48px] w-full rounded-[16px] bg-fill-2 py-2.5 pl-11 pr-11 text-body text-label placeholder:text-label-3
-           transition-[background-color,box-shadow] duration-500 ease-smooth focus:bg-fill-3;
+           transition-[background-color,box-shadow,opacity] duration-500 ease-smooth focus:bg-fill-3
+           disabled:cursor-not-allowed disabled:opacity-65;
     box-shadow: inset 0 0 0 1px var(--color-control-border);
   }
   .field {
