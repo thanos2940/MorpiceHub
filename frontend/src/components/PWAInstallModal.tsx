@@ -17,7 +17,7 @@ export function PWAInstallModal({
 
   const step = (n: number, body: ReactNode) => (
     <li className="row items-start py-3.5">
-      <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent/[0.16] text-subhead font-bold text-accent-text">
+      <span className="mt-0.5 flex min-h-7 min-w-[max(1.75rem,1.75em)] aspect-square shrink-0 items-center justify-center rounded-full bg-accent/[0.16] px-1.5 py-1 text-subhead font-bold text-accent-text">
         {n}
       </span>
       <span className="min-w-0 flex-1 text-body text-label">{body}</span>
