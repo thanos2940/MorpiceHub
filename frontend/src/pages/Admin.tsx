@@ -55,7 +55,7 @@ import {
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { BarButton, NavBar } from "../components/NavBar";
 import { PullToRefresh } from "../components/PullToRefresh";
-import { isTouchDevice } from "../utils/platform";
+import { useLiveAnnouncer } from "../components/LiveAnnouncer";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { SidebarSlot } from "../components/SidebarSlot";
 import { RowsSkeleton } from "../components/RowsSkeleton";
@@ -436,6 +436,7 @@ export default function AdminPage() {
   const replyDraftsRef = useRef<Record<number, string>>({});
   const [savingId, setSavingId] = useState<number | null>(null);
   const { showToast, dismissToast } = useToast();
+  const { announce } = useLiveAnnouncer();
   const handleTabToast = useCallback(
     (next: ToastData | null) => {
       if (next) showToast(next);
@@ -892,6 +893,7 @@ export default function AdminPage() {
   const handleManualRefresh = async () => {
     if (refreshing) return;
     setRefreshing(true);
+    announce(t("common.pullRefreshing", { defaultValue: "Refreshing…" }), "polite");
     try {
       await refreshActiveTab();
     } finally {
@@ -1436,12 +1438,13 @@ export default function AdminPage() {
         large
         back={{ label: t("nav.account"), onClick: () => navigate("/account"), desktop: false }}
         trailing={
-          // Touch screens pull the list down to refresh instead.
-          isTouchDevice() ? undefined : (
-            <BarButton label={t("requests.refresh")} onClick={() => void handleManualRefresh()}>
-              <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
-            </BarButton>
-          )
+          <BarButton
+            label={t("requests.refresh")}
+            busy={refreshing}
+            onClick={() => void handleManualRefresh()}
+          >
+            <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
+          </BarButton>
         }
       >
         {isDesktop ? (
@@ -1497,7 +1500,7 @@ export default function AdminPage() {
                     <button
                       type="button"
                       onClick={handleRetryQuotas}
-                      className="hit-44 rounded-full bg-warning/15 px-3.5 py-2 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/25 active:scale-[0.98] active:bg-warning/30 inline-flex min-h-[44px] items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                      className="hit-44 rounded-full bg-warning/15 px-3.5 py-2 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/20 active:scale-[0.98] active:bg-warning/25 inline-flex min-h-[44px] items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
                     >
                       {t("common.retry")}
                     </button>
@@ -1506,7 +1509,7 @@ export default function AdminPage() {
                     <button
                       type="button"
                       onClick={() => void handleRefreshDownloads()}
-                      className="hit-44 rounded-full bg-warning/15 px-3.5 py-2 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/25 active:scale-[0.98] active:bg-warning/30 inline-flex min-h-[44px] items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                      className="hit-44 rounded-full bg-warning/15 px-3.5 py-2 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/20 active:scale-[0.98] active:bg-warning/25 inline-flex min-h-[44px] items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
                     >
                       {t("requests.refresh")}
                     </button>
@@ -1514,7 +1517,7 @@ export default function AdminPage() {
                   <button
                     type="button"
                     onClick={() => selectTab("integrations")}
-                    className="hit-44 rounded-full bg-warning/15 px-3.5 py-2 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/25 active:scale-[0.98] active:bg-warning/30 inline-flex min-h-[44px] items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                    className="hit-44 rounded-full bg-warning/15 px-3.5 py-2 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/20 active:scale-[0.98] active:bg-warning/25 inline-flex min-h-[44px] items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
                   >
                     {t("admin.degradedBannerAction")}
                   </button>

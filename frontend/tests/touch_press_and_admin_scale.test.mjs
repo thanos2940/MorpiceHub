@@ -30,8 +30,8 @@ test("index.css defines explicit active: background states on .btn-gray, .btn-de
   );
   assert.match(
     css,
-    /\.btn-destructive-tinted\s*\{[^}]*hover:bg-danger\/\[0\.18\][^}]*active:bg-danger\/\[0\.24\]/,
-    ".btn-destructive-tinted must define active:bg-danger/[0.24]",
+    /\.btn-destructive-tinted\s*\{[^}]*hover:bg-danger\/\[0\.16\][^}]*active:bg-danger\/\[0\.2\]/,
+    ".btn-destructive-tinted must define hover:bg-danger/[0.16] and active:bg-danger/[0.2]",
   );
 });
 
@@ -90,8 +90,8 @@ test("ChatHistorySheet mobile delete button and Admin warning banner buttons def
   const adminSrc = readSrc("pages/Admin.tsx");
   assert.match(
     adminSrc,
-    /onClick=\{\(\) => selectTab\("integrations"\)\}[\s\S]{0,220}active:bg-warning\/30/,
-    "Admin degraded banner button must define active:bg-warning/30",
+    /onClick=\{\(\) => selectTab\("integrations"\)\}[\s\S]{0,220}active:bg-warning\/25/,
+    "Admin degraded banner button must define active:bg-warning/25",
   );
 
   const usersTabSrc = readSrc("pages/admin/UsersTab.tsx");
@@ -156,5 +156,32 @@ test("Admin tabs avoid ad-hoc 38px/40px heights and use gap-3 on wrapped .btn-sm
     usersSrc,
     /<div className="flex flex-wrap items-center gap-3 pt-1">\s*<button[\s\S]{0,200}type="submit"/,
     "UserInviteForm wrapped .btn-sm action group must use gap-3",
+  );
+});
+
+test("NotifyPrompt separates actions with gap-3 and omits btn-sm on the plain dismiss button", () => {
+  const notifSrc = readSrc("components/Notifications.tsx");
+  const promptStart = notifSrc.indexOf("export function NotifyPrompt(");
+  assert.ok(promptStart !== -1, "Expected NotifyPrompt in Notifications.tsx");
+  const promptSrc = notifSrc.slice(promptStart);
+
+  assert.match(
+    promptSrc,
+    /<div className="mt-3 flex flex-wrap items-center gap-3">\s*<button[\s\S]{0,260}className="btn btn-sm btn-filled"/,
+    "NotifyPrompt action row must use gap-3 around the primary .btn-sm action",
+  );
+
+  const dismissMatch = promptSrc.match(
+    /<button[^>]*onClick=\{dismiss\}[^>]*className="([^"]+)"/,
+  );
+  assert.ok(dismissMatch, "Expected NotifyPrompt dismiss button with onClick={dismiss}");
+  const dismissClasses = dismissMatch[1].split(/\s+/);
+  assert.ok(
+    dismissClasses.includes("btn") && dismissClasses.includes("btn-plain"),
+    "NotifyPrompt dismiss button must use .btn and .btn-plain",
+  );
+  assert.ok(
+    !dismissClasses.includes("btn-sm"),
+    "NotifyPrompt .btn-plain dismiss button must omit .btn-sm to avoid redundant ::after hit-slop",
   );
 });

@@ -217,6 +217,7 @@ export default function LeavingSoonTab({
     return (
       <EmptyState
         tone="amber"
+        role="alert"
         icon={<AlertIcon className="h-7 w-7" />}
         title={loadFailed ? t("requests.leavingLoadFailed") : t("requests.tabs.leaving")}
         blurb={

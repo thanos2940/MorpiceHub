@@ -8,6 +8,7 @@ export interface EmptyStateProps {
   tone?: "neutral" | "amber";
   framed?: boolean;
   className?: string;
+  role?: "status" | "alert";
 }
 
 export function EmptyState({
@@ -15,12 +16,14 @@ export function EmptyState({
   title,
   blurb,
   action,
-  tone = "neutral",
-  framed = false,
-  className = "",
+  tone,
+  framed,
+  className,
+  role,
 }: EmptyStateProps) {
   return (
     <div
+      role={role}
       className={`flex flex-col items-center text-center animate-fade-up ${
         framed ? "card px-6 py-10" : "px-6 py-14"
       }${className ? ` ${className}` : ""}`}

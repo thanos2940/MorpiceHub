@@ -461,7 +461,7 @@
     @apply bg-accent text-accent-on shadow-[0_6px_20px_-6px_rgb(216_140_90/0.45)] hover:bg-accent-hover hover:shadow-[0_10px_26px_-6px_rgb(216_140_90/0.6)] active:bg-accent-active;
   }
   .btn-tinted {
-    @apply bg-accent/[0.14] text-accent-text hover:bg-accent/[0.2] active:bg-accent/[0.26];
+    @apply bg-accent/[0.12] text-accent-text hover:bg-accent/[0.16] active:bg-accent/[0.2];
   }
   .btn-gray {
     @apply bg-fill-2 text-label hover:bg-fill-3 active:bg-[rgb(255_246_236/0.2)];
@@ -473,7 +473,7 @@
     @apply bg-danger/[0.16] text-danger-text hover:bg-danger/[0.22] active:bg-danger/[0.28];
   }
   .btn-destructive-tinted {
-    @apply bg-danger/[0.12] text-danger-text hover:bg-danger/[0.18] active:bg-danger/[0.24];
+    @apply bg-danger/[0.12] text-danger-text hover:bg-danger/[0.16] active:bg-danger/[0.2];
   }
 
   /* --- Banners ----------------------------------------------------------- */
