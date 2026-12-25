@@ -24,7 +24,6 @@ import {
   subtitleLookupCacheKey,
   type ServiceHealthMeta,
   type SubtitleCandidate,
-  type SubtitleEpisode,
   type SubtitleLookup,
   type SubtitleRequestItem,
   type SubtitleThroughput,
@@ -66,6 +65,14 @@ import { FilterStripSkeleton } from "../components/FilterStripSkeleton";
 import { RequestCardSkeleton, SearchRowsSkeleton } from "../components/MediaSkeletons";
 import { RowsSkeleton } from "../components/RowsSkeleton";
 import { RecentWatchedSkeleton } from "./subtitles/RecentWatchedSkeleton";
+import {
+  QUIET_TONE,
+  StateBadge,
+  TONE,
+  WORKING_TONE,
+  episodeLabel,
+  redoable,
+} from "./subtitles/subtitleBadges";
 import { PullToRefresh } from "../components/PullToRefresh";
 import { useLiveAnnouncer } from "../components/LiveAnnouncer";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
@@ -105,46 +112,12 @@ type MySubtitles = Awaited<ReturnType<typeof api.mySubtitles>>;
 type Scope = number | "all";
 type RequestFilter = "all" | "in_progress" | "completed" | "failed";
 
-const DONE_TONE = "tag-green";
-const WORKING_TONE = "tag-orange";
-const WAITING_TONE = "tag-amber";
-const BAD_TONE = "tag-red";
-const QUIET_TONE = "tag-gray";
-
-const TONE: Record<string, string> = {
-  available: DONE_TONE,
-  completed: DONE_TONE,
-  complete: DONE_TONE,
-  requestable: WAITING_TONE,
-  in_progress: WORKING_TONE,
-  queued: WORKING_TONE,
-  extracting: WORKING_TONE,
-  translating: WORKING_TONE,
-  paused: WAITING_TONE,
-  partial: WAITING_TONE,
-  unavailable: BAD_TONE,
-  failed: BAD_TONE,
-  errored: BAD_TONE,
-  cancelled: QUIET_TONE,
-  not_downloaded: QUIET_TONE,
-};
-
 const ACTIVE_STATUSES = new Set(["in_progress", "queued", "extracting", "translating", "paused"]);
 const RETRYABLE_FAILURE_STATUSES = new Set(["failed", "errored", "unavailable", "partial"]);
 const PROBLEM_STATUSES = new Set([...RETRYABLE_FAILURE_STATUSES, "paused"]);
 
 export function isRetryableFailureStatus(status: string): boolean {
   return RETRYABLE_FAILURE_STATUSES.has(status);
-}
-
-function episodeLabel(e: { season: number | null; episode: number | null }): string | null {
-  if (e.season == null || e.episode == null) return null;
-  return `S${String(e.season).padStart(2, "0")}E${String(e.episode).padStart(2, "0")}`;
-}
-
-/** An episode that has Greek now and could be translated again. */
-function redoable(e: SubtitleEpisode): boolean {
-  return e.state === "available" && e.retranslatable !== false;
 }
 
 export interface ResolvedSubtitleError {
@@ -248,22 +221,6 @@ export function clockTime(iso: string, language: string): string {
     clockTimeFormatters.set(key, fmt);
   }
   return fmt.format(when);
-}
-
-function StateBadge({ state, group = "state" }: { state: string; group?: "state" | "status" }) {
-  const { t } = useTranslation();
-  const isLive = state === "translating" || state === "extracting" || state === "in_progress";
-  return (
-    <span className={`tag ${TONE[state] ?? QUIET_TONE}`}>
-      {isLive && (
-        <span
-          aria-hidden="true"
-          className="dot-live h-1.5 w-1.5 rounded-full bg-current"
-        />
-      )}
-      {t(`subtitles.${group}.${state}`, { defaultValue: state })}
-    </span>
-  );
 }
 
 function normalizeTitleMatch(value: string): string {
