@@ -31,6 +31,7 @@ import { SkipToContentLink } from "./components/SkipToContentLink";
 import { Spinner } from "./components/Icons";
 import { RowsSkeleton } from "./components/RowsSkeleton";
 import { StatusBannerSlot, useActiveStatusBanner } from "./components/StatusBannerSlot";
+import { useRouteAccessibility } from "./hooks/useRouteAccessibility";
 import { retryableLazy } from "./utils/retryableLazy";
 import { clearReturnPath, peekReturnPath, saveReturnPath } from "./utils/returnPath";
 import type { ChatPageProps } from "./pages/Chat";
@@ -253,6 +254,12 @@ export default function App() {
   }, [user, onChat]);
 
   const holdingOfflineSession = shouldHoldOfflineSession(user, offline, location.pathname);
+
+  useRouteAccessibility({
+    authenticated: Boolean(user),
+    isAdmin: user?.role === "admin",
+    loading: loading || holdingOfflineSession,
+  });
 
   if (loading || holdingOfflineSession) {
     // Same mark, size and place as the launch image and the boot screen in
