@@ -363,7 +363,10 @@ describe("Session-expired recovery & badge polling pause", () => {
     const slotSrc = fs.readFileSync("./src/components/StatusBannerSlot.tsx", "utf-8");
 
     // Mounted in-flow via StatusBannerSlot inside Layout above <main> and in App shells
-    assert.match(slotSrc, /import\s+\{\s*SessionExpiredBanner\s*\}\s+from\s+"\.\/SessionExpiredBanner"/);
+    assert.match(slotSrc, /lazy\(\(\)\s*=>\s*import\("\.\/SessionExpiredBanner"\)\)/);
+    assert.match(slotSrc, /activeBanner === "session-expired"/);
+    assert.match(slotSrc, /<QuietChunkBoundary\b/);
+    assert.match(slotSrc, /<Suspense\b/);
     assert.match(slotSrc, /<SessionExpiredBanner\s*\/>/);
     assert.match(layoutSrc, /<StatusBannerSlot\s*\/>\s*<main\b/);
     assert.match(appSrc, /<StatusBannerSlot\s*\/>/);
@@ -378,6 +381,36 @@ describe("Session-expired recovery & badge polling pause", () => {
     // LoginPage renders session-expired alert banner when sessionExpired is true
     assert.match(loginSrc, /sessionExpired\s*&&\s*phase\s*===\s*"idle"/);
     assert.match(loginSrc, /t\("login\.sessionExpired"\)/);
+  });
+
+  it("triggerInPlaceSignIn queues a one-shot trigger while SessionExpiredBanner is loading and fires once on registration", async () => {
+    const inPlaceMod = await server.ssrLoadModule("./src/utils/inPlaceSignIn.ts");
+    inPlaceMod.clearPendingInPlaceSignIn();
+
+    // Calling before any listener mounts returns false and queues a one-shot trigger.
+    assert.equal(inPlaceMod.triggerInPlaceSignIn(), false);
+
+    let firedCount = 0;
+    const unregister = inPlaceMod.registerInPlaceSignInListener(() => {
+      firedCount += 1;
+    });
+    assert.equal(firedCount, 1, "Queued trigger must fire immediately when banner listener registers");
+
+    // Subsequent registration must not re-fire the consumed one-shot trigger.
+    let secondFiredCount = 0;
+    const unregisterSecond = inPlaceMod.registerInPlaceSignInListener(() => {
+      secondFiredCount += 1;
+    });
+    assert.equal(secondFiredCount, 0, "Pending trigger must be one-shot");
+
+    // Calling while mounted fires synchronously and returns true.
+    assert.equal(inPlaceMod.triggerInPlaceSignIn(), true);
+    assert.equal(firedCount, 2);
+    assert.equal(secondFiredCount, 1);
+
+    unregister();
+    unregisterSecond();
+    inPlaceMod.clearPendingInPlaceSignIn();
   });
 
   it("SessionExpiredBanner wraps labels cleanly on mobile without truncate and enforces 44px touch targets", () => {

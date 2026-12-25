@@ -15,6 +15,8 @@ const requestsSrc = fs.readFileSync(path.join(root, "src/pages/Requests.tsx"), "
 const subtitlesSrc = fs.readFileSync(path.join(root, "src/pages/Subtitles.tsx"), "utf8");
 const toastProviderSrc = fs.readFileSync(path.join(root, "src/components/ToastProvider.tsx"), "utf8");
 const toastHostSrc = fs.readFileSync(path.join(root, "src/components/ToastHost.tsx"), "utf8");
+const statusBannerSlotSrc = fs.readFileSync(path.join(root, "src/components/StatusBannerSlot.tsx"), "utf8");
+const prefetchSrc = fs.readFileSync(path.join(root, "src/prefetch.ts"), "utf8");
 const assetsDir = path.join(root, "dist/assets");
 
 const failures = [];
@@ -268,6 +270,15 @@ checkNoStaticImport(
   "\\./Toast",
   "Toast (./Toast)",
 );
+checkNoStaticImport(
+  toastProviderSrc,
+  "src/components/ToastProvider.tsx",
+  "\\.\\./utils/undoCoordinator",
+  "UndoCoordinator (../utils/undoCoordinator)",
+);
+if (/\bclass\s+UndoCoordinator\b/.test(toastProviderSrc)) {
+  failures.push("src/components/ToastProvider.tsx must not inline class UndoCoordinator");
+}
 checkHasLazyImport(
   toastProviderSrc,
   "src/components/ToastProvider.tsx",
@@ -276,6 +287,44 @@ checkHasLazyImport(
 );
 checkNoStaticImport(toastHostSrc, "src/components/ToastHost.tsx", "\\./Toast", "Toast (./Toast)");
 checkHasLazyImport(toastHostSrc, "src/components/ToastHost.tsx", "\\./Toast", "Toast (./Toast)");
+
+checkNoStaticImport(
+  statusBannerSlotSrc,
+  "src/components/StatusBannerSlot.tsx",
+  "\\./SessionExpiredBanner",
+  "SessionExpiredBanner (./SessionExpiredBanner)",
+);
+checkNoStaticImport(
+  statusBannerSlotSrc,
+  "src/components/StatusBannerSlot.tsx",
+  "\\.\\./hooks/usePlexSignIn",
+  "usePlexSignIn (../hooks/usePlexSignIn)",
+);
+checkNoStaticImport(
+  statusBannerSlotSrc,
+  "src/components/StatusBannerSlot.tsx",
+  "\\.\\./utils/loginErrors",
+  "loginErrors (../utils/loginErrors)",
+);
+checkHasLazyImport(
+  statusBannerSlotSrc,
+  "src/components/StatusBannerSlot.tsx",
+  "\\./SessionExpiredBanner",
+  "SessionExpiredBanner (./SessionExpiredBanner)",
+);
+
+checkNoStaticImport(
+  prefetchSrc,
+  "src/prefetch.ts",
+  "\\./prefetchAdmin",
+  "prefetchAdmin (./prefetchAdmin)",
+);
+if (!/\bimport\(\s*["']\.\/prefetchAdmin["']\s*\)/.test(prefetchSrc)) {
+  failures.push("src/prefetch.ts must dynamically import ./prefetchAdmin for admin routes");
+}
+if (/["']\.\/pages\/admin\/[A-Za-z]+Tab["']/.test(prefetchSrc)) {
+  failures.push("src/prefetch.ts must not directly register ./pages/admin/*Tab loaders");
+}
 checkNoStaticImport(
   guideViewerSrc,
   "src/pages/guides/InteractiveGuideViewer.tsx",
@@ -497,6 +546,9 @@ if (!fs.existsSync(assetsDir)) {
     ...lazyRouteChunks,
     "lazy-shared",
     "useTabSwipe",
+    "SessionExpiredBanner",
+    "usePlexSignIn",
+    "prefetchAdmin",
     "Markdown",
     "ChatWidgets",
     "AdminChatWidgets",
@@ -528,6 +580,17 @@ if (!fs.existsSync(assetsDir)) {
     for (const [name, chunkFile] of Object.entries(foundChunks)) {
       checkNoStaticChunkEdge(`Entry chunk ${entryChunk}`, entryCode, name, chunkFile);
     }
+    for (const tabModule of adminTabModules) {
+      const tabChunkFile = foundChunks[tabModule];
+      if (tabChunkFile && entryCode.includes(tabChunkFile)) {
+        failures.push(
+          `Entry chunk ${entryChunk} must not reference admin tab chunk ${tabChunkFile} (${tabModule})`,
+        );
+      }
+    }
+    if (entryCode.includes("setLiveHandlers") || entryCode.includes("inFlightCounts")) {
+      failures.push(`Entry chunk ${entryChunk} must not inline UndoCoordinator implementation`);
+    }
   }
 
   const distIndexHtmlPath = path.join(root, "dist/index.html");
@@ -542,7 +605,11 @@ if (!fs.existsSync(assetsDir)) {
       if (!/\brel=["']modulepreload["']/i.test(tag)) continue;
       const hrefMatch = /\bhref=["']([^"']+)["']/i.exec(tag);
       const href = hrefMatch?.[1] ?? "";
-      if (/(?:^|\/)(?:core-shared|lazy-shared|useTabSwipe|LayoutReportHost)-[^./]+\.js$/.test(href)) {
+      if (
+        /(?:^|\/)(?:core-shared|lazy-shared|useTabSwipe|LayoutReportHost|SessionExpiredBanner|usePlexSignIn|prefetchAdmin)-[^./]+\.js$/.test(
+          href,
+        )
+      ) {
         failures.push(`dist/index.html must not eagerly modulepreload ${href}`);
       }
     }
@@ -802,5 +869,5 @@ if (failures.length > 0) {
 }
 
 console.log(
-  "Chunk split verification passed: Chat, Login, lazy-shared, useTabSwipe, Markdown (<=25 kB raw), ChatWidgets (<=38 kB raw), AdminChatWidgets, ChatConfirmationCards, ui-primitives (<=10 kB), ui-notifications (<=10 kB), ui-sheet (<=12 kB), Toast (<=13 kB), PWAInstallPrompt (<=4 kB), PWAInstallModal (<=4 kB), media-posters (<=8 kB), media-requests (<=12 kB), QuotaMeterRow (<=4 kB), Admin + 8 lazy tabs, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks, dist/index.html preloads no lazy-shared/core-shared chunk, and all lazy routes stay within 6 non-vendor chunks.",
+  "Chunk split verification passed: Chat, Login, lazy-shared, useTabSwipe, SessionExpiredBanner, usePlexSignIn, prefetchAdmin, Markdown (<=25 kB raw), ChatWidgets (<=38 kB raw), AdminChatWidgets, ChatConfirmationCards, ui-primitives (<=10 kB), ui-notifications (<=10 kB), ui-sheet (<=12 kB), Toast (<=13 kB), PWAInstallPrompt (<=4 kB), PWAInstallModal (<=4 kB), media-posters (<=8 kB), media-requests (<=12 kB), QuotaMeterRow (<=4 kB), Admin + 8 lazy tabs, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks, dist/index.html preloads no lazy-shared/core-shared/async-bridge chunk, and all lazy routes stay within 6 non-vendor chunks.",
 );
