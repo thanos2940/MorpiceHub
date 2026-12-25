@@ -92,12 +92,12 @@ test("swiping right on the chat pulls History out as a left drawer that swipes a
   const chat = readSrc("pages/Chat.tsx");
   assert.match(chat, /useTabSwipeLeading\(active \? historySwipe : null\)/);
   assert.match(chat, /import \{ Drawer, type DrawerHandle \} from "\.\.\/components\/Drawer";/);
+  assert.match(chat, /<Drawer\b/);
   assert.match(chat, /peeking=\{historyPeeking\}/);
+  assert.match(chat, /t\("chat\.historySwipeClose"\)/);
 
   const sheet = readSrc("components/ChatHistorySheet.tsx");
-  assert.match(sheet, /<Drawer\b/);
   assert.doesNotMatch(sheet, /SwipeRow/, "a swipe left in the drawer always closes it");
-  assert.match(sheet, /t\("chat\.historySwipeClose"\)/);
 
   const drawer = readSrc("components/Drawer.tsx");
   assert.match(drawer, /useModalDialog\(\{ open, onClose, panelRef \}\)/);

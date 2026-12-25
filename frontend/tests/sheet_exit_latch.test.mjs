@@ -659,12 +659,13 @@ test("ConfirmSheet latches title, message, error, ariaDescribedBy, and button la
   });
 });
 
-test("ChatHistorySheet removes SHEET_EXIT_MS timer and relies on Sheet latching during exit", async () => {
+test("ChatHistoryContent removes SHEET_EXIT_MS timer and relies on Drawer latching during exit", async () => {
   const src = fs.readFileSync(path.join(SRC, "components/ChatHistorySheet.tsx"), "utf8");
-  assert.equal(src.includes("SHEET_EXIT_MS"), false, "ChatHistorySheet must not define SHEET_EXIT_MS");
-  assert.equal(src.includes("keepContent"), false, "ChatHistorySheet must not maintain local keepContent state");
+  assert.equal(src.includes("SHEET_EXIT_MS"), false, "ChatHistorySheet.tsx must not define SHEET_EXIT_MS");
+  assert.equal(src.includes("keepContent"), false, "ChatHistorySheet.tsx must not maintain local keepContent state");
 
-  const { ChatHistorySheet } = await server.ssrLoadModule("./src/components/ChatHistorySheet.tsx");
+  const { Drawer } = await server.ssrLoadModule("./src/components/Drawer.tsx");
+  const { ChatHistoryContent } = await server.ssrLoadModule("./src/components/ChatHistorySheet.tsx");
   const { createRoot } = await import("react-dom/client");
   const { act } = React;
 
@@ -675,12 +676,15 @@ test("ChatHistorySheet removes SHEET_EXIT_MS timer and relies on Sheet latching 
       { id: 1, title: "Find 4K sci-fi movies", updated_at: "2026-12-19T12:00:00Z" },
       { id: 2, title: "Fix Greek subtitles", updated_at: "2026-12-19T13:00:00Z" },
     ];
-
-    // Closed initially: nothing rendered in portal.
-    await act(async () => {
-      root.render(
-        React.createElement(ChatHistorySheet, {
-          open: false,
+    const renderHistoryDrawer = (open) =>
+      React.createElement(
+        Drawer,
+        {
+          open,
+          onClose: () => {},
+          title: "History",
+        },
+        React.createElement(ChatHistoryContent, {
           onClose: () => {},
           history,
           conversationId: 1,
@@ -690,53 +694,35 @@ test("ChatHistorySheet removes SHEET_EXIT_MS timer and relies on Sheet latching 
           onRemoveConversation: () => {},
         }),
       );
+
+    // Closed initially: nothing rendered in portal.
+    await act(async () => {
+      root.render(renderHistoryDrawer(false));
     });
     assert.equal(dom.findDialog(), null);
 
     // Open: conversation list is rendered.
     await act(async () => {
-      root.render(
-        React.createElement(ChatHistorySheet, {
-          open: true,
-          onClose: () => {},
-          history,
-          conversationId: 1,
-          lang: "en",
-          onNewChat: () => {},
-          onOpenConversation: () => {},
-          onRemoveConversation: () => {},
-        }),
-      );
+      root.render(renderHistoryDrawer(true));
     });
     const openDialog = dom.findDialog();
     assert.ok(openDialog);
     assert.ok(openDialog.textContent.includes("Find 4K sci-fi movies"));
     assert.ok(openDialog.textContent.includes("Fix Greek subtitles"));
 
-    // Close: ChatHistorySheet passes null children, but Sheet preserves the conversation list during exit.
+    // Close: Drawer keeps ChatHistoryContent mounted during exit animation.
     await act(async () => {
-      root.render(
-        React.createElement(ChatHistorySheet, {
-          open: false,
-          onClose: () => {},
-          history,
-          conversationId: 1,
-          lang: "en",
-          onNewChat: () => {},
-          onOpenConversation: () => {},
-          onRemoveConversation: () => {},
-        }),
-      );
+      root.render(renderHistoryDrawer(false));
     });
     const closingDialog = dom.findDialog();
-    assert.ok(closingDialog, "ChatHistorySheet must remain mounted during Sheet exit");
+    assert.ok(closingDialog, "Drawer with ChatHistoryContent must remain mounted during exit");
     assert.ok(closingDialog.textContent.includes("Find 4K sci-fi movies"));
     assert.ok(closingDialog.textContent.includes("Fix Greek subtitles"));
 
     await act(async () => {
       await delay(340);
     });
-    assert.equal(dom.findDialog(), null, "ChatHistorySheet must unmount after EXIT_MS");
+    assert.equal(dom.findDialog(), null, "Drawer with ChatHistoryContent must unmount after EXIT_MS");
 
     await act(async () => {
       root.unmount();
