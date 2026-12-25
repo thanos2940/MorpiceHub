@@ -1,8 +1,8 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Link } from "react-router-dom";
 
 import type { PlaybackCheckupIssue, UserEscalation } from "../api";
+import { ChatLink } from "./ChatNavigationContext";
 import { ChevronDown, ChevronRight, LightbulbIcon, SparklesIcon, XIcon } from "./Icons";
 
 const OWNER_REPLY_CHAR_THRESHOLD = 110;
@@ -230,7 +230,7 @@ export function MobileChatNoticeSlot({
                   />
                 </button>
               )}
-              <Link
+              <ChatLink
                 to={`/guides/${checkup.guide_id}`}
                 className={`btn btn-tinted flex min-h-[44px] w-full items-center justify-center gap-1 px-4 py-2 text-footnote ${
                   showExpandToggle ? "mt-1" : "mt-2.5"
@@ -238,7 +238,7 @@ export function MobileChatNoticeSlot({
               >
                 <span className="min-w-0">{t("home.checkup.openGuide")}</span>
                 <ChevronRight className="h-3.5 w-3.5 shrink-0" />
-              </Link>
+              </ChatLink>
             </div>
           </div>
         ) : null}

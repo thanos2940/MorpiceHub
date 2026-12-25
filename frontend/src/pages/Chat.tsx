@@ -13,14 +13,10 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
-import {
-  Link,
-  type Location,
-  type NavigateFunction,
-  type NavigationType,
-} from "react-router-dom";
+import type { Location, NavigateFunction, NavigationType } from "react-router-dom";
 
 import { ChatActionButton, ChatBusyContext } from "../components/ChatBusyContext";
+import { ChatLink } from "../components/ChatNavigationContext";
 import { useLiveAnnouncer } from "../components/LiveAnnouncer";
 import { MobileChatNoticeSlot } from "../components/MobileChatNoticeSlot";
 import { triggerInPlaceSignIn } from "../components/SessionExpiredBanner";
@@ -3783,13 +3779,13 @@ const ChatPage = memo(function ChatPage({
                                   codec: checkup.codec ?? "DTS",
                                 })}
                               </p>
-                              <Link
+                              <ChatLink
                                 to={`/guides/${checkup.guide_id}`}
                                 className="btn btn-tinted mt-2.5 flex min-h-[44px] w-full items-center justify-center gap-1 px-4 py-2 text-footnote sm:mt-3 sm:inline-flex sm:w-auto sm:text-subhead"
                               >
                                 <span className="min-w-0">{t("home.checkup.openGuide")}</span>
                                 <ChevronRight className="h-3.5 w-3.5 shrink-0" />
-                              </Link>
+                              </ChatLink>
                             </div>
                           </div>
                         )}
@@ -5507,12 +5503,12 @@ export function ErrorNotice({
       {(showHelp || showRetry || showSignIn) && (
         <div className="flex flex-wrap items-center justify-end gap-2.5">
           {showHelp && (
-            <Link
+            <ChatLink
               to="/guides"
               className={`btn btn-sm shrink-0 ${showRetry ? "btn-gray" : "btn-tinted"}`}
             >
               {t("chat.errors.openHelp")}
-            </Link>
+            </ChatLink>
           )}
           {showRetry && (
             <ChatActionButton
