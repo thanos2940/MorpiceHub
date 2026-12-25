@@ -969,6 +969,49 @@ interface CacheWriteResult<T> {
   changed: boolean;
 }
 
+export function projectOverviewToSummary(
+  overview: Partial<AdminOverview>,
+  existingMaintenance?: Record<string, boolean>,
+): AdminSummary {
+  const summary: AdminSummary = {
+    open_escalations: Math.max(0, overview.open_escalations ?? 0),
+    pending_approvals: Math.max(0, overview.pending_approvals ?? 0),
+    stuck_downloads: Math.max(0, overview.stuck_downloads ?? 0),
+    active_streams: Math.max(0, overview.active_streams ?? 0),
+  };
+  if (
+    overview.degraded &&
+    typeof overview.degraded === "object" &&
+    !Array.isArray(overview.degraded)
+  ) {
+    summary.degraded = overview.degraded;
+  }
+  let derivedMaintenance: Record<string, boolean> | undefined;
+  if (
+    overview.services &&
+    typeof overview.services === "object" &&
+    !Array.isArray(overview.services) &&
+    !isDegradedErrorPayload("/status/integrations", overview.services)
+  ) {
+    const maintenance: Record<string, boolean> = {};
+    let hasEntry = false;
+    for (const [key, value] of Object.entries(overview.services)) {
+      if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+      maintenance[key] = Boolean((value as Partial<IntegrationDiagnostic>).maintenance);
+      hasEntry = true;
+    }
+    if (hasEntry) {
+      derivedMaintenance = maintenance;
+    }
+  }
+  if (derivedMaintenance !== undefined) {
+    summary.maintenance = derivedMaintenance;
+  } else if (existingMaintenance !== undefined) {
+    summary.maintenance = existingMaintenance;
+  }
+  return summary;
+}
+
 function refreshCacheEntry<T>(
   path: string,
   existing: CacheEntry,
@@ -984,6 +1027,16 @@ function refreshCacheEntry<T>(
     ttlMs: policy.ttlMs,
     staleMs: policy.staleMs,
   });
+  if (path === "/admin/overview") {
+    const existingSummary = responseCache.get("/admin/summary");
+    if (existingSummary) {
+      responseCache.delete("/admin/summary");
+      responseCache.set("/admin/summary", {
+        ...existingSummary,
+        fetchedAt: now,
+      });
+    }
+  }
   if (path === "/admin/overview" || path === "/admin/summary") {
     const existingAttention = responseCache.get("/admin/attention");
     if (existingAttention) {
@@ -1059,9 +1112,31 @@ function writeCacheEntry<T>(
     typeof data === "object"
   ) {
     const ov = data as Partial<AdminSummary & Pick<AdminOverview, "services">>;
+    let crossPopulatedSummary = false;
     if (
-      typeof ov.open_escalations === "number" ||
-      typeof ov.pending_approvals === "number"
+      path === "/admin/overview" &&
+      (typeof ov.open_escalations === "number" ||
+        typeof ov.pending_approvals === "number" ||
+        typeof ov.stuck_downloads === "number" ||
+        typeof ov.active_streams === "number")
+    ) {
+      const existingSummary = responseCache.get("/admin/summary")?.data as
+        | Partial<AdminSummary>
+        | undefined;
+      const projectedSummary = projectOverviewToSummary(
+        ov as Partial<AdminOverview>,
+        existingSummary?.maintenance,
+      );
+      writeCacheEntry<AdminSummary>(
+        "/admin/summary",
+        projectedSummary,
+        EXACT_CACHE_POLICIES["/admin/summary"],
+      );
+      crossPopulatedSummary = true;
+    }
+    if (
+      !crossPopulatedSummary &&
+      (typeof ov.open_escalations === "number" || typeof ov.pending_approvals === "number")
     ) {
       writeCacheEntry<AdminAttention>(
         "/admin/attention",

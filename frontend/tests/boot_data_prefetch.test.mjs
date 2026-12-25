@@ -264,10 +264,11 @@ test(
       },
       {
         pathname: "/status",
-        expected: ["/api/config", "/api/subtitles/unseen", "/api/admin/summary", "/api/admin/sessions"],
+        expected: ["/api/config", "/api/subtitles/unseen", "/api/admin/overview", "/api/admin/sessions"],
         mountConsumers: async () => {
           await appConfigMod.prefetchAppConfig();
           await apiMod.api.unseenSubtitles({ revalidate: "await" });
+          await apiMod.api.adminOverview({ revalidate: "await" });
           await apiMod.api.adminSummary({ revalidate: "await" });
           await apiMod.api.adminSessions();
         },
@@ -291,11 +292,13 @@ test(
         `Unexpected prefetch set for ${tc.pathname}`,
       );
 
-      assert.equal(
-        fetches.includes("/api/admin/overview"),
-        false,
-        `${tc.pathname} must never prefetch /api/admin/overview`,
-      );
+      if (tc.pathname !== "/status") {
+        assert.equal(
+          fetches.includes("/api/admin/overview"),
+          false,
+          `${tc.pathname} must never prefetch /api/admin/overview`,
+        );
+      }
 
       const countBeforeMount = fetches.length;
       await tc.mountConsumers();
