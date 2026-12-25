@@ -1,4 +1,4 @@
-import { Suspense, useCallback, useEffect, useRef, useState, type ComponentType } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Navigate,
@@ -25,6 +25,12 @@ import {
   type RouteIntentPrefetchOptions,
 } from "./prefetch";
 import { Ambient } from "./components/Ambient";
+import {
+  ChatNavigationContext,
+  normalizeBasename,
+  resolveChatHref,
+  type ChatNavigationContextValue,
+} from "./components/ChatNavigationContext";
 import ErrorBoundary from "./components/ErrorBoundary";
 import Layout, { BrandMark } from "./components/Layout";
 import { SkipToContentLink } from "./components/SkipToContentLink";
@@ -154,6 +160,7 @@ export function RouteFallback({
 export interface ChatRouterBridgeProps {
   active: boolean;
   ChatComponent?: ComponentType<ChatPageProps>;
+  basename?: string;
 }
 
 /**
@@ -168,6 +175,7 @@ export interface ChatRouterBridgeProps {
 export function ChatRouterBridge({
   active,
   ChatComponent = ChatPage,
+  basename,
 }: ChatRouterBridgeProps) {
   const location = useLocation();
   const navigationType = useNavigationType();
@@ -185,6 +193,16 @@ export function ChatRouterBridge({
       }
     }) as NavigateFunction,
     [],
+  );
+
+  const resolvedBasename = normalizeBasename(basename ?? import.meta.env.BASE_URL);
+
+  const navigationValue = useMemo<ChatNavigationContextValue>(
+    () => ({
+      navigate: stableNavigate,
+      resolveHref: (to: To) => resolveChatHref(to, resolvedBasename),
+    }),
+    [stableNavigate, resolvedBasename],
   );
 
   const snapshotRef = useRef<{
@@ -207,12 +225,14 @@ export function ChatRouterBridge({
   }
 
   return (
-    <ChatComponent
-      active={active}
-      location={snapshotRef.current.location}
-      navigationType={snapshotRef.current.navigationType}
-      navigate={stableNavigate}
-    />
+    <ChatNavigationContext.Provider value={navigationValue}>
+      <ChatComponent
+        active={active}
+        location={snapshotRef.current.location}
+        navigationType={snapshotRef.current.navigationType}
+        navigate={stableNavigate}
+      />
+    </ChatNavigationContext.Provider>
   );
 }
 
