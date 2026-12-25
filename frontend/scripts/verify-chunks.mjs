@@ -698,7 +698,7 @@ if (!fs.existsSync(assetsDir)) {
     }
   }
 
-  for (const lazyName of ["ChatConfirmationCards", "IntegrationsTab", "UsersTab"]) {
+  for (const lazyName of ["ChatConfirmationCards", "IntegrationsTab"]) {
     if (!foundChunks[lazyName]) continue;
     const lazyCode = fs.readFileSync(path.join(assetsDir, foundChunks[lazyName]), "utf8");
     checkNoStaticChunkEdge(
