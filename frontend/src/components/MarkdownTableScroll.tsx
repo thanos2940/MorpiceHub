@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useTranslation } from "react-i18next";
 
 /**
  * Lightweight horizontal scroll container for Markdown tables in Chat.
@@ -6,6 +7,8 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
  * warm-canvas edge fades without negative full-bleed margins or flex pill rows.
  */
 export function MarkdownTableScroll({ children }: { children: ReactNode }) {
+  const { t } = useTranslation();
+  const tableLabel = t("chat.scrollableTable", "Scrollable table");
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const rafIdRef = useRef<number | null>(null);
   const [scrollCue, setScrollCue] = useState({ left: false, right: false });
@@ -78,8 +81,11 @@ export function MarkdownTableScroll({ children }: { children: ReactNode }) {
     <div className="prose-table-wrap relative max-w-full">
       <div
         ref={scrollRef}
+        tabIndex={0}
+        role="region"
+        aria-label={tableLabel}
         onScroll={scheduleUpdateScrollCue}
-        className="prose-table-scroll overflow-x-auto overscroll-x-contain scrollbar-none"
+        className="prose-table-scroll overflow-x-auto overscroll-x-contain scrollbar-none rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring focus-visible:ring-offset-2 focus-visible:ring-offset-canvas"
       >
         {children}
       </div>
