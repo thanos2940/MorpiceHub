@@ -1324,6 +1324,11 @@
 }
 .prose-hub pre {
   @apply overflow-x-auto rounded-[14px] bg-surface p-4 text-subhead;
+  touch-action: pan-x pan-y;
+}
+.overflow-x-auto,
+[data-horizontal-scroll] {
+  touch-action: pan-x pan-y;
 }
 .prose-hub pre code {
   @apply bg-transparent p-0;
