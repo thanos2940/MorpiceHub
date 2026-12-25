@@ -158,3 +158,30 @@ test("Admin tabs avoid ad-hoc 38px/40px heights and use gap-3 on wrapped .btn-sm
     "UserInviteForm wrapped .btn-sm action group must use gap-3",
   );
 });
+
+test("NotifyPrompt separates actions with gap-3 and omits btn-sm on the plain dismiss button", () => {
+  const notifSrc = readSrc("components/Notifications.tsx");
+  const promptStart = notifSrc.indexOf("export function NotifyPrompt(");
+  assert.ok(promptStart !== -1, "Expected NotifyPrompt in Notifications.tsx");
+  const promptSrc = notifSrc.slice(promptStart);
+
+  assert.match(
+    promptSrc,
+    /<div className="mt-3 flex flex-wrap items-center gap-3">\s*<button[\s\S]{0,260}className="btn btn-sm btn-filled"/,
+    "NotifyPrompt action row must use gap-3 around the primary .btn-sm action",
+  );
+
+  const dismissMatch = promptSrc.match(
+    /<button[^>]*onClick=\{dismiss\}[^>]*className="([^"]+)"/,
+  );
+  assert.ok(dismissMatch, "Expected NotifyPrompt dismiss button with onClick={dismiss}");
+  const dismissClasses = dismissMatch[1].split(/\s+/);
+  assert.ok(
+    dismissClasses.includes("btn") && dismissClasses.includes("btn-plain"),
+    "NotifyPrompt dismiss button must use .btn and .btn-plain",
+  );
+  assert.ok(
+    !dismissClasses.includes("btn-sm"),
+    "NotifyPrompt .btn-plain dismiss button must omit .btn-sm to avoid redundant ::after hit-slop",
+  );
+});
