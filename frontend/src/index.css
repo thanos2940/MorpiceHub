@@ -288,7 +288,6 @@
   .animate-fade-down,
   .animate-fade-in,
   .animate-scale-in,
-  .animate-page-in,
   .animate-push-in {
     backface-visibility: hidden;
   }
@@ -300,9 +299,6 @@
 
 @layer components {
   /* --- Safe areas -------------------------------------------------------- */
-  .pt-safe {
-    padding-top: var(--safe-top);
-  }
   .pt-nav-safe {
     padding-top: var(--nav-safe-top, var(--safe-top));
   }
@@ -532,18 +528,6 @@
         transparent 100%
       );
   }
-
-  /* Children rise into place one after another. */
-  .stagger > * {
-    @apply animate-rise;
-  }
-  .stagger > *:nth-child(2) { animation-delay: 70ms; }
-  .stagger > *:nth-child(3) { animation-delay: 140ms; }
-  .stagger > *:nth-child(4) { animation-delay: 210ms; }
-  .stagger > *:nth-child(5) { animation-delay: 280ms; }
-  .stagger > *:nth-child(6) { animation-delay: 350ms; }
-  .stagger > *:nth-child(7) { animation-delay: 420ms; }
-  .stagger > *:nth-child(n + 8) { animation-delay: 490ms; }
 
   /* A light that passes over the most important button now and then. */
   .sheen {
