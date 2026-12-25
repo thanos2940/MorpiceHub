@@ -58,15 +58,12 @@ test("tab swipes leave text fields, swipe rows, opted-out areas and anything out
   }
 
   const hook = readSrc("hooks/useTabSwipe.ts");
-  for (const selector of ["input", "textarea", '[data-swipe-row="open"]', "[data-no-tab-swipe]", '[role="slider"]']) {
+  for (const selector of ["input", "textarea", "[data-no-tab-swipe]", '[role="slider"]']) {
     assert.ok(hook.includes(selector), `tab swipes must ignore ${selector}`);
   }
   assert.match(hook, /isModalOpen\(\)/, "no tab swipe while a sheet or dialog is open");
   assert.match(hook, /max-width: 1023px/, "tab swipes are for phones and portrait tablets only");
   assert.match(hook, /TAB_SWIPE_EDGE_PX/, "starts at the screen edge belong to the system back gesture");
-  assert.match(readSrc("components/SwipeRow.tsx"), /data-swipe-row=\{open \? "open" : "closed"\}/);
-  // A closed row keeps swipes to the left (its action) but passes swipes right on.
-  assert.match(hook, /\(g\.onRow && dx < 0\)/);
 });
 
 test("Layout swipes between the tab roots in tab-bar order and lets the pill follow the finger", async () => {
@@ -96,7 +93,6 @@ test("swiping right on the chat pulls History out as a left drawer that swipes a
 
   const sheet = readSrc("components/ChatHistorySheet.tsx");
   assert.match(sheet, /<Drawer\b/);
-  assert.doesNotMatch(sheet, /SwipeRow/, "a swipe left in the drawer always closes it");
   assert.match(sheet, /t\("chat\.historySwipeClose"\)/);
 
   const drawer = readSrc("components/Drawer.tsx");
@@ -172,9 +168,6 @@ test("touch screens pull to refresh instead of reaching for a corner button", ()
     assert.match(src, /<PullToRefresh onRefresh=/, `${page} keeps pull to refresh`);
     assert.match(src, /(isTouchDevice\(\)|pullRefreshes) \? undefined : \(/, `${page} hides the refresh button on touch`);
   }
-  // Request cards fill the Requests screen, so a sideways swipe on them must
-  // stay a tab swipe; each card keeps its visible Cancel button instead.
-  assert.doesNotMatch(readSrc("pages/Requests.tsx"), /<SwipeRow/);
 });
 
 test("new gesture strings exist in English and Greek", () => {
@@ -1478,7 +1471,7 @@ test("Drawer does not cache zero width, caches first positive width, cancels rAF
   });
 });
 
-test("deferred horizontal checks respect IGNORE_SELECTOR, open modals, SwipeRow left-swipes, and scrollsSideways containers", async () => {
+test("deferred horizontal checks respect IGNORE_SELECTOR, open modals, and scrollsSideways containers", async () => {
   const { attachTabSwipe } = await server.ssrLoadModule("./src/hooks/useTabSwipe.ts");
   const { resetGestureLock } = await server.ssrLoadModule("./src/utils/gestureLock.ts");
 
@@ -1513,21 +1506,7 @@ test("deferred horizontal checks respect IGNORE_SELECTOR, open modals, SwipeRow 
     assert.equal(navigated.length, 0, "open modal must block horizontal tab swipe");
     env.setModalOpen(false);
 
-    // 3. Closed SwipeRow owns left swipes (dx < 0) but yields right swipes (dx > 0) to previous tab
-    const row = new env.FakeElement(env.main);
-    row._matchesSelectors.add("[data-swipe-row]");
-    env.dispatchTouch("touchstart", [{ clientX: 300, clientY: 120 }], { target: row });
-    env.dispatchTouch("touchmove", [{ clientX: 120, clientY: 122 }], { target: row });
-    env.dispatchTouch("touchend", [], { target: row });
-    assert.equal(navigated.length, 0, "SwipeRow must keep left swipes");
-
-    env.dispatchTouch("touchstart", [{ clientX: 100, clientY: 120 }], { target: row });
-    env.dispatchTouch("touchmove", [{ clientX: 280, clientY: 122 }], { target: row });
-    env.dispatchTouch("touchend", [], { target: row });
-    assert.deepEqual(navigated, ["/"], "SwipeRow must still allow right swipe to previous tab");
-    env.flushRafs();
-
-    // 4. Horizontal scroller ancestor (scrollsSideways) yields cleanly to native scrolling
+    // 3. Horizontal scroller ancestor (scrollsSideways) yields cleanly to native scrolling
     const strip = new env.FakeElement(env.main);
     strip._scrollWidth = 900;
     strip._clientWidth = 360;
@@ -1536,7 +1515,7 @@ test("deferred horizontal checks respect IGNORE_SELECTOR, open modals, SwipeRow 
     env.dispatchTouch("touchstart", [{ clientX: 300, clientY: 120 }], { target: chip });
     env.dispatchTouch("touchmove", [{ clientX: 120, clientY: 122 }], { target: chip });
     env.dispatchTouch("touchend", [], { target: chip });
-    assert.deepEqual(navigated, ["/"], "scrollsSideways container must keep horizontal pan");
+    assert.equal(navigated.length, 0, "scrollsSideways container must keep horizontal pan");
   } finally {
     detachSwipe();
     env.restore();

@@ -48,13 +48,11 @@ const SETTLE_MS = 380;
 const COMMIT_HOLD_MS = 300;
 
 /**
- * Text fields, sliders, an open swipe row and anything that scrolls sideways
- * keep their drags. A closed swipe row shares: left is its own (it reveals
- * the row's action), right still goes to the previous tab.
+ * Text fields, sliders, explicit opt-outs and anything that scrolls sideways
+ * keep their drags.
  */
 const IGNORE_SELECTOR =
-  'input, textarea, select, [contenteditable="true"], [role="slider"], [data-swipe-row="open"], [data-no-tab-swipe]';
-const SWIPE_ROW_SELECTOR = "[data-swipe-row]";
+  'input, textarea, select, [contenteditable="true"], [role="slider"], [data-no-tab-swipe]';
 
 function scrollsSideways(target: Element | null, boundary: Element): boolean {
   let el: Element | null = target;
@@ -117,8 +115,6 @@ export function attachTabSwipe({
     t: number;
     target: Element;
     mode: Mode;
-    /** Began on a swipe row, which owns swipes to the left. */
-    onRow: boolean;
     dx: number;
     width: number;
     pillTransform: string;
@@ -224,7 +220,6 @@ export function attachTabSwipe({
       t: performance.now(),
       target,
       mode: "pending",
-      onRow: Boolean(target.closest(SWIPE_ROW_SELECTOR)),
       dx: 0,
       width: 0,
       pillTransform: "",
@@ -245,8 +240,8 @@ export function attachTabSwipe({
 
     if (g.mode === "pending") {
       if (Math.abs(dx) < TAB_SWIPE_LOCK_PX && Math.abs(dy) < TAB_SWIPE_LOCK_PX) return;
-      if (Math.abs(dy) >= Math.abs(dx) || (g.onRow && dx < 0)) {
-        g = null; // a scroll, or a swipe row revealing its action
+      if (Math.abs(dy) >= Math.abs(dx)) {
+        g = null; // a vertical scroll
         return;
       }
       if (isModalOpen() || hasActiveTextSelection() || scrollsSideways(g.target, main)) {
