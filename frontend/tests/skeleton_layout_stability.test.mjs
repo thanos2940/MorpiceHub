@@ -70,6 +70,12 @@ const { RecentWatchedSkeleton } = await server.ssrLoadModule(
   "./src/pages/subtitles/RecentWatchedSkeleton.tsx",
 );
 const {
+  AdminCardSkeleton,
+  AdminEscalationsSkeleton,
+  AdminIntegrationsSkeleton,
+  AdminUsersSkeleton,
+} = await server.ssrLoadModule("./src/pages/admin/AdminSkeletons.tsx");
+const {
   readRequestsAlertHint,
   writeRequestsAlertHint,
   resolveMobileAlertSkeletonVariant,
@@ -285,4 +291,78 @@ test("Requests.tsx, LeavingSoonTab.tsx, and Subtitles.tsx wire geometry-matched 
   assert.match(subtitlesSrc, /recentLoading \?\s*\(\s*<RecentWatchedSkeleton \/>\s*\)/);
   assert.match(subtitlesSrc, /mine === null && !mineError \?\s*\(\s*<FilterStripSkeleton className="mb-4" \/>\s*\)/);
   assert.match(subtitlesSrc, /<RequestCardSkeleton count=\{2\} showProgress showFooter=\{false\} \/>/);
+});
+
+test("AdminEscalationsSkeleton composes FilterStripSkeleton (3 pills) above AdminCardSkeleton with a single role=status in EN and EL", async () => {
+  for (const lang of ["en", "el"]) {
+    const html = await renderEl(React.createElement(AdminEscalationsSkeleton), lang);
+    const loadingLabel = i18n.getFixedT(lang)("common.loading");
+    const statusMatches = html.match(/role="status"/g) ?? [];
+    assert.equal(statusMatches.length, 1, `Expected exactly 1 role="status" in ${lang}`);
+    assert.ok(
+      html.includes(`aria-label="${loadingLabel}"`),
+      `Expected localized aria-label "${loadingLabel}" in ${lang}`,
+    );
+    assert.match(html, /\bspace-y-4\b/, "Expected space-y-4 between filter strip and cards");
+    const pills = html.match(/skeleton h-11 shrink-0 rounded-full/g) ?? [];
+    assert.equal(pills.length, 3, "Expected 3 filter strip pill placeholders");
+    const cards = html.match(/rounded-card bg-surface p-4 sm:p-5/g) ?? [];
+    assert.equal(cards.length, 3, "Expected 3 escalation card placeholders");
+  }
+
+  // Standalone decorative flag on AdminCardSkeleton omits role="status"
+  const decoCards = await renderEl(
+    React.createElement(AdminCardSkeleton, { count: 2, decorative: true }),
+    "en",
+  );
+  assert.equal((decoCards.match(/role="status"/g) ?? []).length, 0);
+});
+
+test("AdminUsersSkeleton reserves invite form card above multi-line user rows with a single role=status in EN and EL", async () => {
+  for (const lang of ["en", "el"]) {
+    const html = await renderEl(React.createElement(AdminUsersSkeleton), lang);
+    const loadingLabel = i18n.getFixedT(lang)("common.loading");
+    const statusMatches = html.match(/role="status"/g) ?? [];
+    assert.equal(statusMatches.length, 1, `Expected exactly 1 role="status" in ${lang}`);
+    assert.ok(
+      html.includes(`aria-label="${loadingLabel}"`),
+      `Expected localized aria-label "${loadingLabel}" in ${lang}`,
+    );
+    assert.match(html, /\bspace-y-4\b/, "Expected space-y-4 vertical rhythm");
+    assert.match(html, /rounded-card bg-surface p-4 sm:p-5/, "Expected invite form card placeholder");
+    const fields = html.match(/skeleton h-12 w-full rounded-\[14px\]/g) ?? [];
+    assert.equal(fields.length, 2, "Expected 2 invite input field placeholders");
+    const optionPills = html.match(/skeleton h-11 w-(?:28|24) rounded-full/g) ?? [];
+    assert.equal(optionPills.length, 4, "Expected library and locale pill placeholders");
+    assert.match(html, /class="group-list"/, "Expected .group-list container for user rows");
+    const switches = html.match(/skeleton h-\[31px\] w-\[51px\] shrink-0 rounded-full/g) ?? [];
+    assert.equal(switches.length, 3, "Expected 3 user row switch placeholders");
+  }
+});
+
+test("AdminIntegrationsSkeleton reserves summary bar above multi-line diagnostic rows with a single role=status in EN and EL", async () => {
+  for (const lang of ["en", "el"]) {
+    const html = await renderEl(React.createElement(AdminIntegrationsSkeleton), lang);
+    const loadingLabel = i18n.getFixedT(lang)("common.loading");
+    const statusMatches = html.match(/role="status"/g) ?? [];
+    assert.equal(statusMatches.length, 1, `Expected exactly 1 role="status" in ${lang}`);
+    assert.ok(
+      html.includes(`aria-label="${loadingLabel}"`),
+      `Expected localized aria-label "${loadingLabel}" in ${lang}`,
+    );
+    assert.match(html, /\bspace-y-3\b/, "Expected space-y-3 vertical rhythm");
+    assert.match(html, /min-h-\[46px\]/, "Expected summary header placeholder bar");
+    assert.match(html, /class="group-list"/, "Expected .group-list container for diagnostic rows");
+    const switches = html.match(/skeleton h-\[31px\] w-\[51px\] shrink-0 rounded-full/g) ?? [];
+    assert.equal(switches.length, 4, "Expected 4 diagnostic row switch placeholders");
+  }
+});
+
+test("Admin.tsx maps escalations, users, and integrations to geometry-matched skeletons in renderTabSkeleton", () => {
+  const adminSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Admin.tsx"), "utf8");
+  assert.match(
+    adminSrc,
+    /function renderTabSkeleton\(target: Tab\)[\s\S]*?target === "streams"[\s\S]*?<StatusGridSkeleton \/>[\s\S]*?target === "escalations"[\s\S]*?<AdminEscalationsSkeleton \/>[\s\S]*?target === "users"[\s\S]*?<AdminUsersSkeleton \/>[\s\S]*?target === "integrations"[\s\S]*?<AdminIntegrationsSkeleton \/>[\s\S]*?CARD_TABS\.has\(target\)[\s\S]*?<AdminCardSkeleton \/>[\s\S]*?<RowsSkeleton \/>/,
+    "Admin.tsx renderTabSkeleton must map streams, escalations, users, integrations, card tabs, and rows tabs",
+  );
 });
