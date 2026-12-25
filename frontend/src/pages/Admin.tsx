@@ -59,7 +59,13 @@ import { useLiveAnnouncer } from "../components/LiveAnnouncer";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { SidebarSlot } from "../components/SidebarSlot";
 import { RowsSkeleton } from "../components/RowsSkeleton";
-import { AdminCardSkeleton, StatusGridSkeleton } from "./admin/AdminSkeletons";
+import {
+  AdminCardSkeleton,
+  AdminEscalationsSkeleton,
+  AdminIntegrationsSkeleton,
+  AdminUsersSkeleton,
+  StatusGridSkeleton,
+} from "./admin/AdminSkeletons";
 import type { ToastData } from "../components/Toast";
 import { useToast } from "../components/ToastProvider";
 
@@ -180,6 +186,9 @@ function prefetchAdminTab(target: Tab) {
 
 function renderTabSkeleton(target: Tab) {
   if (target === "streams") return <StatusGridSkeleton />;
+  if (target === "escalations") return <AdminEscalationsSkeleton />;
+  if (target === "users") return <AdminUsersSkeleton />;
+  if (target === "integrations") return <AdminIntegrationsSkeleton />;
   if (CARD_TABS.has(target)) return <AdminCardSkeleton />;
   return <RowsSkeleton />;
 }
@@ -795,15 +804,21 @@ export default function AdminPage() {
   const isLiveTab = LIVE_TABS.has(tab);
   const tabRef = useRef(tab);
   tabRef.current = tab;
+  const sessionExpiredRef = useRef(sessionExpired);
+  sessionExpiredRef.current = sessionExpired;
 
-  const pollSummary = useCallback(
+  const pollShell = useCallback(
     async (signal: AbortSignal) => {
-      await loadSummary(false, signal, "await");
+      if (tabRef.current === "streams") {
+        await loadOverview(false, signal, "await");
+      } else {
+        await loadSummary(false, signal, "await");
+      }
     },
-    [loadSummary],
+    [loadOverview, loadSummary],
   );
 
-  usePolling(pollSummary, {
+  usePolling(pollShell, {
     activeMs: SUMMARY_POLL_MS,
     enabled: !sessionExpired,
   });
@@ -813,27 +828,25 @@ export default function AdminPage() {
     [integrations],
   );
 
-  const pollOverview = useCallback(
-    async (signal: AbortSignal) => {
-      await loadOverview(false, signal, "await");
-    },
-    [loadOverview],
-  );
-
-  usePolling(pollOverview, {
-    activeMs: OVERVIEW_POLL_MS,
-    enabled: tab === "streams" && !sessionExpired,
-  });
-
   const prevTabRef = useRef<Tab | null>(null);
   useEffect(() => {
     const prev = prevTabRef.current;
     prevTabRef.current = tab;
+    let overviewController: AbortController | null = null;
+    if (tab === "streams" && prev !== null && prev !== "streams" && !sessionExpiredRef.current) {
+      overviewController = new AbortController();
+      void loadOverview(false, overviewController.signal);
+    }
     if (LIVE_TABS.has(tab)) {
       // Switching directly between two live tabs keeps `usePolling` enabled,
       // so trigger an immediate fetch for the newly selected live tab.
       if (prev !== null && prev !== tab && LIVE_TABS.has(prev)) {
         void loadTab(tab);
+      }
+      if (overviewController) {
+        return () => {
+          overviewController.abort();
+        };
       }
       return;
     }
@@ -843,7 +856,7 @@ export default function AdminPage() {
       tabAbortRef.current?.abort();
       tabAbortRef.current = null;
     };
-  }, [tab, loadTab]);
+  }, [tab, loadTab, loadOverview]);
 
   const pollLiveTab = useCallback(
     async (signal: AbortSignal) => {
@@ -871,11 +884,8 @@ export default function AdminPage() {
   });
 
   const refreshActiveTab = useCallback(async () => {
-    const tasks: Promise<unknown>[] = [loadSummary(true), loadTab(tab, true)];
-    if (tab === "streams") {
-      tasks.push(loadOverview(true));
-    }
-    await Promise.all(tasks);
+    const shellTask = tab === "streams" ? loadOverview(true) : loadSummary(true);
+    await Promise.all([shellTask, loadTab(tab, true)]);
   }, [loadSummary, loadOverview, loadTab, tab]);
 
   // usePolling pulls the summary, overview and live tabs forward itself;
@@ -1066,8 +1076,8 @@ export default function AdminPage() {
   }, [loadTab, loadSummary]);
 
   const handleRetryStreams = useCallback(() => {
-    void Promise.all([loadTab("streams", true), loadSummary(true), loadOverview(true)]);
-  }, [loadTab, loadSummary, loadOverview]);
+    void Promise.all([loadTab("streams", true), loadOverview(true)]);
+  }, [loadTab, loadOverview]);
 
   const handleRetryQuotas = useCallback(() => {
     void Promise.all([loadTab("quotas", true), loadSummary(true)]);
@@ -1309,7 +1319,7 @@ export default function AdminPage() {
     const flatTabs: SectionItem[] = groups.flatMap((group) => group.items);
     const indexByKey = new Map<Tab, number>(flatTabs.map((item, idx) => [item.key, idx]));
     return { sectionGroups: groups, tabs: flatTabs, tabIndexByKey: indexByKey };
-  }, [t, overview, approvalsDegraded, streamsDegraded, downloadsDegraded]);
+  }, [t, shellSummary, approvalsDegraded, streamsDegraded, downloadsDegraded]);
   const activeSectionLabel = tabs.find((item) => item.key === tab)?.label ?? t("admin.escalations");
 
   const activeGroupLabel =
@@ -1399,9 +1409,9 @@ export default function AdminPage() {
                           tabIndex={selected ? 0 : -1}
                           onClick={() => selectTab(key)}
                           onKeyDown={handleTabKeyDown(index)}
-                          className={`flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-left text-footnote font-medium transition-colors ${
+                          className={`flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-left text-footnote font-medium transition-[background-color,border-color,color,box-shadow] ${
                             selected
-                              ? "border-accent/25 bg-accent/[0.12] text-accent-text"
+                              ? "border-accent/25 bg-accent/[0.12] text-accent-text shadow-[inset_0_1px_0_color-mix(in_srgb,var(--accent)_25%,transparent)]"
                               : "border-transparent text-label-2 hover:bg-fill hover:text-label"
                           }`}
                         >
@@ -1478,7 +1488,11 @@ export default function AdminPage() {
                     </span>
                   </span>
                 )}
-                <ChevronDown className="h-5 w-5 text-label-3 [stroke-width:2.2]" />
+                <ChevronDown
+                  className={`h-5 w-5 text-label-3 transition-transform duration-300 ease-smooth [stroke-width:2.2] ${
+                    sectionSheetOpen ? "rotate-180" : ""
+                  }`}
+                />
               </span>
             </button>
           </div>
@@ -1560,7 +1574,7 @@ export default function AdminPage() {
             retryLabel={t("common.retry")}
             onRetryChunk={handleRetryChunk}
           >
-            <div key={tab} className="animate-fade-in">
+            <div key={tab} className="animate-tab-content-in">
               {currentTabError && loadedTabs.has(tab) && (
                 <InlineErrorBanner
                   message={currentTabError.message}

@@ -1,4 +1,4 @@
-import { Suspense } from "react";
+import { memo, Suspense } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { ChatWidget } from "../api";
@@ -68,7 +68,7 @@ function AdminGroupFallback() {
   );
 }
 
-export function AdminChatWidget({
+export const AdminChatWidget = memo(function AdminChatWidget({
   widget,
   onActionPrompt,
   resolvedApprovalIds,
@@ -138,6 +138,6 @@ export function AdminChatWidget({
     default:
       return null;
   }
-}
+});
 
 export default AdminChatWidget;

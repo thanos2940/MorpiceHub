@@ -451,10 +451,11 @@ test("Mobile horizontal pill strips use ScrollFadeStrip instead of raw overflow-
   const subtitles =
     readSrc("pages/Subtitles.tsx") + "\n" + readSrc("pages/subtitles/SubtitleLibraryPicker.tsx");
   const subtitleStripMatches = subtitles.match(/<ScrollFadeStrip\b/g) ?? [];
+  // Recently Watched poster shelf + request filter bar + season selector
   assert.equal(
     subtitleStripMatches.length,
-    2,
-    "Subtitles.tsx + SubtitleLibraryPicker.tsx must wrap both the season selector and request filter bars with ScrollFadeStrip",
+    3,
+    "Subtitles.tsx + SubtitleLibraryPicker.tsx must wrap the Recently Watched shelf, request filter bar, and season selector with ScrollFadeStrip",
   );
 
   // Admin.tsx uses a grouped desktop SidebarSlot and wrapping mobile selector

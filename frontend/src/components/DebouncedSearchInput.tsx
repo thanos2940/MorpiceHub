@@ -1,6 +1,6 @@
 import { forwardRef, memo, useEffect, useImperativeHandle, useRef, useState } from "react";
 
-import { SearchIcon, Spinner, XIcon } from "./Icons";
+import { PulseDots, SearchIcon, XIcon } from "./Icons";
 import { scrollElementIntoView } from "../utils/scroll";
 
 export type DebouncedSearchInputHandle = {
@@ -16,6 +16,7 @@ export type DebouncedSearchInputProps = {
   debounceMs: number;
   placeholder: string;
   clearLabel: string;
+  offline?: boolean;
   className?: string;
   onHasQueryChange: (hasQuery: boolean) => void;
   onCommitQuery: (query: string) => void;
@@ -33,6 +34,7 @@ export const DebouncedSearchInput = memo(
         debounceMs,
         placeholder,
         clearLabel,
+        offline = false,
         className,
         onHasQueryChange,
         onCommitQuery,
@@ -126,26 +128,32 @@ export const DebouncedSearchInput = memo(
             className ? `relative ${className} flex items-center` : "relative flex items-center"
           }
         >
-          <SearchIcon className="pointer-events-none absolute left-3.5 h-5 w-5 text-label-3" />
+          <SearchIcon
+            className={`pointer-events-none absolute left-3.5 h-5 w-5 text-label-3 ${
+              offline ? "opacity-60" : ""
+            }`}
+          />
           <input
             ref={inputRef}
             type="text"
             inputMode="search"
             enterKeyHint="search"
             value={value}
-            onFocus={onPrefetch}
+            disabled={offline}
+            aria-disabled={offline || undefined}
+            onFocus={offline ? undefined : onPrefetch}
             onChange={(e) => handleChange(e.target.value)}
             placeholder={placeholder}
             aria-label={placeholder}
             className="search-field"
           />
           {searching ? (
-            <Spinner className="absolute right-3.5 h-5 w-5 text-label-3" />
+            <PulseDots className="pointer-events-none absolute right-3.5 text-accent-text" />
           ) : value ? (
             <button
               type="button"
               onClick={handleClear}
-              className="absolute right-0 flex h-11 w-11 items-center justify-center"
+              className="absolute right-0 flex h-11 w-11 items-center justify-center transition-transform active:scale-90 animate-scale-in"
               aria-label={clearLabel}
             >
               <span className="flex h-5 w-5 items-center justify-center rounded-full bg-label-3 text-canvas">

@@ -1,3 +1,5 @@
+import { haptic } from "../utils/haptics";
+
 /**
  * iOS-style on/off switch. On is a soft green, as on iOS, rather than the
  * accent: "on" should read the same everywhere, whatever the brand colour.
@@ -21,9 +23,14 @@ export function Switch({
       aria-checked={checked}
       aria-label={label}
       disabled={disabled}
-      onClick={() => onChange(!checked)}
-      className={`hit-44 h-[31px] w-[51px] shrink-0 rounded-full transition-[background-color,box-shadow] duration-300 ease-smooth disabled:opacity-40 ${
-        checked ? "bg-positive" : "bg-fill-3 ring-1 ring-inset ring-control-border"
+      onClick={() => {
+        haptic();
+        onChange(!checked);
+      }}
+      className={`hit-44 h-[31px] w-[51px] shrink-0 rounded-full transition-[background-color,box-shadow,transform] duration-300 ease-smooth active:scale-[0.96] disabled:opacity-40 ${
+        checked
+          ? "bg-positive shadow-[0_0_14px_-4px_rgb(146_199_164/0.5)]"
+          : "bg-fill-3 ring-1 ring-inset ring-control-border"
       }`}
     >
       <span

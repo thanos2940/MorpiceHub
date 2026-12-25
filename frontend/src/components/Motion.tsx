@@ -40,9 +40,8 @@ export function AnimatedProgress({
   className?: string;
   ariaLabel?: string;
 }) {
-  const safeValue = Number.isFinite(value) ? value : 0;
-  const clamped = Math.max(0, Math.min(100, safeValue));
-  const ratio = clamped / 100;
+  const clamped = Math.max(0, Math.min(100, Number.isFinite(value) ? value : 0));
+  const glow = active && clamped > 0 && clamped < 100;
   return (
     <div
       role="progressbar"
@@ -53,15 +52,10 @@ export function AnimatedProgress({
       className={`progress relative ${className}`}
     >
       <span
-        style={{ transform: `scaleX(${ratio})` }}
-        className={`relative w-full origin-left overflow-hidden ${toneClass}`}
+        style={{ transform: `scaleX(${clamped / 100})` }}
+        className={`relative w-full origin-left overflow-hidden ${glow && toneClass === "bg-accent" ? "progress-glow" : toneClass}`}
       >
-        {active && clamped > 0 && clamped < 100 && (
-          <span
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-0 animate-shimmer bg-gradient-to-r from-transparent via-white/25 to-transparent"
-          />
-        )}
+        {glow && <span aria-hidden="true" className="progress-shimmer" />}
       </span>
     </div>
   );
@@ -72,6 +66,7 @@ export function ProgressBar({
   value,
   max = 100,
   toneClass = "",
+  active = false,
   className = "",
   ariaLabel,
   "aria-label": ariaLabelAttr,
@@ -79,30 +74,30 @@ export function ProgressBar({
   value: number;
   max?: number;
   toneClass?: string;
+  active?: boolean;
   className?: string;
   ariaLabel?: string;
   "aria-label"?: string;
 }) {
   const safeMax = Number.isFinite(max) && max > 0 ? max : 100;
-  const safeValue = Number.isFinite(value) ? value : 0;
-  const clamped = Math.max(0, Math.min(safeMax, safeValue));
+  const clamped = Math.max(0, Math.min(safeMax, Number.isFinite(value) ? value : 0));
   const ratio = clamped / safeMax;
-  const valuenow = safeMax === 100 ? Math.round(clamped) : Math.round(clamped * 100) / 100;
-  const resolvedLabel = ariaLabelAttr ?? ariaLabel;
   return (
     <div
       role="progressbar"
       aria-valuemin={0}
       aria-valuemax={safeMax}
-      aria-valuenow={valuenow}
-      aria-label={resolvedLabel}
+      aria-valuenow={safeMax === 100 ? Math.round(clamped) : Math.round(clamped * 100) / 100}
+      aria-label={ariaLabelAttr ?? ariaLabel}
       className={`hub-progress ${toneClass} ${className}`.trim()}
     >
       <span
         aria-hidden="true"
         className="hub-progress-fill"
         style={{ transform: `scaleX(${ratio})` }}
-      />
+      >
+        {active && ratio > 0 && ratio < 1 && <span aria-hidden="true" className="progress-shimmer" />}
+      </span>
     </div>
   );
 }

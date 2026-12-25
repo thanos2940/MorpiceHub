@@ -1,6 +1,5 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Link } from "react-router-dom";
 
 import type { ChatWidget } from "../../api";
 import { sliceWidgetItems } from "../../utils/chatWidgets";
@@ -11,6 +10,7 @@ import {
   resolvePlaybackReasons,
 } from "../../utils/widgetI18n";
 import { ChatActionButton } from "../ChatBusyContext";
+import { ChatLink } from "../ChatNavigationContext";
 import {
   ChevronDown,
   ChevronRight,
@@ -97,14 +97,14 @@ export function PlaybackWidget({ widget }: { widget: PlaybackData }) {
       )}
 
       {widget.guide_id && (
-        <Link
+        <ChatLink
           to={`/guides/${widget.guide_id}`}
           aria-label={`${t("chat.widgets.openGuide")} — ${widget.title}`}
           className="btn btn-sm btn-tinted mt-3 inline-flex gap-1.5"
         >
           <span>{t("chat.widgets.openGuide")}</span>
           <ChevronRight className="h-3.5 w-3.5" />
-        </Link>
+        </ChatLink>
       )}
     </section>
   );
@@ -413,13 +413,13 @@ export function PlaybackHistoryWidget({
                 })}
               </p>
               {checkup.guide_id && (
-                <Link
+                <ChatLink
                   to={`/guides/${checkup.guide_id}`}
                   className="btn mt-2 inline-flex min-h-[44px] gap-1 bg-warning/15 px-3 text-footnote text-warning hover:bg-warning/[0.18] active:bg-warning/20"
                 >
                   <span>{t("chat.widgets.openGuide", { defaultValue: "View fix guide" })}</span>
                   <ChevronRight className="h-3.5 w-3.5" />
-                </Link>
+                </ChatLink>
               )}
             </div>
           </div>
