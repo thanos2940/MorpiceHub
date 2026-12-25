@@ -174,8 +174,8 @@ export function AdminSessionsWidget({
                 key={session.session_key || `${userName}-${idx}`}
                 className="rounded-[14px] bg-surface-2 p-3"
               >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1 basis-40">
                     <p className="truncate text-subhead font-semibold text-label" title={streamTitle}>
                       {userName} · {streamTitle}
                     </p>
@@ -185,7 +185,7 @@ export function AdminSessionsWidget({
                         .join(" · ")}
                     </p>
                   </div>
-                  <span className={`tag shrink-0 ${pillTone}`}>
+                  <span className={`tag tag-wrap ${pillTone}`}>
                     {diag?.is_transcoding
                       ? t("chat.widgets.transcoding")
                       : t("chat.widgets.directPlay")}
