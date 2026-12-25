@@ -278,11 +278,11 @@ test("nested danger controls, focused .field, MediaTracksWidget, and Subtitles r
   assert.match(indexCss, /\.field\s*\{[^}]*(?:focus:)?placeholder:text-label-2/);
 
   const chatWidgetsSrc = fs.readFileSync(
-    path.join(frontendDir, "src/components/ChatWidgets.tsx"),
+    path.join(frontendDir, "src/components/chat/ChatMediaDetailWidgets.tsx"),
     "utf8",
   );
   const mediaTracksStart = chatWidgetsSrc.indexOf("function MediaTracksWidget");
-  assert.ok(mediaTracksStart !== -1, "Expected MediaTracksWidget in ChatWidgets.tsx");
+  assert.ok(mediaTracksStart !== -1, "Expected MediaTracksWidget in ChatMediaDetailWidgets.tsx");
   const nextFnStart = chatWidgetsSrc.indexOf("\nfunction ", mediaTracksStart + 1);
   const mediaTracksBlock = chatWidgetsSrc.slice(
     mediaTracksStart,
@@ -563,11 +563,11 @@ test("source assertions lock in all seven dark-theme contrast fixes and reject o
   assert.match(sessionSrc, /active:bg-accent\/\[0\.26\]/);
 
   const chatWidgetsSrc = fs.readFileSync(
-    path.join(frontendDir, "src/components/ChatWidgets.tsx"),
+    path.join(frontendDir, "src/components/chat/ChatListWidgets.tsx"),
     "utf8",
   );
   const checkupLinkIdx = chatWidgetsSrc.indexOf('to={`/guides/${checkup.guide_id}`}');
-  assert.ok(checkupLinkIdx !== -1, "Expected PlaybackHistoryWidget checkup link in ChatWidgets.tsx");
+  assert.ok(checkupLinkIdx !== -1, "Expected PlaybackHistoryWidget checkup link in ChatListWidgets.tsx");
   const checkupLinkBlock = chatWidgetsSrc.slice(checkupLinkIdx, checkupLinkIdx + 260);
   assert.doesNotMatch(
     checkupLinkBlock,

@@ -19,11 +19,16 @@ const server = await createServer({
 
 const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
 const i18n = i18nMod.default;
-const { ConfirmationCard } = await server.ssrLoadModule(
+const { ConfirmationCard, preloadAdminConfirmationCards } = await server.ssrLoadModule(
   "./src/components/ChatConfirmationCards.tsx",
 );
-const { ChatWidgets } = await server.ssrLoadModule("./src/components/ChatWidgets.tsx");
-const { AdminChatWidget } = await server.ssrLoadModule("./src/components/AdminChatWidgets.tsx");
+const { ChatWidgets, preloadAllUserChatWidgets } = await server.ssrLoadModule("./src/components/ChatWidgets.tsx");
+const { AdminChatWidget, preloadAllAdminChatWidgets } = await server.ssrLoadModule("./src/components/AdminChatWidgets.tsx");
+await Promise.all([
+  preloadAllUserChatWidgets(),
+  preloadAllAdminChatWidgets(),
+  preloadAdminConfirmationCards(),
+]);
 const {
   localizeEscalationStatus,
   localizePlaybackReason,

@@ -10,6 +10,8 @@ export type RetryableLazyComponent<T extends ComponentType<any>> = ComponentType
 > & {
   /** Clears a rejected load state so the next render retries the dynamic import. */
   reset: () => void;
+  /** Speculatively triggers the dynamic import so the component resolves before render. */
+  preload: () => Promise<void>;
 };
 
 type LazyLoadState<T extends ComponentType<any>> =
@@ -83,6 +85,16 @@ export function retryableLazy<T extends ComponentType<any>>(
   component.reset = () => {
     if (state.status === "rejected") {
       state = { status: "idle" };
+    }
+  };
+  component.preload = () => {
+    if (state.status === "resolved") return Promise.resolve();
+    if (state.status === "pending") return state.promise;
+    if (state.status === "rejected") return Promise.resolve();
+    try {
+      return startLoad();
+    } catch {
+      return Promise.resolve();
     }
   };
   return component;

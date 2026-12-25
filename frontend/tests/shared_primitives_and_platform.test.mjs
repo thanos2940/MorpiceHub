@@ -90,16 +90,29 @@ test("Poster is consolidated into standalone components/Poster.tsx with accessib
   assert.match(poster, /aria-hidden="true"/, "Poster fallback span must set aria-hidden='true'");
   assert.match(poster, /iconClassName = "h-6 w-6"/, "Poster must default iconClassName to h-6 w-6");
 
-  for (const rel of ["pages/Requests.tsx", "pages/Subtitles.tsx", "components/ChatWidgets.tsx"]) {
+  for (const rel of [
+    "pages/Requests.tsx",
+    "pages/Subtitles.tsx",
+    "components/ChatWidgets.tsx",
+    "components/chat/ChatQuotaWidget.tsx",
+    "components/chat/ChatMediaStatusWidgets.tsx",
+    "components/chat/ChatMediaDetailWidgets.tsx",
+  ]) {
     const content = readSrc(rel);
     assert.doesNotMatch(content, /function Poster\b/, `${rel} must not define local Poster`);
     assert.doesNotMatch(content, /function PosterThumb\b/, `${rel} must not define local PosterThumb`);
     assert.doesNotMatch(content, /<PosterThumb\b/, `${rel} must not render PosterThumb`);
   }
 
-  const chatWidgets = readSrc("components/ChatWidgets.tsx");
-  assert.match(chatWidgets, /from "\.\/Poster"/, "ChatWidgets.tsx must import Poster from ./Poster");
-  assert.match(chatWidgets, /iconClassName="h-5 w-5"/, "ChatWidgets.tsx must pass iconClassName='h-5 w-5'");
+  for (const rel of [
+    "components/chat/ChatQuotaWidget.tsx",
+    "components/chat/ChatMediaStatusWidgets.tsx",
+    "components/chat/ChatMediaDetailWidgets.tsx",
+  ]) {
+    const src = readSrc(rel);
+    assert.match(src, /from "\.\.\/Poster"/, `${rel} must import Poster from ../Poster`);
+    assert.match(src, /iconClassName="h-5 w-5"/, `${rel} must pass iconClassName='h-5 w-5'`);
+  }
 });
 
 test("QuotaMeterRow and progressToneClass are consolidated into standalone components/QuotaMeterRow.tsx", () => {
@@ -116,10 +129,17 @@ test("QuotaMeterRow and progressToneClass are consolidated into standalone compo
   assert.match(quotasSrc, /from "\.\.\/\.\.\/components\/QuotaMeterRow"/, "QuotasTab.tsx must import QuotaMeterRow from standalone module");
   assert.match(quotasSrc, /variant="card"/, "QuotasTab.tsx must use variant='card'");
 
-  const chatWidgets = readSrc("components/ChatWidgets.tsx");
-  assert.doesNotMatch(chatWidgets, /function QuotaMeterRow\b/, "ChatWidgets.tsx must not define local QuotaMeterRow");
-  assert.doesNotMatch(chatWidgets, /function progressToneClass\b/, "ChatWidgets.tsx must not define local progressToneClass");
-  assert.match(chatWidgets, /from "\.\/QuotaMeterRow"/, "ChatWidgets.tsx must import QuotaMeterRow from ./QuotaMeterRow");
+  const chatQuota = readSrc("components/chat/ChatQuotaWidget.tsx");
+  const adminQuota = readSrc("components/chat/AdminQuotasWidget.tsx");
+  for (const [label, content] of [
+    ["ChatQuotaWidget.tsx", chatQuota],
+    ["AdminQuotasWidget.tsx", adminQuota],
+  ]) {
+    assert.doesNotMatch(content, /function QuotaMeterRow\b/, `${label} must not define local QuotaMeterRow`);
+    assert.doesNotMatch(content, /function progressToneClass\b/, `${label} must not define local progressToneClass`);
+  }
+  assert.match(chatQuota, /import\("\.\.\/QuotaMeterRow"\)/, "ChatQuotaWidget.tsx must lazy-load QuotaMeterRow from ../QuotaMeterRow");
+  assert.match(adminQuota, /from "\.\.\/QuotaMeterRow"/, "AdminQuotasWidget.tsx must import QuotaMeterRow from ../QuotaMeterRow");
 });
 
 test("No duplicate definitions of RefreshGlyph, PosterThumb, or MacIntel checks remain anywhere in src/", () => {

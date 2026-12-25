@@ -52,7 +52,7 @@ test("formatShortDate formats valid dates for en, el, and el-GR locales", () => 
 
 test("shared formatShortDate replaces local duplicates across all four frontend modules", () => {
   const modules = [
-    "components/ChatWidgets.tsx",
+    "components/chat/ChatListWidgets.tsx",
     "components/ChatConfirmationCards.tsx",
     "components/QuotaMeterRow.tsx",
     "pages/requests/QuotaAlerts.tsx",
