@@ -619,6 +619,7 @@ describe("App.tsx, Chat.tsx, and main.tsx router bridge wiring", () => {
     const guardedFiles = [
       "src/pages/Chat.tsx",
       "src/components/ChatWidgets.tsx",
+      "src/components/ChatNoticeCards.tsx",
       "src/components/MobileChatNoticeSlot.tsx",
       "src/components/Markdown.tsx",
     ];

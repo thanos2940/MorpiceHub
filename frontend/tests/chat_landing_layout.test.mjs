@@ -10,6 +10,10 @@ import { createServer } from "vite";
 
 const frontendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const chatSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Chat.tsx"), "utf8");
+const noticeCardsSrc = fs.readFileSync(
+  path.join(frontendRoot, "src/components/ChatNoticeCards.tsx"),
+  "utf8",
+);
 const i18nSrc = fs.readFileSync(path.join(frontendRoot, "src/i18n.ts"), "utf8");
 
 if (!globalThis.window) globalThis.window = globalThis;
@@ -149,8 +153,8 @@ test("StatusCard removes mobile left indent on download row/divider and allows f
 
 test("playback checkup card and quick-prompt chips preserve 44px minimum tap targets", () => {
   assert.match(
-    chatSrc,
-    /to=\{`\/guides\/\$\{checkup\.guide_id\}`\}\s+className="btn btn-tinted mt-2\.5 flex min-h-\[44px\] w-full/,
+    noticeCardsSrc,
+    /to=\{`\/guides\/\$\{checkup\.guide_id\}`\}[\s\S]{0,200}btn btn-tinted mt-2\.5 flex min-h-\[44px\] w-full/,
     "Playback checkup guide link should be full-width and at least 44px tall on mobile",
   );
   assert.match(
@@ -171,13 +175,20 @@ test("Greek landing composer placeholder is concise enough for single-line mobil
 test("landing cards and StatusCard use rounded-card without backdrop blur and semantic play badge tokens", () => {
   assert.match(
     chatSrc,
-    /\{ownerReply && \(\s*<div className="rounded-card bg-surface p-3\.5 sm:p-4">/,
-    "Owner reply landing card should use rounded-card bg-surface without backdrop blur or duplicate inset border",
+    /\{ownerReply && \(\s*<OwnerReplyNoticeCard[\s\S]{0,220}variant="desktop"/,
+    "Chat.tsx desktop stack should render OwnerReplyNoticeCard",
   );
   assert.match(
     chatSrc,
-    /\{checkup && \(\s*<div className="rounded-card bg-surface p-3\.5 sm:p-4">/,
-    "Playback checkup landing card should use rounded-card bg-surface without backdrop blur or duplicate inset border",
+    /\{checkup && \(\s*<PlaybackCheckupNoticeCard[\s\S]{0,220}variant="desktop"/,
+    "Chat.tsx desktop stack should render PlaybackCheckupNoticeCard",
+  );
+  const desktopCardWrappers =
+    noticeCardsSrc.match(/<div className="rounded-card bg-surface p-3\.5 sm:p-4">/g) ?? [];
+  assert.equal(
+    desktopCardWrappers.length,
+    2,
+    "Both OwnerReplyNoticeCard and PlaybackCheckupNoticeCard desktop variants should use rounded-card bg-surface without backdrop blur or duplicate inset border",
   );
   assert.match(
     chatSrc,
@@ -203,7 +214,7 @@ test("landing cards and StatusCard use rounded-card without backdrop blur and se
 
 test("landing card dismiss buttons provide active:scale-90 press feedback with transform transitions", () => {
   const dismissButtons =
-    chatSrc.match(
+    noticeCardsSrc.match(
       /aria-label=\{t\("home\.dismiss"\)\}\s+className="[^"]*"/g,
     ) ?? [];
   assert.equal(dismissButtons.length, 2, "Expected both ownerReply and checkup dismiss buttons");
