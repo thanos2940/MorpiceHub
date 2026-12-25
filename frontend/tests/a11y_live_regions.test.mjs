@@ -92,12 +92,6 @@ test("Chat.tsx and ChatHistorySheet.tsx expose mobile delete button (>=44px), up
   assert.doesNotMatch(historySheet, /Swipe a conversation left to delete it\./);
 });
 
-test("SwipeRow.tsx keeps reveal button out of tab order and accessibility tree to prevent duplicate delete buttons", () => {
-  const swipeRow = readSrc("components/SwipeRow.tsx");
-  assert.match(swipeRow, /tabIndex=\{-1\}\s+aria-hidden="true"/);
-  assert.doesNotMatch(swipeRow, /tabIndex=\{open \? 0 : -1\}/);
-});
-
 test("PullToRefresh.tsx renders localized sr-only status text inside role=status portal", () => {
   const ptr = readSrc("components/PullToRefresh.tsx");
   assert.match(ptr, /role="status"\s+aria-live="polite"\s+aria-atomic="true"/);

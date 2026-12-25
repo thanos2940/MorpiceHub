@@ -61,7 +61,6 @@ test("tab swipes leave text fields, swipe rows, opted-out areas and anything out
   for (const selector of [
     "input",
     "textarea",
-    '[data-swipe-row="open"]',
     "[data-no-tab-swipe]",
     "[data-horizontal-scroll]",
     '[role="slider"]',
@@ -72,9 +71,6 @@ test("tab swipes leave text fields, swipe rows, opted-out areas and anything out
   assert.match(hook, /isModalOpen\(\)/, "no tab swipe while a sheet or dialog is open");
   assert.match(hook, /max-width: 1023px/, "tab swipes are for phones and portrait tablets only");
   assert.match(hook, /TAB_SWIPE_EDGE_PX/, "starts at the screen edge belong to the system back gesture");
-  assert.match(readSrc("components/SwipeRow.tsx"), /data-swipe-row=\{open \? "open" : "closed"\}/);
-  // A closed row keeps swipes to the left (its action) but passes swipes right on.
-  assert.match(hook, /\(g\.onRow && dx < 0\)/);
   // Nested horizontal scrollers keep explicit markers / overflow-x-auto and pan-x/pan-y touch-action.
   assert.ok(hook.includes(".overflow-x-auto"), "useTabSwipe must ignore .overflow-x-auto scrollers");
   assert.match(readSrc("components/ScrollFadeStrip.tsx"), /overflow-x-auto/);
@@ -109,9 +105,6 @@ test("swiping right on the chat pulls History out as a left drawer that swipes a
   assert.match(chat, /<Drawer\b/);
   assert.match(chat, /peeking=\{historyPeeking\}/);
   assert.match(chat, /t\("chat\.historySwipeClose"\)/);
-
-  const sheet = readSrc("components/ChatHistorySheet.tsx");
-  assert.doesNotMatch(sheet, /SwipeRow/, "a swipe left in the drawer always closes it");
 
   const drawer = readSrc("components/Drawer.tsx");
   assert.match(drawer, /useModalDialog\(\{ open, onClose, panelRef \}\)/);
@@ -203,9 +196,6 @@ test("Requests, Subtitles, and Admin keep PullToRefresh and always render the Na
       `${page} must politely announce refresh start via common.pullRefreshing`,
     );
   }
-  // Request cards fill the Requests screen, so a sideways swipe on them must
-  // stay a tab swipe; each card keeps its visible Cancel button instead.
-  assert.doesNotMatch(readSrc("pages/Requests.tsx"), /<SwipeRow/);
 });
 
 test("new gesture strings exist in English and Greek", () => {
@@ -1606,7 +1596,7 @@ test("Drawer does not cache zero width, caches first positive width, cancels rAF
   });
 });
 
-test("deferred horizontal checks respect IGNORE_SELECTOR, open modals, SwipeRow left-swipes, and scrollsSideways containers", async () => {
+test("deferred horizontal checks respect IGNORE_SELECTOR, open modals, and scrollsSideways containers", async () => {
   const { attachTabSwipe } = await server.ssrLoadModule("./src/hooks/useTabSwipe.ts");
   const { resetGestureLock } = await server.ssrLoadModule("./src/utils/gestureLock.ts");
 
@@ -1641,29 +1631,14 @@ test("deferred horizontal checks respect IGNORE_SELECTOR, open modals, SwipeRow 
     assert.equal(navigated.length, 0, "open modal must block horizontal tab swipe");
     env.setModalOpen(false);
 
-    // 3. Closed SwipeRow owns left swipes (dx < 0) but yields right swipes (dx > 0) to previous tab
-    const row = new env.FakeElement(env.main);
-    row._matchesSelectors.add("[data-swipe-row]");
-    env.dispatchPointer("pointerdown", { clientX: 300, clientY: 120, target: row });
-    env.dispatchPointer("pointermove", { clientX: 120, clientY: 122, target: row });
-    env.dispatchPointer("pointerup", { clientX: 120, clientY: 122, target: row });
-    assert.equal(navigated.length, 0, "SwipeRow must keep left swipes");
-
-    env.dispatchPointer("pointerdown", { clientX: 100, clientY: 120, target: row });
-    env.dispatchPointer("pointermove", { clientX: 280, clientY: 122, target: row });
-    env.flushRafs();
-    env.dispatchPointer("pointerup", { clientX: 280, clientY: 122, target: row });
-    assert.deepEqual(navigated, ["/"], "SwipeRow must still allow right swipe to previous tab");
-    env.flushRafs();
-
-    // 4. Marked horizontal scroller ancestor ([data-horizontal-scroll]) yields cleanly without getComputedStyle
+    // 3. Marked horizontal scroller ancestor ([data-horizontal-scroll]) yields cleanly without getComputedStyle
     const strip = new env.FakeElement(env.main);
     strip._matchesSelectors.add("[data-horizontal-scroll]");
     const chip = new env.FakeElement(strip);
     env.dispatchPointer("pointerdown", { clientX: 300, clientY: 120, target: chip });
     env.dispatchPointer("pointermove", { clientX: 120, clientY: 122, target: chip });
     env.dispatchPointer("pointerup", { clientX: 120, clientY: 122, target: chip });
-    assert.deepEqual(navigated, ["/"], "[data-horizontal-scroll] container must keep horizontal pan");
+    assert.equal(navigated.length, 0, "[data-horizontal-scroll] container must keep horizontal pan");
     assert.equal(env.counters.getComputedStyle, 0, "horizontal scroller detection must not call getComputedStyle");
   } finally {
     detachSwipe();
