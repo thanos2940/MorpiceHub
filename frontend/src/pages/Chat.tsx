@@ -259,6 +259,8 @@ interface PendingImage {
   mimeType: "image/jpeg" | "image/png" | "image/webp";
   previewUrl: string;
   name: string;
+  width?: number;
+  height?: number;
 }
 
 interface RetryPayload {
@@ -266,6 +268,8 @@ interface RetryPayload {
   stream?: PlaybackSession | null;
   options?: StreamChatOptions;
   imagePreviewUrl?: string;
+  imageWidth?: number;
+  imageHeight?: number;
 }
 
 export type ThreadLoadErrorKind = "not_found" | "load_failed";
@@ -297,6 +301,8 @@ interface ChatMessage {
   errorText?: string;
   attachedStream?: PlaybackSession;
   imagePreviewUrl?: string;
+  imageWidth?: number;
+  imageHeight?: number;
   retryPayload?: RetryPayload;
 }
 
@@ -358,7 +364,7 @@ function loadImageElement(src: string): Promise<HTMLImageElement> {
   });
 }
 
-async function compressImageFile(file: File): Promise<PendingImage> {
+export async function compressImageFile(file: File): Promise<PendingImage> {
   if (!ALLOWED_IMAGE_MIMES.has(file.type)) {
     throw new Error("unsupported_type");
   }
@@ -379,6 +385,8 @@ async function compressImageFile(file: File): Promise<PendingImage> {
           mimeType: file.type as "image/png" | "image/webp",
           previewUrl: dataUrl,
           name: file.name || "screenshot",
+          width,
+          height,
         };
       }
     }
@@ -409,6 +417,8 @@ async function compressImageFile(file: File): Promise<PendingImage> {
       mimeType: "image/jpeg",
       previewUrl: dataUrl,
       name: file.name || "screenshot.jpg",
+      width: canvas.width,
+      height: canvas.height,
     };
   } finally {
     URL.revokeObjectURL(objectUrl);
@@ -1973,6 +1983,8 @@ const ChatPage = memo(function ChatPage({
         forceNewConversation?: boolean;
         retryMessageId?: string;
         imagePreviewUrl?: string;
+        imageWidth?: number;
+        imageHeight?: number;
       },
     ) => {
       const trimmed = text.trim();
@@ -1985,6 +1997,8 @@ const ChatPage = memo(function ChatPage({
                 mimeType: chatOptions.imageMimeType as PendingImage["mimeType"],
                 previewUrl: extra?.imagePreviewUrl ?? "",
                 name: "screenshot",
+                width: extra?.imageWidth,
+                height: extra?.imageHeight,
               }
             : pendingImageRef.current;
 
@@ -2043,12 +2057,16 @@ const ChatPage = memo(function ChatPage({
         imageMimeType: chatOptions?.imageMimeType ?? imageToUse?.mimeType ?? null,
       };
       const previewUrl = extra?.imagePreviewUrl ?? imageToUse?.previewUrl;
+      const imageWidth = extra?.imageWidth ?? imageToUse?.width;
+      const imageHeight = extra?.imageHeight ?? imageToUse?.height;
 
       const retryPayload: RetryPayload = {
         text: trimmed,
         stream: streamToAttach ?? null,
         options: effectiveOptions,
         imagePreviewUrl: previewUrl,
+        imageWidth,
+        imageHeight,
       };
 
       syncChatUrl(forceNew || conversationIdRef.current == null ? "new" : conversationIdRef.current);
@@ -2090,6 +2108,8 @@ const ChatPage = memo(function ChatPage({
           tools: [],
           attachedStream: streamToAttach ? { ...streamToAttach } : undefined,
           imagePreviewUrl: previewUrl,
+          imageWidth,
+          imageHeight,
         };
         const assistantMsg: ChatMessage = {
           id: assistantId,
@@ -3368,6 +3388,8 @@ const ChatPage = memo(function ChatPage({
         void send(rp.text, rp.stream, rp.options, {
           retryMessageId: message.id,
           imagePreviewUrl: rp.imagePreviewUrl,
+          imageWidth: rp.imageWidth,
+          imageHeight: rp.imageHeight,
         });
       }
     },
@@ -4648,6 +4670,9 @@ function ImageAttachmentPreview({
               defaultValue:
                 lang === "el" ? "Προεπισκόπηση συνημμένης εικόνας" : "Attached screenshot preview",
             })}
+            width={44}
+            height={44}
+            decoding="async"
             className="h-11 w-11 shrink-0 rounded-[10px] object-cover ring-1 ring-white/10"
           />
           <span className="min-w-0 max-w-[180px] truncate text-footnote font-medium text-label-2">
@@ -5089,7 +5114,11 @@ export const MessageBubble = memo(function MessageBubble({
           <img
             src={message.imagePreviewUrl}
             alt={t("chat.attachedImageAlt", { defaultValue: "Attached screenshot" })}
-            className="max-h-56 max-w-[75%] rounded-[18px] object-contain ring-1 ring-white/10 shadow-[0_4px_16px_-6px_rgb(0_0_0/0.4)]"
+            loading="lazy"
+            decoding="async"
+            width={message.imageWidth}
+            height={message.imageHeight}
+            className="h-auto w-auto max-h-56 max-w-[75%] rounded-[18px] object-contain ring-1 ring-white/10 shadow-[0_4px_16px_-6px_rgb(0_0_0/0.4)]"
           />
         )}
         {message.content && (
