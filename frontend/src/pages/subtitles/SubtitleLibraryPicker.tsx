@@ -17,60 +17,17 @@ import { EmptyState } from "../../components/EmptyState";
 import { InlineErrorBanner } from "../../components/InlineErrorBanner";
 import { Poster } from "../../components/Poster";
 import { ScrollFadeStrip } from "../../components/ScrollFadeStrip";
-import { ServiceStatusNotice } from "../../components/ServiceStatusNotice";
+import { ServiceStatusNotice, resolveStatusBanner } from "../../components/ServiceStatusNotice";
 import { SearchRowsSkeleton } from "../../components/MediaSkeletons";
 import { RowsSkeleton } from "../../components/RowsSkeleton";
+import {
+  StateBadge,
+  WAITING_TONE,
+  episodeLabel,
+  redoable,
+} from "./subtitleBadges";
 
 type Scope = number | "all";
-
-const DONE_TONE = "tag-green";
-const WORKING_TONE = "tag-orange";
-const WAITING_TONE = "tag-amber";
-const BAD_TONE = "tag-red";
-const QUIET_TONE = "tag-gray";
-
-const TONE: Record<string, string> = {
-  available: DONE_TONE,
-  completed: DONE_TONE,
-  complete: DONE_TONE,
-  requestable: WAITING_TONE,
-  in_progress: WORKING_TONE,
-  queued: WORKING_TONE,
-  extracting: WORKING_TONE,
-  translating: WORKING_TONE,
-  paused: WAITING_TONE,
-  partial: WAITING_TONE,
-  unavailable: BAD_TONE,
-  failed: BAD_TONE,
-  errored: BAD_TONE,
-  cancelled: QUIET_TONE,
-  not_downloaded: QUIET_TONE,
-};
-
-function episodeLabel(e: { season: number | null; episode: number | null }): string | null {
-  if (e.season == null || e.episode == null) return null;
-  return `S${String(e.season).padStart(2, "0")}E${String(e.episode).padStart(2, "0")}`;
-}
-
-function redoable(e: SubtitleEpisode): boolean {
-  return e.state === "available" && e.retranslatable !== false;
-}
-
-function StateBadge({ state, group = "state" }: { state: string; group?: "state" | "status" }) {
-  const { t } = useTranslation();
-  const isLive = state === "translating" || state === "extracting" || state === "in_progress";
-  return (
-    <span className={`tag ${TONE[state] ?? QUIET_TONE}`}>
-      {isLive && (
-        <span
-          aria-hidden="true"
-          className="dot-live h-1.5 w-1.5 rounded-full bg-current"
-        />
-      )}
-      {t(`subtitles.${group}.${state}`, { defaultValue: state })}
-    </span>
-  );
-}
 
 const SeasonRow = memo(function SeasonRow({
   season,
@@ -308,6 +265,30 @@ export default function SubtitleLibraryPicker({
   canOfferRedo,
 }: SubtitleLibraryPickerProps) {
   const { t } = useTranslation();
+  const searchBanner = resolveStatusBanner({
+    hasMaintenance: maintenanceServices !== null,
+    hasDegraded: degradedServices !== null,
+    maintenanceServices,
+    degradedServices,
+    maintenanceMessage:
+      maintenanceServices !== null
+        ? t("requests.statusBanner.maintenance", { services: maintenanceServices })
+        : null,
+    maintenanceSubmessage: t("requests.statusBanner.resultsIncomplete"),
+    degradedMessage:
+      degradedServices !== null
+        ? t("requests.statusBanner.degraded", { services: degradedServices })
+        : null,
+    degradedSubmessage: t("requests.statusBanner.resultsIncomplete"),
+    mixedMessage:
+      maintenanceServices !== null && degradedServices !== null
+        ? t("requests.statusBanner.mixed", {
+            maintenance: maintenanceServices,
+            degraded: degradedServices,
+          })
+        : null,
+    mixedSubmessage: t("requests.statusBanner.resultsIncomplete"),
+  });
 
   return (
     <>
@@ -316,19 +297,13 @@ export default function SubtitleLibraryPicker({
         <section className="animate-fade-in">
           {candidates.length > 0 ? (
             <div className="space-y-3">
-              {maintenanceServices !== null && (
+              {searchBanner && (
                 <ServiceStatusNotice
-                  kind="maintenance"
+                  kind={searchBanner.kind}
                   variant="banner"
-                  message={t("subtitles.searchMaintenanceBanner", { services: maintenanceServices })}
-                  onRetry={onRetrySearch}
-                />
-              )}
-              {degradedServices !== null && (
-                <ServiceStatusNotice
-                  kind="degraded"
-                  variant="banner"
-                  message={t("subtitles.searchDegradedBanner", { services: degradedServices })}
+                  message={searchBanner.message}
+                  submessage={searchBanner.submessage}
+                  retrying={searching}
                   onRetry={onRetrySearch}
                 />
               )}

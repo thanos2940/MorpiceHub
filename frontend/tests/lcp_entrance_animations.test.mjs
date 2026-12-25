@@ -95,3 +95,55 @@ test("Global prefers-reduced-motion accessibility rule and post-load interactive
   const confirmSrc = fs.readFileSync("./src/components/ChatConfirmationCards.tsx", "utf-8");
   assert.match(confirmSrc, /animate-fade-up/, "ChatConfirmationCards.tsx should keep animate-fade-up on confirmation cards");
 });
+
+test("Retired entrance animations and .pt-safe utility are not defined in Tailwind config or index.css", () => {
+  const tailwindConfig = fs.readFileSync("./tailwind.config.js", "utf-8");
+  const css = fs.readFileSync("./src/index.css", "utf-8");
+
+  assert.doesNotMatch(
+    tailwindConfig,
+    /["']?page-in["']?\s*:/,
+    "tailwind.config.js must not define the retired page-in animation or keyframe",
+  );
+  assert.doesNotMatch(
+    tailwindConfig,
+    /\brise\s*:/,
+    "tailwind.config.js must not define the retired rise animation or keyframe",
+  );
+  assert.doesNotMatch(
+    tailwindConfig,
+    /animate-rise/,
+    "tailwind.config.js must not reference animate-rise",
+  );
+  assert.match(
+    tailwindConfig,
+    /"stagger-in"\s*:/,
+    "tailwind.config.js must keep the active stagger-in animation used by Motion.tsx",
+  );
+
+  assert.doesNotMatch(
+    css,
+    /page-in/,
+    "index.css must not define or reference page-in / .animate-page-in",
+  );
+  assert.doesNotMatch(
+    css,
+    /animate-rise/,
+    "index.css must not apply or reference animate-rise",
+  );
+  assert.doesNotMatch(
+    css,
+    /\.stagger\b/,
+    "index.css must not define the retired .stagger utility",
+  );
+  assert.doesNotMatch(
+    css,
+    /\.pt-safe\b/,
+    "index.css must not define the retired .pt-safe utility",
+  );
+
+  assert.match(css, /\.pt-nav-safe\b/, "index.css must keep .pt-nav-safe");
+  assert.match(css, /\.pb-safe\b/, "index.css must keep .pb-safe");
+  assert.match(css, /\.pb-tabbar\b/, "index.css must keep .pb-tabbar");
+});
+

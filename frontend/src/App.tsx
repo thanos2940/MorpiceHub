@@ -1,4 +1,4 @@
-import { Suspense, useCallback, useEffect, useRef, useState, type ComponentType } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Navigate,
@@ -25,6 +25,12 @@ import {
   type RouteIntentPrefetchOptions,
 } from "./prefetch";
 import { Ambient } from "./components/Ambient";
+import {
+  ChatNavigationContext,
+  normalizeBasename,
+  resolveChatHref,
+  type ChatNavigationContextValue,
+} from "./components/ChatNavigationContext";
 import ErrorBoundary from "./components/ErrorBoundary";
 import Layout, { BrandMark } from "./components/Layout";
 import { SkipToContentLink } from "./components/SkipToContentLink";
@@ -154,6 +160,7 @@ export function RouteFallback({
 export interface ChatRouterBridgeProps {
   active: boolean;
   ChatComponent?: ComponentType<ChatPageProps>;
+  basename?: string;
 }
 
 /**
@@ -168,6 +175,7 @@ export interface ChatRouterBridgeProps {
 export function ChatRouterBridge({
   active,
   ChatComponent = ChatPage,
+  basename,
 }: ChatRouterBridgeProps) {
   const location = useLocation();
   const navigationType = useNavigationType();
@@ -185,6 +193,16 @@ export function ChatRouterBridge({
       }
     }) as NavigateFunction,
     [],
+  );
+
+  const resolvedBasename = normalizeBasename(basename ?? import.meta.env.BASE_URL);
+
+  const navigationValue = useMemo<ChatNavigationContextValue>(
+    () => ({
+      navigate: stableNavigate,
+      resolveHref: (to: To) => resolveChatHref(to, resolvedBasename),
+    }),
+    [stableNavigate, resolvedBasename],
   );
 
   const snapshotRef = useRef<{
@@ -207,12 +225,14 @@ export function ChatRouterBridge({
   }
 
   return (
-    <ChatComponent
-      active={active}
-      location={snapshotRef.current.location}
-      navigationType={snapshotRef.current.navigationType}
-      navigate={stableNavigate}
-    />
+    <ChatNavigationContext.Provider value={navigationValue}>
+      <ChatComponent
+        active={active}
+        location={snapshotRef.current.location}
+        navigationType={snapshotRef.current.navigationType}
+        navigate={stableNavigate}
+      />
+    </ChatNavigationContext.Provider>
   );
 }
 
@@ -226,17 +246,23 @@ export default function App() {
     () => location.pathname === "/",
   );
 
-  // Kick off the pathname-matched lazy chunk while GET /api/auth/me is in
-  // flight so the route bundle downloads in parallel instead of serially.
+  // Kick off the pathname-matched lazy chunk on boot (whether loading starts
+  // true or false via cached-user hydration) so the route bundle downloads in
+  // parallel with GET /api/auth/me instead of serially.
+  const hasPrefetchedBootChunkRef = useRef(false);
   useEffect(() => {
-    if (!loading) return;
+    if (!loading && hasPrefetchedBootChunkRef.current) return;
+    hasPrefetchedBootChunkRef.current = true;
     void prefetchRouteChunk(location.pathname);
   }, [loading, location.pathname]);
 
-  // Kick off public config and hinted route data fetches in parallel with
-  // GET /api/auth/me so mounted screens read warm cache or in-flight promises.
+  // Kick off public config and hinted route data fetches on boot in parallel
+  // with GET /api/auth/me so mounted screens read warm cache or in-flight
+  // promises even when loading starts as false.
+  const hasPrefetchedBootDataRef = useRef(false);
   useEffect(() => {
-    if (!loading) return;
+    if (!loading && hasPrefetchedBootDataRef.current) return;
+    hasPrefetchedBootDataRef.current = true;
     void prefetchBootData(location.pathname, location.search);
   }, [loading, location.pathname, location.search]);
 

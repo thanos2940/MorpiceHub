@@ -3,7 +3,6 @@ import {
   memo,
   useCallback,
   useEffect,
-  useId,
   useMemo,
   useRef,
   useState,
@@ -13,6 +12,7 @@ import type { TFunction } from "i18next";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
 import { useAuth } from "../auth";
+import { useOfflineActionGuard } from "../hooks/useOfflineActionGuard";
 import { usePolling } from "../hooks/usePolling";
 import { useSnapshotSavedAt } from "../hooks/useSnapshotSavedAt";
 import { useUndoableDelete } from "../hooks/useUndoableDelete";
@@ -36,6 +36,7 @@ import {
   resolveApiErrorCodeMessage,
   searchMediaCacheKey,
   subscribeApiCache,
+  subscribeApiTransport,
   type GetRequestOptions,
   type LeavingSoonItem,
   type RequestSearchCandidate,
@@ -73,16 +74,23 @@ import {
   type DebouncedSearchInputHandle,
 } from "../components/DebouncedSearchInput";
 import { EmptyState } from "../components/EmptyState";
-import { InlineErrorBanner } from "../components/InlineErrorBanner";
-import { ServiceStatusNotice, resolveEmptyStatePrecedence } from "../components/ServiceStatusNotice";
-import { formatDegradedServices, formatServiceNames } from "../utils/statusMappers";
+import {
+  ServiceStatusNotice,
+  resolveEmptyStatePrecedence,
+  resolveStatusBanner,
+} from "../components/ServiceStatusNotice";
+import {
+  excludeMaintenanceFromDegraded,
+  formatDegradedServices,
+  formatServiceNames,
+} from "../utils/statusMappers";
 import { useReportIssue } from "../components/Layout";
 import { AnimatedProgress } from "../components/Motion";
 import { BarButton, NavBar } from "../components/NavBar";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { Poster } from "../components/Poster";
 import { PullToRefresh } from "../components/PullToRefresh";
-import { isTouchDevice } from "../utils/platform";
+import { useLiveAnnouncer } from "../components/LiveAnnouncer";
 import { FilterStripSkeleton } from "../components/FilterStripSkeleton";
 import {
   LeavingSoonCardSkeleton,
@@ -1329,10 +1337,10 @@ export function resolveQuotaAlertsFallbackVariant(
 
 export default function RequestsPage() {
   const { t, i18n } = useTranslation();
-  const { user, offline, sessionExpired } = useAuth();
-  const offlineActionHint = offline ? t("requests.offlineAction") : undefined;
-  const loadOlderOfflineHintId = useId();
-  const sheetOfflineHintId = useId();
+  const { user, sessionExpired } = useAuth();
+  const loadOlderOfflineGuard = useOfflineActionGuard();
+  const sheetOfflineGuard = useOfflineActionGuard();
+  const offline = sheetOfflineGuard.offline;
   const offlineRef = useRef(offline);
   offlineRef.current = offline;
   const isAdmin = user?.role === "admin";
@@ -1432,6 +1440,8 @@ export default function RequestsPage() {
     return readRequestsAlertHint();
   });
   const [refreshing, setRefreshing] = useState(false);
+  const [requestsRetrying, setRequestsRetrying] = useState(false);
+  const [leavingRetrying, setLeavingRetrying] = useState(false);
   const [activeTab, setActiveTab] = useState<TabKey>(() => {
     const param = searchParams.get("tab");
     return param === "leaving" || param === "watchlist" ? param : "all";
@@ -1477,6 +1487,7 @@ export default function RequestsPage() {
   const [kickstartCooldownKeys, setKickstartCooldownKeys] = useState<Record<string, boolean>>({});
   const [postKickstartFastPoll, setPostKickstartFastPoll] = useState(false);
   const { showToast, dismissToast } = useToast();
+  const { announce } = useLiveAnnouncer();
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -1716,6 +1727,7 @@ export default function RequestsPage() {
     const force = forceOrSignal === true;
     const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
     const seq = ++leavingSeqRef.current;
+    if (force) setLeavingRetrying(true);
     try {
       const res = await api.leavingSoon(force || signal ? { force, signal } : undefined);
       if (signal?.aborted || seq !== leavingSeqRef.current) return;
@@ -1730,6 +1742,7 @@ export default function RequestsPage() {
       setLeavingLoadFailed(true);
     } finally {
       if (!signal?.aborted && seq === leavingSeqRef.current) setLeavingLoading(false);
+      if (force && seq === leavingSeqRef.current) setLeavingRetrying(false);
     }
   }, []);
 
@@ -1912,6 +1925,7 @@ export default function RequestsPage() {
   const handleManualRefresh = async () => {
     if (refreshing) return;
     setRefreshing(true);
+    announce(t("common.pullRefreshing", { defaultValue: "Refreshing…" }), "polite");
     try {
       await refreshAll(true);
     } finally {
@@ -1974,12 +1988,31 @@ export default function RequestsPage() {
     enabled: !sessionExpired,
   });
 
-  // Load supplementary subtitle badges and Leaving Soon items once on mount
-  // in parallel with usePolling's initial fetchMyRequests() run.
+  // Load supplementary subtitle badges and Leaving Soon items on mount
+  // in parallel with usePolling's initial fetchMyRequests() run, aborting
+  // on unmount and reloading after connectivity recovery while authenticated.
   useEffect(() => {
-    void fetchMySubtitles();
-    void fetchLeavingSoon();
-  }, [fetchMySubtitles, fetchLeavingSoon]);
+    if (sessionExpired) return;
+    let controller: AbortController | null = new AbortController();
+    const loadSupplementary = (signal: AbortSignal) => {
+      void fetchMySubtitles(signal);
+      void fetchLeavingSoon(signal);
+    };
+    loadSupplementary(controller.signal);
+
+    const unsubscribeTransport = subscribeApiTransport((event) => {
+      if (event.type !== "reconnect") return;
+      controller?.abort();
+      controller = new AbortController();
+      loadSupplementary(controller.signal);
+    });
+
+    return () => {
+      unsubscribeTransport();
+      controller?.abort();
+      controller = null;
+    };
+  }, [fetchMySubtitles, fetchLeavingSoon, sessionExpired]);
 
   const handleHasQueryChange = useCallback((nextHasQuery: boolean) => {
     setHasQuery(nextHasQuery);
@@ -2355,7 +2388,6 @@ export default function RequestsPage() {
           message: isAdmin
             ? t("requests.cancelPartialWarningAdmin", { title: cancelledTitle })
             : t("requests.cancelPartialWarning", { title: cancelledTitle }),
-          durationMs: 10000,
           diagnostic: adminDiagnostic,
           action: isAdmin
             ? {
@@ -2622,19 +2654,27 @@ export default function RequestsPage() {
     [stuckRequests, t],
   );
 
-  const hasRequestsDegraded = Object.keys(requestsDegraded).length > 0;
+  const effectiveRequestsDegraded = useMemo(
+    () => excludeMaintenanceFromDegraded(requestsDegraded, requestsMaintenance),
+    [requestsDegraded, requestsMaintenance],
+  );
+  const effectiveLeavingDegraded = useMemo(
+    () => excludeMaintenanceFromDegraded(leavingDegraded, leavingMaintenance),
+    [leavingDegraded, leavingMaintenance],
+  );
+  const hasRequestsDegraded = Object.keys(effectiveRequestsDegraded).length > 0;
   const hasRequestsMaintenance = requestsMaintenance.length > 0;
   const requestsEmptyState = resolveEmptyStatePrecedence({
     hasError: loadFailed,
     maintenance: requestsMaintenance,
-    degraded: requestsDegraded,
+    degraded: effectiveRequestsDegraded,
   });
   const hasRenderedItems = requests.length > 0 || filteredRequests.length > 0;
-  const hasLeavingDegraded = Object.keys(leavingDegraded).length > 0;
+  const hasLeavingDegraded = Object.keys(effectiveLeavingDegraded).length > 0;
   const hasLeavingMaintenance = leavingMaintenance.length > 0;
   const requestsDegradedServices = useMemo(
-    () => formatDegradedServices(requestsDegraded, isAdmin, t),
-    [requestsDegraded, isAdmin, t],
+    () => formatDegradedServices(effectiveRequestsDegraded, isAdmin, t),
+    [effectiveRequestsDegraded, isAdmin, t],
   );
   const requestsMaintenanceServices = useMemo(
     () => formatServiceNames(requestsMaintenance, isAdmin, t),
@@ -2644,6 +2684,31 @@ export default function RequestsPage() {
     () => formatServiceNames(leavingMaintenance, isAdmin, t),
     [leavingMaintenance, isAdmin, t],
   );
+  const leavingDegradedServices = useMemo(
+    () => formatDegradedServices(effectiveLeavingDegraded, isAdmin, t),
+    [effectiveLeavingDegraded, isAdmin, t],
+  );
+  const requestsBanner = resolveStatusBanner({
+    hasError: loadFailed,
+    errorMessage: t("requests.loadFailed"),
+    hasMaintenance: hasRequestsMaintenance,
+    hasDegraded: hasRequestsDegraded,
+    maintenanceServices: requestsMaintenanceServices,
+    degradedServices: requestsDegradedServices,
+    maintenanceMessage: t("requests.statusBanner.maintenance", {
+      services: requestsMaintenanceServices,
+    }),
+    maintenanceSubmessage: t("requests.statusBanner.showingAvailable"),
+    degradedMessage: t("requests.statusBanner.degraded", {
+      services: requestsDegradedServices,
+    }),
+    degradedSubmessage: t("requests.statusBanner.showingAvailable"),
+    mixedMessage: t("requests.statusBanner.mixed", {
+      maintenance: requestsMaintenanceServices,
+      degraded: requestsDegradedServices,
+    }),
+    mixedSubmessage: t("requests.statusBanner.showingAvailable"),
+  });
 
   const tabs = useMemo<{ key: TabKey; label: string; count: number; live?: boolean }[]>(
     () => [
@@ -2818,8 +2883,6 @@ export default function RequestsPage() {
       )}${activeSheetItem.year != null ? `&year=${activeSheetItem.year}` : ""}`
     : "/subtitles";
 
-  const pullRefreshes = isTouchDevice();
-
   return (
     <div className="pb-tabbar" data-no-tab-swipe={searchActive ? "" : undefined}>
       <PullToRefresh onRefresh={() => refreshAll(true)} />
@@ -2827,21 +2890,19 @@ export default function RequestsPage() {
         title={t("requests.title")}
         large
         trailing={
-          // On touch screens pulling the list down refreshes it, so the
-          // corner keeps no button a thumb would have to stretch for.
-          pullRefreshes ? undefined : (
-            <BarButton
-              label={t("requests.refresh")}
-              onClick={() => void handleManualRefresh()}
-            >
-              <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
-            </BarButton>
-          )
+          <BarButton
+            label={t("requests.refresh")}
+            busy={refreshing}
+            onClick={() => void handleManualRefresh()}
+          >
+            <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
+          </BarButton>
         }
       >
         <DebouncedSearchInput
           ref={searchInputRef}
           searching={searching}
+          offline={offline}
           debounceMs={350}
           placeholder={offline ? t("requests.offlinePlaceholder") : t("requests.searchPlaceholder")}
           clearLabel={t("requests.clearSearch")}
@@ -2989,7 +3050,9 @@ export default function RequestsPage() {
                       loadFailed={leavingLoadFailed}
                       offline={offline}
                       maintenanceServices={hasLeavingMaintenance ? leavingMaintenanceServices : null}
+                      degradedServices={hasLeavingDegraded ? leavingDegradedServices : null}
                       hasDegraded={hasLeavingDegraded}
+                      retrying={leavingRetrying}
                       rescuingIds={rescuingIds}
                       snapshotSavedAt={offline ? leavingSnapshotAt : null}
                       onRetry={() => void fetchLeavingSoon(true)}
@@ -3002,30 +3065,18 @@ export default function RequestsPage() {
                 <RequestCardSkeleton variant="compact" />
               ) : (
                 <>
-                  {!offline && loadFailed && hasRenderedItems && (
-                    <InlineErrorBanner
-                      message={t("requests.loadFailed")}
-                      onRetry={() => void fetchMyRequests(true)}
-                      className="mb-4"
-                    />
-                  )}
-                  {!offline && !loadFailed && hasRequestsMaintenance && hasRenderedItems && (
+                  {!offline && hasRenderedItems && requestsBanner && (
                     <ServiceStatusNotice
-                      kind="maintenance"
+                      kind={requestsBanner.kind}
                       variant="banner"
-                      message={t("requests.maintenanceWarning", {
-                        services: requestsMaintenanceServices,
-                      })}
-                      onRetry={() => void fetchMyRequests(true)}
-                      className="mb-4"
-                    />
-                  )}
-                  {!offline && !loadFailed && hasRequestsDegraded && hasRenderedItems && (
-                    <InlineErrorBanner
-                      message={t("requests.degradedWarning", {
-                        services: requestsDegradedServices,
-                      })}
-                      onRetry={() => void fetchMyRequests(true)}
+                      message={requestsBanner.message}
+                      submessage={requestsBanner.submessage}
+                      retrying={requestsRetrying}
+                      onRetry={() => {
+                        if (requestsRetrying) return;
+                        setRequestsRetrying(true);
+                        void fetchMyRequests(true).finally(() => setRequestsRetrying(false));
+                      }}
                       className="mb-4"
                     />
                   )}
@@ -3084,8 +3135,8 @@ export default function RequestsPage() {
                       {canLoadOlderInTab && (
                         <div className="mt-4 flex flex-col items-center gap-2">
                           {offline && (
-                            <span id={loadOlderOfflineHintId} className="sr-only">
-                              {t("requests.offlineAction")}
+                            <span id={loadOlderOfflineGuard.hintId} className="sr-only">
+                              {loadOlderOfflineGuard.hintText}
                             </span>
                           )}
                           {loadMoreError && (
@@ -3096,9 +3147,7 @@ export default function RequestsPage() {
                           <button
                             type="button"
                             onClick={() => void handleLoadOlder()}
-                            disabled={loadingMore || offline}
-                            title={offlineActionHint}
-                            aria-describedby={offline ? loadOlderOfflineHintId : undefined}
+                            {...loadOlderOfflineGuard.getActionProps(loadingMore)}
                             className="btn btn-gray min-w-[200px]"
                           >
                             {loadingMore ? (
@@ -3194,8 +3243,8 @@ export default function RequestsPage() {
                         canLoadOlderInTab ? (
                           <div className="flex flex-col items-center gap-2.5">
                             {offline && (
-                              <span id={loadOlderOfflineHintId} className="sr-only">
-                                {t("requests.offlineAction")}
+                              <span id={loadOlderOfflineGuard.hintId} className="sr-only">
+                                {loadOlderOfflineGuard.hintText}
                               </span>
                             )}
                             {loadMoreError && (
@@ -3207,9 +3256,7 @@ export default function RequestsPage() {
                               <button
                                 type="button"
                                 onClick={() => void handleLoadOlder()}
-                                disabled={loadingMore || offline}
-                                title={offlineActionHint}
-                                aria-describedby={offline ? loadOlderOfflineHintId : undefined}
+                                {...loadOlderOfflineGuard.getActionProps(loadingMore)}
                                 className="btn btn-filled min-w-[200px]"
                               >
                                 {loadingMore ? (
@@ -3313,16 +3360,14 @@ export default function RequestsPage() {
                   </Link>
                 )}
                 {offline && (activeSheetShowRemoveWatchlist || activeSheetShowCancel) && (
-                  <p id={sheetOfflineHintId} className="px-1 text-footnote text-label-2">
-                    {t("requests.offlineAction")}
+                  <p id={sheetOfflineGuard.hintId} className="px-1 text-footnote text-label-2">
+                    {sheetOfflineGuard.hintText}
                   </p>
                 )}
                 {activeSheetShowRemoveWatchlist ? (
                   <button
                     type="button"
-                    disabled={activeSheetRemovingWatchlist || offline}
-                    title={offlineActionHint}
-                    aria-describedby={offline ? sheetOfflineHintId : undefined}
+                    {...sheetOfflineGuard.getActionProps(activeSheetRemovingWatchlist)}
                     onClick={() => {
                       const target = activeSheetItem;
                       const rk = activeSheetRatingKey;
@@ -3341,9 +3386,7 @@ export default function RequestsPage() {
                 ) : activeSheetShowCancel ? (
                   <button
                     type="button"
-                    disabled={offline}
-                    title={offlineActionHint}
-                    aria-describedby={offline ? sheetOfflineHintId : undefined}
+                    {...sheetOfflineGuard.getActionProps()}
                     onClick={() => {
                       const target = activeSheetItem;
                       closeCardActions();
@@ -3439,8 +3482,7 @@ export const RequestCard = memo(function RequestCard({
   const { t } = useTranslation();
   const { openReportIssue } = useReportIssue();
   const { owner_name: owner } = useAppConfig();
-  const offlineHintId = useId();
-  const offlineHint = offline ? t("requests.offlineAction") : undefined;
+  const offlineGuard = useOfflineActionGuard({ offline });
   const isDownloading = item.status === "downloading";
   const isImporting = item.status === "importing";
   const downloadPresentation = isDownloading
@@ -3685,17 +3727,15 @@ export const RequestCard = memo(function RequestCard({
           {hasStuckActions && (
             <div className="mt-4 space-y-2 border-t border-sep pt-3">
               {offline && (needsOwner || canSearchNow) && (
-                <p id={offlineHintId} className="text-footnote text-label-2">
-                  {t("requests.offlineAction")}
+                <p id={offlineGuard.hintId} className="text-footnote text-label-2">
+                  {offlineGuard.hintText}
                 </p>
               )}
               <div className="flex flex-wrap items-stretch gap-2">
                 {needsOwner && (
                   <button
                     type="button"
-                    disabled={offline}
-                    title={offlineHint}
-                    aria-describedby={offline ? offlineHintId : undefined}
+                    {...offlineGuard.getActionProps()}
                     onClick={() => openReportIssue({ initialSummary: stuckSummary })}
                     className="btn btn-filled btn-wrap min-w-[180px] flex-1 px-4"
                   >
@@ -3706,9 +3746,7 @@ export const RequestCard = memo(function RequestCard({
                 {!needsOwner && canSearchNow && (
                   <button
                     type="button"
-                    disabled={searchingNow || kickstartCooldown || offline}
-                    title={offlineHint}
-                    aria-describedby={offline ? offlineHintId : undefined}
+                    {...offlineGuard.getActionProps(searchingNow || kickstartCooldown)}
                     onClick={() => onSearchNow(item, ratingKey)}
                     aria-label={`${t("requests.searchNow")} — ${item.title}`}
                     className="btn btn-filled btn-wrap min-w-[180px] flex-1 px-4"
@@ -3746,9 +3784,9 @@ export const RequestCard = memo(function RequestCard({
 
       {!isStuck && hasActions && (
         <div className="mt-3 space-y-2 border-t border-sep pt-3">
-          {offline && (canSearchNow || showRemoveWatchlist || showCancel) && (
-            <p id={offlineHintId} className="text-footnote text-label-2">
-              {t("requests.offlineAction")}
+          {offline && (canSearchNow || showAskAssistant || showRemoveWatchlist || showCancel) && (
+            <p id={offlineGuard.hintId} className="text-footnote text-label-2">
+              {offlineGuard.hintText}
             </p>
           )}
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3769,9 +3807,7 @@ export const RequestCard = memo(function RequestCard({
               {canSearchNow && (
                 <button
                   type="button"
-                  disabled={searchingNow || kickstartCooldown || offline}
-                  title={offlineHint}
-                  aria-describedby={offline ? offlineHintId : undefined}
+                  {...offlineGuard.getActionProps(searchingNow || kickstartCooldown)}
                   onClick={() => onSearchNow(item, ratingKey)}
                   aria-label={`${t("requests.searchNow")} — ${item.title}`}
                   className="btn btn-sm btn-gray btn-wrap"
@@ -3812,6 +3848,7 @@ export const RequestCard = memo(function RequestCard({
               {showAskAssistant && (
                 <button
                   type="button"
+                  {...offlineGuard.getActionProps()}
                   onClick={() => onAskAssistant(item)}
                   aria-label={`${t("requests.askAssistant")} — ${item.title}`}
                   className="btn btn-sm btn-tinted btn-wrap gap-1.5"
@@ -3824,9 +3861,7 @@ export const RequestCard = memo(function RequestCard({
             {showRemoveWatchlist ? (
               <button
                 type="button"
-                disabled={removingWatchlist || offline}
-                title={offlineHint}
-                aria-describedby={offline ? offlineHintId : undefined}
+                {...offlineGuard.getActionProps(removingWatchlist)}
                 onClick={() => {
                   if (ratingKey) onRemoveWatchlist(item, ratingKey);
                 }}
@@ -3839,9 +3874,7 @@ export const RequestCard = memo(function RequestCard({
             ) : showCancel ? (
               <button
                 type="button"
-                disabled={offline}
-                title={offlineHint}
-                aria-describedby={offline ? offlineHintId : undefined}
+                {...offlineGuard.getActionProps()}
                 onClick={() => onCancel(item)}
                 aria-label={`${t("requests.cancelRequest")} — ${item.title}`}
                 className="btn btn-sm btn-wrap -mr-2 px-3 text-danger"

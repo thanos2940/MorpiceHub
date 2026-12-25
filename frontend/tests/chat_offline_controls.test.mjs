@@ -580,4 +580,31 @@ test("Chat.tsx guards all mutating/network handlers offline, preserves contextua
     "utf8",
   );
   assert.match(historySheetSrc, /export const ChatHistoryContent = memo\(function ChatHistoryContent/);
+
+  // Mobile landing hides disabled quick-ask chips offline while preserving sm+ and online chips
+  assert.match(source, /\{\(!offline \|\| isSmUp\) && \(/);
+});
+
+test("ChatComposer renders concise single-line offline pill in EN and EL with centered buttons and truncated placeholder", async () => {
+  for (const [lang, expected] of [
+    ["en", "Offline"],
+    ["el", "Εκτός σύνδεσης"],
+  ]) {
+    const html = await renderInLang(
+      lang,
+      React.createElement(ChatComposer, {
+        variant: "landing",
+        offline: true,
+        hasPendingImage: false,
+        onAttachImageClick: () => {},
+        onPaste: () => {},
+        onSubmit: () => {},
+        lang,
+      }),
+    );
+    assert.equal(i18n.t("chat.offlinePlaceholder", { lng: lang }), expected);
+    assert.ok(html.includes(`>${expected}</span>`), `${lang} offline placeholder should render concise copy`);
+    assert.match(html, /<form[^>]*flex-row gap-1\.5 items-center[^>]*min-h-\[60px\] p-2/);
+    assert.match(html, /<span[^>]*truncate[^>]*>/);
+  }
 });

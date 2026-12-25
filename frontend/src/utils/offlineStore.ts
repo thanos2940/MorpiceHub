@@ -75,6 +75,33 @@ interface MemoizedApiSnapshot {
   snapshot: OfflineSnapshot<unknown>;
 }
 
+interface MemoizedOwnerId {
+  storage: Storage;
+  raw: string | null;
+  ownerId: number | null;
+}
+
+interface PendingConversationsWrite {
+  storage: Storage;
+  ownerId: number;
+  savedAt: number;
+  data: unknown;
+}
+
+interface PendingConversationWrite {
+  storage: Storage;
+  ownerId: number;
+  savedAt: number;
+  accessedAt: number;
+  data: unknown;
+}
+
+interface PendingConversationTouch {
+  storage: Storage;
+  ownerId: number;
+  accessedAt: number;
+}
+
 /**
  * Memoize parsed API snapshots per storage key + raw JSON + owner so repeated
  * offline reads return stable object references and avoid redundant JSON.parse.
@@ -84,6 +111,29 @@ const parsedApiSnapshotCache = new Map<string, MemoizedApiSnapshot>();
 /** How often an unchanged response may rewrite its snapshot's `savedAt`. */
 const OFFLINE_TOUCH_INTERVAL_MS = 60_000;
 const lastSavedAtByKey = new Map<string, number>();
+
+/** Memoized active owner ID keyed by storage reference + raw `USER_KEY` string. */
+let memoizedOwnerId: MemoizedOwnerId | null = null;
+
+/** Lazily initialized module-level TextEncoder for UTF-8 byte length checks. */
+let sharedTextEncoder: TextEncoder | null | undefined;
+
+/** Coalesced idle write queue for chat snapshots and `CONV_INDEX_KEY` updates. */
+const CHAT_WRITE_IDLE_TIMEOUT_MS = 1500;
+const CHAT_WRITE_FALLBACK_DELAY_MS = 250;
+
+let pendingConversationsWrite: PendingConversationsWrite | null = null;
+const pendingConversationWrites = new Map<number, PendingConversationWrite>();
+const pendingConversationTouches = new Map<number, PendingConversationTouch>();
+let scheduledChatFlushKind: "idle" | "timeout" | null = null;
+let scheduledChatFlushId: number | ReturnType<typeof setTimeout> | null = null;
+
+const boundWindows = new WeakSet<object>();
+const boundDocuments = new WeakSet<object>();
+
+function invalidateOwnerIdCache(): void {
+  memoizedOwnerId = null;
+}
 
 function getStorage(): Storage | null {
   try {
@@ -97,8 +147,11 @@ function getStorage(): Storage | null {
 }
 
 function byteLength(str: string): number {
-  if (typeof TextEncoder !== "undefined") {
-    return new TextEncoder().encode(str).byteLength;
+  if (sharedTextEncoder === undefined) {
+    sharedTextEncoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
+  }
+  if (sharedTextEncoder !== null) {
+    return sharedTextEncoder.encode(str).byteLength;
   }
   return str.length * 2;
 }
@@ -206,6 +259,10 @@ function clearUserScopedEntries(storage: Storage): void {
 
 /** Wipe every key managed by the offline store. */
 export function clearOfflineStore(): void {
+  cancelPendingChatWrites();
+  invalidateOwnerIdCache();
+  parsedApiSnapshotCache.clear();
+  lastSavedAtByKey.clear();
   const storage = getStorage();
   if (!storage) return;
   const toRemove: string[] = [];
@@ -222,8 +279,6 @@ export function clearOfflineStore(): void {
   for (const key of toRemove) {
     safeRemove(storage, key);
   }
-  parsedApiSnapshotCache.clear();
-  lastSavedAtByKey.clear();
 }
 
 /** Save a minimal `User` snapshot for cold offline shell boot. */
@@ -235,7 +290,11 @@ export function saveOfflineUser(user: User): boolean {
 
   const existing = readOfflineUser();
   if (existing && existing.id !== safe.id) {
+    cancelPendingChatWrites();
+    invalidateOwnerIdCache();
     clearUserScopedEntries(storage);
+  } else {
+    dropPendingChatWritesForOtherOwner(storage, safe.id);
   }
 
   let serialized: string;
@@ -244,7 +303,14 @@ export function saveOfflineUser(user: User): boolean {
   } catch {
     return false;
   }
-  return trySetItem(storage, USER_KEY, serialized);
+  const saved = trySetItem(storage, USER_KEY, serialized);
+  if (saved) {
+    memoizedOwnerId = { storage, raw: serialized, ownerId: safe.id };
+    ensureBrowserListeners();
+  } else {
+    invalidateOwnerIdCache();
+  }
+  return saved;
 }
 
 /** Read the saved `User` snapshot, or `null` if missing/corrupt. */
@@ -253,18 +319,24 @@ export function readOfflineUser(): User | null {
   if (!storage) return null;
   const parsed = readRawJson<{ v?: number; data?: User }>(storage, USER_KEY);
   if (!parsed || parsed.v !== 1 || !parsed.data) {
-    if (parsed !== null) safeRemove(storage, USER_KEY);
+    if (parsed !== null) {
+      safeRemove(storage, USER_KEY);
+      invalidateOwnerIdCache();
+    }
     return null;
   }
   const safe = sanitizeUser(parsed.data);
   if (!safe) {
     safeRemove(storage, USER_KEY);
+    invalidateOwnerIdCache();
     return null;
   }
   return safe;
 }
 
 export function clearOfflineUser(): void {
+  cancelPendingChatWrites();
+  invalidateOwnerIdCache();
   const storage = getStorage();
   if (!storage) return;
   safeRemove(storage, USER_KEY);
@@ -332,11 +404,43 @@ export function clearPendingLocale(): void {
 }
 
 function currentOwnerId(storage: Storage): number | null {
-  const parsed = readRawJson<{ v?: number; data?: { id?: unknown } }>(storage, USER_KEY);
-  if (parsed && parsed.v === 1 && parsed.data && typeof parsed.data.id === "number") {
-    return parsed.data.id;
+  ensureBrowserListeners();
+  let raw: string | null;
+  try {
+    raw = storage.getItem(USER_KEY);
+  } catch {
+    invalidateOwnerIdCache();
+    return null;
   }
-  return null;
+
+  if (
+    memoizedOwnerId !== null &&
+    memoizedOwnerId.storage === storage &&
+    memoizedOwnerId.raw === raw
+  ) {
+    return memoizedOwnerId.ownerId;
+  }
+
+  if (!raw) {
+    memoizedOwnerId = { storage, raw: null, ownerId: null };
+    return null;
+  }
+
+  let parsed: { v?: number; data?: { id?: unknown } } | null = null;
+  try {
+    parsed = JSON.parse(raw) as { v?: number; data?: { id?: unknown } };
+  } catch {
+    safeRemove(storage, USER_KEY);
+    memoizedOwnerId = { storage, raw: null, ownerId: null };
+    return null;
+  }
+
+  const ownerId =
+    parsed && parsed.v === 1 && parsed.data && typeof parsed.data.id === "number"
+      ? parsed.data.id
+      : null;
+  memoizedOwnerId = { storage, raw, ownerId };
+  return ownerId;
 }
 
 function isOwnerMatch(
@@ -562,16 +666,151 @@ function evictOldestConversation(storage: Storage, entries: ConvIndexEntry[]): C
   return sorted;
 }
 
-export function saveOfflineConversations<T>(data: T): boolean {
-  const storage = getStorage();
-  if (!storage) return false;
-  const ownerId = currentOwnerId(storage);
-  if (ownerId === null) return false;
+function pruneStalePendingStorage(storage: Storage): void {
+  if (pendingConversationsWrite && pendingConversationsWrite.storage !== storage) {
+    pendingConversationsWrite = null;
+  }
+  for (const [id, entry] of pendingConversationWrites) {
+    if (entry.storage !== storage) pendingConversationWrites.delete(id);
+  }
+  for (const [id, entry] of pendingConversationTouches) {
+    if (entry.storage !== storage) pendingConversationTouches.delete(id);
+  }
+}
 
-  const envelope: StoredEnvelope<T> = {
+function dropPendingChatWritesForOtherOwner(storage: Storage, ownerId: number): void {
+  pruneStalePendingStorage(storage);
+  if (pendingConversationsWrite && pendingConversationsWrite.ownerId !== ownerId) {
+    pendingConversationsWrite = null;
+  }
+  for (const [id, entry] of pendingConversationWrites) {
+    if (entry.ownerId !== ownerId) pendingConversationWrites.delete(id);
+  }
+  for (const [id, entry] of pendingConversationTouches) {
+    if (entry.ownerId !== ownerId) pendingConversationTouches.delete(id);
+  }
+  if (
+    pendingConversationsWrite === null &&
+    pendingConversationWrites.size === 0 &&
+    pendingConversationTouches.size === 0
+  ) {
+    cancelScheduledChatFlush();
+  }
+}
+
+function cancelScheduledChatFlush(): void {
+  if (scheduledChatFlushKind === null) return;
+  const kind = scheduledChatFlushKind;
+  const id = scheduledChatFlushId;
+  scheduledChatFlushKind = null;
+  scheduledChatFlushId = null;
+
+  if (kind === "idle") {
+    if (
+      typeof id === "number" &&
+      typeof window !== "undefined" &&
+      typeof window.cancelIdleCallback === "function"
+    ) {
+      window.cancelIdleCallback(id);
+    }
+  } else if (id !== null) {
+    clearTimeout(id as ReturnType<typeof setTimeout>);
+  }
+}
+
+function cancelPendingChatWrites(): void {
+  cancelScheduledChatFlush();
+  pendingConversationsWrite = null;
+  pendingConversationWrites.clear();
+  pendingConversationTouches.clear();
+}
+
+function handlePageHide(): void {
+  flushPendingChatWrites();
+}
+
+function handleVisibilityChange(): void {
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+    flushPendingChatWrites();
+  }
+}
+
+function handleStorageEvent(event: StorageEvent): void {
+  if (event.key === null || event.key === USER_KEY) {
+    invalidateOwnerIdCache();
+    const storage = getStorage();
+    const activeOwner = storage ? currentOwnerId(storage) : null;
+    if (activeOwner === null || !storage) {
+      cancelPendingChatWrites();
+    } else {
+      dropPendingChatWritesForOtherOwner(storage, activeOwner);
+    }
+  }
+}
+
+function ensureBrowserListeners(): void {
+  if (typeof window !== "undefined" && window && typeof window.addEventListener === "function") {
+    if (!boundWindows.has(window)) {
+      boundWindows.add(window);
+      window.addEventListener("storage", handleStorageEvent);
+      window.addEventListener("pagehide", handlePageHide);
+    }
+  }
+  if (
+    typeof document !== "undefined" &&
+    document &&
+    typeof document.addEventListener === "function"
+  ) {
+    if (!boundDocuments.has(document)) {
+      boundDocuments.add(document);
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
+  }
+}
+
+function scheduleChatFlush(): void {
+  ensureBrowserListeners();
+  if (scheduledChatFlushKind !== null) return;
+
+  if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+    scheduledChatFlushKind = "idle";
+    scheduledChatFlushId = window.requestIdleCallback(
+      () => {
+        scheduledChatFlushKind = null;
+        scheduledChatFlushId = null;
+        flushPendingChatWrites();
+      },
+      { timeout: CHAT_WRITE_IDLE_TIMEOUT_MS },
+    );
+  } else {
+    scheduledChatFlushKind = "timeout";
+    const timer: unknown = setTimeout(() => {
+      scheduledChatFlushKind = null;
+      scheduledChatFlushId = null;
+      flushPendingChatWrites();
+    }, CHAT_WRITE_FALLBACK_DELAY_MS);
+    if (
+      timer &&
+      typeof timer === "object" &&
+      "unref" in timer &&
+      typeof (timer as { unref: unknown }).unref === "function"
+    ) {
+      (timer as { unref: () => void }).unref();
+    }
+    scheduledChatFlushId = timer as ReturnType<typeof setTimeout>;
+  }
+}
+
+function writeConversationsSnapshotNow(
+  storage: Storage,
+  ownerId: number,
+  savedAt: number,
+  data: unknown,
+): boolean {
+  const envelope: StoredEnvelope<unknown> = {
     v: 1,
     ownerId,
-    savedAt: Date.now(),
+    savedAt,
     data,
   };
 
@@ -586,9 +825,133 @@ export function saveOfflineConversations<T>(data: T): boolean {
   return trySetItem(storage, CONVERSATIONS_KEY, serialized);
 }
 
+/**
+ * Flush all queued chat snapshot writes and LRU index updates immediately.
+ * Called automatically on idle callbacks, `pagehide`, `visibilitychange` (hidden),
+ * and `removeOfflineConversation`.
+ */
+export function flushPendingChatWrites(): void {
+  cancelScheduledChatFlush();
+
+  const convList = pendingConversationsWrite;
+  pendingConversationsWrite = null;
+
+  const convWrites = Array.from(pendingConversationWrites.entries());
+  pendingConversationWrites.clear();
+
+  const convTouches = Array.from(pendingConversationTouches.entries());
+  pendingConversationTouches.clear();
+
+  if (!convList && convWrites.length === 0 && convTouches.length === 0) {
+    return;
+  }
+
+  const activeStorage = getStorage();
+  if (!activeStorage) return;
+  const activeOwner = currentOwnerId(activeStorage);
+  if (activeOwner === null) return;
+
+  if (convList && convList.storage === activeStorage && convList.ownerId === activeOwner) {
+    writeConversationsSnapshotNow(activeStorage, convList.ownerId, convList.savedAt, convList.data);
+  }
+
+  const validWrites = convWrites
+    .filter(([, entry]) => entry.storage === activeStorage && entry.ownerId === activeOwner)
+    .sort((a, b) => a[1].accessedAt - b[1].accessedAt);
+
+  const validTouches = convTouches.filter(
+    ([, entry]) => entry.storage === activeStorage && entry.ownerId === activeOwner,
+  );
+
+  if (validWrites.length === 0 && validTouches.length === 0) {
+    return;
+  }
+
+  let index = readConvIndex(activeStorage);
+  let indexDirty = false;
+
+  const writtenIds = new Set(validWrites.map(([id]) => id));
+  for (const [id, touch] of validTouches) {
+    if (writtenIds.has(id)) continue;
+    index = index.filter((entry) => entry.id !== id);
+    index.push({ id, accessedAt: touch.accessedAt });
+    indexDirty = true;
+  }
+
+  for (const [id, item] of validWrites) {
+    const envelope: StoredEnvelope<unknown> = {
+      v: 1,
+      ownerId: item.ownerId,
+      savedAt: item.savedAt,
+      data: item.data,
+    };
+
+    let serialized: string;
+    try {
+      serialized = JSON.stringify(envelope);
+    } catch {
+      continue;
+    }
+    if (byteLength(serialized) > MAX_OFFLINE_ENTRY_BYTES) {
+      continue;
+    }
+
+    const key = `${CONV_KEY_PREFIX}${id}`;
+    index = index.filter((entry) => entry.id !== id);
+
+    while (index.length >= MAX_CACHED_CONVERSATIONS) {
+      index = evictOldestConversation(activeStorage, index);
+      indexDirty = true;
+    }
+
+    let saved = trySetItem(activeStorage, key, serialized);
+    if (!saved && index.length > 0) {
+      // Quota recovery: evict oldest conversation and retry once.
+      index = evictOldestConversation(activeStorage, index);
+      indexDirty = true;
+      saved = trySetItem(activeStorage, key, serialized);
+    }
+    if (!saved) {
+      continue;
+    }
+
+    index.push({ id, accessedAt: item.accessedAt });
+    indexDirty = true;
+  }
+
+  if (indexDirty) {
+    writeConvIndex(activeStorage, index);
+  }
+}
+
+export function saveOfflineConversations<T>(data: T): boolean {
+  const storage = getStorage();
+  if (!storage) return false;
+  const ownerId = currentOwnerId(storage);
+  if (ownerId === null) return false;
+
+  pruneStalePendingStorage(storage);
+  pendingConversationsWrite = {
+    storage,
+    ownerId,
+    savedAt: Date.now(),
+    data,
+  };
+  scheduleChatFlush();
+  return true;
+}
+
 export function readOfflineConversations<T>(): T | null {
   const storage = getStorage();
   if (!storage) return null;
+
+  if (
+    pendingConversationsWrite &&
+    pendingConversationsWrite.storage === storage &&
+    isOwnerMatch(storage, pendingConversationsWrite.ownerId, false)
+  ) {
+    return pendingConversationsWrite.data as T;
+  }
 
   const envelope = readRawJson<StoredEnvelope<T>>(storage, CONVERSATIONS_KEY);
   if (!envelope || envelope.v !== 1 || !("data" in envelope)) {
@@ -608,37 +971,31 @@ export function saveOfflineConversation<T>(id: number, data: T): boolean {
   const ownerId = currentOwnerId(storage);
   if (ownerId === null) return false;
 
-  const envelope: StoredEnvelope<T> = {
-    v: 1,
+  pruneStalePendingStorage(storage);
+  const now = Date.now();
+  pendingConversationTouches.delete(id);
+  pendingConversationWrites.set(id, {
+    storage,
     ownerId,
-    savedAt: Date.now(),
+    savedAt: now,
+    accessedAt: now,
     data,
-  };
+  });
 
-  let serialized: string;
-  try {
-    serialized = JSON.stringify(envelope);
-  } catch {
-    return false;
-  }
-  if (byteLength(serialized) > MAX_OFFLINE_ENTRY_BYTES) return false;
-
-  const key = `${CONV_KEY_PREFIX}${id}`;
-  let index = readConvIndex(storage).filter((entry) => entry.id !== id);
-
-  while (index.length >= MAX_CACHED_CONVERSATIONS) {
-    index = evictOldestConversation(storage, index);
+  while (pendingConversationWrites.size > MAX_CACHED_CONVERSATIONS) {
+    let oldestId: number | null = null;
+    let oldestAt = Infinity;
+    for (const [entryId, entry] of pendingConversationWrites) {
+      if (entry.accessedAt < oldestAt) {
+        oldestAt = entry.accessedAt;
+        oldestId = entryId;
+      }
+    }
+    if (oldestId === null) break;
+    pendingConversationWrites.delete(oldestId);
   }
 
-  let saved = trySetItem(storage, key, serialized);
-  if (!saved && index.length > 0) {
-    index = evictOldestConversation(storage, index);
-    saved = trySetItem(storage, key, serialized);
-  }
-  if (!saved) return false;
-
-  index.push({ id, accessedAt: Date.now() });
-  writeConvIndex(storage, index);
+  scheduleChatFlush();
   return true;
 }
 
@@ -646,6 +1003,13 @@ export function readOfflineConversation<T>(id: number): T | null {
   if (!Number.isFinite(id)) return null;
   const storage = getStorage();
   if (!storage) return null;
+
+  const pending = pendingConversationWrites.get(id);
+  if (pending && pending.storage === storage && isOwnerMatch(storage, pending.ownerId, false)) {
+    pending.accessedAt = Date.now();
+    scheduleChatFlush();
+    return pending.data as T;
+  }
 
   const key = `${CONV_KEY_PREFIX}${id}`;
   const envelope = readRawJson<StoredEnvelope<T>>(storage, key);
@@ -657,19 +1021,35 @@ export function readOfflineConversation<T>(id: number): T | null {
     return null;
   }
 
-  // Touch LRU recency on read.
-  const index = readConvIndex(storage).filter((entry) => entry.id !== id);
-  index.push({ id, accessedAt: Date.now() });
-  writeConvIndex(storage, index);
+  // Defer LRU recency touch to the coalesced idle writer.
+  const ownerId = currentOwnerId(storage);
+  if (ownerId !== null) {
+    pruneStalePendingStorage(storage);
+    pendingConversationTouches.set(id, {
+      storage,
+      ownerId,
+      accessedAt: Date.now(),
+    });
+    scheduleChatFlush();
+  }
 
   return envelope.data;
 }
 
 export function removeOfflineConversation(id: number): void {
   if (!Number.isFinite(id)) return;
+  pendingConversationWrites.delete(id);
+  pendingConversationTouches.delete(id);
+  flushPendingChatWrites();
+
   const storage = getStorage();
   if (!storage) return;
   safeRemove(storage, `${CONV_KEY_PREFIX}${id}`);
-  const index = readConvIndex(storage).filter((entry) => entry.id !== id);
-  writeConvIndex(storage, index);
+  const index = readConvIndex(storage);
+  const filtered = index.filter((entry) => entry.id !== id);
+  if (filtered.length !== index.length) {
+    writeConvIndex(storage, filtered);
+  }
 }
+
+ensureBrowserListeners();

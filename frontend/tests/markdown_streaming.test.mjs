@@ -641,7 +641,9 @@ test("Markdown renders Setext headings, indented code blocks, task list checkbox
 
   // Safe image rendered, unsafe image dropped
   assert.ok(
-    html.includes('<img src="/hub/poster.png" alt="Poster" title="Cover"/>'),
+    html.includes(
+      '<img src="/hub/poster.png" alt="Poster" title="Cover" loading="lazy" decoding="async" fetchpriority="low" class="max-w-full h-auto rounded-xl"/>',
+    ),
     `Missing safe image in: ${html}`,
   );
   assert.ok(!html.includes("Blocked"), "Unsafe image must be dropped");

@@ -128,3 +128,102 @@ export function formatServiceNames(
   );
   return Array.from(new Set(labels)).join(", ");
 }
+
+/**
+ * Exclude any service already present in the maintenance list from a degraded map
+ * (case-insensitively), so simultaneous maintenance and degraded states never
+ * repeat paused services inside the unavailable/degraded list.
+ */
+export function excludeMaintenanceFromDegraded(
+  degraded?: Record<string, string> | null,
+  maintenance?: readonly string[] | null,
+): Record<string, string> {
+  if (!degraded) return {};
+  if (!maintenance || maintenance.length === 0) return { ...degraded };
+  const maintenanceSet = new Set(
+    maintenance.map((key) => key.trim().toLowerCase()).filter(Boolean),
+  );
+  if (maintenanceSet.size === 0) return { ...degraded };
+  return Object.fromEntries(
+    Object.entries(degraded).filter(
+      ([key]) => !maintenanceSet.has(key.trim().toLowerCase()),
+    ),
+  );
+}
+
+export type ServiceNoticeKind = "maintenance" | "degraded" | "mixed" | "error";
+
+export interface ResolvedStatusBanner {
+  kind: ServiceNoticeKind;
+  role: "status" | "alert";
+  message: string;
+  submessage?: string;
+}
+
+/**
+ * Resolve simultaneous error, maintenance, and degraded states into a single
+ * consolidated banner model for populated lists:
+ * explicit load error > combined maintenance + degraded > maintenance > degraded.
+ */
+export function resolveStatusBanner(params: {
+  hasError?: boolean;
+  errorMessage?: string | null;
+  errorSubmessage?: string | null;
+  maintenanceServices?: string | null;
+  degradedServices?: string | null;
+  hasMaintenance?: boolean;
+  hasDegraded?: boolean;
+  maintenanceMessage?: string | null;
+  maintenanceSubmessage?: string | null;
+  degradedMessage?: string | null;
+  degradedSubmessage?: string | null;
+  mixedMessage?: string | null;
+  mixedSubmessage?: string | null;
+}): ResolvedStatusBanner | null {
+  if (params.hasError && params.errorMessage) {
+    return {
+      kind: "error",
+      role: "alert",
+      message: params.errorMessage,
+      submessage: params.errorSubmessage ?? undefined,
+    };
+  }
+
+  const hasMaintenance =
+    params.hasMaintenance ??
+    Boolean(params.maintenanceServices && params.maintenanceServices.trim().length > 0);
+  const hasDegraded =
+    params.hasDegraded ??
+    Boolean(params.degradedServices && params.degradedServices.trim().length > 0);
+
+  if (hasMaintenance && hasDegraded) {
+    const message = params.mixedMessage || params.degradedMessage || params.maintenanceMessage;
+    if (!message) return null;
+    return {
+      kind: "mixed",
+      role: "alert",
+      message,
+      submessage: params.mixedSubmessage ?? undefined,
+    };
+  }
+
+  if (hasMaintenance && params.maintenanceMessage) {
+    return {
+      kind: "maintenance",
+      role: "status",
+      message: params.maintenanceMessage,
+      submessage: params.maintenanceSubmessage ?? undefined,
+    };
+  }
+
+  if (hasDegraded && params.degradedMessage) {
+    return {
+      kind: "degraded",
+      role: "alert",
+      message: params.degradedMessage,
+      submessage: params.degradedSubmessage ?? undefined,
+    };
+  }
+
+  return null;
+}

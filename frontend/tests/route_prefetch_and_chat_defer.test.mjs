@@ -177,11 +177,11 @@ test("App.tsx wires parallel auth-loading prefetch and deferred ChatPage mount w
     );
   }
 
-  // Trigger prefetchRouteChunk while auth is loading.
+  // Trigger prefetchRouteChunk on boot (whether loading starts true or false).
   assert.match(
     appSrc,
-    /useEffect\(\(\)\s*=>\s*\{\s*if\s*\(!loading\)\s*return;\s*void\s+prefetchRouteChunk\(location\.pathname\);\s*\},\s*\[loading,\s*location\.pathname\]\)/,
-    "App.tsx must prefetch the matched route chunk while loading === true",
+    /const\s+hasPrefetchedBootChunkRef\s*=\s*useRef\(false\);\s*useEffect\(\(\)\s*=>\s*\{\s*if\s*\(!loading\s*&&\s*hasPrefetchedBootChunkRef\.current\)\s*return;\s*hasPrefetchedBootChunkRef\.current\s*=\s*true;\s*void\s+prefetchRouteChunk\(location\.pathname\);\s*\},\s*\[loading,\s*location\.pathname\]\)/,
+    "App.tsx must prefetch the matched route chunk on boot whether loading starts true or false",
   );
 
   // Track hasVisitedChat initialized from location.pathname === "/" and reset on sign-out.

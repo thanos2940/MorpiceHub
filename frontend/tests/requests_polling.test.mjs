@@ -51,9 +51,14 @@ try {
   assert(pollingCallMatch[1].includes("isActive: hasMovingRequest"), "Must keep isActive: hasMovingRequest");
   console.log("✓ usePolling is bound exclusively to fetchMyRequests with 10s/45s intervals");
 
-  // 2c. Supplementary endpoints run once on mount via useEffect
-  const mountEffectMatch = src.match(/useEffect\(\(\) => \{\s*void fetchMySubtitles\(\);\s*void fetchLeavingSoon\(\);\s*\}, \[fetchMySubtitles, fetchLeavingSoon\]\);/);
-  assert(mountEffectMatch, "Must trigger fetchMySubtitles() and fetchLeavingSoon() once on mount");
+  // 2c. Supplementary endpoints run on mount via useEffect with AbortController + reconnect recovery
+  const mountEffectMatch = src.match(
+    /useEffect\(\(\) => \{\s*if \(sessionExpired\) return;[\s\S]*?void fetchMySubtitles\(signal\);\s*void fetchLeavingSoon\(signal\);[\s\S]*?subscribeApiTransport\([\s\S]*?controller\?\.abort\(\);[\s\S]*?\}, \[fetchMySubtitles, fetchLeavingSoon, sessionExpired\]\);/,
+  );
+  assert(
+    mountEffectMatch,
+    "Must trigger fetchMySubtitles(signal) and fetchLeavingSoon(signal) on mount with AbortController and reconnect recovery",
+  );
   console.log("✓ Mount effect fires fetchMySubtitles() and fetchLeavingSoon() in parallel with usePolling");
 
   // 2d. refreshAll awaits Promise.allSettled of all three and is wired to manual refresh & PullToRefresh

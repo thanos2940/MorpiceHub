@@ -3276,5 +3276,216 @@ describe("read-only POST query caching (/subtitles/lookup and /requests/search)"
     assert.equal(fetchCalls.length, 4);
     assert.notEqual(rRetry.res.candidates[0].rating_key, rMovie.res.candidates[0].rating_key);
   });
+
+  it("propagates /subtitles/me writes and refreshes one way into /subtitles/me?read_only=true without reverse propagation", async () => {
+    let version = 1;
+    globalThis.fetch = async (url, init) => {
+      const urlStr = String(url);
+      fetchCalls.push({ url: urlStr, method: (init?.method ?? "GET").toUpperCase() });
+      if (urlStr.endsWith("/subtitles/me?read_only=true")) {
+        return jsonResponse({
+          configured: true,
+          language: "el",
+          requests: [{ id: 100 + version, title: `ReadOnly-${version}`, status: "completed" }],
+        });
+      }
+      return jsonResponse({
+        configured: true,
+        language: "el",
+        requests: [{ id: version, title: `Full-${version}`, status: "completed", progress: 100 }],
+      });
+    };
+
+    const readOnlyNotifications = [];
+    const unsubReadOnly = apiMod.subscribeApiCache("/subtitles/me?read_only=true", (data) => {
+      readOnlyNotifications.push(data?.requests?.[0]?.title ?? null);
+    });
+
+    try {
+      // 1. Writing /subtitles/me?read_only=true must NEVER populate /subtitles/me
+      const roInitial = await apiMod.api.mySubtitles({ readOnly: true });
+      assert.equal(roInitial.requests[0].title, "ReadOnly-1");
+      assert.equal(apiMod.peekApiCache("/subtitles/me"), undefined, "read_only=true must never populate /subtitles/me");
+      assert.deepEqual(readOnlyNotifications, ["ReadOnly-1"]);
+
+      // 2. Writing /subtitles/me propagates one way into /subtitles/me?read_only=true
+      const full1 = await apiMod.api.mySubtitles();
+      assert.equal(full1.requests[0].title, "Full-1");
+      assert.deepEqual(
+        apiMod.peekApiCache("/subtitles/me?read_only=true"),
+        full1,
+        "/subtitles/me write must populate /subtitles/me?read_only=true",
+      );
+      assert.deepEqual(readOnlyNotifications, ["ReadOnly-1", "Full-1"]);
+
+      // Navigating from Subtitles to Requests within TTL hits cache with zero extra network requests
+      const fetchesBeforeReadOnlyHit = fetchCalls.length;
+      now += 2_000;
+      const roHit = await apiMod.api.mySubtitles({ readOnly: true });
+      assert.equal(roHit.requests[0].title, "Full-1");
+      assert.equal(
+        fetchCalls.length,
+        fetchesBeforeReadOnlyHit,
+        "readOnly mySubtitles must reuse propagated /subtitles/me cache within TTL",
+      );
+
+      // 3. Unchanged /subtitles/me refresh updates /subtitles/me?read_only=true fetchedAt without duplicate listener firing
+      now += 5_000; // past 4s LIVE TTL
+      await apiMod.api.mySubtitles({ revalidate: "await" });
+      assert.equal(fetchCalls.length, fetchesBeforeReadOnlyHit + 1);
+      assert.deepEqual(
+        readOnlyNotifications,
+        ["ReadOnly-1", "Full-1"],
+        "unchanged /subtitles/me refresh must not fire redundant /subtitles/me?read_only=true notifications",
+      );
+      // 2s later, /subtitles/me?read_only=true must still be fresh because its fetchedAt was refreshed
+      now += 2_000;
+      const fetchesBeforeRefreshedHit = fetchCalls.length;
+      const roAfterRefresh = await apiMod.api.mySubtitles({ readOnly: true });
+      assert.equal(roAfterRefresh.requests[0].title, "Full-1");
+      assert.equal(
+        fetchCalls.length,
+        fetchesBeforeRefreshedHit,
+        "refreshed /subtitles/me?read_only=true must remain fresh within TTL",
+      );
+
+      // 4. If /subtitles/me?read_only=true was invalidated while /subtitles/me stayed cached, an unchanged /subtitles/me refresh repopulates it
+      apiMod.invalidateApiCache(["/subtitles/me?read_only=true"]);
+      assert.equal(apiMod.peekApiCache("/subtitles/me?read_only=true"), undefined);
+      now += 5_000;
+      await apiMod.api.mySubtitles({ revalidate: "await" });
+      assert.deepEqual(
+        apiMod.peekApiCache("/subtitles/me?read_only=true"),
+        full1,
+        "unchanged /subtitles/me refresh must repopulate missing /subtitles/me?read_only=true",
+      );
+      assert.deepEqual(readOnlyNotifications, ["ReadOnly-1", "Full-1", "Full-1"]);
+
+      // 5. Refreshing /subtitles/me?read_only=true never refreshes /subtitles/me
+      now += 5_000; // both entries are now stale (> 4s TTL)
+      version = 2;
+      await apiMod.api.mySubtitles({ readOnly: true, revalidate: "await" });
+      assert.equal(apiMod.peekApiCache("/subtitles/me?read_only=true")?.requests?.[0]?.title, "ReadOnly-2");
+      assert.equal(
+        apiMod.peekApiCache("/subtitles/me")?.requests?.[0]?.title,
+        "Full-1",
+        "read_only=true update must never overwrite /subtitles/me",
+      );
+    } finally {
+      unsubReadOnly();
+    }
+  });
+
+  it("caches POST /subtitles/search with deterministic keys, in-flight coalescing, degraded bypass, and plex/omnisub invalidation", async () => {
+    let seq = 0;
+    globalThis.fetch = async (url, init) => {
+      const urlStr = String(url);
+      fetchCalls.push({ url: urlStr, method: (init?.method ?? "GET").toUpperCase() });
+      if (urlStr.endsWith("/subtitles/search")) {
+        seq += 1;
+        return jsonResponse({
+          candidates: [{ title: `Severance-v${seq}`, media_type: "show", year: 2022 }],
+          degraded: {},
+          maintenance: [],
+        });
+      }
+      return jsonResponse({ ok: true, status: "ok" });
+    };
+
+    const key = apiMod.searchSubtitleTitlesCacheKey("  SEVERANCE ");
+    assert.equal(key, apiMod.searchSubtitleTitlesCacheKey("severance"));
+    assert.equal(key, "/subtitles/search?q=severance");
+
+    // 1. Cold fetch + fresh hit within 60s TTL -> 1 fetch
+    const r1 = await apiMod.api.searchSubtitleTitles("Severance");
+    assert.equal(r1.candidates[0].title, "Severance-v1");
+    assert.deepEqual(apiMod.peekApiCache(key), r1);
+    now += 30_000;
+    const r2 = await apiMod.api.searchSubtitleTitles("  severance  ");
+    assert.equal(r2.candidates[0].title, "Severance-v1");
+    assert.equal(
+      fetchCalls.filter((c) => c.url.endsWith("/subtitles/search")).length,
+      1,
+      "fresh /subtitles/search hit must not issue a network request",
+    );
+
+    // 2. Forced bypass updates cache
+    const rForced = await apiMod.api.searchSubtitleTitles("Severance", { force: true });
+    assert.equal(rForced.candidates[0].title, "Severance-v2");
+    assert.equal(fetchCalls.filter((c) => c.url.endsWith("/subtitles/search")).length, 2);
+    assert.equal(apiMod.peekApiCache(key)?.candidates[0].title, "Severance-v2");
+
+    // 3. Stale hit (60s < age < 300s) with revalidate: "await" fetches v3
+    now += 90_000;
+    const rStale = await apiMod.api.searchSubtitleTitles("Severance", { revalidate: "await" });
+    assert.equal(rStale.candidates[0].title, "Severance-v3");
+    assert.equal(fetchCalls.filter((c) => c.url.endsWith("/subtitles/search")).length, 3);
+
+    // 4. Integration invalidation: unrelated service preserves cache; plex & omnisub invalidate; logout clears
+    await apiMod.api.setIntegrationMaintenance("radarr", true);
+    assert.ok(apiMod.peekApiCache(key), "radarr mutation must preserve /subtitles/search cache");
+
+    await apiMod.api.setIntegrationMaintenance("plex", true);
+    assert.equal(apiMod.peekApiCache(key), undefined, "plex mutation must invalidate /subtitles/search");
+
+    await apiMod.api.searchSubtitleTitles("Severance");
+    assert.ok(apiMod.peekApiCache(key));
+    await apiMod.api.setIntegrationMaintenance("omnisub", true);
+    assert.equal(apiMod.peekApiCache(key), undefined, "omnisub mutation must invalidate /subtitles/search");
+
+    await apiMod.api.searchSubtitleTitles("Severance");
+    assert.ok(apiMod.peekApiCache(key));
+    await apiMod.api.logout();
+    assert.equal(apiMod.peekApiCache(key), undefined, "/auth/logout must clear /subtitles/search cache");
+
+    // 5. Concurrent in-flight coalescing with independent caller AbortSignals
+    let resolveInFlight;
+    let sharedSignal;
+    fetchCalls = [];
+    globalThis.fetch = (url, init) => {
+      sharedSignal = init?.signal;
+      fetchCalls.push({ url: String(url), method: (init?.method ?? "GET").toUpperCase() });
+      return new Promise((resolve) => {
+        resolveInFlight = resolve;
+      });
+    };
+
+    const ctrlA = new AbortController();
+    const ctrlB = new AbortController();
+    const pA = apiMod.api.searchSubtitleTitles("Dune", ctrlA.signal);
+    const pB = apiMod.api.searchSubtitleTitles("  dune ", { signal: ctrlB.signal });
+    assert.equal(fetchCalls.length, 1, "concurrent /subtitles/search calls must coalesce into one fetch");
+
+    ctrlA.abort();
+    await assert.rejects(() => pA, apiMod.RequestAbortedError);
+    assert.equal(sharedSignal.aborted, false, "aborting one caller must keep shared /subtitles/search fetch alive");
+
+    const coalescedPayload = {
+      candidates: [{ title: "Dune", media_type: "movie", year: 2021 }],
+      degraded: {},
+      maintenance: [],
+    };
+    resolveInFlight(jsonResponse(coalescedPayload));
+    const resB = await pB;
+    assert.deepEqual(resB, coalescedPayload);
+    assert.deepEqual(apiMod.peekApiCache(apiMod.searchSubtitleTitlesCacheKey("Dune")), coalescedPayload);
+
+    // 6. Degraded and maintenance /subtitles/search responses must not be cached
+    let degradedAttempt = 0;
+    globalThis.fetch = async (url, init) => {
+      degradedAttempt += 1;
+      fetchCalls.push({ url: String(url), method: (init?.method ?? "GET").toUpperCase() });
+      if (degradedAttempt === 1) {
+        return jsonResponse({ candidates: [], degraded: { omnisub: "HTTP 502" }, maintenance: [] });
+      }
+      return jsonResponse({ candidates: [], degraded: {}, maintenance: ["omnisub"] });
+    };
+
+    const andorKey = apiMod.searchSubtitleTitlesCacheKey("Andor");
+    await apiMod.api.searchSubtitleTitles("Andor");
+    assert.equal(apiMod.peekApiCache(andorKey), undefined, "degraded /subtitles/search response must stay uncached");
+    await apiMod.api.searchSubtitleTitles("Andor");
+    assert.equal(apiMod.peekApiCache(andorKey), undefined, "maintenance /subtitles/search response must stay uncached");
+  });
 });
 

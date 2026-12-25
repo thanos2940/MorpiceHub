@@ -16,6 +16,7 @@ export type DebouncedSearchInputProps = {
   debounceMs: number;
   placeholder: string;
   clearLabel: string;
+  offline?: boolean;
   className?: string;
   onHasQueryChange: (hasQuery: boolean) => void;
   onCommitQuery: (query: string) => void;
@@ -33,6 +34,7 @@ export const DebouncedSearchInput = memo(
         debounceMs,
         placeholder,
         clearLabel,
+        offline = false,
         className,
         onHasQueryChange,
         onCommitQuery,
@@ -126,14 +128,20 @@ export const DebouncedSearchInput = memo(
             className ? `relative ${className} flex items-center` : "relative flex items-center"
           }
         >
-          <SearchIcon className="pointer-events-none absolute left-3.5 h-5 w-5 text-label-3" />
+          <SearchIcon
+            className={`pointer-events-none absolute left-3.5 h-5 w-5 text-label-3 ${
+              offline ? "opacity-60" : ""
+            }`}
+          />
           <input
             ref={inputRef}
             type="text"
             inputMode="search"
             enterKeyHint="search"
             value={value}
-            onFocus={onPrefetch}
+            disabled={offline}
+            aria-disabled={offline || undefined}
+            onFocus={offline ? undefined : onPrefetch}
             onChange={(e) => handleChange(e.target.value)}
             placeholder={placeholder}
             aria-label={placeholder}

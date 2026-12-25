@@ -482,8 +482,7 @@ describe("Session-expired recovery & badge polling pause", () => {
     assert.match(chatSrc, /usePolling\(checkDownloadTelemetry,[\s\S]*?enabled:\s*active\s*&&\s*!sessionExpired/);
     assert.match(requestsSrc, /usePolling\(fetchMyRequests,[\s\S]*?enabled:\s*!sessionExpired/);
     assert.match(subtitlesSrc, /usePolling\(fetchMine,[\s\S]*?enabled:\s*!sessionExpired/);
-    assert.match(adminSrc, /usePolling\(pollSummary,[\s\S]*?enabled:\s*!sessionExpired/);
-    assert.match(adminSrc, /usePolling\(pollOverview,[\s\S]*?enabled:\s*tab === "streams" && !sessionExpired/);
+    assert.match(adminSrc, /usePolling\(pollShell,[\s\S]*?enabled:\s*!sessionExpired/);
     assert.match(adminSrc, /usePolling\(pollLiveTab,[\s\S]*?enabled:\s*isLiveTab\s*&&\s*!sessionExpired/);
   });
 

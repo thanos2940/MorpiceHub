@@ -659,12 +659,13 @@ test("ConfirmSheet latches title, message, error, ariaDescribedBy, and button la
   });
 });
 
-test("ChatHistorySheet removes SHEET_EXIT_MS timer and relies on Sheet latching during exit", async () => {
+test("ChatHistoryContent removes SHEET_EXIT_MS timer and relies on Drawer latching during exit", async () => {
   const src = fs.readFileSync(path.join(SRC, "components/ChatHistorySheet.tsx"), "utf8");
-  assert.equal(src.includes("SHEET_EXIT_MS"), false, "ChatHistorySheet must not define SHEET_EXIT_MS");
-  assert.equal(src.includes("keepContent"), false, "ChatHistorySheet must not maintain local keepContent state");
+  assert.equal(src.includes("SHEET_EXIT_MS"), false, "ChatHistorySheet.tsx must not define SHEET_EXIT_MS");
+  assert.equal(src.includes("keepContent"), false, "ChatHistorySheet.tsx must not maintain local keepContent state");
 
-  const { ChatHistorySheet } = await server.ssrLoadModule("./src/components/ChatHistorySheet.tsx");
+  const { Drawer } = await server.ssrLoadModule("./src/components/Drawer.tsx");
+  const { ChatHistoryContent } = await server.ssrLoadModule("./src/components/ChatHistorySheet.tsx");
   const { createRoot } = await import("react-dom/client");
   const { act } = React;
 
@@ -675,12 +676,15 @@ test("ChatHistorySheet removes SHEET_EXIT_MS timer and relies on Sheet latching 
       { id: 1, title: "Find 4K sci-fi movies", updated_at: "2026-12-19T12:00:00Z" },
       { id: 2, title: "Fix Greek subtitles", updated_at: "2026-12-19T13:00:00Z" },
     ];
-
-    // Closed initially: nothing rendered in portal.
-    await act(async () => {
-      root.render(
-        React.createElement(ChatHistorySheet, {
-          open: false,
+    const renderHistoryDrawer = (open) =>
+      React.createElement(
+        Drawer,
+        {
+          open,
+          onClose: () => {},
+          title: "History",
+        },
+        React.createElement(ChatHistoryContent, {
           onClose: () => {},
           history,
           conversationId: 1,
@@ -690,56 +694,193 @@ test("ChatHistorySheet removes SHEET_EXIT_MS timer and relies on Sheet latching 
           onRemoveConversation: () => {},
         }),
       );
+
+    // Closed initially: nothing rendered in portal.
+    await act(async () => {
+      root.render(renderHistoryDrawer(false));
     });
     assert.equal(dom.findDialog(), null);
 
     // Open: conversation list is rendered.
     await act(async () => {
-      root.render(
-        React.createElement(ChatHistorySheet, {
-          open: true,
-          onClose: () => {},
-          history,
-          conversationId: 1,
-          lang: "en",
-          onNewChat: () => {},
-          onOpenConversation: () => {},
-          onRemoveConversation: () => {},
-        }),
-      );
+      root.render(renderHistoryDrawer(true));
     });
     const openDialog = dom.findDialog();
     assert.ok(openDialog);
     assert.ok(openDialog.textContent.includes("Find 4K sci-fi movies"));
     assert.ok(openDialog.textContent.includes("Fix Greek subtitles"));
 
-    // Close: ChatHistorySheet passes null children, but Sheet preserves the conversation list during exit.
+    // Close: Drawer keeps ChatHistoryContent mounted during exit animation.
     await act(async () => {
-      root.render(
-        React.createElement(ChatHistorySheet, {
-          open: false,
-          onClose: () => {},
-          history,
-          conversationId: 1,
-          lang: "en",
-          onNewChat: () => {},
-          onOpenConversation: () => {},
-          onRemoveConversation: () => {},
-        }),
-      );
+      root.render(renderHistoryDrawer(false));
     });
     const closingDialog = dom.findDialog();
-    assert.ok(closingDialog, "ChatHistorySheet must remain mounted during Sheet exit");
+    assert.ok(closingDialog, "Drawer with ChatHistoryContent must remain mounted during exit");
     assert.ok(closingDialog.textContent.includes("Find 4K sci-fi movies"));
     assert.ok(closingDialog.textContent.includes("Fix Greek subtitles"));
 
     await act(async () => {
       await delay(340);
     });
-    assert.equal(dom.findDialog(), null, "ChatHistorySheet must unmount after EXIT_MS");
+    assert.equal(dom.findDialog(), null, "Drawer with ChatHistoryContent must unmount after EXIT_MS");
 
     await act(async () => {
       root.unmount();
     });
+  });
+});
+
+test("Sheet caches (min-width: 640px) via change listener, coalesces drag pointermoves into rAF, and cancels pending rAF on release, cancel, and unmount", async () => {
+  const { Sheet } = await server.ssrLoadModule("./src/components/Sheet.tsx");
+  const { createRoot } = await import("react-dom/client");
+  const { act } = React;
+
+  await withStubDom({ isWide: false }, async (dom) => {
+    let wideMatches = false;
+    let wideMatchMediaCalls = 0;
+    const mqlListeners = new Set();
+    let nextRafId = 1;
+    const activeRafs = new Map();
+    let rafScheduled = 0;
+    let rafCancelled = 0;
+
+    const prevMatchMedia = dom.stubWindow.matchMedia;
+    dom.stubWindow.matchMedia = (query) => {
+      if (query.includes("min-width: 640px")) {
+        wideMatchMediaCalls += 1;
+        return {
+          get matches() {
+            return wideMatches;
+          },
+          addEventListener(type, fn) {
+            if (type === "change") mqlListeners.add(fn);
+          },
+          removeEventListener(type, fn) {
+            if (type === "change") mqlListeners.delete(fn);
+          },
+        };
+      }
+      return prevMatchMedia(query);
+    };
+    dom.stubWindow.requestAnimationFrame = (cb) => {
+      rafScheduled += 1;
+      const id = nextRafId++;
+      activeRafs.set(id, cb);
+      return id;
+    };
+    dom.stubWindow.cancelAnimationFrame = (id) => {
+      if (activeRafs.delete(id)) rafCancelled += 1;
+    };
+    globalThis.requestAnimationFrame = dom.stubWindow.requestAnimationFrame;
+    globalThis.cancelAnimationFrame = dom.stubWindow.cancelAnimationFrame;
+
+    const flushRafs = () => {
+      const entries = [...activeRafs.entries()];
+      activeRafs.clear();
+      for (const [, cb] of entries) cb(performance.now());
+    };
+
+    const container = dom.stubDocument.createElement("div");
+    const root = createRoot(container);
+    let closeCalls = 0;
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          Sheet,
+          {
+            open: true,
+            onClose: () => {
+              closeCalls += 1;
+            },
+            title: "Coalesced Sheet",
+          },
+          React.createElement("p", null, "Body"),
+        ),
+      );
+    });
+
+    const dialog = dom.findDialog();
+    assert.ok(dialog);
+    const dragHandle = dialog.children[0];
+    const dragProps = getReactProps(dragHandle);
+    assert.equal(wideMatchMediaCalls, 1, "Sheet must query (min-width: 640px) once on mount");
+    assert.equal(mqlListeners.size, 1, "Sheet must register a MediaQueryList change listener");
+
+    // 1. Multiple pointermoves coalesce into a single rAF write without calling matchMedia
+    rafScheduled = 0;
+    rafCancelled = 0;
+    activeRafs.clear();
+    dragProps.onPointerDown({
+      button: 0,
+      clientY: 100,
+      pointerId: 1,
+      target: dragHandle,
+      currentTarget: dragHandle,
+    });
+    assert.equal(wideMatchMediaCalls, 1, "onPointerDown must not call window.matchMedia");
+    for (let i = 1; i <= 30; i++) {
+      dragProps.onPointerMove({ clientY: 100 + i * 2, pointerId: 1 });
+    }
+    assert.equal(rafScheduled, 1, "30 pointermove events must schedule only 1 rAF");
+    assert.equal(dialog.style.transform, "", "pointermove must not write transform synchronously");
+
+    flushRafs();
+    assert.equal(dialog.style.transform, "translateY(60px)", "rAF flush must apply latest offset");
+
+    // 2. Short, low-velocity release snaps back to translateY(0) and cancels any queued rAF
+    dragProps.onPointerMove({ clientY: 160, pointerId: 1 });
+    assert.equal(activeRafs.size, 1);
+    dragProps.onPointerUp({ clientY: 160, pointerId: 1 });
+    assert.equal(activeRafs.size, 0, "onPointerUp must cancel pending drag rAF");
+    assert.equal(rafCancelled, 1);
+    assert.equal(closeCalls, 0);
+    assert.equal(dialog.style.transform, "translateY(0)", "short drag must snap back to translateY(0)");
+
+    // 3. pointercancel cancels pending rAF and snaps back without dismissing even past threshold
+    dragProps.onPointerDown({
+      button: 0,
+      clientY: 100,
+      pointerId: 2,
+      target: dragHandle,
+      currentTarget: dragHandle,
+    });
+    dragProps.onPointerMove({ clientY: 260, pointerId: 2 });
+    assert.equal(activeRafs.size, 1);
+    dragProps.onPointerCancel({ clientY: 260, pointerId: 2 });
+    assert.equal(activeRafs.size, 0, "onPointerCancel must cancel pending drag rAF");
+    assert.equal(closeCalls, 0, "onPointerCancel must never dismiss the sheet");
+
+    // 4. MediaQueryList change to wide disables dragging without re-calling matchMedia
+    wideMatches = true;
+    for (const fn of mqlListeners) fn({ matches: true });
+    dragProps.onPointerDown({
+      button: 0,
+      clientY: 100,
+      pointerId: 3,
+      target: dragHandle,
+      currentTarget: dragHandle,
+    });
+    dragProps.onPointerMove({ clientY: 200, pointerId: 3 });
+    assert.equal(activeRafs.size, 0, "wide viewport cached via change listener must ignore drag");
+    assert.equal(wideMatchMediaCalls, 1, "wide viewport check must still not call window.matchMedia");
+
+    // 5. Switch back to narrow, queue a drag rAF, and unmount -> pending rAF must be cancelled
+    wideMatches = false;
+    for (const fn of mqlListeners) fn({ matches: false });
+    dragProps.onPointerDown({
+      button: 0,
+      clientY: 100,
+      pointerId: 4,
+      target: dragHandle,
+      currentTarget: dragHandle,
+    });
+    dragProps.onPointerMove({ clientY: 150, pointerId: 4 });
+    assert.equal(activeRafs.size, 1);
+    await act(async () => {
+      root.unmount();
+    });
+    assert.equal(activeRafs.size, 0, "unmount must cancel pending drag rAF");
+    assert.equal(mqlListeners.size, 0, "unmount must remove MediaQueryList change listener");
   });
 });
