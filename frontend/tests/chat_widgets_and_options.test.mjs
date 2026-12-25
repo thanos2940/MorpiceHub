@@ -631,6 +631,92 @@ test("MediaStatusWidget and DownloadsWidget wrap download ETA and speed metadata
   );
 });
 
+test("PlaybackWidget stacks status badge below title on mobile and wraps long badges in EN and EL", async () => {
+  const playbackStart = chatWidgetsSrc.indexOf("function PlaybackWidget(");
+  const playbackEnd = chatWidgetsSrc.indexOf("function SubtitlesStatusWidget(");
+  assert.ok(playbackStart !== -1 && playbackEnd > playbackStart, "PlaybackWidget block must exist");
+  const playbackSrc = chatWidgetsSrc.slice(playbackStart, playbackEnd);
+
+  assert.match(
+    playbackSrc,
+    /<div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between sm:gap-3">/,
+    "PlaybackWidget header should stack vertically on mobile and switch to row on sm+",
+  );
+  assert.match(
+    playbackSrc,
+    /<h2 className="line-clamp-2 break-words text-body font-semibold text-label"/,
+    "PlaybackWidget title should clamp to 2 lines with break-words instead of single-line truncate",
+  );
+  assert.doesNotMatch(
+    playbackSrc,
+    /<h2[^>]*\btruncate\b/,
+    "PlaybackWidget title must not use single-line truncate",
+  );
+  assert.match(
+    playbackSrc,
+    /<span className=\{`tag tag-wrap self-start sm:shrink-0 \$\{pillTone\}`\}>/,
+    "PlaybackWidget status badge should use tag-wrap, self-start, and sm:shrink-0",
+  );
+
+  const transcodingWidget = {
+    kind: "playback",
+    title: "Dune: Part Two — SupercalifragilisticexpialidociousEdition",
+    player: "Samsung Smart TV",
+    state: "playing",
+    is_transcoding: true,
+    severity: "degraded",
+    source_resolution: "4K",
+    stream_resolution: "1080p",
+    transcode_speed: 1.4,
+    reasons: [],
+  };
+
+  const directPlayWidget = {
+    kind: "playback",
+    title: "Blade Runner 2049",
+    player: "Apple TV 4K",
+    state: "playing",
+    is_transcoding: false,
+    severity: "ok",
+    source_resolution: "4K",
+    stream_resolution: "4K",
+    reasons: [],
+  };
+
+  for (const lang of ["en", "el"]) {
+    const t = i18n.getFixedT(lang);
+
+    const transcodingHtml = await renderWidgetsInLang(lang, { widgets: [transcodingWidget] });
+    assert.match(
+      transcodingHtml,
+      /class="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between sm:gap-3"/,
+    );
+    assert.match(
+      transcodingHtml,
+      /<h2 class="line-clamp-2 break-words text-body font-semibold text-label" title="Dune: Part Two — SupercalifragilisticexpialidociousEdition">/,
+    );
+    assert.doesNotMatch(transcodingHtml, /<h2[^>]*\btruncate\b/);
+    assert.match(
+      transcodingHtml,
+      /<p class="mt-0\.5 break-words text-footnote text-label-2">/,
+    );
+    assert.match(
+      transcodingHtml,
+      /<span class="tag tag-wrap self-start sm:shrink-0 tag-amber">/,
+    );
+    assert.ok(transcodingHtml.includes(t("chat.widgets.transcoding")));
+
+    const directPlayHtml = await renderWidgetsInLang(lang, { widgets: [directPlayWidget] });
+    assert.match(
+      directPlayHtml,
+      /<span class="tag tag-wrap self-start sm:shrink-0 tag-green">/,
+    );
+    assert.ok(directPlayHtml.includes(t("chat.widgets.directPlay")));
+  }
+
+  await i18n.changeLanguage("en");
+});
+
 test("resolveQuotaWatchlistStatus prioritizes held, stuck, importing, and downloading over on_server", () => {
   assert.deepEqual(
     resolveQuotaWatchlistStatus({ status: "downloading", on_server: true, is_complete: false }),

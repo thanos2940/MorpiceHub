@@ -346,9 +346,8 @@ class PlexClient(ServiceClient):
             result["tracks"] = _parse_tracks_from_item(item)
         return result
 
-    @async_ttl_cache(ttl=TTL_METADATA, maxsize=2048, cache_none=False)
-    async def get_metadata(self, rating_key: str) -> dict | None:
-        """Fetch library item metadata by ratingKey (cached 5 min)."""
+    async def _fetch_metadata_item(self, rating_key: str) -> dict[str, Any] | None:
+        """Fetch the raw Plex Metadata[0] entry for a single ratingKey."""
         if not self.configured or not rating_key:
             return None
         try:
@@ -363,7 +362,15 @@ class PlexClient(ServiceClient):
         meta_list = ((payload or {}).get("MediaContainer") or {}).get("Metadata") or []
         if not meta_list:
             return None
-        return self._normalize_metadata_item(meta_list[0], rating_key)
+        return meta_list[0]
+
+    @async_ttl_cache(ttl=TTL_METADATA, maxsize=2048, cache_none=False)
+    async def get_metadata(self, rating_key: str) -> dict | None:
+        """Fetch library item metadata by ratingKey (cached 5 min)."""
+        item = await self._fetch_metadata_item(rating_key)
+        if item is None:
+            return None
+        return self._normalize_metadata_item(item, rating_key)
 
     async def get_metadata_batch(
         self,
@@ -495,21 +502,9 @@ class PlexClient(ServiceClient):
 
     async def get_media_tracks(self, rating_key: str) -> dict[str, Any] | None:
         """Fetch video, audio, and subtitle track info for a Plex ratingKey."""
-        if not self.configured or not rating_key:
+        item = await self._fetch_metadata_item(rating_key)
+        if item is None:
             return None
-        try:
-            payload = await self.get(f"/library/metadata/{rating_key}")
-        except IntegrationError as exc:
-            if (
-                not isinstance(exc, (CircuitBreakerOpenError, ServiceMaintenanceError))
-                and exc.status_code == 404
-            ):
-                return None
-            raise
-        meta_list = ((payload or {}).get("MediaContainer") or {}).get("Metadata") or []
-        if not meta_list:
-            return None
-        item = meta_list[0]
         tracks = _parse_tracks_from_item(item)
         return {
             "rating_key": str(item.get("ratingKey") or rating_key),

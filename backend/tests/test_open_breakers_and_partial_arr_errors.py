@@ -820,3 +820,77 @@ async def test_plex_get_machine_identifier_logs_sanitized_warning_on_generic_err
     assert "Could not read Plex machine identifier" in warnings[0].message
     assert "topsecret999" not in warnings[0].message
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing_service", ["qbittorrent", "radarr", "sonarr"])
+async def test_download_telemetry_reraises_unexpected_exception(
+    monkeypatch: pytest.MonkeyPatch,
+    owner: User,
+    failing_service: str,
+):
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb:8080")
+    monkeypatch.setattr(radarr, "base_url", "http://radarr:7878")
+    monkeypatch.setattr(radarr, "api_key", "rad-key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr:8989")
+    monkeypatch.setattr(sonarr, "api_key", "son-key")
+
+    boom = RuntimeError(f"unexpected {failing_service} failure")
+    monkeypatch.setattr(
+        qbittorrent,
+        "get_transfer_info",
+        AsyncMock(side_effect=boom)
+        if failing_service == "qbittorrent"
+        else AsyncMock(return_value={"connection_status": "connected"}),
+    )
+    monkeypatch.setattr(
+        radarr,
+        "get_queue",
+        AsyncMock(side_effect=boom) if failing_service == "radarr" else AsyncMock(return_value=[]),
+    )
+    monkeypatch.setattr(
+        sonarr,
+        "get_queue",
+        AsyncMock(side_effect=boom) if failing_service == "sonarr" else AsyncMock(return_value=[]),
+    )
+    monkeypatch.setattr(radarr, "get_user_tag_ids", AsyncMock(return_value=set()))
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", AsyncMock(return_value=set()))
+
+    with pytest.raises(RuntimeError, match=f"unexpected {failing_service} failure"):
+        await get_filtered_download_telemetry(owner)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing_service", ["qbittorrent", "radarr", "sonarr"])
+async def test_stuck_downloads_summary_reraises_unexpected_exception(
+    monkeypatch: pytest.MonkeyPatch,
+    failing_service: str,
+):
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb:8080")
+    monkeypatch.setattr(radarr, "base_url", "http://radarr:7878")
+    monkeypatch.setattr(radarr, "api_key", "rad-key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr:8989")
+    monkeypatch.setattr(sonarr, "api_key", "son-key")
+
+    boom = RuntimeError(f"unexpected {failing_service} failure")
+    monkeypatch.setattr(
+        qbittorrent,
+        "get_transfer_info",
+        AsyncMock(side_effect=boom)
+        if failing_service == "qbittorrent"
+        else AsyncMock(return_value={"connection_status": "connected"}),
+    )
+    monkeypatch.setattr(
+        radarr,
+        "get_queue",
+        AsyncMock(side_effect=boom) if failing_service == "radarr" else AsyncMock(return_value=[]),
+    )
+    monkeypatch.setattr(
+        sonarr,
+        "get_queue",
+        AsyncMock(side_effect=boom) if failing_service == "sonarr" else AsyncMock(return_value=[]),
+    )
+
+    with pytest.raises(RuntimeError, match=f"unexpected {failing_service} failure"):
+        await get_admin_stuck_downloads_summary()
+
+

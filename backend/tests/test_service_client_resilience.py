@@ -348,7 +348,8 @@ async def test_plex_discover_and_tautulli_use_structured_timeouts(monkeypatch):
 
     tautulli_client = TautulliClient()
     tautulli_client.base_url = "http://tautulli.local:8181"
-    candidate = await tautulli_client._try_discover_http_root()
+    async with tautulli_client._root_lock:
+        candidate = await tautulli_client._discover_http_root_locked()
     assert candidate == "http://tautulli.local:8181/tautulli"
     assert tautulli_client.base_url == "http://tautulli.local:8181"
     assert len(tautulli_stub.calls) == 1
@@ -837,7 +838,8 @@ async def test_tautulli_root_discovery_enforces_maintenance_and_circuit_breaker(
         "is_service_in_maintenance",
         lambda name: name == "tautulli",
     )
-    assert await client._try_discover_http_root() is None
+    async with client._root_lock:
+        assert await client._discover_http_root_locked() is None
     assert stub.calls == []
 
     monkeypatch.setattr(base_module, "is_service_in_maintenance", lambda _name: False)
@@ -845,19 +847,22 @@ async def test_tautulli_root_discovery_enforces_maintenance_and_circuit_breaker(
     # 2. Open circuit breaker prevents any discovery HTTP call and does not poison negative cache.
     for _ in range(client.breaker.threshold):
         client.breaker.record_failure()
-    assert await client._try_discover_http_root() is None
+    async with client._root_lock:
+        assert await client._discover_http_root_locked() is None
     assert stub.calls == []
 
     # 3. Once breaker closes again, discovery still succeeds.
     client.breaker.reset()
-    assert await client._try_discover_http_root() == "http://tautulli.local:8181/tautulli"
+    async with client._root_lock:
+        assert await client._discover_http_root_locked() == "http://tautulli.local:8181/tautulli"
     assert len(stub.calls) == 1
 
     # 4. Upstream 500 during discovery records failure on the circuit breaker via _send.
     stub.calls.clear()
     client.base_url = "http://tautulli-500.local:8181"
     stub.handler = lambda _req, _n: httpx.Response(500, text="Server Error")
-    assert await client._try_discover_http_root() is None
+    async with client._root_lock:
+        assert await client._discover_http_root_locked() is None
     assert client.breaker.snapshot()["failures"] == 1
 
 

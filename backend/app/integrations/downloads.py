@@ -17,6 +17,7 @@ import asyncio
 import logging
 import re
 from collections.abc import Iterable
+from dataclasses import dataclass, field
 from typing import Any
 
 from app.async_utils import empty_dict, empty_list
@@ -576,6 +577,59 @@ def download_monitoring_configured() -> bool:
     return bool(qbittorrent.configured or radarr.configured or sonarr.configured)
 
 
+@dataclass
+class _TelemetryOutcomeState:
+    """Tracks degraded, maintenance, and circuit-breaker state for telemetry fetches."""
+
+    degraded_reasons: list[str] = field(default_factory=list)
+    maintenance_reasons: list[str] = field(default_factory=list)
+    degraded: dict[str, str] = field(default_factory=dict)
+    circuit_breakers: dict[str, int] = field(default_factory=dict)
+    integration_errors: list[IntegrationError] = field(default_factory=list)
+    failed_services: int = 0
+    paused_services: int = 0
+
+    @property
+    def combined_reason(self) -> str | None:
+        all_reasons = [*self.degraded_reasons, *self.maintenance_reasons]
+        return "; ".join(all_reasons) if all_reasons else None
+
+    def record_outcome(
+        self,
+        outcome: Any,
+        *,
+        service_key: str,
+        display_name: str,
+        paused: bool,
+        log_message: str,
+    ) -> bool:
+        """Classify a service fetch outcome; return True if healthy, False if paused/degraded.
+
+        Re-raises unexpected non-IntegrationError exceptions.
+        """
+        if paused or isinstance(outcome, ServiceMaintenanceError):
+            self.maintenance_reasons.append(f"{display_name} is in maintenance mode")
+            self.paused_services += 1
+            self.integration_errors.append(
+                outcome
+                if isinstance(outcome, ServiceMaintenanceError)
+                else ServiceMaintenanceError(service_key)
+            )
+            return False
+        if isinstance(outcome, IntegrationError):
+            sanitized = log_integration_failure(log, log_message, outcome)
+            self.degraded_reasons.append(format_service_unavailable_reason(display_name, outcome))
+            self.degraded[service_key] = sanitized
+            if isinstance(outcome, CircuitBreakerOpenError):
+                self.circuit_breakers[service_key] = max(0, int(outcome.retry_after))
+            self.integration_errors.append(outcome)
+            self.failed_services += 1
+            return False
+        if isinstance(outcome, Exception):
+            raise outcome
+        return True
+
+
 async def get_filtered_download_telemetry(
     user: User,
     *,
@@ -635,14 +689,8 @@ async def get_filtered_download_telemetry(
     # Only fetch and index the full torrent list if the caller actually has
     # authorized queue records to match against.
     connection_status = "unknown"
-    degraded_reasons: list[str] = []
-    maintenance_reasons: list[str] = []
-    degraded: dict[str, str] = {}
-    circuit_breakers: dict[str, int] = {}
-    integration_errors: list[IntegrationError] = []
+    outcomes = _TelemetryOutcomeState()
     configured_services = 0
-    failed_services = 0
-    paused_services = 0
 
     async def _fetch_arr_unit(client: Any) -> tuple[list[dict], set[int]]:
         queue, tags = await asyncio.gather(
@@ -675,89 +723,41 @@ async def get_filtered_download_telemetry(
     )
 
     if qb_configured:
-        if qb_paused or isinstance(transfer_res, ServiceMaintenanceError):
-            qb_paused = True
-            maintenance_reasons.append("qBittorrent is in maintenance mode")
-            paused_services += 1
-            integration_errors.append(
-                transfer_res
-                if isinstance(transfer_res, ServiceMaintenanceError)
-                else ServiceMaintenanceError("qbittorrent")
-            )
-        elif isinstance(transfer_res, IntegrationError):
-            sanitized = log_integration_failure(
-                log,
-                "qBittorrent unavailable, falling back to *arr queues only",
-                transfer_res,
-            )
-            degraded_reasons.append(format_service_unavailable_reason("qBittorrent", transfer_res))
-            degraded["qbittorrent"] = sanitized
-            if isinstance(transfer_res, CircuitBreakerOpenError):
-                circuit_breakers["qbittorrent"] = max(0, int(transfer_res.retry_after))
-            integration_errors.append(transfer_res)
-            failed_services += 1
-        elif isinstance(transfer_res, Exception):
-            raise transfer_res
-        else:
+        if outcomes.record_outcome(
+            transfer_res,
+            service_key="qbittorrent",
+            display_name="qBittorrent",
+            paused=qb_paused,
+            log_message="qBittorrent unavailable, falling back to *arr queues only",
+        ):
             connection_status = str(transfer_res.get("connection_status") or "unknown")
+        elif isinstance(transfer_res, ServiceMaintenanceError):
+            qb_paused = True
 
     radarr_queue: list[dict] = []
     radarr_user_tags: set[int] = set()
-    if radarr_paused or isinstance(radarr_res, ServiceMaintenanceError):
-        maintenance_reasons.append("Radarr is in maintenance mode")
-        paused_services += 1
-        integration_errors.append(
-            radarr_res
-            if isinstance(radarr_res, ServiceMaintenanceError)
-            else ServiceMaintenanceError("radarr")
-        )
-    elif isinstance(radarr_res, IntegrationError):
-        sanitized = log_integration_failure(
-            log,
-            "Radarr unavailable during download telemetry",
-            radarr_res,
-        )
-        degraded_reasons.append(format_service_unavailable_reason("Radarr", radarr_res))
-        degraded["radarr"] = sanitized
-        if isinstance(radarr_res, CircuitBreakerOpenError):
-            circuit_breakers["radarr"] = max(0, int(radarr_res.retry_after))
-        integration_errors.append(radarr_res)
-        failed_services += 1
-    elif isinstance(radarr_res, Exception):
-        raise radarr_res
-    else:
+    if outcomes.record_outcome(
+        radarr_res,
+        service_key="radarr",
+        display_name="Radarr",
+        paused=radarr_paused,
+        log_message="Radarr unavailable during download telemetry",
+    ):
         radarr_queue, radarr_user_tags = radarr_res
 
     sonarr_queue: list[dict] = []
     sonarr_user_tags: set[int] = set()
-    if sonarr_paused or isinstance(sonarr_res, ServiceMaintenanceError):
-        maintenance_reasons.append("Sonarr is in maintenance mode")
-        paused_services += 1
-        integration_errors.append(
-            sonarr_res
-            if isinstance(sonarr_res, ServiceMaintenanceError)
-            else ServiceMaintenanceError("sonarr")
-        )
-    elif isinstance(sonarr_res, IntegrationError):
-        sanitized = log_integration_failure(
-            log,
-            "Sonarr unavailable during download telemetry",
-            sonarr_res,
-        )
-        degraded_reasons.append(format_service_unavailable_reason("Sonarr", sonarr_res))
-        degraded["sonarr"] = sanitized
-        if isinstance(sonarr_res, CircuitBreakerOpenError):
-            circuit_breakers["sonarr"] = max(0, int(sonarr_res.retry_after))
-        integration_errors.append(sonarr_res)
-        failed_services += 1
-    elif isinstance(sonarr_res, Exception):
-        raise sonarr_res
-    else:
+    if outcomes.record_outcome(
+        sonarr_res,
+        service_key="sonarr",
+        display_name="Sonarr",
+        paused=sonarr_paused,
+        log_message="Sonarr unavailable during download telemetry",
+    ):
         sonarr_queue, sonarr_user_tags = sonarr_res
 
-    all_reasons = [*degraded_reasons, *maintenance_reasons]
-    combined_reason = "; ".join(all_reasons) if all_reasons else None
-    if configured_services > 0 and paused_services == configured_services:
+    combined_reason = outcomes.combined_reason
+    if configured_services > 0 and outcomes.paused_services == configured_services:
         result = _telemetry(
             [],
             available=False,
@@ -765,22 +765,25 @@ async def get_filtered_download_telemetry(
             reason=combined_reason,
         )
         result["maintenance"] = True
-        if include_queue_records and integration_errors:
-            result["_integration_errors"] = integration_errors
+        if include_queue_records and outcomes.integration_errors:
+            result["_integration_errors"] = outcomes.integration_errors
         return result
 
-    if configured_services > 0 and (failed_services + paused_services) == configured_services:
+    if (
+        configured_services > 0
+        and (outcomes.failed_services + outcomes.paused_services) == configured_services
+    ):
         result = _telemetry(
             [],
             available=False,
             connection_status=connection_status,
             reason=combined_reason,
         )
-        result["degraded"] = degraded
-        if circuit_breakers:
-            result["circuit_breakers"] = circuit_breakers
-        if include_queue_records and integration_errors:
-            result["_integration_errors"] = integration_errors
+        result["degraded"] = outcomes.degraded
+        if outcomes.circuit_breakers:
+            result["circuit_breakers"] = outcomes.circuit_breakers
+        if include_queue_records and outcomes.integration_errors:
+            result["_integration_errors"] = outcomes.integration_errors
         return result
 
     # --- Filter authorized queue records before touching qBittorrent torrents
@@ -798,12 +801,12 @@ async def get_filtered_download_telemetry(
 
     if not authorized_records:
         result = _telemetry([], connection_status=connection_status, reason=combined_reason)
-        if degraded:
-            result["degraded"] = degraded
-        if circuit_breakers:
-            result["circuit_breakers"] = circuit_breakers
-        if include_queue_records and integration_errors:
-            result["_integration_errors"] = integration_errors
+        if outcomes.degraded:
+            result["degraded"] = outcomes.degraded
+        if outcomes.circuit_breakers:
+            result["circuit_breakers"] = outcomes.circuit_breakers
+        if include_queue_records and outcomes.integration_errors:
+            result["_integration_errors"] = outcomes.integration_errors
         return result
 
     # --- Torrent client: best effort ----------------------------------------
@@ -811,7 +814,7 @@ async def get_filtered_download_telemetry(
     # degrades the payload rather than emptying it — the *arr queue still knows
     # what is wrong.
     torrents: list[dict] = []
-    if qb_configured and not qb_paused and "qbittorrent" not in degraded:
+    if qb_configured and not qb_paused and "qbittorrent" not in outcomes.degraded:
         requested_hashes: list[str] = []
         all_have_hash = True
         for record, _media_type in authorized_records:
@@ -836,40 +839,41 @@ async def get_filtered_download_telemetry(
                 torrents = await qbittorrent.get_all_torrents_summary()
         except ServiceMaintenanceError as exc:
             qb_paused = True
-            maintenance_reasons.append("qBittorrent is in maintenance mode")
-            paused_services += 1
-            integration_errors.append(exc)
-            all_reasons = [*degraded_reasons, *maintenance_reasons]
-            combined_reason = "; ".join(all_reasons) if all_reasons else None
-        except IntegrationError as exc:
-            sanitized = log_integration_failure(
-                log,
-                "qBittorrent unavailable, falling back to *arr queues only",
+            outcomes.record_outcome(
                 exc,
+                service_key="qbittorrent",
+                display_name="qBittorrent",
+                paused=False,
+                log_message="qBittorrent unavailable, falling back to *arr queues only",
             )
-            degraded_reasons.append(format_service_unavailable_reason("qBittorrent", exc))
-            degraded["qbittorrent"] = sanitized
-            if isinstance(exc, CircuitBreakerOpenError):
-                circuit_breakers["qbittorrent"] = max(0, int(exc.retry_after))
-            integration_errors.append(exc)
-            failed_services += 1
-            all_reasons = [*degraded_reasons, *maintenance_reasons]
-            combined_reason = "; ".join(all_reasons) if all_reasons else None
-            if configured_services > 0 and (failed_services + paused_services) == configured_services:
+            combined_reason = outcomes.combined_reason
+        except IntegrationError as exc:
+            outcomes.record_outcome(
+                exc,
+                service_key="qbittorrent",
+                display_name="qBittorrent",
+                paused=False,
+                log_message="qBittorrent unavailable, falling back to *arr queues only",
+            )
+            combined_reason = outcomes.combined_reason
+            if (
+                configured_services > 0
+                and (outcomes.failed_services + outcomes.paused_services) == configured_services
+            ):
                 result = _telemetry(
                     [],
                     available=False,
                     connection_status=connection_status,
                     reason=combined_reason,
                 )
-                result["degraded"] = degraded
-                if circuit_breakers:
-                    result["circuit_breakers"] = circuit_breakers
-                if include_queue_records and integration_errors:
-                    result["_integration_errors"] = integration_errors
+                result["degraded"] = outcomes.degraded
+                if outcomes.circuit_breakers:
+                    result["circuit_breakers"] = outcomes.circuit_breakers
+                if include_queue_records and outcomes.integration_errors:
+                    result["_integration_errors"] = outcomes.integration_errors
                 return result
 
-    qb_unavailable = (not qb_configured) or qb_paused or ("qbittorrent" in degraded)
+    qb_unavailable = (not qb_configured) or qb_paused or ("qbittorrent" in outcomes.degraded)
     torrent_index = _TorrentIndex(torrents)
 
     # --- Group the caller's queue records by the torrent behind them ---------
@@ -965,13 +969,41 @@ async def get_filtered_download_telemetry(
     visible.sort(key=_sort_key, reverse=True)
 
     result = _telemetry(visible, connection_status=connection_status, reason=combined_reason)
-    if degraded:
-        result["degraded"] = degraded
-    if circuit_breakers:
-        result["circuit_breakers"] = circuit_breakers
-    if include_queue_records and integration_errors:
-        result["_integration_errors"] = integration_errors
+    if outcomes.degraded:
+        result["degraded"] = outcomes.degraded
+    if outcomes.circuit_breakers:
+        result["circuit_breakers"] = outcomes.circuit_breakers
+    if include_queue_records and outcomes.integration_errors:
+        result["_integration_errors"] = outcomes.integration_errors
     return result
+
+
+def _classify_stuck_summary_outcome(
+    outcome: Any,
+    *,
+    service_key: str,
+    display_name: str,
+    paused: bool,
+    degraded: dict[str, str],
+) -> tuple[bool, bool]:
+    """Classify a service fetch outcome for `get_admin_stuck_downloads_summary`.
+
+    Returns `(healthy, is_paused)` and records `degraded[service_key]` on
+    `IntegrationError`. Re-raises unexpected non-IntegrationError exceptions.
+    """
+    if paused or isinstance(outcome, ServiceMaintenanceError):
+        log.debug("%s skipped during stuck download count (maintenance mode)", display_name)
+        return False, True
+    if isinstance(outcome, IntegrationError):
+        degraded[service_key] = log_integration_failure(
+            log,
+            f"{display_name} unavailable during stuck download count",
+            outcome,
+        )
+        return False, False
+    if isinstance(outcome, Exception):
+        raise outcome
+    return True, False
 
 
 async def get_admin_stuck_downloads_summary() -> dict[str, Any]:
@@ -1034,44 +1066,34 @@ async def get_admin_stuck_downloads_summary() -> dict[str, Any]:
     degraded: dict[str, str] = {}
 
     if qb_configured:
-        if qb_paused or isinstance(transfer_res, ServiceMaintenanceError):
-            qb_paused = True
-            log.debug("qBittorrent skipped during stuck download count (maintenance mode)")
-        elif isinstance(transfer_res, IntegrationError):
-            degraded["qbittorrent"] = log_integration_failure(
-                log,
-                "qBittorrent unavailable during stuck download count",
-                transfer_res,
-            )
-        elif isinstance(transfer_res, Exception):
-            raise transfer_res
+        _, qb_paused = _classify_stuck_summary_outcome(
+            transfer_res,
+            service_key="qbittorrent",
+            display_name="qBittorrent",
+            paused=qb_paused,
+            degraded=degraded,
+        )
 
     radarr_queue: list[dict] = []
-    if radarr_paused or isinstance(radarr_res, ServiceMaintenanceError):
-        log.debug("Radarr skipped during stuck download count (maintenance mode)")
-    elif isinstance(radarr_res, IntegrationError):
-        degraded["radarr"] = log_integration_failure(
-            log,
-            "Radarr unavailable during stuck download count",
-            radarr_res,
-        )
-    elif isinstance(radarr_res, Exception):
-        raise radarr_res
-    else:
+    radarr_ok, _ = _classify_stuck_summary_outcome(
+        radarr_res,
+        service_key="radarr",
+        display_name="Radarr",
+        paused=radarr_paused,
+        degraded=degraded,
+    )
+    if radarr_ok:
         radarr_queue = list(radarr_res or [])
 
     sonarr_queue: list[dict] = []
-    if sonarr_paused or isinstance(sonarr_res, ServiceMaintenanceError):
-        log.debug("Sonarr skipped during stuck download count (maintenance mode)")
-    elif isinstance(sonarr_res, IntegrationError):
-        degraded["sonarr"] = log_integration_failure(
-            log,
-            "Sonarr unavailable during stuck download count",
-            sonarr_res,
-        )
-    elif isinstance(sonarr_res, Exception):
-        raise sonarr_res
-    else:
+    sonarr_ok, _ = _classify_stuck_summary_outcome(
+        sonarr_res,
+        service_key="sonarr",
+        display_name="Sonarr",
+        paused=sonarr_paused,
+        degraded=degraded,
+    )
+    if sonarr_ok:
         sonarr_queue = list(sonarr_res or [])
 
     queue_records: list[tuple[dict, str]] = []
