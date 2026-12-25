@@ -5059,14 +5059,14 @@ export const MessageBubble = memo(function MessageBubble({
           {message.tools.map((tool) => (
             <span
               key={tool.id}
-              className={`inline-flex h-7 items-center gap-1.5 rounded-full bg-fill px-3 text-footnote text-label-2 ${
+              className={`inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-2xl bg-fill px-3 py-1 text-footnote leading-snug text-label-2 ${
                 tool.status === "running" ? "animate-pulse-soft" : ""
               }`}
             >
               {tool.status === "running" ? (
-                <Spinner className="h-3.5 w-3.5 text-accent-text" />
+                <Spinner className="h-3.5 w-3.5 shrink-0 text-accent-text" />
               ) : (
-                <CheckIcon className="h-3.5 w-3.5 text-positive [stroke-width:2.4]" />
+                <CheckIcon className="h-3.5 w-3.5 shrink-0 text-positive [stroke-width:2.4]" />
               )}
               {t(`chat.tools.${tool.name}`, { defaultValue: t("chat.tools.generic") })}
             </span>
