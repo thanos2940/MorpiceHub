@@ -43,7 +43,7 @@ import {
 } from "./Icons";
 import { formatDaysLeft } from "../utils/statusMappers";
 import { NotifyPrompt } from "./Notifications";
-import { triggerInPlaceSignIn } from "./SessionExpiredBanner";
+import { triggerInPlaceSignIn } from "../utils/inPlaceSignIn";
 import { FadeImage } from "./FadeImage";
 import { isKnownStuckReason, useStuckCopy } from "./StuckNotice";
 

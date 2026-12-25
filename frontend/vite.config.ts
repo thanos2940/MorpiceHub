@@ -92,6 +92,9 @@ const LAZY_SHARED_MODULES = new Set([
   "src/hooks/useSnapshotSavedAt.ts",
   "src/components/SnapshotFreshnessNotice.tsx",
   "src/hooks/useUndoableDelete.ts",
+  "src/utils/undo.ts",
+  "src/utils/undoCoordinator.ts",
+  "src/utils/inPlaceSignIn.ts",
 ]);
 
 function getNodeModulePackageName(normalizedId: string): string | null {
