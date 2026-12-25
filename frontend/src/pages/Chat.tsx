@@ -23,7 +23,7 @@ import {
 import { ChatActionButton, ChatBusyContext } from "../components/ChatBusyContext";
 import { useLiveAnnouncer } from "../components/LiveAnnouncer";
 import { MobileChatNoticeSlot } from "../components/MobileChatNoticeSlot";
-import { triggerInPlaceSignIn } from "../components/SessionExpiredBanner";
+import { triggerInPlaceSignIn } from "../utils/inPlaceSignIn";
 import { useToast } from "../components/ToastProvider";
 import { SnapshotFreshnessNotice } from "../components/SnapshotFreshnessNotice";
 

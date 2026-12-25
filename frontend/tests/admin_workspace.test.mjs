@@ -840,6 +840,7 @@ test("Admin.tsx subscribes to background SWR cache revalidation for all non-live
 test("non-Streams Admin tabs and handlers never invoke api.adminOverview or loadOverview", () => {
   const admin = readSrc("pages/Admin.tsx");
   const prefetch = readSrc("prefetch.ts");
+  const prefetchAdmin = readSrc("prefetchAdmin.ts");
 
   // The /admin boot prefetch must call api.adminSummary, never api.adminOverview.
   assert.doesNotMatch(
@@ -847,10 +848,15 @@ test("non-Streams Admin tabs and handlers never invoke api.adminOverview or load
     /api\.adminOverview/,
     "prefetch.ts must not call api.adminOverview on /admin boot",
   );
+  assert.doesNotMatch(
+    prefetchAdmin,
+    /api\.adminOverview/,
+    "prefetchAdmin.ts must not call api.adminOverview on /admin boot",
+  );
   assert.match(
-    prefetch,
+    prefetchAdmin,
     /function enqueueAdminTabDataTasks[^{]*\{\s*tasks\.push\(api\.adminSummary\(\)\.catch/,
-    "prefetch.ts must prefetch api.adminSummary() on /admin boot",
+    "prefetchAdmin.ts must prefetch api.adminSummary() on /admin boot",
   );
 
   // Every direct call to loadOverview in Admin.tsx must be gated to StreamsTab.

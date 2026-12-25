@@ -27,6 +27,7 @@ globalThis.window.matchMedia = () => ({
 const apiMod = await server.ssrLoadModule("./src/api.ts");
 const appConfigMod = await server.ssrLoadModule("./src/appConfig.ts");
 const prefetchMod = await server.ssrLoadModule("./src/prefetch.ts");
+const prefetchAdminMod = await server.ssrLoadModule("./src/prefetchAdmin.ts");
 
 test.after(() => server.close());
 
@@ -84,21 +85,21 @@ function withCleanEnv(fn) {
 }
 
 test("resolveAdminTab parses valid ?tab= params, defaults to escalations, and maps /status to streams", () => {
-  assert.equal(prefetchMod.resolveAdminTab("/admin", ""), "escalations");
-  assert.equal(prefetchMod.resolveAdminTab("/admin", "?tab=invalid"), "escalations");
-  assert.equal(prefetchMod.resolveAdminTab("/admin", "?foo=bar"), "escalations");
-  assert.equal(prefetchMod.resolveAdminTab("/admin", "?tab=approvals"), "approvals");
-  assert.equal(prefetchMod.resolveAdminTab("/admin", "?tab=downloads"), "downloads");
-  assert.equal(prefetchMod.resolveAdminTab("/admin", "?tab=streams"), "streams");
-  assert.equal(prefetchMod.resolveAdminTab("/admin", "?tab=quotas"), "quotas");
-  assert.equal(prefetchMod.resolveAdminTab("/admin", "?tab=users"), "users");
-  assert.equal(prefetchMod.resolveAdminTab("/admin", "?tab=mutations"), "mutations");
-  assert.equal(prefetchMod.resolveAdminTab("/admin", "?tab=requests"), "requests");
-  assert.equal(prefetchMod.resolveAdminTab("/admin", "?tab=integrations"), "integrations");
-  assert.equal(prefetchMod.resolveAdminTab("/admin?tab=approvals"), "approvals");
-  assert.equal(prefetchMod.resolveAdminTab("/status", ""), "streams");
-  assert.equal(prefetchMod.resolveAdminTab("/status", "?tab=approvals"), "streams");
-  assert.equal(prefetchMod.resolveAdminTab("/requests", "?tab=approvals"), null);
+  assert.equal(prefetchAdminMod.resolveAdminTab("/admin", ""), "escalations");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/admin", "?tab=invalid"), "escalations");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/admin", "?foo=bar"), "escalations");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/admin", "?tab=approvals"), "approvals");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/admin", "?tab=downloads"), "downloads");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/admin", "?tab=streams"), "streams");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/admin", "?tab=quotas"), "quotas");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/admin", "?tab=users"), "users");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/admin", "?tab=mutations"), "mutations");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/admin", "?tab=requests"), "requests");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/admin", "?tab=integrations"), "integrations");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/admin?tab=approvals"), "approvals");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/status", ""), "streams");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/status", "?tab=approvals"), "streams");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/requests", "?tab=approvals"), null);
 });
 
 test(
