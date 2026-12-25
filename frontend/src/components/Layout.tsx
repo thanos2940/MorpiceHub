@@ -39,7 +39,7 @@ import {
   type HoverPrefetchController,
   type RouteIntentPrefetchOptions,
 } from "../prefetch";
-import { isIOS } from "../utils/platform";
+import { isIOS, isTouchDevice } from "../utils/platform";
 import { clearPushSyncFingerprint, syncPush } from "../utils/push";
 import { retryableLazy as lazy } from "../utils/retryableLazy";
 import { scrollElementTo } from "../utils/scroll";
@@ -350,6 +350,7 @@ export default function Layout({
     prefetch: triggerPrefetch,
   };
   const swipeEnabled = swipeStateRef.current.index >= 0;
+  const tabSwipeTouchAction = swipeEnabled && isTouchDevice() ? "touch-pan-y lg:touch-auto" : "";
 
   useEffect(() => {
     const main = mainRef.current;
@@ -536,11 +537,14 @@ export default function Layout({
           id="main-content"
           ref={mainRef}
           tabIndex={-1}
-          className={
+          className={[
             isChatPane
               ? "relative flex min-h-0 flex-1 flex-col overflow-hidden overscroll-none focus:outline-none"
-              : "relative flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden overscroll-contain focus:outline-none"
-          }
+              : "relative flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden overscroll-contain focus:outline-none",
+            tabSwipeTouchAction,
+          ]
+            .filter(Boolean)
+            .join(" ")}
         >
           <ReportIssueContextValue.Provider value={reportIssueController}>
             <TabSwipeLeadingContext.Provider value={swipeLeadingRef}>
