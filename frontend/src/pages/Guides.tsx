@@ -329,7 +329,7 @@ export default function GuidesPage() {
                     {t("guides.stepsCount", { count: platform.stepCount })}
                   </span>
                 </span>
-                <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
+                <ChevronRight className="row-chevron h-5 w-5 shrink-0 text-label-3" />
               </button>
             ))}
           </div>
@@ -362,6 +362,11 @@ export default function GuidesPage() {
                 warmDeviceFrame();
                 warmGuideContent(guide.id, lang);
               };
+              const hasMultiplePlatforms = guide.platforms.length > 1;
+              const firstStepCount = guide.platforms[0]?.stepCount ?? 0;
+              const uniformStepCount = guide.platforms.every(
+                (platform) => platform.stepCount === firstStepCount,
+              );
               return (
                 <button
                   key={guide.id}
@@ -387,8 +392,20 @@ export default function GuidesPage() {
                     <span className="mt-0.5 line-clamp-2 text-subhead text-label-2">
                       {guide.subtitle[lang]}
                     </span>
+                    <span className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                      {hasMultiplePlatforms && (
+                        <span className="tag tag-gray h-5 px-2 text-caption2 tabular-nums">
+                          {t("guides.devicesCount", { count: guide.platforms.length })}
+                        </span>
+                      )}
+                      {uniformStepCount && firstStepCount > 0 && (
+                        <span className="tag tag-gray h-5 px-2 text-caption2 tabular-nums">
+                          {t("guides.stepsCount", { count: firstStepCount })}
+                        </span>
+                      )}
+                    </span>
                   </span>
-                  <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
+                  <ChevronRight className="row-chevron h-5 w-5 shrink-0 text-label-3" />
                 </button>
               );
             })}
@@ -397,8 +414,8 @@ export default function GuidesPage() {
 
         {/* The assistant is the fallback for signed-in users; guests are pointed at signing in. */}
         {user ? (
-          <section className="group-list group-list-icons">
-            <Link to="/" className="row row-press py-3">
+          <section className="group-list group-list-icons dot-field-corner relative overflow-hidden">
+            <Link to="/" className="row row-press relative z-[1] py-3">
               <span className="icon-tile tile-orange">
                 <ChatIcon className="h-[18px] w-[18px] [stroke-width:2]" />
               </span>
@@ -410,7 +427,7 @@ export default function GuidesPage() {
                   {t("guides.assistantCtaSub")}
                 </span>
               </span>
-              <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
+              <ChevronRight className="row-chevron h-5 w-5 shrink-0 text-label-3" />
             </Link>
           </section>
         ) : (
@@ -482,7 +499,7 @@ function GuestHelpSection() {
               {t("guides.guestSignInSub")}
             </span>
           </span>
-          <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
+          <ChevronRight className="row-chevron h-5 w-5 shrink-0 text-label-3" />
         </Link>
       </div>
     </section>

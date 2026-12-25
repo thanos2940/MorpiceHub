@@ -13,6 +13,7 @@ import { EmptyState } from "../../components/EmptyState";
 import { Poster } from "../../components/Poster";
 import { ServiceStatusNotice } from "../../components/ServiceStatusNotice";
 import { SearchRowsSkeleton } from "../../components/MediaSkeletons";
+import { haptic } from "../../utils/haptics";
 import {
   DISCOVER_STATUS_BADGE,
   buildDiscoverStatusIndex,
@@ -82,7 +83,7 @@ const DiscoverCandidateRow = memo(function DiscoverCandidateRow({
       <Poster
         src={candidate.thumb}
         alt={candidate.title}
-        className="h-[72px] w-12 shrink-0 rounded-lg"
+        className="h-[72px] w-12 shrink-0 rounded-lg transition-transform duration-300 ease-smooth hover:scale-[1.03]"
       />
       <div className="flex min-w-0 flex-1 flex-col gap-2.5 sm:flex-row sm:items-center sm:gap-3.5">
         <div className="min-w-0 flex-1">
@@ -104,7 +105,10 @@ const DiscoverCandidateRow = memo(function DiscoverCandidateRow({
         <button
           type="button"
           disabled={isRequesting || isRequested || isDisabledByPermission}
-          onClick={() => void onRequest(candidate)}
+          onClick={() => {
+            haptic();
+            void onRequest(candidate);
+          }}
           className={[
             "btn btn-sm shrink-0 disabled:opacity-100",
             "self-start whitespace-nowrap sm:self-center",
@@ -126,7 +130,7 @@ const DiscoverCandidateRow = memo(function DiscoverCandidateRow({
             </>
           ) : isSessionRequested ? (
             <>
-              <CheckIcon className="h-4 w-4 [stroke-width:2.6]" />
+              <CheckIcon className="h-4 w-4 [stroke-width:2.6] animate-pop-in" />
               <span>{t("requests.requested")}</span>
             </>
           ) : isDisabledByPermission ? (

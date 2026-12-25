@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 
 import { useAuth } from "../auth";
-import { AlertIcon, BookIcon, CheckIcon, Spinner } from "../components/Icons";
+import { AlertIcon, BookIcon, CheckIcon, PulseDots } from "../components/Icons";
 import { BrandMark } from "../components/Layout";
 import { useLiveAnnouncer } from "../components/LiveAnnouncer";
 import { Segmented } from "../components/Segmented";
@@ -147,7 +147,7 @@ export default function LoginPage() {
   return (
     <div className="mx-auto flex min-h-full w-full max-w-md flex-col px-6 pb-[calc(var(--safe-bottom)+24px)] pt-[calc(var(--nav-safe-top,var(--safe-top))+40px)] sm:justify-center sm:py-12">
       {/* Welcome */}
-      <div className="flex flex-1 flex-col items-center justify-center text-center sm:flex-none">
+      <div className="dot-field-halo relative flex flex-1 flex-col items-center justify-center overflow-hidden text-center sm:flex-none">
         <BrandMark size={84} />
         <h1 className="mt-7 text-large font-bold text-label">
           Morpice<span className="text-accent-text">Hub</span>
@@ -213,8 +213,8 @@ export default function LoginPage() {
         ) : phase === "waiting" ? (
           <div className="flex flex-col items-center gap-3 text-center">
             <div className="flex items-center gap-2.5 py-2 text-body font-semibold text-label">
-              <Spinner className="h-5 w-5 text-accent-text" />
-              <span>{t("login.connecting")}</span>
+              <PulseDots className="text-accent-text" />
+              <span className="chat-thinking-label">{t("login.connecting")}</span>
             </div>
             <p className="text-subhead text-label-2">
               {t(getWaitingMessageKey(onCallback, authUrl))}
@@ -255,7 +255,7 @@ export default function LoginPage() {
                 ref={signInButtonRef}
                 type="button"
                 onClick={() => void signIn()}
-                className="btn btn-lg btn-filled w-full"
+                className="btn btn-lg btn-filled sheen w-full"
               >
                 <svg viewBox="0 0 24 24" className="h-4 w-4 fill-current" aria-hidden="true">
                   <path d="M8 5l11 7-11 7z" />

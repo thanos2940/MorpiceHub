@@ -20,6 +20,7 @@ import { ScrollFadeStrip } from "../../components/ScrollFadeStrip";
 import { ServiceStatusNotice, resolveStatusBanner } from "../../components/ServiceStatusNotice";
 import { SearchRowsSkeleton } from "../../components/MediaSkeletons";
 import { RowsSkeleton } from "../../components/RowsSkeleton";
+import { haptic } from "../../utils/haptics";
 import {
   StateBadge,
   WAITING_TONE,
@@ -52,7 +53,10 @@ const SeasonRow = memo(function SeasonRow({
           role="checkbox"
           aria-checked={checked}
           aria-label={t("subtitles.season", { season: season.season })}
-          onClick={() => onToggle(season.season)}
+          onClick={() => {
+            haptic();
+            onToggle(season.season);
+          }}
           className="flex h-12 w-12 shrink-0 items-center justify-center pl-2"
         >
           <span
@@ -61,7 +65,7 @@ const SeasonRow = memo(function SeasonRow({
               checked ? "bg-accent text-accent-on" : "ring-[1.5px] ring-inset ring-label-3",
             ].join(" ")}
           >
-            {checked && <CheckIcon className="h-3.5 w-3.5 [stroke-width:3]" />}
+            {checked && <CheckIcon className="h-3.5 w-3.5 [stroke-width:3] animate-pop-in" />}
           </span>
         </button>
       )}
@@ -135,7 +139,7 @@ const EpisodeRow = memo(function EpisodeRow({
             checked ? "bg-accent text-accent-on" : "ring-[1.5px] ring-inset ring-label-3",
           ].join(" ")}
         >
-          {checked && <CheckIcon className="h-3.5 w-3.5 [stroke-width:3]" />}
+          {checked && <CheckIcon className="h-3.5 w-3.5 [stroke-width:3] animate-pop-in" />}
         </span>
       )}
       <span className="block min-w-0 flex-1">
@@ -165,7 +169,10 @@ const EpisodeRow = memo(function EpisodeRow({
           role="checkbox"
           aria-checked={checked}
           onClick={() => {
-            if (episode.episode != null) onToggle(episode.episode);
+            if (episode.episode != null) {
+              haptic();
+              onToggle(episode.episode);
+            }
           }}
           className="row row-press"
         >
@@ -447,7 +454,7 @@ export default function SubtitleLibraryPicker({
             </ScrollFadeStrip>
           )}
 
-          <div className="mt-2">
+          <div key={String(scope)} className="mt-2 animate-tab-content-in">
             {lookupLoading ? (
               <RowsSkeleton count={4} />
             ) : lookup ? (

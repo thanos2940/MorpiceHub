@@ -44,6 +44,7 @@ import type {
   GuideLang,
   LocalizedGuideContent,
 } from "../../data/guidesTypes";
+import { haptic } from "../../utils/haptics";
 import { scrollElementIntoView } from "../../utils/scroll";
 
 // DeviceFrame and the 29 PlexMockups scenes are only rendered inside an active
@@ -359,7 +360,7 @@ export default function InteractiveGuideViewer({
       {canShare ? (
         <ShareIcon className="h-4 w-4" />
       ) : copied ? (
-        <CheckIcon className="h-4 w-4 text-positive" />
+        <CheckIcon className="h-4 w-4 animate-pop-in text-positive" />
       ) : (
         <LinkIcon className="h-4 w-4" />
       )}
@@ -378,7 +379,7 @@ export default function InteractiveGuideViewer({
               {canShare ? (
                 <ShareIcon className="h-5 w-5" />
               ) : copied ? (
-                <CheckIcon className="h-5 w-5 text-positive" />
+                <CheckIcon className="h-5 w-5 animate-pop-in text-positive" />
               ) : (
                 <LinkIcon className="h-5 w-5" />
               )}
@@ -419,17 +420,23 @@ export default function InteractiveGuideViewer({
         )}
 
         {showCelebration ? (
-          <div className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center animate-scale-in">
-            <span className="flex h-16 w-16 items-center justify-center rounded-full tile-green">
-              <CheckIcon className="h-8 w-8 [stroke-width:2.6]" />
-            </span>
-            <h2 className="mt-5 text-title2 font-bold text-label">
+          <div className="dot-field-halo relative flex flex-col items-center overflow-hidden rounded-card bg-surface px-6 py-10 text-center animate-scale-in">
+            <div className="relative z-[1] flex h-20 w-20 items-center justify-center">
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 rounded-full bg-positive/20 animate-ring-bloom"
+              />
+              <span className="relative flex h-16 w-16 items-center justify-center rounded-full tile-green animate-pop-in">
+                <CheckIcon className="h-8 w-8 [stroke-width:2.6]" />
+              </span>
+            </div>
+            <h2 className="relative z-[1] mt-5 text-title2 font-bold text-label">
               {t("guides.celebrationTitle")}
             </h2>
-            <p className="mt-2 max-w-sm text-body text-label-2">
+            <p className="relative z-[1] mt-2 max-w-sm text-body text-label-2">
               {t("guides.celebrationBody", { device: activePlatformIndex.name[lang] })}
             </p>
-            <div className="mt-8 flex w-full max-w-sm flex-col gap-2.5">
+            <div className="relative z-[1] mt-8 flex w-full max-w-sm flex-col gap-2.5">
               {!signedIn && (
                 <Link to="/login" className="btn btn-lg btn-filled w-full">
                   {t("guides.signInWithPlex")}
@@ -523,8 +530,11 @@ export default function InteractiveGuideViewer({
                 >
                   <span
                     className={[
-                      "block h-[5px] w-full rounded-full transition-colors duration-500",
+                      "block h-[5px] w-full rounded-full transition-[background-color,box-shadow,opacity] duration-500",
                       idx <= safeStepIndex ? "bg-accent" : "bg-control-border",
+                      idx === safeStepIndex
+                        ? "shadow-[0_0_10px_color-mix(in_srgb,var(--accent)_55%,transparent)]"
+                        : "",
                       idx < safeStepIndex ? "opacity-60" : "",
                     ].join(" ")}
                   />
@@ -616,6 +626,7 @@ export default function InteractiveGuideViewer({
                 <button
                   type="button"
                   onClick={() => {
+                    haptic();
                     setShowCelebration(true);
                     scrollPaneToTop(viewerRef.current);
                   }}
@@ -647,11 +658,16 @@ export default function InteractiveGuideViewer({
                 }`}
               />
             </button>
-            {showWhy && (
-              <p id={whyPanelId} className="px-4 pb-4 text-subhead text-label-2 animate-fade-down">
-                {activeContent.whyItHappens}
-              </p>
-            )}
+            <div
+              className="disclosure-panel"
+              data-open={showWhy ? "true" : "false"}
+            >
+              <div className="overflow-hidden">
+                <p id={whyPanelId} className="px-4 pb-4 text-subhead text-label-2">
+                  {activeContent.whyItHappens}
+                </p>
+              </div>
+            </div>
           </div>
         )}
 
@@ -673,7 +689,7 @@ export default function InteractiveGuideViewer({
                   <ChatIcon className="h-[18px] w-[18px] [stroke-width:2]" />
                 </span>
                 <span className="min-w-0 flex-1 text-body text-label">{t("guides.askAboutStep")}</span>
-                <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
+                <ChevronRight className="row-chevron h-5 w-5 shrink-0 text-label-3" />
               </Link>
               <button
                 type="button"
@@ -693,7 +709,7 @@ export default function InteractiveGuideViewer({
                 <span className="min-w-0 flex-1 text-body text-label">
                   {t("guides.notifyOwner", { owner })}
                 </span>
-                <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
+                <ChevronRight className="row-chevron h-5 w-5 shrink-0 text-label-3" />
               </button>
             </div>
           </section>

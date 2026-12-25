@@ -1409,9 +1409,9 @@ export default function AdminPage() {
                           tabIndex={selected ? 0 : -1}
                           onClick={() => selectTab(key)}
                           onKeyDown={handleTabKeyDown(index)}
-                          className={`flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-left text-footnote font-medium transition-colors ${
+                          className={`flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-left text-footnote font-medium transition-[background-color,border-color,color,box-shadow] ${
                             selected
-                              ? "border-accent/25 bg-accent/[0.12] text-accent-text"
+                              ? "border-accent/25 bg-accent/[0.12] text-accent-text shadow-[inset_0_1px_0_color-mix(in_srgb,var(--accent)_25%,transparent)]"
                               : "border-transparent text-label-2 hover:bg-fill hover:text-label"
                           }`}
                         >
@@ -1488,7 +1488,11 @@ export default function AdminPage() {
                     </span>
                   </span>
                 )}
-                <ChevronDown className="h-5 w-5 text-label-3 [stroke-width:2.2]" />
+                <ChevronDown
+                  className={`h-5 w-5 text-label-3 transition-transform duration-300 ease-smooth [stroke-width:2.2] ${
+                    sectionSheetOpen ? "rotate-180" : ""
+                  }`}
+                />
               </span>
             </button>
           </div>
@@ -1570,7 +1574,7 @@ export default function AdminPage() {
             retryLabel={t("common.retry")}
             onRetryChunk={handleRetryChunk}
           >
-            <div key={tab} className="animate-fade-in">
+            <div key={tab} className="animate-tab-content-in">
               {currentTabError && loadedTabs.has(tab) && (
                 <InlineErrorBanner
                   message={currentTabError.message}

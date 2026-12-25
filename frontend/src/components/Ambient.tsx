@@ -6,5 +6,9 @@
  * `position: relative` and paint its content above it.
  */
 export function Ambient() {
-  return <div className="ambient" aria-hidden="true" />;
+  return (
+    <div className="ambient" aria-hidden="true">
+      <span className="dot-field-ambient" />
+    </div>
+  );
 }

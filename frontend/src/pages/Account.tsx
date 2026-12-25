@@ -60,17 +60,21 @@ export default function AccountPage() {
     <div className="pb-tabbar">
       <NavBar title={t("nav.account")} large width="max-w-2xl" />
 
-      <div className="mx-auto w-full max-w-2xl space-y-8 px-5 sm:px-6 lg:px-8">
+      <div className="mx-auto w-full max-w-2xl space-y-6 px-5 sm:px-6 lg:px-8">
         {/* Identity */}
-        <section className="group-list">
-          <div className="flex items-center gap-4 px-4 py-4">
+        <section className="group-list dot-field-corner relative overflow-hidden">
+          <div className="relative z-[1] flex items-center gap-4 px-4 py-4">
             <Avatar user={user} size={60} />
             <div className="min-w-0 flex-1">
-              <p className="break-words text-title3 font-semibold text-label">{user?.username}</p>
-              <p className="mt-0.5 break-words text-subhead text-label-2">
-                {isAdmin ? t("account.owner") : t("account.member")}
-                {user?.email ? ` · ${user.email}` : ""}
-              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="break-words text-title3 font-semibold text-label">{user?.username}</p>
+                <span className={`tag h-5 px-2 text-caption2 ${isAdmin ? "tag-orange" : "tag-gray"}`}>
+                  {isAdmin ? t("account.owner") : t("account.member")}
+                </span>
+              </div>
+              {user?.email && (
+                <p className="mt-0.5 break-words text-subhead text-label-2">{user.email}</p>
+              )}
             </div>
           </div>
         </section>
@@ -133,7 +137,7 @@ export default function AccountPage() {
                   <PhoneIcon className="h-[18px] w-[18px] [stroke-width:2]" />
                 </span>
                 <RowText title={t("account.installApp")} subtitle={t("account.installAppSub")} />
-                <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
+                <ChevronRight className="row-chevron h-5 w-5 shrink-0 text-label-3" />
               </button>
             </div>
           </section>
@@ -242,7 +246,7 @@ function LinkRow({
             className="shrink-0 !shadow-none"
           />
         )}
-        <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
+        <ChevronRight className="row-chevron h-5 w-5 shrink-0 text-label-3" />
       </span>
     </Link>
   );

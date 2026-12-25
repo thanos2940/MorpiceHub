@@ -25,6 +25,7 @@ import {
   resolveDownloadPresentation,
 } from "../utils/media";
 import { UNDO_DELETE_DURATION_MS } from "../utils/undo";
+import { haptic } from "../utils/haptics";
 
 import {
   api,
@@ -2214,6 +2215,7 @@ export default function RequestsPage() {
               monitored: true,
             });
           }
+          haptic();
           startKickstartCooldown(id);
           activatePostKickstartFastPoll();
           void fetchMyRequests();
@@ -2996,10 +2998,10 @@ export default function RequestsPage() {
                     className="pill"
                   >
                     {tab.live && !offline && (
-                      <span className="relative flex h-2 w-2">
-                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-accent opacity-70" />
-                        <span className="relative inline-flex h-2 w-2 rounded-full bg-accent" />
-                      </span>
+                      <span
+                        aria-hidden="true"
+                        className="dot-live h-2 w-2 rounded-full bg-accent"
+                      />
                     )}
                     <span>{tab.label}</span>
                     <span
@@ -3105,7 +3107,7 @@ export default function RequestsPage() {
                           </Suspense>
                         </ChunkErrorBoundary>
                       )}
-                      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                      <div key={activeTab} className="grid grid-cols-1 gap-3 md:grid-cols-2 animate-tab-content-in">
                         {filteredRequests.map((item) => {
                           const rk = resolveRatingKey(item);
                           const subBadge = matchSubtitleStatusForCard(item, subtitleIndex);
@@ -3544,15 +3546,21 @@ export const RequestCard = memo(function RequestCard({
 
   return (
     <article
-      className={`flex flex-col rounded-card bg-surface p-4 transition-colors duration-200 hover:bg-surface-2 ${
-        isStuck ? "ring-1 ring-inset ring-warning/25" : ""
+      className={`card-interactive group flex flex-col rounded-card bg-surface p-4 ${
+        isStuck
+          ? "ring-1 ring-inset ring-warning/25"
+          : isActivelyDownloading && !offline
+            ? "ring-1 ring-inset ring-accent/25"
+            : isImporting && !offline
+              ? "ring-1 ring-inset ring-info/25"
+              : ""
       }`}
     >
       <div className="flex gap-3.5">
         <Poster
           src={item.poster ?? item.thumb}
           alt={item.title}
-          className="h-24 w-16 rounded-[10px]"
+          className="h-24 w-16 rounded-[10px] transition-transform duration-300 ease-smooth group-hover:scale-[1.03]"
         />
 
         <div className="min-w-0 flex-1">
@@ -3754,7 +3762,7 @@ export const RequestCard = memo(function RequestCard({
                     {searchingNow ? (
                       <Spinner className="h-4 w-4 shrink-0" />
                     ) : kickstartCooldown ? (
-                      <CheckIcon className="h-4 w-4 shrink-0" />
+                      <CheckIcon className="h-4 w-4 shrink-0 animate-pop-in" />
                     ) : (
                       <SearchIcon className="h-4 w-4 shrink-0" />
                     )}
@@ -3815,7 +3823,7 @@ export const RequestCard = memo(function RequestCard({
                   {searchingNow ? (
                     <Spinner className="h-4 w-4 shrink-0" />
                   ) : kickstartCooldown ? (
-                    <CheckIcon className="h-4 w-4 shrink-0 text-positive" />
+                    <CheckIcon className="h-4 w-4 shrink-0 text-positive animate-pop-in" />
                   ) : (
                     <SearchIcon className="h-4 w-4 shrink-0" />
                   )}

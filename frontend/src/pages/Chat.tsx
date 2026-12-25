@@ -84,10 +84,12 @@ import {
   HistoryIcon,
   LightbulbIcon,
   PlayIcon,
+  PulseDots,
   SendIcon,
   SparklesIcon,
   Spinner,
   StopIcon,
+  SubtitlesIcon,
   TrashIcon,
   WrenchIcon,
   XIcon,
@@ -3866,6 +3868,15 @@ const ChatPage = memo(function ChatPage({
                               : "bg-surface-2 text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.12),inset_0_0_0_1px_rgb(255_255_255/0.08)] hover:bg-surface-3 disabled:hover:bg-surface-2"
                           }`}
                         >
+                          {key === "stuck" && (
+                            <WrenchIcon className="h-4 w-4 shrink-0 text-accent-text/90" />
+                          )}
+                          {key === "subs" && (
+                            <SubtitlesIcon className="h-4 w-4 shrink-0 text-accent-text/90" />
+                          )}
+                          {key === "request" && (
+                            <FilmIcon className="h-4 w-4 shrink-0 text-accent-text/90" />
+                          )}
                           {key === "owner" && <SendIcon className="h-4 w-4 shrink-0" />}
                           {label}
                         </button>
@@ -5270,16 +5281,20 @@ export const MessageBubble = memo(function MessageBubble({
           {message.tools.map((tool) => (
             <span
               key={tool.id}
-              className={`inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-2xl bg-fill px-3 py-1 text-footnote leading-snug text-label-2 ${
-                tool.status === "running" ? "animate-pulse-soft" : ""
+              className={`inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-2xl border px-3 py-1 text-footnote leading-snug transition-colors duration-200 ${
+                tool.status === "running"
+                  ? "border-accent/25 bg-accent/[0.08] text-label"
+                  : "border-transparent bg-fill text-label-2"
               }`}
             >
               {tool.status === "running" ? (
-                <Spinner className="h-3.5 w-3.5 shrink-0 text-accent-text" />
+                <PulseDots className="shrink-0 text-accent-text" />
               ) : (
-                <CheckIcon className="h-3.5 w-3.5 shrink-0 text-positive [stroke-width:2.4]" />
+                <CheckIcon className="h-3.5 w-3.5 shrink-0 text-positive [stroke-width:2.4] animate-pop-in" />
               )}
-              {t(`chat.tools.${tool.name}`, { defaultValue: t("chat.tools.generic") })}
+              <span className={tool.status === "running" ? "chat-thinking-label" : undefined}>
+                {t(`chat.tools.${tool.name}`, { defaultValue: t("chat.tools.generic") })}
+              </span>
             </span>
           ))}
         </div>
@@ -5521,11 +5536,12 @@ function CopyMessageButton({ text }: { text: string }) {
       <button
         type="button"
         onClick={() => void handleCopy()}
+        data-copied={status === "copied" ? "true" : undefined}
         aria-label={t("chat.copyMessage", { defaultValue: "Copy reply" })}
-        className="btn btn-sm gap-1.5 bg-fill px-3 text-footnote font-medium text-label-2 hover:bg-fill-2 hover:text-label active:bg-fill-3 active:text-label"
+        className="btn btn-sm gap-1.5 bg-fill px-3 text-footnote font-medium text-label-2 hover:bg-fill-2 hover:text-label data-[copied=true]:bg-positive/[0.12] data-[copied=true]:text-positive active:bg-fill-3 active:text-label"
       >
         {status === "copied" ? (
-          <CheckIcon className="h-3.5 w-3.5 text-positive [stroke-width:2.5]" />
+          <CheckIcon className="h-3.5 w-3.5 text-positive [stroke-width:2.5] animate-pop-in" />
         ) : (
           <CopyIcon className="h-3.5 w-3.5" />
         )}

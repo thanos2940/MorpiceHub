@@ -42,11 +42,11 @@ test("Chat.tsx tool-status pills use min-h-7 padding-driven sizing and non-shrin
     `Chat tool pill must use "rounded-2xl" instead of "rounded-full", got: ${pillClasses}`,
   );
 
-  const spinnerMatch = toolsBlock.match(/<Spinner\s+className="([^"]+)"/);
-  assert.ok(spinnerMatch, "Running tool pill must render Spinner");
+  const pulseMatch = toolsBlock.match(/<PulseDots\s+className="([^"]+)"/);
+  assert.ok(pulseMatch, "Running tool pill must render PulseDots");
   assert.ok(
-    hasClass(spinnerMatch[1], "shrink-0"),
-    `Tool pill Spinner must include "shrink-0", got: ${spinnerMatch[1]}`,
+    hasClass(pulseMatch[1], "shrink-0"),
+    `Tool pill PulseDots must include "shrink-0", got: ${pulseMatch[1]}`,
   );
 
   const checkMatch = toolsBlock.match(/<CheckIcon\s+className="([^"]+)"/);
