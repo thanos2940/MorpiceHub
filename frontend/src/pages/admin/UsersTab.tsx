@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 
 import { api, type AdminUser, type PlexLibrarySection } from "../../api";
 import { CheckIcon, SendIcon, Spinner, XIcon } from "../../components/Icons";
+import { InlineErrorBanner } from "../../components/InlineErrorBanner";
 import { Switch } from "../../components/Switch";
 import type { ToastData } from "../../components/Toast";
 import { resolveAdminError, type ResolvedAdminError } from "../../utils/adminLocalization";
@@ -235,22 +236,11 @@ const UserInviteForm = memo(function UserInviteForm({
               {t("admin.invite.librariesLabel")}
             </p>
             {librariesError && (
-              <div
-                role="alert"
-                className="flex items-center justify-between gap-2.5 rounded-[12px] border border-warning/25 bg-warning/[0.1] px-3 py-2"
-              >
-                <span className="min-w-0 break-words text-footnote text-warning">
-                  {librariesError.message}
-                </span>
-                <button
-                  type="button"
-                  disabled={retryingLibraries}
-                  onClick={onRetryLibraries}
-                  className="hit-44 inline-flex shrink-0 items-center justify-center rounded-[8px] border border-warning/60 px-2.5 py-1 text-caption font-medium text-warning transition-colors hover:bg-warning/15 active:bg-warning/25 disabled:pointer-events-none disabled:opacity-50"
-                >
-                  {retryingLibraries ? <Spinner className="h-3.5 w-3.5" /> : t("common.retry")}
-                </button>
-              </div>
+              <InlineErrorBanner
+                message={librariesError.message}
+                onRetry={onRetryLibraries}
+                retrying={retryingLibraries}
+              />
             )}
             {libraries.length > 0 && (
               <div className={`flex flex-wrap gap-2${librariesError ? " mt-2" : ""}`}>

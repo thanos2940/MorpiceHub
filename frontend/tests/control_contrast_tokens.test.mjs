@@ -178,18 +178,9 @@ test("interactive UI controls reference semantic control-border and focus-ring t
   assert.match(guidesTsx, /idx <= safeStepIndex \? "bg-accent" : "bg-control-border"/);
 
   const usersTabTsx = fs.readFileSync(path.join(frontendDir, "src/pages/admin/UsersTab.tsx"), "utf8");
-  const retryBtnMatch = /onClick=\{onRetryLibraries\}\s+className="([^"]+)"/.exec(usersTabTsx);
-  assert.ok(retryBtnMatch, "Expected onRetryLibraries Retry button in UsersTab.tsx");
-  assert.match(retryBtnMatch[1], /\bborder-warning\/60\b/);
-  assert.match(retryBtnMatch[1], /\bhover:bg-warning\/15\b/);
-  assert.doesNotMatch(
-    retryBtnMatch[1],
-    /\bborder-warning\/45\b/,
-    "UsersTab Retry button must use border-warning/60 instead of border-warning/45",
-  );
-  assert.doesNotMatch(
-    retryBtnMatch[1],
-    /\bhover:bg-warning\/25\b/,
-    "UsersTab Retry button must not use hover:bg-warning/25 over bg-warning/[0.1]",
+  assert.match(
+    usersTabTsx,
+    /<InlineErrorBanner[\s\S]*?message=\{librariesError\.message\}[\s\S]*?onRetry=\{onRetryLibraries\}[\s\S]*?retrying=\{retryingLibraries\}/,
+    "UsersTab.tsx must render librariesError through InlineErrorBanner",
   );
 });

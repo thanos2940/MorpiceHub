@@ -476,6 +476,27 @@
     @apply bg-danger/[0.12] text-danger-text hover:bg-danger/[0.18] active:bg-danger/[0.24];
   }
 
+  /* --- Banners ----------------------------------------------------------- */
+  /* Shared mobile-stacked banner layout: stacks copy above a full-width action
+     below `sm` and switches to a horizontal row from `sm` up. */
+  .banner-stack {
+    @apply flex flex-col items-stretch gap-3 sm:flex-row sm:items-center sm:justify-between;
+  }
+  .banner-stack-body {
+    @apply flex min-w-0 items-start gap-2.5 text-subhead text-label sm:items-center;
+  }
+  .banner-stack-icon {
+    @apply mt-0.5 h-5 w-5 shrink-0 text-warning sm:mt-0;
+  }
+  .banner-stack-action {
+    @apply w-full shrink-0 min-h-[44px] sm:min-h-[34px] sm:w-auto;
+  }
+  /* Safe multi-action pill row: 12px gap guarantees 0px overlap between
+     wrapped 44px controls and .btn-sm::after hit boxes (5px vertical slop). */
+  .banner-actions {
+    @apply flex shrink-0 flex-wrap items-center gap-3;
+  }
+
   /* --- Surfaces ---------------------------------------------------------- */
   .card {
     @apply rounded-card bg-surface;

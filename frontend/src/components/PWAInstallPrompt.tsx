@@ -43,32 +43,36 @@ export function PWAInstallBanner() {
   return (
     <>
       {!isStandalone && visible && (
-        <div className="flex items-center gap-3 rounded-card bg-surface py-3 pl-4 pr-2 animate-fade-up lg:hidden">
-          <span className="icon-tile tile-orange">
-            <PhoneIcon className="h-[18px] w-[18px] [stroke-width:2]" />
-          </span>
-          <span className="min-w-0 flex-1">
-            <span className="block text-subhead font-semibold text-label">
-              {t("pwa.bannerTitle")}
-            </span>
-            <span className="block text-footnote text-label-2">
-              {t("pwa.bannerSub")}
-            </span>
-          </span>
+        <div className="flex flex-col gap-3 rounded-card bg-surface px-4 py-3 animate-fade-up lg:hidden">
+          <div className="flex items-start justify-between gap-1">
+            <div className="flex min-w-0 flex-1 items-start gap-3">
+              <span className="icon-tile tile-orange mt-0.5">
+                <PhoneIcon className="h-[18px] w-[18px] [stroke-width:2]" />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block break-words text-subhead font-semibold text-label">
+                  {t("pwa.bannerTitle")}
+                </span>
+                <span className="block break-words text-footnote text-label-2">
+                  {t("pwa.bannerSub")}
+                </span>
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={dismiss}
+              className="-mr-2 -mt-1.5 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-colors hover:bg-fill active:bg-fill-2"
+              aria-label={t("pwa.bannerDismiss")}
+            >
+              <XIcon className="h-[18px] w-[18px]" />
+            </button>
+          </div>
           <button
             type="button"
             onClick={openModal}
-            className="btn btn-sm btn-tinted"
+            className="btn btn-sm btn-tinted w-full"
           >
             {t("pwa.bannerHow")}
-          </button>
-          <button
-            type="button"
-            onClick={dismiss}
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-colors hover:bg-fill active:bg-fill-2"
-            aria-label={t("pwa.bannerDismiss")}
-          >
-            <XIcon className="h-[18px] w-[18px]" />
           </button>
         </div>
       )}

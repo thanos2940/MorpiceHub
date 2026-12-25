@@ -1492,12 +1492,12 @@ export default function AdminPage() {
                 <span className="min-w-0 break-words font-medium leading-snug">
                   {adminDegradedBanner.message}
                 </span>
-                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <div className="banner-actions">
                   {adminDegradedBanner.action === "retry_quotas" && (
                     <button
                       type="button"
                       onClick={handleRetryQuotas}
-                      className="hit-44 rounded-full bg-warning/15 px-3 py-1 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/25 active:scale-[0.98] active:bg-warning/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                      className="hit-44 rounded-full bg-warning/15 px-3.5 py-2 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/25 active:scale-[0.98] active:bg-warning/30 inline-flex min-h-[44px] items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
                     >
                       {t("common.retry")}
                     </button>
@@ -1506,7 +1506,7 @@ export default function AdminPage() {
                     <button
                       type="button"
                       onClick={() => void handleRefreshDownloads()}
-                      className="hit-44 rounded-full bg-warning/15 px-3 py-1 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/25 active:scale-[0.98] active:bg-warning/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                      className="hit-44 rounded-full bg-warning/15 px-3.5 py-2 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/25 active:scale-[0.98] active:bg-warning/30 inline-flex min-h-[44px] items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
                     >
                       {t("requests.refresh")}
                     </button>
@@ -1514,7 +1514,7 @@ export default function AdminPage() {
                   <button
                     type="button"
                     onClick={() => selectTab("integrations")}
-                    className="hit-44 rounded-full bg-warning/15 px-3 py-1 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/25 active:scale-[0.98] active:bg-warning/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                    className="hit-44 rounded-full bg-warning/15 px-3.5 py-2 text-caption font-semibold text-warning transition-[transform,background-color] hover:bg-warning/25 active:scale-[0.98] active:bg-warning/30 inline-flex min-h-[44px] items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
                   >
                     {t("admin.degradedBannerAction")}
                   </button>
