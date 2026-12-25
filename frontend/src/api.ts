@@ -848,6 +848,7 @@ const EXACT_CACHE_POLICIES: Record<string, CachePolicy> = {
  */
 const POST_CACHE_POLICIES: Record<string, CachePolicy> = {
   "/subtitles/lookup": { ttlMs: 60_000, staleMs: 300_000 },
+  "/subtitles/search": { ttlMs: 60_000, staleMs: 300_000 },
   "/requests/search": { ttlMs: 60_000, staleMs: 300_000 },
 };
 
@@ -860,6 +861,13 @@ export function searchMediaCacheKey(query: string, media_type?: string | null): 
     params.set("type", normalizedType);
   }
   return `/requests/search?${params.toString()}`;
+}
+
+/** Build a deterministic cache key for `POST /subtitles/search` queries. */
+export function searchSubtitleTitlesCacheKey(query: string): string {
+  const params = new URLSearchParams();
+  params.set("q", query.trim().toLowerCase());
+  return `/subtitles/search?${params.toString()}`;
 }
 
 /** Build a deterministic cache key for `POST /subtitles/lookup` queries. */
@@ -986,6 +994,26 @@ function refreshCacheEntry<T>(
       });
     }
   }
+  if (path === "/subtitles/me") {
+    const readOnlyPath = "/subtitles/me?read_only=true";
+    const readOnlyPolicy = EXACT_CACHE_POLICIES[readOnlyPath];
+    const existingReadOnly = responseCache.get(readOnlyPath);
+    if (
+      existingReadOnly &&
+      existing.fingerprint !== null &&
+      existingReadOnly.fingerprint === existing.fingerprint
+    ) {
+      responseCache.delete(readOnlyPath);
+      responseCache.set(readOnlyPath, {
+        ...existingReadOnly,
+        fetchedAt: now,
+        ttlMs: readOnlyPolicy.ttlMs,
+        staleMs: readOnlyPolicy.staleMs,
+      });
+    } else if (existing.data && typeof existing.data === "object") {
+      writeCacheEntry(readOnlyPath, existing.data, readOnlyPolicy, existing.fingerprint);
+    }
+  }
   return { data: existing.data as T, changed: false };
 }
 
@@ -1055,6 +1083,14 @@ function writeCacheEntry<T>(
         );
       }
     }
+  }
+  if (path === "/subtitles/me" && data && typeof data === "object") {
+    writeCacheEntry(
+      "/subtitles/me?read_only=true",
+      data,
+      EXACT_CACHE_POLICIES["/subtitles/me?read_only=true"],
+      fingerprint,
+    );
   }
   return { data, changed: true };
 }
@@ -1294,6 +1330,7 @@ const INTEGRATION_SERVICE_INVALIDATION_TARGETS: Record<string, readonly string[]
     "/requests/upcoming",
     "/requests/leaving-soon",
     "/requests/search",
+    "/subtitles/search",
   ],
   tautulli: [
     "/admin/sessions",
@@ -1330,6 +1367,7 @@ const INTEGRATION_SERVICE_INVALIDATION_TARGETS: Record<string, readonly string[]
     "/subtitles/recent",
     "/subtitles/unseen",
     "/subtitles/lookup",
+    "/subtitles/search",
   ],
   maintainerr: [
     "/requests/leaving-soon",
@@ -1703,6 +1741,19 @@ function attachCallerToInFlight<T>(
   });
 }
 
+const CHAT_CONVERSATION_DETAIL_RE = /^\/chat\/conversations\/(\d+)$/;
+
+function persistOfflineChatSnapshot(cacheKey: string, data: unknown): void {
+  if (cacheKey === "/chat/conversations") {
+    saveOfflineConversations(data);
+    return;
+  }
+  const match = CHAT_CONVERSATION_DETAIL_RE.exec(cacheKey);
+  if (match) {
+    saveOfflineConversation(Number(match[1]), data);
+  }
+}
+
 function fetchAndCache<T>(
   path: string,
   cacheKey: string,
@@ -1778,9 +1829,13 @@ function fetchAndCache<T>(
             changed = written.changed;
           }
         }
-        if (!degraded && isOfflineEligiblePath(cacheKey)) {
-          if (changed) saveOfflineApiResponse(cacheKey, result);
-          else touchOfflineApiResponse(cacheKey, result);
+        if (!degraded) {
+          if (isOfflineEligiblePath(cacheKey)) {
+            if (changed) saveOfflineApiResponse(cacheKey, result);
+            else touchOfflineApiResponse(cacheKey, result);
+          } else if (changed) {
+            persistOfflineChatSnapshot(cacheKey, result);
+          }
         }
         lastOfflineSnapshotAtByPath.delete(path);
         return result;
@@ -1803,9 +1858,13 @@ function fetchAndCache<T>(
           changed = written.changed;
         }
       }
-      if (!degraded && isOfflineEligiblePath(cacheKey)) {
-        if (changed) saveOfflineApiResponse(cacheKey, result);
-        else touchOfflineApiResponse(cacheKey, result);
+      if (!degraded) {
+        if (isOfflineEligiblePath(cacheKey)) {
+          if (changed) saveOfflineApiResponse(cacheKey, result);
+          else touchOfflineApiResponse(cacheKey, result);
+        } else if (changed) {
+          persistOfflineChatSnapshot(cacheKey, result);
+        }
       }
       lastOfflineSnapshotAtByPath.delete(path);
       return result;
@@ -2070,33 +2129,23 @@ export const api = {
   ): Promise<{
     conversations: { id: number; title: string; updated_at: string }[];
     fromOfflineCache?: boolean;
-  }> => {
-    const startedEpoch = cacheEpoch;
-    return request<{ conversations: { id: number; title: string; updated_at: string }[] }>(
+  }> =>
+    request<{ conversations: { id: number; title: string; updated_at: string }[] }>(
       "/chat/conversations",
       undefined,
       DEFAULT_TIMEOUT_MS,
       options,
-    ).then(
-      (data) => {
-        if (startedEpoch === cacheEpoch) {
-          saveOfflineConversations(data);
+    ).catch((error: unknown) => {
+      if (error instanceof NetworkError) {
+        const cached = readOfflineConversations<{
+          conversations: { id: number; title: string; updated_at: string }[];
+        }>();
+        if (cached !== null) {
+          return { ...cached, fromOfflineCache: true };
         }
-        return data;
-      },
-      (error: unknown) => {
-        if (error instanceof NetworkError) {
-          const cached = readOfflineConversations<{
-            conversations: { id: number; title: string; updated_at: string }[];
-          }>();
-          if (cached !== null) {
-            return { ...cached, fromOfflineCache: true };
-          }
-        }
-        throw error;
-      },
-    );
-  },
+      }
+      throw error;
+    }),
   conversation: (id: number, options?: ConversationDetailOptions) => {
     const params = new URLSearchParams();
     if (options?.limit != null) params.set("limit", String(options.limit));
@@ -2116,29 +2165,20 @@ export const api = {
           }
         : undefined;
     const isLatestPage = options?.beforeId == null;
-    const startedEpoch = cacheEpoch;
     return request<ConversationDetailResponse>(
       qs ? `/chat/conversations/${id}?${qs}` : `/chat/conversations/${id}`,
       undefined,
       DEFAULT_TIMEOUT_MS,
       requestOptions,
-    ).then(
-      (data) => {
-        if (isLatestPage && startedEpoch === cacheEpoch) {
-          saveOfflineConversation(id, data);
+    ).catch((error: unknown) => {
+      if (isLatestPage && !options?.skipOfflineCache && error instanceof NetworkError) {
+        const cached = readOfflineConversation<ConversationDetailResponse>(id);
+        if (cached !== null) {
+          return cached;
         }
-        return data;
-      },
-      (error: unknown) => {
-        if (isLatestPage && !options?.skipOfflineCache && error instanceof NetworkError) {
-          const cached = readOfflineConversation<ConversationDetailResponse>(id);
-          if (cached !== null) {
-            return cached;
-          }
-        }
-        throw error;
-      },
-    );
+      }
+      throw error;
+    });
   },
   deleteConversation: (id: number, options?: { keepalive?: boolean }) =>
     request<{ status: string }>(`/chat/conversations/${id}`, {
@@ -2366,12 +2406,20 @@ export const api = {
   /** Finished requests not yet looked at — the Subtitles tab badge. */
   unseenSubtitles: (options?: GetRequestOptions) =>
     request<{ unseen: number }>("/subtitles/unseen", undefined, DEFAULT_TIMEOUT_MS, options),
-  searchSubtitleTitles: (query: string, signal?: AbortSignal) =>
-    request<{ candidates: SubtitleCandidate[] } & ServiceHealthMeta>("/subtitles/search", {
-      method: "POST",
-      body: JSON.stringify({ query }),
-      signal,
-    }),
+  searchSubtitleTitles: (
+    query: string,
+    signalOrOptions?: AbortSignal | GetRequestOptions,
+  ) =>
+    request<{ candidates: SubtitleCandidate[] } & ServiceHealthMeta>(
+      "/subtitles/search",
+      {
+        method: "POST",
+        body: JSON.stringify({ query }),
+      },
+      DEFAULT_TIMEOUT_MS,
+      normalizeRequestOptions(signalOrOptions),
+      searchSubtitleTitlesCacheKey(query),
+    ),
   // Omnisub may probe the video files over the network before answering (60s backend limit + 10s headroom).
   lookupSubtitles: (
     target: SubtitleTarget,

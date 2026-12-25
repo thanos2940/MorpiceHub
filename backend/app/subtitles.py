@@ -400,24 +400,6 @@ async def _external_library_fallback(
     return [entry[3] for entry in ranked_matches[:limit]]
 
 
-async def _library_matches(
-    client,
-    id_field: str,
-    build,
-    query: str,
-    limit: int,
-    year: int | None = None,
-) -> list[dict]:
-    local_matches, downloaded_by_id = await _local_library_search(
-        client, id_field, build, query, limit, year=year
-    )
-    if local_matches:
-        return local_matches
-    return await _external_library_fallback(
-        client, id_field, build, query, limit, downloaded_by_id, year=year
-    )
-
-
 @dataclass(slots=True)
 class LibraryTitleSearchResult:
     """Structured result for subtitle library title lookups."""

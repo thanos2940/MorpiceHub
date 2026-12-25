@@ -124,18 +124,14 @@ test("Requests gates top banners on rendered items and renders degraded ServiceS
     /const hasRenderedItems = requests\.length > 0 \|\| filteredRequests\.length > 0;/,
   );
 
-  // Gates loadFailed, maintenance, and degraded top banners on hasRenderedItems so watchlist items show banners and empty states do not duplicate them
+  // Gates consolidated loadFailed/maintenance/degraded top banner on hasRenderedItems so watchlist items show it and empty states do not duplicate it
   assert.match(
     requestsSrc,
-    /\{!offline && loadFailed && hasRenderedItems && \(\s*<InlineErrorBanner[\s\S]*?requests\.loadFailed[\s\S]*?\/>/,
+    /const requestsBanner = resolveStatusBanner\(\{[\s\S]*?hasError: loadFailed,[\s\S]*?errorMessage: t\("requests\.loadFailed"\),[\s\S]*?hasMaintenance: hasRequestsMaintenance,[\s\S]*?hasDegraded: hasRequestsDegraded,/,
   );
   assert.match(
     requestsSrc,
-    /\{!offline && !loadFailed && hasRequestsMaintenance && hasRenderedItems && \(\s*<ServiceStatusNotice[\s\S]*?kind="maintenance"[\s\S]*?variant="banner"[\s\S]*?requests\.maintenanceWarning[\s\S]*?\/>/,
-  );
-  assert.match(
-    requestsSrc,
-    /\{!offline && !loadFailed && hasRequestsDegraded && hasRenderedItems && \(\s*<InlineErrorBanner[\s\S]*?requests\.degradedWarning[\s\S]*?\/>/,
+    /\{!offline && hasRenderedItems && requestsBanner && \(\s*<ServiceStatusNotice[\s\S]*?kind=\{requestsBanner\.kind\}[\s\S]*?variant="banner"[\s\S]*?retrying=\{requestsRetrying\}[\s\S]*?fetchMyRequests\(true\)[\s\S]*?\/>\s*\)\}/,
   );
 
   // Empty-state cascade preserves error > maintenance > degraded > empty precedence
@@ -218,14 +214,14 @@ test("Requests tracks leavingLoadFailed with error banner, amber EmptyState, and
     /<LazyLeavingSoonTab[\s\S]*?loadFailed=\{leavingLoadFailed\}[\s\S]*?hasDegraded=\{hasLeavingDegraded\}[\s\S]*?onRetry=\{\(\) => void fetchLeavingSoon\(true\)\}/,
   );
 
-  // Cached items show one banner: a failed load first, degraded services only without one
+  // Cached items show one consolidated banner: a failed load first, then combined/maintenance/degraded
   assert.match(
     leavingSrc,
-    /\{loadFailed && \(\s*<InlineErrorBanner message=\{t\("requests\.leavingLoadFailed"\)\} onRetry=\{onRetry\} \/>\s*\)\}/,
+    /const leavingBanner = !offline\s*\?\s*resolveStatusBanner\(\{[\s\S]*?hasError: loadFailed,[\s\S]*?errorMessage: t\("requests\.leavingLoadFailed"\),/,
   );
   assert.match(
     leavingSrc,
-    /\{!loadFailed && hasDegraded && \(\s*<InlineErrorBanner\s+message=\{t\("requests\.leavingDegradedWarning"\)\}\s+onRetry=\{onRetry\}\s*\/>\s*\)\}/,
+    /\{leavingBanner && \(\s*<ServiceStatusNotice[\s\S]*?kind=\{leavingBanner\.kind\}[\s\S]*?variant="banner"[\s\S]*?retrying=\{retrying\}[\s\S]*?onRetry=\{onRetry\}[\s\S]*?\/>\s*\)\}/,
   );
 
   // An empty list checks the failed load first and offers Retry and All

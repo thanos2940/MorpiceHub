@@ -1145,6 +1145,58 @@ describe("Search, subtitle lookup, closeSelection, and page polling abort lifecy
     }
   });
 
+  it("aborts in-flight Requests supplementary fetches (mySubtitles read_only and leavingSoon) on unmount", async () => {
+    const harness = createAbortAwareFetchHarness();
+    globalThis.fetch = harness.fetchMock;
+
+    let errorCount = 0;
+
+    function useRequestsSupplementaryLifecycle({ sessionExpired }) {
+      React.useEffect(() => {
+        if (sessionExpired) return;
+        let controller = new AbortController();
+        const loadSupplementary = (signal) => {
+          void apiMod.api.mySubtitles({ readOnly: true, signal }).catch((err) => {
+            if (apiMod.isAbortError(err)) return;
+            errorCount += 1;
+          });
+          void apiMod.api.leavingSoon({ signal }).catch((err) => {
+            if (apiMod.isAbortError(err)) return;
+            errorCount += 1;
+          });
+        };
+        loadSupplementary(controller.signal);
+
+        const unsubscribeTransport = apiMod.subscribeApiTransport((event) => {
+          if (event.type !== "reconnect") return;
+          controller?.abort();
+          controller = new AbortController();
+          loadSupplementary(controller.signal);
+        });
+
+        return () => {
+          unsubscribeTransport();
+          controller?.abort();
+          controller = null;
+        };
+      }, [sessionExpired]);
+    }
+
+    const hook = renderHook(useRequestsSupplementaryLifecycle, { sessionExpired: false });
+    await flushMicrotasks();
+    assert.equal(harness.calls.length, 2, "mount must initiate both supplementary fetches");
+    assert.equal(harness.active.size, 2, "both supplementary fetches must be in flight");
+    assert.ok(harness.calls[0].url.endsWith("/subtitles/me?read_only=true"));
+    assert.ok(harness.calls[1].url.endsWith("/requests/leaving-soon"));
+
+    hook.unmount();
+    await flushMicrotasks();
+    assert.equal(harness.calls[0].signal.aborted, true, "unmount must abort mySubtitles read_only fetch");
+    assert.equal(harness.calls[1].signal.aborted, true, "unmount must abort leavingSoon fetch");
+    assert.equal(harness.active.size, 0, "unmount must drop active supplementary fetches to 0");
+    assert.equal(errorCount, 0, "aborted supplementary fetches must not trigger error state");
+  });
+
   it("verifies Admin.tsx, Requests.tsx, Subtitles.tsx, and Chat.tsx wire AbortSignal and ignore abort errors", () => {
     const adminSrc = fs.readFileSync("./src/pages/Admin.tsx", "utf-8");
     const requestsSrc = fs.readFileSync("./src/pages/Requests.tsx", "utf-8");
@@ -1200,12 +1252,18 @@ describe("Search, subtitle lookup, closeSelection, and page polling abort lifecy
 
     // Requests.tsx
     assert.ok(requestsSrc.includes("isAbortError"), "Requests.tsx must import/use isAbortError");
+    assert.ok(requestsSrc.includes("subscribeApiTransport"), "Requests.tsx must import/use subscribeApiTransport");
     assert.match(requestsSrc, /api\s*\.searchMedia\([\s\S]*?controller\.signal/, "Requests.tsx must pass controller.signal to api.searchMedia");
     assert.match(requestsSrc, /return \(\) => \{\s*controller\.abort\(\);\s*\};/, "Requests.tsx search cleanup must abort controller");
     assert.match(
       requestsSrc,
       /fetchRequestsWindow\([\s\S]*?\{\s*signal,\s*revalidate:\s*"await"\s*\}[\s\S]*?api\.myRequests\(opts\)/,
       "Requests.tsx polling must forward signal with revalidate: 'await' to api.myRequests",
+    );
+    assert.match(
+      requestsSrc,
+      /if \(sessionExpired\) return;[\s\S]*?let controller: AbortController \| null = new AbortController\(\);[\s\S]*?void fetchMySubtitles\(signal\);[\s\S]*?void fetchLeavingSoon\(signal\);[\s\S]*?subscribeApiTransport\(\(event\) => \{[\s\S]*?if \(event\.type !== "reconnect"\) return;[\s\S]*?controller\?\.abort\(\);[\s\S]*?return \(\) => \{[\s\S]*?unsubscribeTransport\(\);[\s\S]*?controller\?\.abort\(\);/,
+      "Requests.tsx supplementary mount effect must pass AbortSignal, abort on unmount, and reload on reconnect while !sessionExpired",
     );
 
     // Subtitles.tsx

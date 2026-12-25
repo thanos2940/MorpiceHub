@@ -3,7 +3,6 @@ import {
   memo,
   useCallback,
   useEffect,
-  useId,
   useMemo,
   useRef,
   useState,
@@ -24,13 +23,13 @@ import {
   subtitleLookupCacheKey,
   type ServiceHealthMeta,
   type SubtitleCandidate,
-  type SubtitleEpisode,
   type SubtitleLookup,
   type SubtitleRequestItem,
   type SubtitleThroughput,
 } from "../api";
 import { useAppConfig } from "../appConfig";
 import { useAuth } from "../auth";
+import { useOfflineActionGuard } from "../hooks/useOfflineActionGuard";
 import {
   AlertIcon,
   ChatIcon,
@@ -57,8 +56,8 @@ import {
 } from "../components/DebouncedSearchInput";
 import { EmptyState } from "../components/EmptyState";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
-import { ServiceStatusNotice } from "../components/ServiceStatusNotice";
-import { formatServiceNames } from "../utils/maintenanceDegraded";
+import { ServiceStatusNotice, resolveStatusBanner } from "../components/ServiceStatusNotice";
+import { excludeMaintenanceFromDegraded, formatServiceNames } from "../utils/maintenanceDegraded";
 import { useReportIssue } from "../components/Layout";
 import { BarButton, NavBar } from "../components/NavBar";
 import { Poster } from "../components/Poster";
@@ -66,8 +65,16 @@ import { FilterStripSkeleton } from "../components/FilterStripSkeleton";
 import { RequestCardSkeleton, SearchRowsSkeleton } from "../components/MediaSkeletons";
 import { RowsSkeleton } from "../components/RowsSkeleton";
 import { RecentWatchedSkeleton } from "./subtitles/RecentWatchedSkeleton";
+import {
+  QUIET_TONE,
+  StateBadge,
+  TONE,
+  WORKING_TONE,
+  episodeLabel,
+  redoable,
+} from "./subtitles/subtitleBadges";
 import { PullToRefresh } from "../components/PullToRefresh";
-import { isTouchDevice } from "../utils/platform";
+import { useLiveAnnouncer } from "../components/LiveAnnouncer";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import type { ToastDiagnostic } from "../components/Toast";
 import { useToast } from "../components/ToastProvider";
@@ -105,46 +112,12 @@ type MySubtitles = Awaited<ReturnType<typeof api.mySubtitles>>;
 type Scope = number | "all";
 type RequestFilter = "all" | "in_progress" | "completed" | "failed";
 
-const DONE_TONE = "tag-green";
-const WORKING_TONE = "tag-orange";
-const WAITING_TONE = "tag-amber";
-const BAD_TONE = "tag-red";
-const QUIET_TONE = "tag-gray";
-
-const TONE: Record<string, string> = {
-  available: DONE_TONE,
-  completed: DONE_TONE,
-  complete: DONE_TONE,
-  requestable: WAITING_TONE,
-  in_progress: WORKING_TONE,
-  queued: WORKING_TONE,
-  extracting: WORKING_TONE,
-  translating: WORKING_TONE,
-  paused: WAITING_TONE,
-  partial: WAITING_TONE,
-  unavailable: BAD_TONE,
-  failed: BAD_TONE,
-  errored: BAD_TONE,
-  cancelled: QUIET_TONE,
-  not_downloaded: QUIET_TONE,
-};
-
 const ACTIVE_STATUSES = new Set(["in_progress", "queued", "extracting", "translating", "paused"]);
 const RETRYABLE_FAILURE_STATUSES = new Set(["failed", "errored", "unavailable", "partial"]);
 const PROBLEM_STATUSES = new Set([...RETRYABLE_FAILURE_STATUSES, "paused"]);
 
 export function isRetryableFailureStatus(status: string): boolean {
   return RETRYABLE_FAILURE_STATUSES.has(status);
-}
-
-function episodeLabel(e: { season: number | null; episode: number | null }): string | null {
-  if (e.season == null || e.episode == null) return null;
-  return `S${String(e.season).padStart(2, "0")}E${String(e.episode).padStart(2, "0")}`;
-}
-
-/** An episode that has Greek now and could be translated again. */
-function redoable(e: SubtitleEpisode): boolean {
-  return e.state === "available" && e.retranslatable !== false;
 }
 
 export interface ResolvedSubtitleError {
@@ -250,22 +223,6 @@ export function clockTime(iso: string, language: string): string {
   return fmt.format(when);
 }
 
-function StateBadge({ state, group = "state" }: { state: string; group?: "state" | "status" }) {
-  const { t } = useTranslation();
-  const isLive = state === "translating" || state === "extracting" || state === "in_progress";
-  return (
-    <span className={`tag ${TONE[state] ?? QUIET_TONE}`}>
-      {isLive && (
-        <span
-          aria-hidden="true"
-          className="dot-live h-1.5 w-1.5 rounded-full bg-current"
-        />
-      )}
-      {t(`subtitles.${group}.${state}`, { defaultValue: state })}
-    </span>
-  );
-}
-
 function normalizeTitleMatch(value: string): string {
   return value
     .toLowerCase()
@@ -301,9 +258,9 @@ export default function SubtitlesPage() {
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const { user, sessionExpired } = useAuth();
-  const { offline } = useAuth();
-  const offlineActionHint = offline ? t("requests.offlineAction") : undefined;
-  const sheetOfflineHintId = useId();
+  const recentOfflineGuard = useOfflineActionGuard({ hintKey: "subtitles.recentOfflineHint" });
+  const sheetOfflineGuard = useOfflineActionGuard();
+  const offline = sheetOfflineGuard.offline;
   const offlineRef = useRef(offline);
   offlineRef.current = offline;
   const isAdmin = user?.role === "admin";
@@ -340,6 +297,7 @@ export default function SubtitlesPage() {
   const [redo, setRedo] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const { showToast, dismissToast } = useToast();
+  const { announce } = useLiveAnnouncer();
   const [recentItems, setRecentItems] = useState<SubtitleCandidate[]>(
     () =>
       peekApiCache<{ items: SubtitleCandidate[] } & ServiceHealthMeta>("/subtitles/recent")
@@ -358,6 +316,7 @@ export default function SubtitlesPage() {
   const [recentLoading, setRecentLoading] = useState(
     () => peekApiCache<{ items: SubtitleCandidate[] }>("/subtitles/recent") === undefined,
   );
+  const [recentRetrying, setRecentRetrying] = useState(false);
 
   const [cancelTarget, setCancelTarget] = useState<SubtitleRequestItem | null>(null);
   const [hasOpenedCancel, setHasOpenedCancel] = useState(false);
@@ -532,6 +491,7 @@ export default function SubtitlesPage() {
   const handleManualRefresh = async () => {
     if (refreshing) return;
     setRefreshing(true);
+    announce(t("common.pullRefreshing", { defaultValue: "Refreshing…" }), "polite");
     try {
       await refreshActiveView();
     } finally {
@@ -624,6 +584,7 @@ export default function SubtitlesPage() {
   const fetchRecent = useCallback(async (forceOrSignal?: boolean | AbortSignal) => {
     const force = forceOrSignal === true;
     const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
+    if (force) setRecentRetrying(true);
     try {
       const res = await api.recentSubtitles(force || signal ? { force, signal } : undefined);
       if (signal?.aborted) return;
@@ -635,6 +596,7 @@ export default function SubtitlesPage() {
       /* Recent watched quick-pick is supplementary. */
     } finally {
       if (!signal?.aborted) setRecentLoading(false);
+      if (force) setRecentRetrying(false);
     }
   }, []);
 
@@ -791,6 +753,7 @@ export default function SubtitlesPage() {
 
   const chooseFromUi = useCallback(
     (candidate: SubtitleCandidate) => {
+      if (offlineRef.current) return;
       captureTrigger();
       lastSelectedKeyRef.current = candidate.key;
       choose(candidate);
@@ -1118,7 +1081,10 @@ export default function SubtitlesPage() {
 
   const showUnifiedUnconfigured = !configured && mine !== null && allRequests.length === 0;
   const mineMaintenance = useMemo(() => mine?.maintenance ?? [], [mine]);
-  const mineDegraded = useMemo(() => mine?.degraded ?? {}, [mine]);
+  const mineDegraded = useMemo(
+    () => excludeMaintenanceFromDegraded(mine?.degraded ?? {}, mineMaintenance),
+    [mine, mineMaintenance],
+  );
   const mineRetryAfter =
     typeof mine?.retry_after === "number" && mine.retry_after > 0 ? mine.retry_after : null;
   const hasMineMaintenance = mineMaintenance.length > 0;
@@ -1131,26 +1097,53 @@ export default function SubtitlesPage() {
     () => formatServiceNames(mineDegraded, isAdmin, t),
     [mineDegraded, isAdmin, t],
   );
+  const effectiveSearchDegraded = useMemo(
+    () => excludeMaintenanceFromDegraded(searchDegraded, searchMaintenance),
+    [searchDegraded, searchMaintenance],
+  );
   const hasSearchMaintenance = searchMaintenance.length > 0;
-  const hasSearchDegraded = Object.keys(searchDegraded).length > 0;
+  const hasSearchDegraded = Object.keys(effectiveSearchDegraded).length > 0;
   const searchMaintenanceServices = useMemo(
     () => formatServiceNames(searchMaintenance, isAdmin, t),
     [searchMaintenance, isAdmin, t],
   );
   const searchDegradedServices = useMemo(
-    () => formatServiceNames(searchDegraded, isAdmin, t),
-    [searchDegraded, isAdmin, t],
+    () => formatServiceNames(effectiveSearchDegraded, isAdmin, t),
+    [effectiveSearchDegraded, isAdmin, t],
+  );
+  const effectiveRecentDegraded = useMemo(
+    () => excludeMaintenanceFromDegraded(recentDegraded, recentMaintenance),
+    [recentDegraded, recentMaintenance],
   );
   const hasRecentMaintenance = recentMaintenance.length > 0;
-  const hasRecentDegraded = Object.keys(recentDegraded).length > 0;
+  const hasRecentDegraded = Object.keys(effectiveRecentDegraded).length > 0;
   const recentMaintenanceServices = useMemo(
     () => formatServiceNames(recentMaintenance, isAdmin, t),
     [recentMaintenance, isAdmin, t],
   );
   const recentDegradedServices = useMemo(
-    () => formatServiceNames(recentDegraded, isAdmin, t),
-    [recentDegraded, isAdmin, t],
+    () => formatServiceNames(effectiveRecentDegraded, isAdmin, t),
+    [effectiveRecentDegraded, isAdmin, t],
   );
+  const recentBanner = resolveStatusBanner({
+    hasMaintenance: hasRecentMaintenance,
+    hasDegraded: hasRecentDegraded,
+    maintenanceServices: recentMaintenanceServices,
+    degradedServices: recentDegradedServices,
+    maintenanceMessage: t("requests.statusBanner.maintenance", {
+      services: recentMaintenanceServices,
+    }),
+    maintenanceSubmessage: t("requests.statusBanner.showingAvailable"),
+    degradedMessage: t("requests.statusBanner.degraded", {
+      services: recentDegradedServices,
+    }),
+    degradedSubmessage: t("requests.statusBanner.showingAvailable"),
+    mixedMessage: t("requests.statusBanner.mixed", {
+      maintenance: recentMaintenanceServices,
+      degraded: recentDegradedServices,
+    }),
+    mixedSubmessage: t("requests.statusBanner.showingAvailable"),
+  });
   const retrySearch = useCallback(() => {
     skipNextDebounceRef.current = null;
     setSearchNonce((n) => n + 1);
@@ -1213,12 +1206,13 @@ export default function SubtitlesPage() {
         back={selected ? { label: t("subtitles.back"), onClick: closeSelection } : undefined}
         backButtonRef={backButtonRef}
         trailing={
-          // Touch screens pull the list down to refresh instead.
-          isTouchDevice() ? undefined : (
-            <BarButton label={t("requests.refresh")} onClick={() => void handleManualRefresh()}>
-              <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
-            </BarButton>
-          )
+          <BarButton
+            label={t("requests.refresh")}
+            busy={refreshing}
+            onClick={() => void handleManualRefresh()}
+          >
+            <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
+          </BarButton>
         }
       >
         {!selected && (
@@ -1237,8 +1231,11 @@ export default function SubtitlesPage() {
                 ref={searchInputRef}
                 initialValue={committedQuery}
                 searching={searching}
+                offline={offline}
                 debounceMs={400}
-                placeholder={t("subtitles.searchPlaceholder")}
+                placeholder={
+                  offline ? t("subtitles.offlinePlaceholder") : t("subtitles.searchPlaceholder")
+                }
                 clearLabel={t("subtitles.clear")}
                 className="mt-4"
                 onHasQueryChange={handleHasQueryChange}
@@ -1353,26 +1350,24 @@ export default function SubtitlesPage() {
               <div className="mb-2.5">
                 <h2 className="section-title mb-0">{t("subtitles.recentTitle")}</h2>
                 <p className="mt-0.5 text-footnote text-label-2">{t("subtitles.recentSub")}</p>
+                {offline && (
+                  <p
+                    id={recentOfflineGuard.hintId}
+                    className="mt-1 text-footnote font-medium text-warning"
+                  >
+                    {recentOfflineGuard.hintText}
+                  </p>
+                )}
               </div>
               {recentItems.length > 0 ? (
                 <div className="space-y-3">
-                  {hasRecentMaintenance && (
+                  {recentBanner && (
                     <ServiceStatusNotice
-                      kind="maintenance"
+                      kind={recentBanner.kind}
                       variant="banner"
-                      message={t("subtitles.recentMaintenanceBanner", {
-                        services: recentMaintenanceServices,
-                      })}
-                      onRetry={() => void fetchRecent(true)}
-                    />
-                  )}
-                  {hasRecentDegraded && (
-                    <ServiceStatusNotice
-                      kind="degraded"
-                      variant="banner"
-                      message={t("subtitles.recentDegradedBanner", {
-                        services: recentDegradedServices,
-                      })}
+                      message={recentBanner.message}
+                      submessage={recentBanner.submessage}
+                      retrying={recentRetrying}
                       onRetry={() => void fetchRecent(true)}
                     />
                   )}
@@ -1385,10 +1380,15 @@ export default function SubtitlesPage() {
                             else candidateButtonRefs.current.delete(item.key);
                           }}
                           type="button"
-                          onMouseEnter={prefetchSubtitlePicker}
-                          onFocus={prefetchSubtitlePicker}
+                          {...recentOfflineGuard.getActionProps()}
+                          onMouseEnter={offline ? undefined : prefetchSubtitlePicker}
+                          onFocus={offline ? undefined : prefetchSubtitlePicker}
                           onClick={() => chooseFromUi(item)}
-                          className="row row-press gap-3.5 py-2.5"
+                          className={
+                            offline
+                              ? "row cursor-not-allowed gap-3.5 py-2.5 opacity-50"
+                              : "row row-press gap-3.5 py-2.5"
+                          }
                         >
                           <Poster src={item.poster} className="h-14 w-9 rounded-md" />
                           <span className="min-w-0 flex-1">
@@ -1404,7 +1404,11 @@ export default function SubtitlesPage() {
                                 .join(" · ")}
                             </span>
                           </span>
-                          <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
+                          <ChevronRight
+                            className={`h-5 w-5 shrink-0 text-label-3 ${
+                              offline ? "opacity-40" : ""
+                            }`}
+                          />
                         </button>
                       </li>
                     ))}
@@ -1623,6 +1627,7 @@ export default function SubtitlesPage() {
                 <StaggerItem key={r.batch_id ?? r.id} index={index}>
                   <RequestCard
                     request={r}
+                    offline={offline}
                     retrying={retryingId === r.id}
                     onRetry={handleRetryRequest}
                     onCancel={handleCancelRequest}
@@ -1690,13 +1695,14 @@ export default function SubtitlesPage() {
             {activeSheetRequest && (
               <div className="flex flex-col gap-2.5 pt-1">
                 {offline && (
-                  <p id={sheetOfflineHintId} className="px-1 text-footnote text-label-2">
-                    {t("requests.offlineAction")}
+                  <p id={sheetOfflineGuard.hintId} className="px-1 text-footnote text-label-2">
+                    {sheetOfflineGuard.hintText}
                   </p>
                 )}
                 {activeSheetIsFailure && (
                   <button
                     type="button"
+                    {...sheetOfflineGuard.getActionProps()}
                     onClick={() => {
                       const target = activeSheetRequest;
                       closeCardActions();
@@ -1710,9 +1716,7 @@ export default function SubtitlesPage() {
                 )}
                 <button
                   type="button"
-                  disabled={offline}
-                  title={offlineActionHint}
-                  aria-describedby={offline ? sheetOfflineHintId : undefined}
+                  {...sheetOfflineGuard.getActionProps()}
                   onClick={() => {
                     const target = activeSheetRequest;
                     closeCardActions();
@@ -1728,9 +1732,7 @@ export default function SubtitlesPage() {
                 {activeSheetCanCancel && (
                   <button
                     type="button"
-                    disabled={offline}
-                    title={offlineActionHint}
-                    aria-describedby={offline ? sheetOfflineHintId : undefined}
+                    {...sheetOfflineGuard.getActionProps()}
                     onClick={() => {
                       const target = activeSheetRequest;
                       closeCardActions();
@@ -1872,8 +1874,9 @@ export async function resolveRetryEpisodeNumbers(
     .map((e) => e.episode as number);
 }
 
-const RequestCard = memo(function RequestCard({
+export const RequestCard = memo(function RequestCard({
   request,
+  offline: offlineOverride,
   retrying = false,
   onRetry,
   onCancel,
@@ -1882,6 +1885,7 @@ const RequestCard = memo(function RequestCard({
   onOpenActions,
 }: {
   request: SubtitleRequestItem;
+  offline?: boolean;
   retrying?: boolean;
   onRetry: (req: SubtitleRequestItem) => void;
   onCancel: (req: SubtitleRequestItem) => void;
@@ -1899,9 +1903,8 @@ const RequestCard = memo(function RequestCard({
         ? Math.round((request.done / request.total) * 100)
         : 0;
   const canCancel = request.can_cancel ?? working;
-  const { offline } = useAuth();
-  const offlineHintId = useId();
-  const offlineHint = offline ? t("requests.offlineAction") : undefined;
+  const offlineGuard = useOfflineActionGuard({ offline: offlineOverride });
+  const { offline } = offlineGuard;
 
   const scope = request.whole_show
     ? t("subtitles.wholeShow")
@@ -2096,8 +2099,8 @@ const RequestCard = memo(function RequestCard({
       {(canCancel || hasProblem) && (
         <div className="mt-3 flex flex-wrap items-stretch gap-2 border-t border-sep pt-3">
           {offline && (
-            <span id={offlineHintId} className="sr-only">
-              {t("requests.offlineAction")}
+            <span id={offlineGuard.hintId} className="sr-only">
+              {offlineGuard.hintText}
             </span>
           )}
           {hasProblem ? (
@@ -2105,9 +2108,7 @@ const RequestCard = memo(function RequestCard({
               {isFailure ? (
                 <button
                   type="button"
-                  disabled={retrying || offline}
-                  title={offlineHint}
-                  aria-describedby={offline ? offlineHintId : undefined}
+                  {...offlineGuard.getActionProps(retrying)}
                   onClick={() => onRetry(request)}
                   aria-label={`${t("common.retry")} — ${request.title}`}
                   className="btn btn-filled btn-wrap min-w-0 flex-1 gap-1.5 px-4"
@@ -2122,6 +2123,7 @@ const RequestCard = memo(function RequestCard({
               ) : (
                 <button
                   type="button"
+                  {...offlineGuard.getActionProps()}
                   onClick={() => onAskAi(request)}
                   className="btn btn-tinted btn-wrap min-w-0 flex-1 gap-1.5 px-4"
                 >
@@ -2144,9 +2146,7 @@ const RequestCard = memo(function RequestCard({
           ) : canCancel ? (
             <button
               type="button"
-              disabled={offline}
-              title={offlineHint}
-              aria-describedby={offline ? offlineHintId : undefined}
+              {...offlineGuard.getActionProps()}
               onClick={() => onCancel(request)}
               className="btn btn-destructive btn-wrap gap-1.5 px-4"
             >
