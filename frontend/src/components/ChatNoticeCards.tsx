@@ -1,8 +1,8 @@
 import type { Ref } from "react";
 import { useTranslation } from "react-i18next";
-import { Link } from "react-router-dom";
 
 import type { PlaybackCheckupIssue, UserEscalation } from "../api";
+import { ChatLink } from "./ChatNavigationContext";
 import { ChevronDown, ChevronRight, LightbulbIcon, SparklesIcon, XIcon } from "./Icons";
 
 export function buildCheckupTranslationParams(checkup: PlaybackCheckupIssue) {
@@ -191,7 +191,7 @@ export function PlaybackCheckupNoticeCard({
             />
           </button>
         )}
-        <Link
+        <ChatLink
           to={`/guides/${checkup.guide_id}`}
           className={
             isDesktop
@@ -203,7 +203,7 @@ export function PlaybackCheckupNoticeCard({
         >
           <span className="min-w-0">{t("home.checkup.openGuide")}</span>
           <ChevronRight className="h-3.5 w-3.5 shrink-0" />
-        </Link>
+        </ChatLink>
       </div>
     </>
   );

@@ -199,6 +199,11 @@ let server;
 let ChatRouterBridge;
 let ErrorBoundary;
 let i18n;
+let Markdown;
+let ChatLink;
+let useChatNavigation;
+let normalizeBasename;
+let resolveChatHref;
 
 before(async () => {
   server = await createServer({
@@ -208,14 +213,21 @@ before(async () => {
     optimizeDeps: { noDiscovery: true },
     appType: "custom",
   });
-  const [appMod, boundaryMod, i18nMod] = await Promise.all([
+  const [appMod, boundaryMod, i18nMod, markdownMod, chatNavMod] = await Promise.all([
     server.ssrLoadModule("/src/App.tsx"),
     server.ssrLoadModule("/src/components/ErrorBoundary.tsx"),
     server.ssrLoadModule("/src/i18n.ts"),
+    server.ssrLoadModule("/src/components/Markdown.tsx"),
+    server.ssrLoadModule("/src/components/ChatNavigationContext.tsx"),
   ]);
   ChatRouterBridge = appMod.ChatRouterBridge;
   ErrorBoundary = boundaryMod.default;
   i18n = i18nMod.default;
+  Markdown = markdownMod.default;
+  ChatLink = chatNavMod.ChatLink;
+  useChatNavigation = chatNavMod.useChatNavigation;
+  normalizeBasename = chatNavMod.normalizeBasename;
+  resolveChatHref = chatNavMod.resolveChatHref;
   await i18n.changeLanguage("en");
 });
 
@@ -601,5 +613,364 @@ describe("App.tsx, Chat.tsx, and main.tsx router bridge wiring", () => {
       "App.tsx must use an onChat-derived resetKey and render ChatRouterBridge",
     );
     assert.match(mainSrc, /<BrowserRouter\b/, "main.tsx must keep <BrowserRouter> unchanged");
+  });
+
+  it("prevents direct Link or useNavigate value imports from returning to the ChatPage subtree", () => {
+    const guardedFiles = [
+      "src/pages/Chat.tsx",
+      "src/components/ChatWidgets.tsx",
+      "src/components/ChatNoticeCards.tsx",
+      "src/components/MobileChatNoticeSlot.tsx",
+      "src/components/Markdown.tsx",
+    ];
+    for (const relPath of guardedFiles) {
+      const src = fs.readFileSync(path.join(frontendDir, relPath), "utf-8");
+      const codeOnly = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+      assert.doesNotMatch(
+        codeOnly,
+        /import\s+(?!type\b)[^;]*\b(?:Link|useNavigate)\b[^;]*from\s+["']react-router-dom["']/,
+        `${relPath} must not import Link or useNavigate from react-router-dom`,
+      );
+      assert.doesNotMatch(
+        codeOnly,
+        /<Link\b/,
+        `${relPath} must use ChatLink instead of React Router <Link>`,
+      );
+      assert.doesNotMatch(
+        codeOnly,
+        /\buseNavigate\s*\(/,
+        `${relPath} must use ChatNavigationContext instead of calling useNavigate()`,
+      );
+    }
+  });
+});
+
+function findElementsByTag(root, tagName) {
+  const target = tagName.toUpperCase();
+  const matches = [];
+  const stack = [root];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node) continue;
+    if (node.nodeType === 1 && node.tagName === target) {
+      matches.push(node);
+    }
+    if (Array.isArray(node.childNodes)) {
+      for (let i = node.childNodes.length - 1; i >= 0; i -= 1) {
+        stack.push(node.childNodes[i]);
+      }
+    }
+  }
+  return matches;
+}
+
+function getReactProps(el) {
+  const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
+  return key ? el[key] : null;
+}
+
+function invokeReactClick(el, init = {}) {
+  const props = getReactProps(el);
+  assert.ok(props && typeof props.onClick === "function", "Expected element to have React onClick prop");
+  let defaultPrevented = Boolean(init.defaultPrevented);
+  const event = {
+    button: 0,
+    metaKey: false,
+    ctrlKey: false,
+    shiftKey: false,
+    altKey: false,
+    ...init,
+    get defaultPrevented() {
+      return defaultPrevented;
+    },
+    preventDefault() {
+      defaultPrevented = true;
+    },
+  };
+  props.onClick(event);
+  return event;
+}
+
+describe("ChatNavigationContext, Markdown, and ChatLink isolation and behavior", () => {
+  it("records zero renders in hidden Markdown and ChatLink during non-chat routes and active query updates", async () => {
+    let markdownRenders = 0;
+    let chatLinkRenders = 0;
+    const seenContextValues = new Set();
+
+    const origMarkdownRender = Markdown.type;
+    const origChatLinkRender = ChatLink.render;
+
+    Markdown.type = function TrackedMarkdown(props) {
+      markdownRenders += 1;
+      return origMarkdownRender(props);
+    };
+    ChatLink.render = function TrackedChatLink(props, ref) {
+      chatLinkRenders += 1;
+      return origChatLinkRender(props, ref);
+    };
+
+    const ContextProbe = memo(function ContextProbe() {
+      const ctx = useChatNavigation();
+      seenContextValues.add(ctx);
+      return React.createElement(
+        "div",
+        null,
+        React.createElement(
+          Markdown,
+          { compact: true },
+          "See [Apple TV Guide](/guides/apple-tv) or jump to [details](#details).",
+        ),
+        React.createElement(
+          ChatLink,
+          { to: "/guides/remote-quality", className: "guide-cta" },
+          "Open guide",
+        ),
+      );
+    });
+
+    const BridgedChatWithContent = memo(function BridgedChatWithContent({ location }) {
+      return React.createElement(
+        "div",
+        { "data-search": location.search },
+        React.createElement(ContextProbe),
+      );
+    });
+
+    const controls = { navigate: null, setSearchParams: null, location: null };
+
+    function Harness() {
+      const location = useLocation();
+      const navigate = useNavigate();
+      const [, setSearchParams] = useSearchParams();
+      controls.navigate = navigate;
+      controls.setSearchParams = setSearchParams;
+      controls.location = location;
+
+      return React.createElement(ChatRouterBridge, {
+        active: location.pathname === "/",
+        ChatComponent: BridgedChatWithContent,
+        basename: "/hub/",
+      });
+    }
+
+    const mounted = await mountInRoot(
+      React.createElement(
+        MemoryRouter,
+        {
+          initialEntries: ["/"],
+          future: { v7_startTransition: true, v7_relativeSplatPath: true },
+        },
+        React.createElement(Harness),
+      ),
+    );
+
+    try {
+      assert.equal(markdownRenders, 1);
+      assert.equal(chatLinkRenders, 1);
+      assert.equal(seenContextValues.size, 1);
+
+      // Active query-parameter updates on "/" must not re-render Markdown or ChatLink
+      // or change the ChatNavigationContext identity.
+      await act(async () => {
+        controls.setSearchParams({ chat: "42" });
+      });
+      await act(async () => {
+        controls.setSearchParams({ chat: "99", focus: "latest" });
+      });
+      assert.equal(markdownRenders, 1, "Active query updates on / must not re-render Markdown");
+      assert.equal(chatLinkRenders, 1, "Active query updates on / must not re-render ChatLink");
+      assert.equal(seenContextValues.size, 1, "ChatNavigationContext identity must stay stable");
+
+      // Leave "/" for "/requests" (active: true -> false)
+      await act(async () => {
+        controls.navigate("/requests");
+      });
+      const mdAfterLeave = markdownRenders;
+      const linkAfterLeave = chatLinkRenders;
+
+      // Non-chat navigations and query updates while active={false}
+      await act(async () => {
+        controls.navigate("/guides/apple-tv");
+      });
+      await act(async () => {
+        controls.navigate("/requests?status=pending");
+      });
+      await act(async () => {
+        controls.setSearchParams({ status: "approved" });
+      });
+      await act(async () => {
+        controls.navigate("/account");
+      });
+
+      assert.equal(
+        markdownRenders - mdAfterLeave,
+        0,
+        "Hidden Markdown must record 0 renders on non-chat route/query updates",
+      );
+      assert.equal(
+        chatLinkRenders - linkAfterLeave,
+        0,
+        "Hidden ChatLink must record 0 renders on non-chat route/query updates",
+      );
+      assert.equal(seenContextValues.size, 1);
+    } finally {
+      Markdown.type = origMarkdownRender;
+      ChatLink.render = origChatLinkRender;
+      await mounted.unmount();
+    }
+  });
+
+  it("resolves basename hrefs, performs SPA navigation on primary clicks, and respects modifier/middle clicks and ref forwarding", async () => {
+    const linkRef = React.createRef();
+    const controls = { location: null, historyMoves: 0 };
+
+    const ChatWithLinks = memo(function ChatWithLinks() {
+      return React.createElement(
+        "div",
+        null,
+        React.createElement(
+          Markdown,
+          { compact: true },
+          "Check [Apple TV](/guides/apple-tv) and [Section](#details).",
+        ),
+        React.createElement(
+          ChatLink,
+          {
+            ref: linkRef,
+            to: "/guides/subtitles",
+            "aria-label": "Open subtitles guide",
+            className: "btn-guide",
+            replace: true,
+          },
+          "Subtitles Guide",
+        ),
+        React.createElement(
+          ChatLink,
+          {
+            to: "/guides/blank",
+            target: "_blank",
+          },
+          "External Target",
+        ),
+      );
+    });
+
+    function Harness() {
+      const location = useLocation();
+      controls.location = location;
+      return React.createElement(ChatRouterBridge, {
+        active: location.pathname === "/",
+        ChatComponent: ChatWithLinks,
+        basename: "/hub/",
+      });
+    }
+
+    const mounted = await mountInRoot(
+      React.createElement(
+        MemoryRouter,
+        {
+          initialEntries: ["/"],
+          future: { v7_startTransition: true, v7_relativeSplatPath: true },
+        },
+        React.createElement(Harness),
+      ),
+    );
+
+    try {
+      const anchors = findElementsByTag(mounted.container, "a");
+      assert.equal(anchors.length, 4);
+
+      const [mdGuideAnchor, mdHashAnchor, chatLinkAnchor, blankAnchor] = anchors;
+
+      // Basename href resolution
+      assert.equal(mdGuideAnchor.getAttribute("href"), "/hub/guides/apple-tv");
+      assert.equal(mdHashAnchor.getAttribute("href"), "#details");
+      assert.equal(chatLinkAnchor.getAttribute("href"), "/hub/guides/subtitles");
+      assert.equal(chatLinkAnchor.getAttribute("aria-label"), "Open subtitles guide");
+      assert.equal(chatLinkAnchor.className, "btn-guide");
+      assert.equal(linkRef.current, chatLinkAnchor);
+      assert.equal(blankAnchor.getAttribute("target"), "_blank");
+
+      // Modifier clicks and middle click must NOT call preventDefault() or navigate
+      const nonInterceptCases = [
+        { metaKey: true },
+        { ctrlKey: true },
+        { shiftKey: true },
+        { altKey: true },
+        { button: 1 },
+        { defaultPrevented: true },
+      ];
+      for (const init of nonInterceptCases) {
+        const mdEv = invokeReactClick(mdGuideAnchor, init);
+        if (!init.defaultPrevented) {
+          assert.equal(mdEv.defaultPrevented, false, `Markdown link should not intercept ${JSON.stringify(init)}`);
+        }
+        assert.equal(controls.location.pathname, "/");
+
+        const clEv = invokeReactClick(chatLinkAnchor, init);
+        if (!init.defaultPrevented) {
+          assert.equal(clEv.defaultPrevented, false, `ChatLink should not intercept ${JSON.stringify(init)}`);
+        }
+        assert.equal(controls.location.pathname, "/");
+      }
+
+      // target="_blank" must NOT be intercepted
+      const blankEv = invokeReactClick(blankAnchor);
+      assert.equal(blankEv.defaultPrevented, false);
+      assert.equal(controls.location.pathname, "/");
+
+      // Primary unmodified left click on Markdown internal link navigates SPA-style
+      let mdClickEv;
+      await act(async () => {
+        mdClickEv = invokeReactClick(mdGuideAnchor);
+      });
+      assert.equal(mdClickEv.defaultPrevented, true);
+      assert.equal(controls.location.pathname, "/guides/apple-tv");
+
+      // Primary unmodified left click on ChatLink navigates SPA-style (with replace: true)
+      let clClickEv;
+      await act(async () => {
+        clClickEv = invokeReactClick(chatLinkAnchor);
+      });
+      assert.equal(clClickEv.defaultPrevented, true);
+      assert.equal(controls.location.pathname, "/guides/subtitles");
+    } finally {
+      await mounted.unmount();
+    }
+  });
+
+  it("falls back cleanly to native anchor navigation outside ChatNavigationContext and normalizes basenames", async () => {
+    assert.equal(normalizeBasename("/"), "");
+    assert.equal(normalizeBasename("/hub/"), "/hub");
+    assert.equal(normalizeBasename("hub/"), "/hub");
+    assert.equal(resolveChatHref("/guides/apple-tv", "/hub/"), "/hub/guides/apple-tv");
+    assert.equal(resolveChatHref("/hub/guides/apple-tv", "/hub/"), "/hub/guides/apple-tv");
+    assert.equal(resolveChatHref("#section", "/hub/"), "#section");
+    assert.equal(
+      resolveChatHref({ pathname: "/guides/apple-tv", search: "?step=2", hash: "#top" }, "/hub"),
+      "/hub/guides/apple-tv?step=2#top",
+    );
+
+    const mounted = await mountInRoot(
+      React.createElement(
+        "div",
+        null,
+        React.createElement(Markdown, null, "Visit [Guides](/guides/plex)."),
+        React.createElement(ChatLink, { to: "/guides/subtitles" }, "Subtitles"),
+      ),
+    );
+
+    try {
+      const [mdAnchor, clAnchor] = findElementsByTag(mounted.container, "a");
+      assert.equal(mdAnchor.getAttribute("href"), "/guides/plex");
+      assert.equal(clAnchor.getAttribute("href"), "/guides/subtitles");
+
+      const mdEv = invokeReactClick(mdAnchor);
+      const clEv = invokeReactClick(clAnchor);
+      assert.equal(mdEv.defaultPrevented, false);
+      assert.equal(clEv.defaultPrevented, false);
+    } finally {
+      await mounted.unmount();
+    }
   });
 });

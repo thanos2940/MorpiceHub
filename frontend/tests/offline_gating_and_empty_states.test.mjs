@@ -181,9 +181,11 @@ test("Requests RequestCard disables Report to owner, Cancel, Search Now, and Rem
       assert.ok(btn.includes("aria-describedby="), `"${label}" must carry aria-describedby (${lang})`);
     }
 
-    // Ask Assistant stays available: Chat keeps the question as a draft
+    // Ask Assistant is also disabled offline via useOfflineActionGuard
     const offlineAsk = queuedButtons.find((b) => b.includes(i18n.t("requests.askAssistant")));
-    assert.ok(offlineAsk && !offlineAsk.includes("disabled"), `Ask Assistant stays enabled offline (${lang})`);
+    assert.ok(offlineAsk && offlineAsk.includes("disabled"), `Ask Assistant must be disabled offline (${lang})`);
+    assert.ok(offlineAsk.includes(`title="${hint}"`), `Ask Assistant must carry offlineAction title (${lang})`);
+    assert.ok(offlineAsk.includes("aria-describedby="), `Ask Assistant must carry aria-describedby (${lang})`);
 
     // 3. Completed card: Watch on Plex & Subtitles links remain active; Remove from watchlist disabled with hint
     const completedHtml = await renderRequestCard(
@@ -284,13 +286,14 @@ test("Requests.tsx and Subtitles.tsx gate overflow sheets, load older buttons, a
   // Requests.tsx passes offline to LazyLeavingSoonTab
   assert.match(requestsSrc, /<LazyLeavingSoonTab[\s\S]*?offline=\{offline\}/);
 
-  // Requests.tsx disables both Load older requests buttons when loadingMore || offline
-  const loadOlderDisabledMatches = requestsSrc.match(/disabled=\{loadingMore \|\| offline\}/g) ?? [];
+  // Requests.tsx disables both Load older requests buttons via useOfflineActionGuard(loadingMore)
+  const loadOlderDisabledMatches =
+    requestsSrc.match(/loadOlderOfflineGuard\.getActionProps\(loadingMore\)/g) ?? [];
   assert.equal(loadOlderDisabledMatches.length, 2, "Both Load older requests buttons must disable on loadingMore || offline");
 
-  // Requests.tsx disables overflow sheet mutating actions and renders offlineAction hint
-  assert.match(requestsSrc, /disabled=\{activeSheetRemovingWatchlist \|\| offline\}/);
-  assert.match(requestsSrc, /activeSheetShowCancel\s*\?\s*\(\s*<button[\s\S]*?disabled=\{offline\}/);
+  // Requests.tsx disables overflow sheet mutating actions via sheetOfflineGuard and renders offlineAction hint
+  assert.match(requestsSrc, /sheetOfflineGuard\.getActionProps\(activeSheetRemovingWatchlist\)/);
+  assert.match(requestsSrc, /activeSheetShowCancel\s*\?\s*\(\s*<button[\s\S]*?sheetOfflineGuard\.getActionProps\(\)/);
   assert.match(requestsSrc, /offline && \(activeSheetShowRemoveWatchlist \|\| activeSheetShowCancel\)/);
 
   // Requests.tsx uncached offline empty state renders offlineEmptyTitle + offlineEmptyBlurb without Search CTA
@@ -303,18 +306,17 @@ test("Requests.tsx and Subtitles.tsx gate overflow sheets, load older buttons, a
   assert.match(subtitlesSrc, /title=\{t\("subtitles\.offlineEmptyTitle"\)\}/);
   assert.match(subtitlesSrc, /blurb=\{t\("subtitles\.offlineEmptyBlurb"\)\}/);
 
-  // Subtitles.tsx disables Retry and Cancel request in RequestCard; Ask AI saves a
-  // draft offline, and More actions only opens the sheet that holds it
+  // Subtitles.tsx disables Retry, Ask AI, and Cancel request in RequestCard via useOfflineActionGuard
   const cardSlice = subtitlesSrc.slice(subtitlesSrc.indexOf("{(canCancel || hasProblem) && ("));
-  assert.match(cardSlice, /disabled=\{retrying \|\| offline\}/);
-  const cardOfflineDisabled = cardSlice.match(/disabled=\{offline\}/g) ?? [];
-  assert.equal(cardOfflineDisabled.length, 1, "Cancel request in Subtitles RequestCard must disable offline");
+  assert.match(cardSlice, /offlineGuard\.getActionProps\(retrying\)/);
+  const cardOfflineDisabled = cardSlice.match(/offlineGuard\.getActionProps\(\)/g) ?? [];
+  assert.equal(cardOfflineDisabled.length, 2, "Ask AI and Cancel request in Subtitles RequestCard must disable offline");
 
-  // Subtitles.tsx disables Message owner and Cancel in the overflow sheet offline and displays requests.offlineAction
+  // Subtitles.tsx disables Ask AI, Message owner, and Cancel in the overflow sheet offline and displays hintText
   const sheetStart = subtitlesSrc.indexOf("{activeSheetRequest && (");
   const sheetEnd = subtitlesSrc.indexOf("</Sheet>", sheetStart);
   const sheetSlice = subtitlesSrc.slice(sheetStart, sheetEnd);
-  const sheetOfflineDisabled = sheetSlice.match(/disabled=\{offline\}/g) ?? [];
-  assert.equal(sheetOfflineDisabled.length, 2, "Message owner and Cancel request in Subtitles overflow sheet must disable offline");
-  assert.ok(sheetSlice.includes('t("requests.offlineAction")'), "Subtitles overflow sheet must display requests.offlineAction when offline");
+  const sheetOfflineDisabled = sheetSlice.match(/sheetOfflineGuard\.getActionProps\(\)/g) ?? [];
+  assert.equal(sheetOfflineDisabled.length, 3, "Ask AI, Message owner, and Cancel request in Subtitles overflow sheet must disable offline");
+  assert.ok(sheetSlice.includes("sheetOfflineGuard.hintText"), "Subtitles overflow sheet must display offline hint when offline");
 });

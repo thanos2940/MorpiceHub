@@ -417,23 +417,6 @@ class TautulliClient(ServiceClient):
         self._record_failed_root_discovery(base)
         return None
 
-    async def _try_discover_http_root(
-        self,
-        failed_base_url: str | None = None,
-        *,
-        deadline: float | None = None,
-    ) -> str | None:
-        """Probe the configured base URL for a same-origin HTTP root redirect.
-
-        Returns a validated candidate base URL without mutating ``self.base_url``
-        so callers can verify ``/api/v2`` before committing the new root.
-        """
-        async with self._root_lock:
-            return await self._discover_http_root_locked(
-                failed_base_url,
-                deadline=deadline,
-            )
-
     async def _retry_command_after_root_discovery(
         self,
         failed_base_url: str | None,

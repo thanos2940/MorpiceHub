@@ -1324,6 +1324,37 @@ async def check_media(
     breaker_labels: list[str] = []
     breaker_errors: list[CircuitBreakerOpenError] = []
 
+    def _consume_lookup_outcome(
+        outcome: Any,
+        log_prefix: str,
+        label_en: str,
+        label_el: str,
+        error_label: str | None = None,
+    ) -> tuple[bool, Any]:
+        if isinstance(outcome, ServiceMaintenanceError):
+            log.info("%s skipped for %r: service in maintenance mode", log_prefix, title)
+            maintenance_errors.append(outcome)
+            maintenance_labels.append(label_el if el else label_en)
+            return False, None
+        if isinstance(outcome, CircuitBreakerOpenError):
+            log.info(
+                "%s skipped for %r: circuit breaker open (retry in %ds)",
+                log_prefix,
+                title,
+                outcome.retry_after,
+            )
+            breaker_errors.append(outcome)
+            breaker_labels.append(label_el if el else label_en)
+            return False, None
+        if isinstance(outcome, IntegrationError):
+            log.warning("%s failed for %r: %s", log_prefix, title, outcome)
+            if error_label is not None:
+                errors.append(error_label)
+            return False, None
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return True, outcome
+
     want_radarr = media_type in (None, "movie") and radarr.configured
     want_sonarr = media_type in (None, "show") and sonarr.configured
     want_plex = plex.configured
@@ -1345,75 +1376,39 @@ async def check_media(
 
     radarr_ok = False
     if want_radarr:
-        radarr_res = outcomes["radarr"]
-        if isinstance(radarr_res, ServiceMaintenanceError):
-            log.info("Radarr lookup skipped for %r: service in maintenance mode", title)
-            maintenance_errors.append(radarr_res)
-            maintenance_labels.append("η διαχείριση ταινιών" if el else "the movie manager")
-        elif isinstance(radarr_res, CircuitBreakerOpenError):
-            log.info(
-                "Radarr lookup skipped for %r: circuit breaker open (retry in %ds)",
-                title,
-                radarr_res.retry_after,
-            )
-            breaker_errors.append(radarr_res)
-            breaker_labels.append("η διαχείριση ταινιών" if el else "the movie manager")
-        elif isinstance(radarr_res, IntegrationError):
-            log.warning("Radarr lookup failed for %r: %s", title, radarr_res)
-            errors.append("the movie manager")
-        elif isinstance(radarr_res, BaseException):
-            raise radarr_res
-        else:
-            radarr_ok = True
-            if radarr_res:
-                results.append(radarr_res)
+        radarr_ok, radarr_res = _consume_lookup_outcome(
+            outcomes["radarr"],
+            "Radarr lookup",
+            "the movie manager",
+            "η διαχείριση ταινιών",
+            "the movie manager",
+        )
+        if radarr_ok and radarr_res:
+            results.append(radarr_res)
 
     sonarr_ok = False
     if want_sonarr:
-        sonarr_res = outcomes["sonarr"]
-        if isinstance(sonarr_res, ServiceMaintenanceError):
-            log.info("Sonarr lookup skipped for %r: service in maintenance mode", title)
-            maintenance_errors.append(sonarr_res)
-            maintenance_labels.append("η διαχείριση σειρών" if el else "the series manager")
-        elif isinstance(sonarr_res, CircuitBreakerOpenError):
-            log.info(
-                "Sonarr lookup skipped for %r: circuit breaker open (retry in %ds)",
-                title,
-                sonarr_res.retry_after,
-            )
-            breaker_errors.append(sonarr_res)
-            breaker_labels.append("η διαχείριση σειρών" if el else "the series manager")
-        elif isinstance(sonarr_res, IntegrationError):
-            log.warning("Sonarr lookup failed for %r: %s", title, sonarr_res)
-            errors.append("the series manager")
-        elif isinstance(sonarr_res, BaseException):
-            raise sonarr_res
-        else:
-            sonarr_ok = True
-            if sonarr_res:
-                results.append(sonarr_res)
+        sonarr_ok, sonarr_res = _consume_lookup_outcome(
+            outcomes["sonarr"],
+            "Sonarr lookup",
+            "the series manager",
+            "η διαχείριση σειρών",
+            "the series manager",
+        )
+        if sonarr_ok and sonarr_res:
+            results.append(sonarr_res)
 
     # Plex is authoritative for anything added by hand, outside the *arrs.
     plex_hits: list[dict] = []
     if want_plex:
-        plex_res = outcomes["plex"]
-        if isinstance(plex_res, ServiceMaintenanceError):
-            log.info("Plex search skipped for %r: service in maintenance mode", title)
-            maintenance_errors.append(plex_res)
-            maintenance_labels.append("το Plex" if el else "Plex")
-        elif isinstance(plex_res, CircuitBreakerOpenError):
-            log.info(
-                "Plex search skipped for %r: circuit breaker open (retry in %ds)",
-                title,
-                plex_res.retry_after,
-            )
-            breaker_errors.append(plex_res)
-            breaker_labels.append("το Plex" if el else "Plex")
-        elif isinstance(plex_res, IntegrationError):
-            log.warning("Plex search failed for %r: %s", title, plex_res)
-        elif isinstance(plex_res, BaseException):
-            raise plex_res
-        else:
+        plex_ok, plex_res = _consume_lookup_outcome(
+            outcomes["plex"],
+            "Plex search",
+            "Plex",
+            "το Plex",
+            None,
+        )
+        if plex_ok:
             plex_hits = plex_res
 
     deferred_errors: list[IntegrationError] = [*maintenance_errors, *breaker_errors]
@@ -3094,6 +3089,8 @@ def _compact_watchlist_for_model(items: list[dict]) -> list[dict[str, Any]]:
 async def _fetch_plex_watchlist_fallback(
     ctx: ToolContext,
     token: str | None,
+    *,
+    telemetry_state: dict[str, Any] | None = None,
 ) -> list[dict]:
     """Fetch and enrich Plex Watchlist items when Pulsarr is unavailable or unlinked."""
     if not token:
@@ -3111,7 +3108,42 @@ async def _fetch_plex_watchlist_fallback(
         return []
     if not watchlist_fallback:
         return []
-    return await _call_enrich_watchlist(watchlist_fallback, user=ctx.user)
+    return await _call_enrich_watchlist(
+        watchlist_fallback,
+        user=ctx.user,
+        telemetry_state=telemetry_state,
+    )
+
+
+async def _resolve_quota_watchlist(
+    ctx: ToolContext,
+    limit_summary: dict[str, Any] | None,
+    *,
+    token: str | None = None,
+    focus_media_type: str | None = None,
+    telemetry_state: dict[str, Any] | None = None,
+) -> tuple[list[dict], dict[str, Any]]:
+    """Resolve, enrich, and package quota watchlist items with Plex fallback."""
+    raw_watchlist = list((limit_summary or {}).get("watchlist_items") or [])
+    if raw_watchlist:
+        enriched_items = await _call_enrich_watchlist(
+            raw_watchlist,
+            user=ctx.user,
+            telemetry_state=telemetry_state,
+        )
+    else:
+        resolved_token = token if token is not None else ctx.plex_token()
+        enriched_items = await _fetch_plex_watchlist_fallback(
+            ctx,
+            resolved_token,
+            telemetry_state=telemetry_state,
+        )
+    widget = _build_quota_watchlist_widget(
+        limit_summary,
+        enriched_items,
+        focus_media_type=focus_media_type,
+    )
+    return enriched_items, widget
 
 
 async def _build_pulsarr_watchlist_fallback(
@@ -3331,27 +3363,13 @@ async def get_my_requests(ctx: ToolContext) -> dict:
         degraded.setdefault("pulsarr", sanitized_partial_err)
         log.warning("Partial Pulsarr limit summary failure for %s: %s", pid, sanitized_partial_err)
 
-    raw_watchlist = list((limit_summary or {}).get("watchlist_items") or [])
-    if not raw_watchlist and token:
-        try:
-            raw_watchlist = await plex_discover.get_watchlist(token)
-        except TRANSIENT_SERVICE_ERRORS as wl_exc:
-            log.info(
-                "Plex watchlist enrichment skipped for %s: %s",
-                ctx.user.username,
-                wl_exc.public_message,
-            )
-            raw_watchlist = []
-        except IntegrationError:
-            raw_watchlist = []
-
     telemetry_state: dict[str, Any] = {}
-    enriched_items = await _call_enrich_watchlist(
-        raw_watchlist,
-        user=ctx.user,
+    enriched_items, widget = await _resolve_quota_watchlist(
+        ctx,
+        limit_summary,
+        token=token,
         telemetry_state=telemetry_state,
     )
-    widget = _build_quota_watchlist_widget(limit_summary, enriched_items)
 
     any_exceeded = bool((limit_summary or {}).get("any_exceeded"))
     if any_exceeded:
@@ -4679,16 +4697,9 @@ async def prepare_download_media(
     if library is None:
         limit_summary = await _fetch_limit_summary(ctx)
         if is_limited_for(limit_summary, resolved_type):
-            raw_watchlist = list((limit_summary or {}).get("watchlist_items") or [])
-            if not raw_watchlist and (token := ctx.plex_token()):
-                try:
-                    raw_watchlist = await plex_discover.get_watchlist(token)
-                except IntegrationError:
-                    raw_watchlist = []
-            enriched_items = await _call_enrich_watchlist(raw_watchlist, user=ctx.user)
-            widget = _build_quota_watchlist_widget(
+            _, widget = await _resolve_quota_watchlist(
+                ctx,
                 limit_summary,
-                enriched_items,
                 focus_media_type=resolved_type,
             )
             return {
@@ -4933,20 +4944,13 @@ async def prepare_request_media(
             "reset_date": meter.get("reset_date"),
             "watchlist_cap_exceeded": bool(meter.get("watchlist_cap_exceeded")),
         }
-        raw_watchlist = list((limit_summary or {}).get("watchlist_items") or [])
-        if not raw_watchlist:
-            try:
-                raw_watchlist = await plex_discover.get_watchlist(token)
-            except IntegrationError:
-                raw_watchlist = []
-        enriched_items = await _call_enrich_watchlist(raw_watchlist, user=ctx.user)
-        out["_widgets"] = [
-            _build_quota_watchlist_widget(
-                limit_summary,
-                enriched_items,
-                focus_media_type=cand_media_type,
-            )
-        ]
+        _, widget = await _resolve_quota_watchlist(
+            ctx,
+            limit_summary,
+            token=token,
+            focus_media_type=cand_media_type,
+        )
+        out["_widgets"] = [widget]
         out["quota_warning"] = confirmation["quota_warning"]
         out["note"] = _confirm_note(
             confirm_label,

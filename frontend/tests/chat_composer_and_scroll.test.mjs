@@ -36,7 +36,7 @@ test("focused .chat-composer-shell draws a 2px var(--color-focus-ring) perimeter
   );
 });
 
-test("ChatComposer placeholder wraps inside a single-cell grid instead of clipping", () => {
+test("ChatComposer placeholder wraps online and truncates offline inside a single-cell grid", () => {
   const composerStart = chatSrc.indexOf("export const ChatComposer = memo(");
   const composerEnd = chatSrc.indexOf("export const ChatHistorySidebar = memo(");
   assert.ok(composerStart !== -1 && composerEnd > composerStart, "ChatComposer block must exist");
@@ -49,19 +49,14 @@ test("ChatComposer placeholder wraps inside a single-cell grid instead of clippi
   );
 
   const placeholderMatch = composerSrc.match(
-    /\{input\.length === 0 && \([\s\S]*?<span[\s\S]*?className="([^"]+)"[\s\S]*?\{placeholderText\}/,
+    /\{input\.length === 0 && \([\s\S]*?<span[\s\S]*?className=\{`([^`]+)`\}[\s\S]*?\{placeholderText\}/,
   );
   assert.ok(placeholderMatch, "Custom placeholder span must exist");
   const placeholderClasses = placeholderMatch[1];
   assert.match(placeholderClasses, /\bcol-start-1\b/);
   assert.match(placeholderClasses, /\brow-start-1\b/);
-  assert.match(placeholderClasses, /\bwhitespace-normal\b/);
-  assert.match(placeholderClasses, /\bbreak-words\b/);
   assert.match(placeholderClasses, /\bpy-2\.5\b/);
-  assert.doesNotMatch(placeholderClasses, /\bwhitespace-nowrap\b/);
-  assert.doesNotMatch(placeholderClasses, /\boverflow-hidden\b/);
-  assert.doesNotMatch(placeholderClasses, /\btext-ellipsis\b/);
-  assert.doesNotMatch(placeholderClasses, /\btruncate\b/);
+  assert.match(placeholderClasses, /offline \? "truncate" : "whitespace-normal break-words"/);
 
   const textareaMatch = composerSrc.match(/<textarea[\s\S]*?className=\{`([^`]+)`\}/);
   assert.ok(textareaMatch, "Composer textarea must exist");
@@ -69,14 +64,22 @@ test("ChatComposer placeholder wraps inside a single-cell grid instead of clippi
   assert.match(textareaMatch[1], /\brow-start-1\b/);
 });
 
-test("ChatComposer uses a two-row mobile card collapsing to single-row at lg+ with clean focus order", () => {
+test("ChatComposer uses a two-row mobile card online, compact single-row pill offline, and clean focus order", () => {
   const composerStart = chatSrc.indexOf("export const ChatComposer = memo(");
   const composerEnd = chatSrc.indexOf("export const ChatHistorySidebar = memo(");
   assert.ok(composerStart !== -1 && composerEnd > composerStart, "ChatComposer block must exist");
   const composerSrc = chatSrc.slice(composerStart, composerEnd);
 
-  // Two-row mobile flex-col that collapses to single-row lg:flex-row on desktop
-  assert.match(composerSrc, /flex w-full flex-col gap-1\.5 rounded-\[28px\][\s\S]*?lg:flex-row lg:items-end/);
+  // Offline renders a compact single-row pill with centered single-line / bottom-aligned multiline buttons
+  assert.match(
+    composerSrc,
+    /offline[\s\S]*?flex-row gap-1\.5 \$\{isExpandedMultiline \? "items-end" : "items-center"\}/,
+  );
+  // Online preserves the two-row mobile card collapsing to single-row at lg+
+  assert.match(
+    composerSrc,
+    /flex-col gap-1\.5 px-3\.5 pb-2\.5 pt-2 lg:flex-row \$\{\s*isExpandedMultiline \? "lg:items-end" : "lg:items-center"\s*\} lg:gap-1\.5/,
+  );
   assert.match(composerSrc, /flex items-center justify-between gap-2 lg:contents/);
 
   // Keyboard focus order: textarea -> Attach -> Stream toggle -> Send/Stop.

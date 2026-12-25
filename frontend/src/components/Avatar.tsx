@@ -18,6 +18,8 @@ export function Avatar({
         alt=""
         width={size}
         height={size}
+        decoding="async"
+        {...({ fetchpriority: "low" } as Record<string, string>)}
         style={{ width: size, height: size }}
         className={`shrink-0 rounded-full object-cover ring-1 ring-white/10 ${className}`}
       />
