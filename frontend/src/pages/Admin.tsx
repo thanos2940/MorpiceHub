@@ -55,7 +55,7 @@ import {
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { BarButton, NavBar } from "../components/NavBar";
 import { PullToRefresh } from "../components/PullToRefresh";
-import { isTouchDevice } from "../utils/platform";
+import { useLiveAnnouncer } from "../components/LiveAnnouncer";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { SidebarSlot } from "../components/SidebarSlot";
 import { RowsSkeleton } from "../components/RowsSkeleton";
@@ -436,6 +436,7 @@ export default function AdminPage() {
   const replyDraftsRef = useRef<Record<number, string>>({});
   const [savingId, setSavingId] = useState<number | null>(null);
   const { showToast, dismissToast } = useToast();
+  const { announce } = useLiveAnnouncer();
   const handleTabToast = useCallback(
     (next: ToastData | null) => {
       if (next) showToast(next);
@@ -892,6 +893,7 @@ export default function AdminPage() {
   const handleManualRefresh = async () => {
     if (refreshing) return;
     setRefreshing(true);
+    announce(t("common.pullRefreshing", { defaultValue: "Refreshing…" }), "polite");
     try {
       await refreshActiveTab();
     } finally {
@@ -1436,12 +1438,13 @@ export default function AdminPage() {
         large
         back={{ label: t("nav.account"), onClick: () => navigate("/account"), desktop: false }}
         trailing={
-          // Touch screens pull the list down to refresh instead.
-          isTouchDevice() ? undefined : (
-            <BarButton label={t("requests.refresh")} onClick={() => void handleManualRefresh()}>
-              <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
-            </BarButton>
-          )
+          <BarButton
+            label={t("requests.refresh")}
+            busy={refreshing}
+            onClick={() => void handleManualRefresh()}
+          >
+            <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
+          </BarButton>
         }
       >
         {isDesktop ? (
