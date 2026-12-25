@@ -2,14 +2,18 @@ import {
   Component,
   Fragment,
   Suspense,
+  useId,
+  useRef,
   type ErrorInfo,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 
 import i18n from "i18next";
 
 import { subscribeApiTransport } from "../api";
-import { AlertIcon, Spinner, XIcon } from "./Icons";
+import { useModalDialog } from "../hooks/useModalDialog";
+import { AlertIcon, Spinner } from "./Icons";
 import { SilentToastAnnouncer } from "./SilentToastAnnouncer";
 import type { ToastData } from "./Toast";
 
@@ -80,6 +84,83 @@ export interface ChunkErrorBoundaryProps {
 interface ChunkErrorBoundaryState {
   hasError: boolean;
   retryKey: number;
+}
+
+function ChunkErrorOverlayDialog({
+  title,
+  message,
+  retryLabel,
+  dismissLabel,
+  onRetry,
+  onDismiss,
+}: {
+  title: string;
+  message: string;
+  retryLabel: string;
+  dismissLabel: string;
+  onRetry: () => void;
+  onDismiss?: () => void;
+}) {
+  const titleId = useId();
+  const descId = useId();
+  const panelRef = useRef<HTMLDivElement>(null);
+
+  useModalDialog({
+    open: true,
+    onClose: () => {
+      onDismiss?.();
+    },
+    panelRef,
+  });
+
+  if (typeof document === "undefined") return null;
+
+  return createPortal(
+    <div className="pointer-events-none fixed inset-x-0 bottom-0 z-[75] flex justify-center px-4 pb-[calc(max(var(--tabbar-space),var(--safe-bottom))_+_16px)] pt-4">
+      <div
+        ref={panelRef}
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        aria-describedby={descId}
+        tabIndex={-1}
+        className="material-thick pointer-events-auto w-full max-w-md rounded-card p-4 shadow-[0_16px_40px_-12px_rgb(0_0_0/0.75)] ring-1 ring-inset ring-white/[0.1] outline-none"
+      >
+        <div className="flex items-start gap-3">
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
+            <AlertIcon className="h-5 w-5" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <p id={titleId} className="text-subhead font-semibold text-label">
+              {title}
+            </p>
+            <p id={descId} className="mt-1 text-footnote text-label-2">
+              {message}
+            </p>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={onRetry}
+                className="btn btn-sm btn-filled"
+              >
+                {retryLabel}
+              </button>
+              {onDismiss && (
+                <button
+                  type="button"
+                  onClick={onDismiss}
+                  className="btn btn-sm btn-gray"
+                >
+                  {dismissLabel}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
 }
 
 /**
@@ -199,11 +280,8 @@ export class ChunkErrorBoundary extends Component<
 
     if (variant === "compact") {
       return (
-        <div
-          role="alert"
-          className="banner-stack rounded-card bg-warning/[0.1] px-4 py-3 ring-1 ring-inset ring-warning/25"
-        >
-          <div className="banner-stack-body">
+        <div className="banner-stack rounded-card bg-warning/[0.1] px-4 py-3 ring-1 ring-inset ring-warning/25">
+          <div role="alert" className="banner-stack-body">
             <AlertIcon className="banner-stack-icon" />
             <span className="min-w-0 break-words">{resolvedMessage}</span>
           </div>
@@ -220,62 +298,25 @@ export class ChunkErrorBoundary extends Component<
 
     if (variant === "overlay") {
       return (
-        <div
-          role="alert"
-          className="pointer-events-none fixed inset-x-0 bottom-0 z-[75] flex justify-center px-4 pb-[calc(max(var(--tabbar-space),var(--safe-bottom))_+_16px)] pt-4"
-        >
-          <div className="material-thick pointer-events-auto w-full max-w-md rounded-card p-4 shadow-[0_16px_40px_-12px_rgb(0_0_0/0.75)] ring-1 ring-inset ring-white/[0.1]">
-            <div className="flex items-start gap-3">
-              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
-                <AlertIcon className="h-5 w-5" />
-              </span>
-              <div className="min-w-0 flex-1">
-                <p className="text-subhead font-semibold text-label">{resolvedTitle}</p>
-                <p className="mt-1 text-footnote text-label-2">{resolvedMessage}</p>
-                <div className="mt-3 flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={this.handleRetry}
-                    className="btn btn-sm btn-filled"
-                  >
-                    {resolvedRetry}
-                  </button>
-                  {onDismiss && (
-                    <button
-                      type="button"
-                      onClick={this.handleDismiss}
-                      className="btn btn-sm btn-gray"
-                    >
-                      {resolvedDismiss}
-                    </button>
-                  )}
-                </div>
-              </div>
-              {onDismiss && (
-                <button
-                  type="button"
-                  onClick={this.handleDismiss}
-                  aria-label={resolvedDismiss}
-                  className="-mr-1.5 -mt-1.5 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-colors hover:bg-fill active:bg-fill-2"
-                >
-                  <XIcon className="h-[18px] w-[18px]" />
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
+        <ChunkErrorOverlayDialog
+          title={resolvedTitle}
+          message={resolvedMessage}
+          retryLabel={resolvedRetry}
+          dismissLabel={resolvedDismiss}
+          onRetry={this.handleRetry}
+          onDismiss={onDismiss ? this.handleDismiss : undefined}
+        />
       );
     }
 
     return (
-      <div
-        role="alert"
-        className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center"
-      >
-        <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
-          <AlertIcon className="h-6 w-6" />
-        </span>
-        <p className="mt-3 text-body font-semibold text-label">{title ?? resolvedMessage}</p>
+      <div className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
+        <div role="alert" className="flex flex-col items-center">
+          <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
+            <AlertIcon className="h-6 w-6" />
+          </span>
+          <p className="mt-3 text-body font-semibold text-label">{title ?? resolvedMessage}</p>
+        </div>
         <button
           type="button"
           onClick={this.handleRetry}

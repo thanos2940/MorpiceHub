@@ -88,3 +88,16 @@ test("SessionExpiredBanner and OfflineBanner use wrapped frosted-glass cards wit
   assert.doesNotMatch(offlineSrc, /role="status"|ariaLive=/);
   assert.match(offlineSrc, /if\s*\(!offline\s*\|\|\s*\(user\s*&&\s*sessionExpired\)\)\s*return null;/);
 });
+
+test("OfflineBanner renders as a compact flex-wrap row on mobile while SessionExpiredBanner remains stacked", () => {
+  const slotSrc = readSrc("components/StatusBannerSlot.tsx");
+  const sessionSrc = readSrc("components/SessionExpiredBanner.tsx");
+  const offlineSrc = readSrc("components/OfflineBanner.tsx");
+
+  assert.match(slotSrc, /compact = false/);
+  assert.match(slotSrc, /flex-wrap items-center justify-between gap-x-3 gap-y-2/);
+  assert.match(slotSrc, /flex-col gap-3\.5/);
+  assert.match(offlineSrc, /<StatusBannerCard\s+compact\b/);
+  assert.match(offlineSrc, /\bmin-h-\[44px\] min-w-\[44px\] w-auto shrink-0\b/);
+  assert.doesNotMatch(sessionSrc, /<StatusBannerCard\s+compact\b/);
+});

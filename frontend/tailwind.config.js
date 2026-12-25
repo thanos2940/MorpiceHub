@@ -200,17 +200,6 @@ export default {
           "0%": { transform: "translateX(-100%)" },
           "100%": { transform: "translateX(100%)" },
         },
-        // Ends on `transform: none`, not translateY(0): a retained transform
-        // makes the page a containing block, which silently re-anchors any
-        // `position: fixed` descendant to the page instead of the screen.
-        "page-in": {
-          from: { opacity: "0", transform: "translateY(10px) scale(0.985)" },
-          to: { opacity: "1", transform: "none" },
-        },
-        rise: {
-          from: { opacity: "0", transform: "translateY(14px)" },
-          to: { opacity: "1", transform: "none" },
-        },
         "bubble-user": {
           from: { opacity: "0", transform: "translateY(12px) scale(0.92)" },
           to: { opacity: "1", transform: "none" },
@@ -273,6 +262,24 @@ export default {
           from: { transform: "scaleX(1)" },
           to: { transform: "scaleX(0)" },
         },
+        "pop-in": {
+          "0%": { opacity: "0", transform: "scale(0.68)" },
+          "65%": { opacity: "1", transform: "scale(1.1)" },
+          "100%": { opacity: "1", transform: "none" },
+        },
+        "tab-content-in": {
+          from: { opacity: "0", transform: "translateY(5px)" },
+          to: { opacity: "1", transform: "none" },
+        },
+        "ring-bloom": {
+          "0%": { opacity: "0", transform: "scale(0.68)" },
+          "55%": { opacity: "1", transform: "scale(1.16)" },
+          "100%": { opacity: "1", transform: "none" },
+        },
+        "dot-wave": {
+          "0%, 80%, 100%": { opacity: "0.32", transform: "scale(0.75) translateY(0)" },
+          "40%": { opacity: "1", transform: "scale(1.08) translateY(-1.5px)" },
+        },
       },
       animation: {
         "fade-up": "fade-up 0.45s cubic-bezier(0.16, 1, 0.3, 1) backwards",
@@ -281,10 +288,6 @@ export default {
         "scale-in": "scale-in 0.4s cubic-bezier(0.16, 1, 0.3, 1) backwards",
         "pulse-soft": "pulse-soft 2.2s cubic-bezier(0.4, 0, 0.6, 1) infinite",
         shimmer: "shimmer 2.5s ease-in-out infinite",
-        // Entrances fill `backwards` only: once finished they leave no
-        // transform behind, so gestures (swipe back) can move the page freely.
-        "page-in": "page-in 0.6s cubic-bezier(0.22, 1, 0.36, 1) backwards",
-        rise: "rise 0.8s cubic-bezier(0.22, 1, 0.36, 1) backwards",
         "bubble-user": "bubble-user 0.55s cubic-bezier(0.34, 1.3, 0.64, 1) backwards",
         "bubble-assistant": "bubble-assistant 0.7s cubic-bezier(0.22, 1, 0.36, 1) backwards",
         "dot-pulse": "dot-pulse 2.4s cubic-bezier(0.22, 1, 0.36, 1) infinite",
@@ -302,6 +305,10 @@ export default {
         "toast-in": "toast-in 0.32s cubic-bezier(0.16, 1, 0.3, 1) backwards",
         "toast-out": "toast-out 0.24s cubic-bezier(0.32, 0.72, 0, 1) both",
         "toast-progress": "toast-progress 5s linear forwards",
+        "pop-in": "pop-in 0.34s cubic-bezier(0.22, 1, 0.36, 1) backwards",
+        "tab-content-in": "tab-content-in 0.24s cubic-bezier(0.22, 1, 0.36, 1) backwards",
+        "ring-bloom": "ring-bloom 0.65s cubic-bezier(0.16, 1, 0.3, 1) backwards",
+        "dot-wave": "dot-wave 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite",
       },
     },
   },

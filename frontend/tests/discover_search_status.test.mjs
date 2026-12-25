@@ -516,9 +516,9 @@ test("DiscoverCandidateRow stacks action pill below metadata on mobile and align
     rowSrc.includes('className="mt-1 line-clamp-2 text-footnote text-label-3 sm:line-clamp-1"'),
     "Summary must clamp to 2 lines on mobile and 1 line on sm:+",
   );
-  // Left-aligned single-line action button below metadata on mobile, centered on sm:+, keeping btn-sm 44px touch target
+  // Left-aligned action button below metadata on mobile (wrapping on narrow screens), centered on sm:+, keeping btn-sm 44px touch target
   assert.ok(rowSrc.includes("btn btn-sm shrink-0 disabled:opacity-100"));
-  assert.ok(rowSrc.includes("self-start whitespace-nowrap sm:self-center"));
+  assert.ok(rowSrc.includes("max-w-full self-start whitespace-normal sm:self-center"));
   // Existing EN/EL status keys remain intact in i18n
   assert.ok(i18nSrc.includes('downloading: "Downloading"'));
   assert.ok(i18nSrc.includes('importing: "Importing"'));
@@ -601,7 +601,7 @@ test("DiscoverSearchSection disables unrequested candidates when canRequest is f
     const disabledHtml = await renderDiscover({ lang, props: { canRequest: false } });
     // Unrequested row renders disabled button with neutral contrast token and localized disabled label
     assert.ok(
-      disabledHtml.includes(`disabled="" class="btn btn-sm shrink-0 disabled:opacity-100 self-start whitespace-nowrap sm:self-center bg-fill-2 text-label-2"><span>${disabledLabel}</span>`),
+      disabledHtml.includes(`disabled="" class="btn btn-sm shrink-0 disabled:opacity-100 max-w-full self-start whitespace-normal sm:self-center bg-fill-2 text-label-2"><span>${disabledLabel}</span>`),
       `Expected disabled unrequested button with "${disabledLabel}" in ${lang}`,
     );
     assert.ok(
@@ -625,7 +625,7 @@ test("DiscoverSearchSection disables unrequested candidates when canRequest is f
     // Permitted users (default canRequest=true) still see enabled Request button
     const enabledHtml = await renderDiscover({ lang });
     assert.ok(
-      enabledHtml.includes(`class="btn btn-sm shrink-0 disabled:opacity-100 self-start whitespace-nowrap sm:self-center btn-tinted"><span>${requestLabel}</span>`),
+      enabledHtml.includes(`class="btn btn-sm shrink-0 disabled:opacity-100 max-w-full self-start whitespace-normal sm:self-center btn-tinted"><span>${requestLabel}</span>`),
       `Expected enabled Request button when canRequest is true (${lang})`,
     );
     assert.ok(

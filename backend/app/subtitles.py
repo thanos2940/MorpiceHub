@@ -2175,9 +2175,9 @@ def public_group(
         "unseen": unseen,
         "episodes": public_episodes,
         "created_at": ensure_utc(lead.created_at).isoformat(),
-        "updated_at": ensure_utc(max(r.updated_at for r in rows)).isoformat(),
+        "updated_at": max(ensure_utc(r.updated_at) for r in rows).isoformat(),
         "completed_at": (
-            ensure_utc(max(finished)).isoformat() if finished and not is_active else None
+            max(ensure_utc(dt) for dt in finished).isoformat() if finished and not is_active else None
         ),
     }
 

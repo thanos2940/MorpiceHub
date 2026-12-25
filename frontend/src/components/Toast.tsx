@@ -485,7 +485,7 @@ export function Toast({ toast, onClose, showDiagnostics = false, onPauseChange }
               <p className="text-subhead font-semibold text-label">{item.title}</p>
               {item.badge && (
                 <span
-                  className={`tag h-5 px-2 ${
+                  className={`tag px-2 ${
                     item.createdNew
                       ? "bg-accent/[0.16] text-accent-text ring-1 ring-inset ring-accent/30"
                       : tone.badge
@@ -495,7 +495,7 @@ export function Toast({ toast, onClose, showDiagnostics = false, onPauseChange }
                 </span>
               )}
               {resolveActionLabel(item) && (
-                <span className="tag tag-gray h-5 px-2">{resolveActionLabel(item)}</span>
+                <span className="tag tag-gray px-2">{resolveActionLabel(item)}</span>
               )}
             </div>
 

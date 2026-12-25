@@ -34,6 +34,24 @@ function createFakeDom() {
       return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
     }
 
+    get isConnected() {
+      let cur = this;
+      while (cur) {
+        if (cur === this.ownerDocument?.documentElement) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+
+    contains(target) {
+      let cur = target;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+
     appendChild(child) {
       if (child.parentNode) child.parentNode.removeChild(child);
       child.parentNode = this;
@@ -95,6 +113,62 @@ function createFakeDom() {
       this.style = {};
       this.disabled = false;
       this.type = "";
+      this._inert = false;
+      this._tabIndex = undefined;
+    }
+
+    get id() {
+      return this.attributes.get("id") ?? "";
+    }
+
+    set id(val) {
+      if (val == null || val === "") this.attributes.delete("id");
+      else this.attributes.set("id", String(val));
+    }
+
+    get tabIndex() {
+      if (this._tabIndex !== undefined) return this._tabIndex;
+      const attr = this.attributes.get("tabindex");
+      if (attr != null) return Number(attr);
+      return this.tagName === "BUTTON" || this.tagName === "INPUT" || this.tagName === "SELECT" || this.tagName === "TEXTAREA"
+        ? 0
+        : -1;
+    }
+
+    set tabIndex(val) {
+      this._tabIndex = Number(val);
+      this.attributes.set("tabindex", String(val));
+    }
+
+    get inert() {
+      return this._inert;
+    }
+
+    set inert(val) {
+      const next = Boolean(val);
+      this._inert = next;
+      if (next && this.ownerDocument?.activeElement && this.contains(this.ownerDocument.activeElement)) {
+        this.ownerDocument.activeElement = null;
+      }
+    }
+
+    focus() {
+      let cur = this;
+      while (cur) {
+        if (cur._inert) return;
+        cur = cur.parentNode;
+      }
+      if (this.ownerDocument) {
+        this.ownerDocument.activeElement = this;
+      }
+    }
+
+    getClientRects() {
+      return [{}];
+    }
+
+    querySelectorAll(selector) {
+      return matchSelectorAll(this, selector);
     }
 
     get className() {
@@ -122,6 +196,7 @@ function createFakeDom() {
     setAttribute(name, val) {
       this.attributes.set(name, String(val));
       if (name === "disabled") this.disabled = true;
+      if (name === "tabindex") this._tabIndex = Number(val);
     }
 
     getAttribute(name) {
@@ -210,12 +285,21 @@ function createFakeDom() {
     removeEventListener(type, fn) {
       this.listeners.get(type)?.delete(fn);
     },
+    getElementById(id) {
+      return findAll(doc.documentElement, (el) => el.getAttribute("id") === id)[0] ?? null;
+    },
+    querySelectorAll(selector) {
+      return matchSelectorAll(doc.documentElement, selector);
+    },
   };
 
   doc.documentElement = doc.createElement("html");
   doc.body = doc.createElement("body");
   doc.documentElement.appendChild(doc.body);
 
+  const winListeners = new Map();
+  let rafId = 0;
+  const rafTimers = new Map();
   const win = {
     document: doc,
     HTMLElement: FakeElement,
@@ -224,8 +308,36 @@ function createFakeDom() {
     Node: FakeNode,
     location: { href: "http://localhost/hub/", pathname: "/hub/" },
     navigator: { userAgent: "node-test" },
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(event) {
+      const fns = winListeners.get(event.type);
+      if (fns) {
+        for (const fn of [...fns]) fn.call(win, event);
+      }
+      return !event.defaultPrevented;
+    },
+    requestAnimationFrame(cb) {
+      const id = ++rafId;
+      const timer = setTimeout(() => {
+        rafTimers.delete(id);
+        cb(Date.now());
+      }, 0);
+      rafTimers.set(id, timer);
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      const timer = rafTimers.get(id);
+      if (timer) {
+        clearTimeout(timer);
+        rafTimers.delete(id);
+      }
+    },
     setTimeout,
     clearTimeout,
   };
@@ -240,7 +352,78 @@ function createFakeDom() {
     return out;
   }
 
-  return { doc, win, FakeElement, FakeNode, findAll };
+  function matchesSimpleSelector(el, sel) {
+    const s = sel.trim();
+    if (!s) return false;
+    if (s === '[data-toast-region="true"]') {
+      return el.getAttribute("data-toast-region") === "true";
+    }
+    if (s.startsWith("button")) {
+      if (el.tagName !== "BUTTON") return false;
+      if (s.includes(":not([disabled])") && el.disabled) return false;
+      return true;
+    }
+    if (s.startsWith("a[href]")) {
+      return el.tagName === "A" && el.hasAttribute("href");
+    }
+    if (s.startsWith("input")) {
+      if (el.tagName !== "INPUT") return false;
+      if (s.includes(":not([disabled])") && el.disabled) return false;
+      if (s.includes(':not([type="hidden"])') && el.type === "hidden") return false;
+      return true;
+    }
+    if (s.startsWith("select")) {
+      if (el.tagName !== "SELECT") return false;
+      if (s.includes(":not([disabled])") && el.disabled) return false;
+      return true;
+    }
+    if (s.startsWith("textarea")) {
+      if (el.tagName !== "TEXTAREA") return false;
+      if (s.includes(":not([disabled])") && el.disabled) return false;
+      return true;
+    }
+    if (s.includes("[tabindex]")) {
+      const attr = el.getAttribute("tabindex");
+      if (attr == null) return false;
+      if (s.includes(':not([tabindex="-1"])') && attr === "-1") return false;
+      return true;
+    }
+    return false;
+  }
+
+  function matchSelectorAll(root, selector) {
+    const parts = String(selector).split(",");
+    const out = [];
+    const walk = (node) => {
+      for (const child of node.childNodes ?? []) {
+        if (child.nodeType === 1) {
+          if (parts.some((p) => matchesSimpleSelector(child, p))) {
+            out.push(child);
+          }
+          walk(child);
+        }
+      }
+    };
+    walk(root);
+    return out;
+  }
+
+  function dispatchKeyDown(key, opts = {}) {
+    const event = {
+      type: "keydown",
+      key,
+      shiftKey: Boolean(opts.shiftKey),
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      stopPropagation() {},
+    };
+    win.dispatchEvent(event);
+    return event;
+  }
+
+  return { doc, win, FakeElement, FakeNode, findAll, dispatchKeyDown };
 }
 
 async function withDom(fn) {
@@ -252,6 +435,8 @@ async function withDom(fn) {
     HTMLIFrameElement: globalThis.HTMLIFrameElement,
     Element: globalThis.Element,
     Node: globalThis.Node,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
     IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
   };
   globalThis.window = dom.win;
@@ -260,9 +445,12 @@ async function withDom(fn) {
   globalThis.HTMLIFrameElement = dom.win.HTMLIFrameElement;
   globalThis.Element = dom.FakeElement;
   globalThis.Node = dom.FakeNode;
+  globalThis.requestAnimationFrame = dom.win.requestAnimationFrame;
+  globalThis.cancelAnimationFrame = dom.win.cancelAnimationFrame;
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
   const container = dom.doc.createElement("div");
+  container.id = "root";
   dom.doc.body.appendChild(container);
   const root = createRoot(container);
 
@@ -286,6 +474,8 @@ async function withDom(fn) {
     globalThis.HTMLIFrameElement = prev.HTMLIFrameElement;
     globalThis.Element = prev.Element;
     globalThis.Node = prev.Node;
+    globalThis.requestAnimationFrame = prev.requestAnimationFrame;
+    globalThis.cancelAnimationFrame = prev.cancelAnimationFrame;
     globalThis.IS_REACT_ACT_ENVIRONMENT = prev.IS_REACT_ACT_ENVIRONMENT;
   }
 }
@@ -362,14 +552,14 @@ test("retryableLazy clears rejected dynamic imports on reset() and forwards ref 
     });
 
     assert.equal(attempts, 1);
-    const alerts = dom.findAll(container, (el) => el.getAttribute("role") === "alert");
-    assert.equal(alerts.length, 1, "overlay alert fallback should render on rejection");
-    assert.match(alerts[0].textContent, /Couldn't load this view/);
-    assert.doesNotMatch(alerts[0].textContent, /503 Offline/, "must not expose raw error text");
+    const dialogs = dom.findAll(dom.doc.body, (el) => el.getAttribute("role") === "alertdialog");
+    assert.equal(dialogs.length, 1, "overlay alertdialog fallback should render on rejection");
+    assert.match(dialogs[0].textContent, /Couldn't load this view/);
+    assert.doesNotMatch(dialogs[0].textContent, /503 Offline/, "must not expose raw error text");
 
     // Click Retry button -> resets lazy wrapper and reloads cleanly.
     const retryBtn = dom.findAll(
-      container,
+      dom.doc.body,
       (el) => el.tagName === "BUTTON" && el.textContent.includes("Try again"),
     )[0];
     assert.ok(retryBtn, "Retry button should be rendered");
@@ -421,7 +611,7 @@ test("ChunkErrorBoundary auto-retries on subscribeApiTransport reconnect and sup
 
     assert.equal(attempts, 1);
     assert.equal(
-      dom.findAll(container, (el) => el.getAttribute("role") === "alert").length,
+      dom.findAll(dom.doc.body, (el) => el.getAttribute("role") === "alertdialog").length,
       1,
     );
 
@@ -464,7 +654,7 @@ test("ChunkErrorBoundary auto-retries on subscribeApiTransport reconnect and sup
     });
 
     const closeBtn = dom.findAll(
-      container,
+      dom.doc.body,
       (el) => el.tagName === "BUTTON" && el.textContent === "Close",
     )[0];
     assert.ok(closeBtn, "Close button should render when onDismiss is provided");
@@ -599,8 +789,13 @@ test("Root ErrorBoundary catches render errors thrown inside Layout and renders 
     const alert = dom.findAll(container, (el) => el.getAttribute("role") === "alert")[0];
     assert.ok(alert, "Root ErrorBoundary must render role=alert fallback");
     assert.match(alert.textContent, /Something broke on this screen/);
-    assert.match(alert.textContent, /Try again/);
-    assert.match(alert.textContent, /Reload app/);
+    assert.equal(
+      dom.findAll(alert, (el) => el.tagName === "BUTTON").length,
+      0,
+      "Recovery buttons must sit outside role=alert",
+    );
+    assert.match(container.textContent, /Try again/);
+    assert.match(container.textContent, /Reload app/);
   });
 });
 
@@ -706,11 +901,12 @@ test("main.tsx, Layout.tsx, ChatWidgets.tsx, Chat.tsx, PWAInstallPrompt.tsx, Adm
   );
 
   // Guardrail: ChunkErrorBoundary and ErrorBoundary must not statically import any UI_SHARED_MODULES at runtime.
+  // ChunkErrorBoundary may import useModalDialog (which lives in lazy-shared alongside it),
+  // whereas ErrorBoundary stays in the entry chunk and must not import useModalDialog.
   const errorBoundarySrc = readSrc("components/ErrorBoundary.tsx");
   for (const forbidden of [
     "Sheet",
     "InlineErrorBanner",
-    "useModalDialog",
     "ScrollFadeStrip",
     "PullToRefresh",
     "Notifications",
@@ -731,6 +927,11 @@ test("main.tsx, Layout.tsx, ChatWidgets.tsx, Chat.tsx, PWAInstallPrompt.tsx, Adm
       `ErrorBoundary.tsx must not statically import ${forbidden}`,
     );
   }
+  assert.doesNotMatch(
+    errorBoundarySrc,
+    /^\s*import\s+(?!type\b)[^;]*["'][^"']*useModalDialog["']/m,
+    "ErrorBoundary.tsx must not statically import useModalDialog",
+  );
   assert.doesNotMatch(
     chunkBoundarySrc,
     /^\s*import\s+(?!type\b)[^;]*["']\.\/Toast["']/m,
@@ -1188,7 +1389,7 @@ test("page-level lazy sheets, toasts and prompts are isolated so a failed chunk 
 });
 
 test("PWAInstallBanner shows overlay fallback on rejected PWAInstallModal load, dismisses cleanly, and retries on tap", async () => {
-  const modalPath = path.join(frontendDir, "src", "components", "PWAInstallModal.tsx");
+  const modalPath = path.join(frontendDir, "src", "components", "PWAInstallModal.tsx").replace(/\\/g, "/");
   const mockState = { attempts: 0, fail: true, invalidate: () => {} };
   globalThis.__pwaInstallModalMock = mockState;
 
@@ -1203,7 +1404,7 @@ test("PWAInstallBanner shows overlay fallback on rejected PWAInstallModal load, 
         name: "mock-flaky-pwa-install-modal",
         enforce: "pre",
         load(id) {
-          const cleanId = id.split("?")[0];
+          const cleanId = id.split("?")[0].replace(/\\/g, "/");
           if (cleanId === modalPath) {
             return `
 import React from "react";
@@ -1283,23 +1484,23 @@ export function PWAInstallModal({ isOpen, onClose }) {
         }
       };
 
-      // First tap: chunk fails -> overlay alert renders with Retry & Close.
+      // First tap: chunk fails -> overlay alertdialog renders with Retry & Close.
       await act(async () => {
         howBtn.click();
       });
       await waitFor(
-        () => dom.findAll(container, (el) => el.getAttribute("role") === "alert").length === 1,
+        () => dom.findAll(dom.doc.body, (el) => el.getAttribute("role") === "alertdialog").length === 1,
       );
 
       assert.equal(mockState.attempts, 1, "first tap should attempt to load PWAInstallModal");
-      let alerts = dom.findAll(container, (el) => el.getAttribute("role") === "alert");
-      assert.equal(alerts.length, 1, "rejected PWAInstallModal load must show overlay alert");
+      let alerts = dom.findAll(dom.doc.body, (el) => el.getAttribute("role") === "alertdialog");
+      assert.equal(alerts.length, 1, "rejected PWAInstallModal load must show overlay alertdialog");
       assert.match(alerts[0].textContent, /Couldn't load this view/);
       assert.doesNotMatch(alerts[0].textContent, /chunk 503/, "must not leak raw error text");
 
       // Dismiss overlay -> closes overlay and resets showModal so repeat tap is not a no-op.
       const closeBtn = dom.findAll(
-        container,
+        dom.doc.body,
         (el) => el.tagName === "BUTTON" && el.textContent === "Close",
       )[0];
       assert.ok(closeBtn, "overlay fallback must provide a Close button");
@@ -1308,10 +1509,10 @@ export function PWAInstallModal({ isOpen, onClose }) {
         closeBtn.click();
       });
       await waitFor(
-        () => dom.findAll(container, (el) => el.getAttribute("role") === "alert").length === 0,
+        () => dom.findAll(dom.doc.body, (el) => el.getAttribute("role") === "alertdialog").length === 0,
       );
 
-      alerts = dom.findAll(container, (el) => el.getAttribute("role") === "alert");
+      alerts = dom.findAll(dom.doc.body, (el) => el.getAttribute("role") === "alertdialog");
       assert.equal(alerts.length, 0, "dismissing overlay must hide the error card");
 
       // Second tap on banner button while still offline -> retries chunk load and shows overlay again.
@@ -1323,22 +1524,22 @@ export function PWAInstallModal({ isOpen, onClose }) {
       await waitFor(
         () =>
           mockState.attempts > attemptsBeforeReopen &&
-          dom.findAll(container, (el) => el.getAttribute("role") === "alert").length === 1,
+          dom.findAll(dom.doc.body, (el) => el.getAttribute("role") === "alertdialog").length === 1,
       );
 
       assert.ok(
         mockState.attempts > attemptsBeforeReopen,
         "tapping banner button after dismiss must retry chunk load",
       );
-      alerts = dom.findAll(container, (el) => el.getAttribute("role") === "alert");
-      assert.equal(alerts.length, 1, "second rejection should show overlay alert again");
+      alerts = dom.findAll(dom.doc.body, (el) => el.getAttribute("role") === "alertdialog");
+      assert.equal(alerts.length, 1, "second rejection should show overlay alertdialog again");
 
       // Network recovers -> clicking Try again inside the overlay retries and opens the modal.
       mockState.fail = false;
       mockState.invalidate();
       const attemptsBeforeRetry = mockState.attempts;
       const retryBtn = dom.findAll(
-        container,
+        dom.doc.body,
         (el) => el.tagName === "BUTTON" && el.textContent === "Try again",
       )[0];
       assert.ok(retryBtn, "overlay fallback must provide a Try again button");
@@ -1355,8 +1556,8 @@ export function PWAInstallModal({ isOpen, onClose }) {
         attemptsBeforeRetry + 1,
         "clicking Try again must trigger a fresh chunk load",
       );
-      alerts = dom.findAll(container, (el) => el.getAttribute("role") === "alert");
-      assert.equal(alerts.length, 0, "overlay alert should clear after successful retry");
+      alerts = dom.findAll(dom.doc.body, (el) => el.getAttribute("role") === "alertdialog");
+      assert.equal(alerts.length, 0, "overlay alertdialog should clear after successful retry");
       const dialogs = dom.findAll(
         container,
         (el) => el.getAttribute("data-pwa-modal") === "open",
@@ -1417,13 +1618,13 @@ test("dismissing a failed sticky-mounted LazySheetSlot does not refetch until re
 
     assert.equal(loaderCalls, 1, "initial open should invoke loader once");
     assert.equal(
-      dom.findAll(container, (el) => el.getAttribute("role") === "alert").length,
+      dom.findAll(dom.doc.body, (el) => el.getAttribute("role") === "alertdialog").length,
       1,
       "overlay error fallback should appear while open",
     );
 
     const closeBtn = dom.findAll(
-      container,
+      dom.doc.body,
       (el) => el.tagName === "BUTTON" && el.textContent === "Close",
     )[0];
     assert.ok(closeBtn, "Close button should be rendered");
@@ -1436,7 +1637,7 @@ test("dismissing a failed sticky-mounted LazySheetSlot does not refetch until re
 
     assert.equal(dismissCalls, 1, "onDismiss must be invoked");
     assert.equal(
-      dom.findAll(container, (el) => el.getAttribute("role") === "alert").length,
+      dom.findAll(dom.doc.body, (el) => el.getAttribute("role") === "alertdialog").length,
       0,
       "error fallback must hide when sheet is dismissed",
     );
@@ -1633,6 +1834,345 @@ test("retryableLazy.reset() is a no-op while a chunk load is in flight", async (
     assert.equal(
       dom.findAll(container, (el) => el.getAttribute("data-done") === "true").length,
       1,
+    );
+  });
+});
+
+test("ChunkErrorBoundary overlay renders portaled modal alertdialog, traps Tab, dismisses on Escape, restores focus, and exposes a single dismiss button", async () => {
+  const { ChunkErrorBoundary, i18n } = await getModules();
+  await i18n.changeLanguage("en");
+
+  function AlwaysThrows() {
+    throw new Error("Chunk 503");
+  }
+
+  await withDom(async ({ dom, container, root }) => {
+    let open = false;
+    let dismissCalls = 0;
+
+    function Host({ showTrigger = true }) {
+      return React.createElement(
+        "main",
+        { id: "main-content", tabIndex: -1 },
+        showTrigger
+          ? React.createElement(
+              "button",
+              { type: "button", id: "sheet-trigger", onClick: () => {} },
+              "Open sheet",
+            )
+          : null,
+        open
+          ? React.createElement(
+              ChunkErrorBoundary,
+              {
+                variant: "overlay",
+                active: open,
+                onDismiss: () => {
+                  dismissCalls += 1;
+                  open = false;
+                  renderHost();
+                },
+              },
+              React.createElement(AlwaysThrows),
+            )
+          : null,
+      );
+    }
+
+    let currentShowTrigger = true;
+    const renderHost = () => {
+      root.render(React.createElement(Host, { showTrigger: currentShowTrigger }));
+    };
+
+    await act(async () => {
+      renderHost();
+    });
+
+    const assertActive = (expected, msg) => {
+      assert.equal(
+        dom.doc.activeElement === expected,
+        true,
+        `${msg} (actual=${dom.doc.activeElement?.tagName ?? "null"}#${dom.doc.activeElement?.id ?? ""}, expected=${expected?.tagName ?? "null"}#${expected?.id ?? ""})`,
+      );
+    };
+
+    const trigger = dom.doc.getElementById("sheet-trigger");
+    assert.ok(trigger, "trigger button should exist");
+    trigger.focus();
+    assertActive(trigger, "trigger should be focused initially");
+    assert.equal(container.inert, false);
+
+    // Open overlay -> throws -> renders portaled modal alertdialog.
+    await act(async () => {
+      open = true;
+      renderHost();
+    });
+    // Allow useModalDialog's requestAnimationFrame initial focus callback to run.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    // Must be portaled to document.body outside #root.
+    assert.equal(
+      dom.findAll(container, (el) => el.getAttribute("role") === "alertdialog").length,
+      0,
+      "overlay alertdialog must be portaled outside #root",
+    );
+    const dialogs = dom.findAll(dom.doc.body, (el) => el.getAttribute("role") === "alertdialog");
+    assert.equal(dialogs.length, 1, "should render a single alertdialog in document.body");
+    const dialog = dialogs[0];
+    assert.equal(dialog.getAttribute("aria-modal"), "true");
+    assert.equal(dialog.tabIndex, -1);
+
+    const labelledBy = dialog.getAttribute("aria-labelledby");
+    const describedBy = dialog.getAttribute("aria-describedby");
+    assert.ok(labelledBy, "alertdialog must set aria-labelledby");
+    assert.ok(describedBy, "alertdialog must set aria-describedby");
+    const titleEl = dom.doc.getElementById(labelledBy);
+    const descEl = dom.doc.getElementById(describedBy);
+    assert.ok(titleEl && /Couldn't load this view/.test(titleEl.textContent));
+    assert.ok(descEl && /Check your connection/.test(descEl.textContent));
+
+    // #root must be inert and focus must move to the dialog panel.
+    assert.equal(container.inert, true, "#root must be inert while overlay alertdialog is open");
+    assertActive(dialog, "initial focus must move to the alertdialog panel");
+
+    // Exactly one dismiss button with accessible name "Close" (no duplicate icon close button).
+    const dismissButtons = dom.findAll(
+      dialog,
+      (el) =>
+        el.tagName === "BUTTON" &&
+        (el.textContent.trim() === "Close" || el.getAttribute("aria-label") === "Close"),
+    );
+    assert.equal(
+      dismissButtons.length,
+      1,
+      "overlay alertdialog must expose exactly one Close button",
+    );
+    const retryBtn = dom.findAll(
+      dialog,
+      (el) => el.tagName === "BUTTON" && el.textContent.trim() === "Try again",
+    )[0];
+    const closeBtn = dismissButtons[0];
+    assert.ok(retryBtn, "Retry button should be present");
+
+    // Shift+Tab from dialog panel wraps to last focusable control (Close).
+    let ev = dom.dispatchKeyDown("Tab", { shiftKey: true });
+    assert.equal(ev.defaultPrevented, true, "Shift+Tab from panel should be trapped");
+    assertActive(closeBtn, "Shift+Tab from panel should wrap to Close");
+
+    // Tab from last focusable control (Close) wraps to first focusable control (Retry).
+    ev = dom.dispatchKeyDown("Tab", { shiftKey: false });
+    assert.equal(ev.defaultPrevented, true, "Tab from last button should wrap to first button");
+    assertActive(retryBtn, "Tab from Close should wrap to Retry");
+
+    // Shift+Tab from first focusable control (Retry) wraps to last focusable control (Close).
+    ev = dom.dispatchKeyDown("Tab", { shiftKey: true });
+    assert.equal(ev.defaultPrevented, true, "Shift+Tab from first button should wrap to last");
+    assertActive(closeBtn, "Shift+Tab from Retry should wrap to Close");
+
+    // Pressing Escape dismisses overlay, clears #root.inert, and restores focus to trigger.
+    await act(async () => {
+      dom.dispatchKeyDown("Escape");
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    assert.equal(dismissCalls, 1, "Escape must call onDismiss");
+    assert.equal(
+      dom.findAll(dom.doc.body, (el) => el.getAttribute("role") === "alertdialog").length,
+      0,
+    );
+    assert.equal(container.inert, false, "#root inert must clear after Escape dismissal");
+    assertActive(trigger, "focus must restore to prior triggering element after dismissal");
+
+    // Reopen, remove the trigger before closing -> focus must fall back to #main-content.
+    await act(async () => {
+      open = true;
+      renderHost();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    assert.equal(container.inert, true);
+    assertActive(
+      dom.findAll(dom.doc.body, (el) => el.getAttribute("role") === "alertdialog")[0],
+      "reopened overlay should focus dialog panel",
+    );
+
+    currentShowTrigger = false;
+    await act(async () => {
+      dom.dispatchKeyDown("Escape");
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    assert.equal(container.inert, false);
+    assertActive(
+      dom.doc.getElementById("main-content"),
+      "focus must fall back to #main-content when prior trigger is disconnected",
+    );
+  });
+});
+
+test("ChunkErrorBoundary overlay without onDismiss treats Escape as a no-op while keeping Retry focusable", async () => {
+  const { ChunkErrorBoundary, i18n } = await getModules();
+  await i18n.changeLanguage("en");
+
+  function AlwaysThrows() {
+    throw new Error("Offline");
+  }
+
+  await withDom(async ({ dom, container, root }) => {
+    const assertActive = (expected, msg) => {
+      assert.equal(
+        dom.doc.activeElement === expected,
+        true,
+        `${msg} (actual=${dom.doc.activeElement?.tagName ?? "null"}#${dom.doc.activeElement?.id ?? ""}, expected=${expected?.tagName ?? "null"}#${expected?.id ?? ""})`,
+      );
+    };
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          ChunkErrorBoundary,
+          { variant: "overlay" },
+          React.createElement(AlwaysThrows),
+        ),
+      );
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    const dialog = dom.findAll(dom.doc.body, (el) => el.getAttribute("role") === "alertdialog")[0];
+    assert.ok(dialog, "overlay alertdialog should render without onDismiss");
+    assert.equal(container.inert, true);
+    assertActive(dialog, "overlay alertdialog without onDismiss should focus dialog panel");
+
+    const buttons = dom.findAll(dialog, (el) => el.tagName === "BUTTON");
+    assert.equal(buttons.length, 1, "only Retry button should render when onDismiss is omitted");
+    const retryBtn = buttons[0];
+    assert.equal(retryBtn.textContent.trim(), "Try again");
+
+    // Pressing Escape is a no-op and keeps the dialog mounted.
+    await act(async () => {
+      dom.dispatchKeyDown("Escape");
+    });
+    assert.equal(
+      dom.findAll(dom.doc.body, (el) => el.getAttribute("role") === "alertdialog").length,
+      1,
+      "Escape must be a no-op when onDismiss is omitted",
+    );
+
+    // Retry button remains focusable and trapped via Tab / Shift+Tab.
+    dom.dispatchKeyDown("Tab", { shiftKey: true });
+    assertActive(retryBtn, "Shift+Tab should focus Retry button");
+    dom.dispatchKeyDown("Tab", { shiftKey: false });
+    assertActive(retryBtn, "Tab should keep focus on Retry button");
+  });
+});
+
+test("ChunkErrorBoundary card and compact variants keep Retry button outside role=alert", async () => {
+  const { ChunkErrorBoundary, i18n } = await getModules();
+  await i18n.changeLanguage("en");
+
+  function AlwaysThrows() {
+    throw new Error("Chunk failed");
+  }
+
+  for (const variant of ["card", "compact"]) {
+    await withDom(async ({ dom, container, root }) => {
+      await act(async () => {
+        root.render(
+          React.createElement(
+            ChunkErrorBoundary,
+            { variant },
+            React.createElement(AlwaysThrows),
+          ),
+        );
+      });
+
+      const alerts = dom.findAll(container, (el) => el.getAttribute("role") === "alert");
+      assert.equal(alerts.length, 1, `variant=${variant} should render a single role=alert region`);
+      assert.equal(
+        dom.findAll(alerts[0], (el) => el.tagName === "BUTTON").length,
+        0,
+        `variant=${variant} must keep Retry button outside role=alert`,
+      );
+      const retryButtons = dom.findAll(
+        container,
+        (el) => el.tagName === "BUTTON" && el.textContent.includes("Try again"),
+      );
+      assert.equal(retryButtons.length, 1, `variant=${variant} should still render Retry button`);
+    });
+  }
+});
+
+test("ErrorBoundary focuses fallback heading on error and keeps recovery buttons outside role=alert", async () => {
+  const { ErrorBoundary, i18n } = await getModules();
+  await i18n.changeLanguage("en");
+
+  // 1. Initial mount crash
+  function BrokenOnMount() {
+    throw new Error("Initial crash");
+  }
+
+  await withDom(async ({ dom, container, root }) => {
+    await act(async () => {
+      root.render(React.createElement(ErrorBoundary, null, React.createElement(BrokenOnMount)));
+    });
+
+    const heading = dom.findAll(container, (el) => el.tagName === "H2")[0];
+    assert.ok(heading, "ErrorBoundary fallback heading should render");
+    assert.equal(heading.tabIndex, -1, "ErrorBoundary fallback heading must have tabIndex=-1");
+    assert.equal(
+      dom.doc.activeElement === heading,
+      true,
+      "ErrorBoundary must move focus to fallback heading on initial mount crash",
+    );
+
+    const alerts = dom.findAll(container, (el) => el.getAttribute("role") === "alert");
+    assert.equal(alerts.length, 1);
+    assert.equal(alerts[0].contains(heading), true, "role=alert must wrap the status heading/text");
+    assert.equal(
+      dom.findAll(alerts[0], (el) => el.tagName === "BUTTON").length,
+      0,
+      "recovery buttons must not sit inside role=alert",
+    );
+    const buttons = dom.findAll(container, (el) => el.tagName === "BUTTON");
+    assert.equal(buttons.length, 2, "ErrorBoundary must render both recovery buttons outside alert");
+  });
+
+  // 2. Post-mount crash (healthy -> errored transition)
+  let crashNow = false;
+  function ToggleCrash() {
+    if (crashNow) throw new Error("Post-mount crash");
+    return React.createElement("button", { type: "button", id: "healthy-btn" }, "Healthy");
+  }
+
+  await withDom(async ({ dom, container, root }) => {
+    await act(async () => {
+      root.render(React.createElement(ErrorBoundary, null, React.createElement(ToggleCrash)));
+    });
+    const healthyBtn = dom.doc.getElementById("healthy-btn");
+    healthyBtn.focus();
+    assert.equal(dom.doc.activeElement === healthyBtn, true);
+
+    crashNow = true;
+    await act(async () => {
+      root.render(
+        React.createElement(ErrorBoundary, { resetKey: "same" }, React.createElement(ToggleCrash)),
+      );
+    });
+
+    const heading = dom.findAll(container, (el) => el.tagName === "H2")[0];
+    assert.ok(heading);
+    assert.equal(
+      dom.doc.activeElement === heading,
+      true,
+      "ErrorBoundary must move focus to fallback heading on post-mount crash",
     );
   });
 });
