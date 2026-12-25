@@ -118,6 +118,65 @@ async def test_plex_metadata_and_tracks_return_none_on_404_or_empty_payload(
     assert await client.get_media_tracks("empty") is None
 
 
+@pytest.mark.asyncio
+async def test_plex_metadata_caches_while_media_tracks_stays_uncached_and_guards_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    client = PlexClient()
+    client.base_url = None
+    client.token = None
+    client.get_metadata.cache_clear()
+
+    calls = 0
+
+    async def fake_get(path: str, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return {
+            "MediaContainer": {
+                "Metadata": [
+                    {
+                        "ratingKey": "77",
+                        "title": "Arrival",
+                        "year": 2016,
+                        "type": "episode",
+                        "Media": [],
+                    }
+                ]
+            }
+        }
+
+    monkeypatch.setattr(client, "get", fake_get)
+
+    # Unconfigured client returns None without hitting upstream.
+    assert await client.get_metadata("77") is None
+    assert await client.get_media_tracks("77") is None
+    assert calls == 0
+
+    # Configured client with empty rating_key returns None without hitting upstream.
+    client.base_url = "http://plex:32400"
+    client.token = "token"
+    assert await client.get_metadata("") is None
+    assert await client.get_media_tracks("") is None
+    assert calls == 0
+
+    # get_metadata caches non-None items and normalizes media_type.
+    first_meta = await client.get_metadata("77")
+    second_meta = await client.get_metadata("77")
+    assert first_meta == second_meta
+    assert first_meta is not None
+    assert first_meta["media_type"] == "show"
+    assert calls == 1
+
+    # get_media_tracks stays uncached and preserves raw item type.
+    first_tracks = await client.get_media_tracks("77")
+    second_tracks = await client.get_media_tracks("77")
+    assert first_tracks is not None
+    assert second_tracks is not None
+    assert first_tracks["media_type"] == "episode"
+    assert calls == 3
+
+
 # ---------------------------------------------------------------------------
 # 2. MaintainerrClient.get_leaving_soon pre-flight guard, abort, and 404 fallback
 # ---------------------------------------------------------------------------
