@@ -59,31 +59,39 @@ const MEDIA_REQUESTS_MODULES = new Set([
   "src/utils/statusMappers.ts",
 ]);
 
-// Lazy-only shared helpers and recovery UI used across async routes and overlays.
-// Grouped into one lazy chunk (never preloaded on initial boot) so each route's
-// static import closure stays within the verify-chunks 6-chunk budget and
-// Markdown stays below its 25 kB ceiling. Including dynamically imported
+// Minimal focus-management helpers shared by Login, Chat, Subtitles, and Notifications.
+// Kept separate from lazy-shared so /login never downloads the authenticated route shell.
+const LAZY_FOCUS_MODULES = new Set([
+  "src/hooks/useTransitionFocus.ts",
+  "src/utils/focusable.ts",
+]);
+
+// Modal dialog focus-trap and presence hooks shared by Chat, ui-sheet, and DeviceFrame.
+// Kept separate from ui-sheet so Chat stays isolated from Sheet/ConfirmSheet.
+const LAZY_DIALOG_MODULES = new Set([
+  "src/hooks/useModalDialog.ts",
+  "src/hooks/usePresence.ts",
+]);
+
+// Minimal authenticated route-shell chunk (never preloaded on initial boot).
+// Holds NavBar, ChunkErrorBoundary, swipe-back/haptics, ChatBusyContext (so
+// ChatWidgets/AdminChatWidgets stay isolated from Chat without adding a 7th chunk
+// to Chat's closure), and the four Requests-shared helpers so Requests stays
+// within the verify-chunks 6-chunk budget. Including dynamically imported
 // LayoutReportHost.tsx marks lazy-shared as a dynamic entry in Rollup so
 // entry-shared modules (api.ts, Icons.tsx, LiveAnnouncer.tsx) stay in index-*.js.
 const LAZY_SHARED_MODULES = new Set([
-  "src/hooks/useModalDialog.ts",
-  "src/hooks/useTransitionFocus.ts",
-  "src/hooks/useSwipeBack.ts",
-  "src/hooks/useUndoableDelete.ts",
-  "src/utils/focusable.ts",
-  "src/utils/gestureLock.ts",
-  "src/utils/haptics.ts",
-  "src/utils/dateFormat.ts",
-  "src/utils/maintenanceDegraded.ts",
-  "src/pages/admin/adminFormatters.ts",
-  "src/hooks/usePresence.ts",
-  "src/components/MarkdownTableScroll.tsx",
+  "src/components/NavBar.tsx",
   "src/components/ChunkErrorBoundary.tsx",
   "src/components/ChatBusyContext.tsx",
-  "src/components/NavBar.tsx",
-  "src/components/SnapshotFreshnessNotice.tsx",
-  "src/hooks/useSnapshotSavedAt.ts",
+  "src/hooks/useSwipeBack.ts",
+  "src/utils/gestureLock.ts",
+  "src/utils/haptics.ts",
   "src/components/LayoutReportHost.tsx",
+  "src/utils/maintenanceDegraded.ts",
+  "src/hooks/useSnapshotSavedAt.ts",
+  "src/components/SnapshotFreshnessNotice.tsx",
+  "src/hooks/useUndoableDelete.ts",
 ]);
 
 function getNodeModulePackageName(normalizedId: string): string | null {
@@ -168,6 +176,12 @@ export default defineConfig({
           }
           if (MEDIA_REQUESTS_MODULES.has(srcPath)) {
             return "media-requests";
+          }
+          if (LAZY_FOCUS_MODULES.has(srcPath)) {
+            return "lazy-focus";
+          }
+          if (LAZY_DIALOG_MODULES.has(srcPath)) {
+            return "lazy-dialog";
           }
           if (LAZY_SHARED_MODULES.has(srcPath)) {
             return "lazy-shared";

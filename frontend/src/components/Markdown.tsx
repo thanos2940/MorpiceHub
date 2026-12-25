@@ -1,6 +1,5 @@
-import { Fragment, memo, useMemo, type ReactNode } from "react";
+import { Fragment, Suspense, lazy, memo, useMemo, type ReactNode } from "react";
 import { useNavigate, type NavigateFunction } from "react-router-dom";
-import { MarkdownTableScroll } from "./MarkdownTableScroll";
 import {
   lexMarkdown,
   type BlockToken,
@@ -23,6 +22,18 @@ import {
 } from "../utils/markdownLexer";
 import { balanceStreamingInlineMarkdown } from "../utils/balanceInlineMarkdown";
 import { splitStreamingMarkdownBlocks } from "../utils/markdownBlocks";
+
+const MarkdownTableScroll = lazy(() => import("./MarkdownTableScroll"));
+
+function renderTableFade(side: "left" | "right") {
+  return (
+    <div
+      aria-hidden="true"
+      data-scroll-fade={side}
+      className={`pointer-events-none absolute inset-y-0 ${side}-0 w-10 bg-gradient-to-${side === "left" ? "r" : "l"} from-canvas via-canvas/80 to-transparent transition-opacity duration-200 opacity-0`}
+    />
+  );
+}
 
 const NAMED_ENTITIES: Record<string, string> = {
   amp: "&",
@@ -350,39 +361,51 @@ function renderBlockTokens(
       }
       case "table": {
         const tableToken = token as TableToken;
+        const tableEl = (
+          <table>
+            <thead>
+              <tr>
+                {tableToken.header.map((cell, cIdx) => {
+                  const align = tableToken.align[cIdx];
+                  return (
+                    <th key={cIdx} style={align ? { textAlign: align } : undefined}>
+                      {renderInlineTokens(cell.tokens, navigate, animate)}
+                    </th>
+                  );
+                })}
+              </tr>
+            </thead>
+            {tableToken.rows.length > 0 && (
+              <tbody>
+                {tableToken.rows.map((row, rIdx) => (
+                  <tr key={rIdx}>
+                    {row.map((cell, cIdx) => {
+                      const align = tableToken.align[cIdx];
+                      return (
+                        <td key={cIdx} style={align ? { textAlign: align } : undefined}>
+                          {renderInlineTokens(cell.tokens, navigate, animate)}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            )}
+          </table>
+        );
+        const tableFallback = (
+          <div className="prose-table-wrap relative max-w-full">
+            <div className="prose-table-scroll overflow-x-auto overscroll-x-contain scrollbar-none">
+              {tableEl}
+            </div>
+            {renderTableFade("left")}
+            {renderTableFade("right")}
+          </div>
+        );
         out.push(
-          <MarkdownTableScroll key={i}>
-            <table>
-              <thead>
-                <tr>
-                  {tableToken.header.map((cell, cIdx) => {
-                    const align = tableToken.align[cIdx];
-                    return (
-                      <th key={cIdx} style={align ? { textAlign: align } : undefined}>
-                        {renderInlineTokens(cell.tokens, navigate, animate)}
-                      </th>
-                    );
-                  })}
-                </tr>
-              </thead>
-              {tableToken.rows.length > 0 && (
-                <tbody>
-                  {tableToken.rows.map((row, rIdx) => (
-                    <tr key={rIdx}>
-                      {row.map((cell, cIdx) => {
-                        const align = tableToken.align[cIdx];
-                        return (
-                          <td key={cIdx} style={align ? { textAlign: align } : undefined}>
-                            {renderInlineTokens(cell.tokens, navigate, animate)}
-                          </td>
-                        );
-                      })}
-                    </tr>
-                  ))}
-                </tbody>
-              )}
-            </table>
-          </MarkdownTableScroll>,
+          <Suspense key={i} fallback={tableFallback}>
+            <MarkdownTableScroll>{tableEl}</MarkdownTableScroll>
+          </Suspense>,
         );
         break;
       }
