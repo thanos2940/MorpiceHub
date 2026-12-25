@@ -3117,6 +3117,7 @@ export default function RequestsPage() {
                     /* A failed load is not an empty list — say which one it is. */
                     <EmptyState
                       tone="amber"
+                      role="alert"
                       icon={<AlertIcon className="h-7 w-7" />}
                       title={t("requests.loadFailed")}
                       blurb={t("requests.loadFailedBlurb")}
