@@ -171,6 +171,7 @@ import {
 } from "../utils/chatErrors";
 import {
   appendUniqueWidget,
+  buildResolvedApprovalIdsSet,
   buildResolvedEscalationsMap,
   type ResolvedEscalationState,
 } from "../utils/chatEscalations";
@@ -3453,46 +3454,31 @@ const ChatPage = memo(function ChatPage({
   );
   const stageActive = stagePhase === "thinking" || stagePhase === "answering";
 
+  const prevResolvedApprovalIdsRef = useRef<Set<string>>(new Set());
   const resolvedApprovalIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const msg of messages) {
-      for (const conf of msg.confirmations ?? []) {
-        if (
-          conf.kind === "admin_review_pulsarr_approval" &&
-          conf.state === "resolved" &&
-          conf.approval?.request_id
-        ) {
-          ids.add(String(conf.approval.request_id));
-        }
-      }
-    }
-    return ids;
+    const next = buildResolvedApprovalIdsSet(messages, prevResolvedApprovalIdsRef.current);
+    prevResolvedApprovalIdsRef.current = next;
+    return next;
   }, [messages]);
 
-  const resolvedEscalations = useMemo(
-    () => buildResolvedEscalationsMap(messages),
-    [messages],
-  );
+  const prevResolvedEscalationsRef = useRef<Map<string, ResolvedEscalationState>>(new Map());
+  const resolvedEscalations = useMemo(() => {
+    const next = buildResolvedEscalationsMap(messages, prevResolvedEscalationsRef.current);
+    prevResolvedEscalationsRef.current = next;
+    return next;
+  }, [messages]);
 
   // Three quick starts under the question. Everything else the person says
   // in their own words: the old four-row menu asked them to read and choose
   // before they had said anything.
-  const quickAsks = [
-    { key: "stuck", label: t("home.chipStuck"), prompt: t("triage.bufferingPrompt"), stream: true },
-    { key: "subs", label: t("home.chipSubs"), prompt: t("triage.subtitlesPrompt"), stream: true },
-    { key: "request", label: t("home.chipRequest"), prompt: t("triage.requestPrompt"), stream: false },
-    {
-      key: "owner",
-      label: t("home.chipMessageOwner", { owner: ownerName }),
-      prompt: t("triage.messageOwnerPrompt", { owner: ownerName }),
-      stream: false,
-    },
-  ];
-  const canStartNewChat = messages.length > 0 || loadingConversation || threadLoadError !== null;
-
-  const hour = new Date().getHours();
-  const greeting = t(hour < 12 ? "home.morning" : hour < 18 ? "home.afternoon" : "home.evening", {
-    name: user?.username || "",
+  const isHomeVisible = !loadingConversation && threadLoadError === null && messages.length === 0;
+  const canStartNewChat = !isHomeVisible;
+  const { quickAsks, greeting } = useChatHomePrompts({
+    isHomeVisible,
+    lang,
+    ownerName,
+    username: user?.username || "",
+    t,
   });
 
   return (
@@ -3502,29 +3488,11 @@ const ChatPage = memo(function ChatPage({
           composer gets the full horizontal width (especially while a Plex stream
           is attached or the soft keyboard is open). On desktop (`lg`+), the
           sidebar hosts both actions and these BarButtons stay hidden. */}
-      <NavBar
-        title={t("chat.title")}
-        scrolled={!atTop}
-        leading={
-          <BarButton
-            label={t("chat.history")}
-            onClick={openHistory}
-            className="lg:hidden"
-          >
-            <HistoryIcon className="h-[22px] w-[22px]" />
-          </BarButton>
-        }
-        trailing={
-          canStartNewChat ? (
-            <BarButton
-              label={t("chat.newChat")}
-              onClick={startNewChat}
-              className="lg:hidden"
-            >
-              <ComposeIcon className="h-[21px] w-[21px]" />
-            </BarButton>
-          ) : undefined
-        }
+      <ChatNavBar
+        atTop={atTop}
+        canStartNewChat={canStartNewChat}
+        openHistory={openHistory}
+        startNewChat={startNewChat}
       />
 
       {/* Conversation history lives in the desktop sidebar rather than behind
@@ -3549,45 +3517,23 @@ const ChatPage = memo(function ChatPage({
           renders null and adds zero DOM nodes, while the inner list chunk
           loads lazily inside. */}
       {!isDesktop && (
-        <Drawer
-          ref={attachHistoryDrawer}
-          open={showHistory}
-          peeking={historyPeeking}
-          onClose={closeHistory}
-          title={t("chat.history")}
-          footer={
-            <p className="pb-1 text-center text-footnote text-label-3 [@media(hover:hover)]:hidden">
-              {t("chat.historySwipeClose")}
-            </p>
-          }
-        >
-          {hasOpenedHistory && (
-            <ChunkErrorBoundary
-              variant="card"
-              active={showHistory || historyPeeking}
-              resetKey={showHistory || historyPeeking ? "open" : "closed"}
-              title={t("chat.errors.chunk_history_failed")}
-              onRetry={ChatHistoryContent.reset}
-              onDismiss={closeHistory}
-            >
-              <Suspense fallback={<ChatHistoryBodySkeleton />}>
-                <ChatHistoryContent
-                  onClose={closeHistory}
-                  history={history}
-                  loading={historyLoading}
-                  error={historyError}
-                  offline={offline}
-                  onRetry={retryHistory}
-                  conversationId={conversationId}
-                  lang={lang}
-                  onNewChat={startNewChat}
-                  onOpenConversation={openConversation}
-                  onRemoveConversation={removeConversation}
-                />
-              </Suspense>
-            </ChunkErrorBoundary>
-          )}
-        </Drawer>
+        <ChatHistoryDrawer
+          attachHistoryDrawer={attachHistoryDrawer}
+          showHistory={showHistory}
+          historyPeeking={historyPeeking}
+          hasOpenedHistory={hasOpenedHistory}
+          closeHistory={closeHistory}
+          history={history}
+          historyLoading={historyLoading}
+          historyError={historyError}
+          offline={offline}
+          retryHistory={retryHistory}
+          conversationId={conversationId}
+          lang={lang}
+          startNewChat={startNewChat}
+          openConversation={openConversation}
+          removeConversation={removeConversation}
+        />
       )}
 
       <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
@@ -4886,6 +4832,174 @@ export function StatusCard({
     </div>
   );
 }
+
+export interface ChatQuickAsk {
+  key: string;
+  label: string;
+  prompt: string;
+  stream: boolean;
+}
+
+export function useChatHomePrompts({
+  isHomeVisible,
+  lang,
+  ownerName,
+  username,
+  t,
+}: {
+  isHomeVisible: boolean;
+  lang: "el" | "en";
+  ownerName: string;
+  username: string;
+  t: TFunction;
+}): { quickAsks: ChatQuickAsk[]; greeting: string } {
+  const quickAsks = useMemo<ChatQuickAsk[]>(
+    () =>
+      isHomeVisible
+        ? [
+            { key: "stuck", label: t("home.chipStuck"), prompt: t("triage.bufferingPrompt"), stream: true },
+            { key: "subs", label: t("home.chipSubs"), prompt: t("triage.subtitlesPrompt"), stream: true },
+            { key: "request", label: t("home.chipRequest"), prompt: t("triage.requestPrompt"), stream: false },
+            {
+              key: "owner",
+              label: t("home.chipMessageOwner", { owner: ownerName }),
+              prompt: t("triage.messageOwnerPrompt", { owner: ownerName }),
+              stream: false,
+            },
+          ]
+        : [],
+    [isHomeVisible, lang, ownerName, t],
+  );
+
+  const greeting = useMemo(() => {
+    if (!isHomeVisible) return "";
+    const hour = new Date().getHours();
+    return t(hour < 12 ? "home.morning" : hour < 18 ? "home.afternoon" : "home.evening", {
+      name: username,
+    });
+  }, [isHomeVisible, lang, t, username]);
+
+  return { quickAsks, greeting };
+}
+
+export const ChatNavBar = memo(function ChatNavBar({
+  atTop,
+  canStartNewChat,
+  openHistory,
+  startNewChat,
+}: {
+  atTop: boolean;
+  canStartNewChat: boolean;
+  openHistory: () => void;
+  startNewChat: () => void;
+}) {
+  const { t } = useTranslation();
+
+  return (
+    <NavBar
+      title={t("chat.title")}
+      scrolled={!atTop}
+      leading={
+        <BarButton
+          label={t("chat.history")}
+          onClick={openHistory}
+          className="lg:hidden"
+        >
+          <HistoryIcon className="h-[22px] w-[22px]" />
+        </BarButton>
+      }
+      trailing={
+        canStartNewChat ? (
+          <BarButton
+            label={t("chat.newChat")}
+            onClick={startNewChat}
+            className="lg:hidden"
+          >
+            <ComposeIcon className="h-[21px] w-[21px]" />
+          </BarButton>
+        ) : undefined
+      }
+    />
+  );
+});
+
+export const ChatHistoryDrawer = memo(function ChatHistoryDrawer({
+  attachHistoryDrawer,
+  showHistory,
+  historyPeeking,
+  hasOpenedHistory,
+  closeHistory,
+  history,
+  historyLoading,
+  historyError,
+  offline,
+  retryHistory,
+  conversationId,
+  lang,
+  startNewChat,
+  openConversation,
+  removeConversation,
+}: {
+  attachHistoryDrawer: (handle: DrawerHandle | null) => void;
+  showHistory: boolean;
+  historyPeeking: boolean;
+  hasOpenedHistory: boolean;
+  closeHistory: () => void;
+  history: ChatHistoryItem[];
+  historyLoading: boolean;
+  historyError: boolean;
+  offline: boolean;
+  retryHistory: () => void;
+  conversationId: number | null;
+  lang: "el" | "en";
+  startNewChat: () => void;
+  openConversation: (id: number) => void;
+  removeConversation: (id: number) => void;
+}) {
+  const { t } = useTranslation();
+
+  return (
+    <Drawer
+      ref={attachHistoryDrawer}
+      open={showHistory}
+      peeking={historyPeeking}
+      onClose={closeHistory}
+      title={t("chat.history")}
+      footer={
+        <p className="pb-1 text-center text-footnote text-label-3 [@media(hover:hover)]:hidden">
+          {t("chat.historySwipeClose")}
+        </p>
+      }
+    >
+      {hasOpenedHistory && (
+        <ChunkErrorBoundary
+          variant="card"
+          active={showHistory || historyPeeking}
+          resetKey={showHistory || historyPeeking ? "open" : "closed"}
+          title={t("chat.errors.chunk_history_failed")}
+          onRetry={ChatHistoryContent.reset}
+          onDismiss={closeHistory}
+        >
+          <Suspense fallback={<ChatHistoryBodySkeleton />}>
+            <ChatHistoryContent
+              onClose={closeHistory}
+              history={history}
+              loading={historyLoading}
+              error={historyError}
+              offline={offline}
+              onRetry={retryHistory}
+              conversationId={conversationId}
+              lang={lang}
+              onNewChat={startNewChat}
+              onOpenConversation={openConversation}
+              onRemoveConversation={removeConversation}
+            />
+          </Suspense>
+        </ChunkErrorBoundary>
+      )}
+    </Drawer>
+  );
+});
 
 /**
  * Memoised: a streaming answer re-renders this list on every token, and

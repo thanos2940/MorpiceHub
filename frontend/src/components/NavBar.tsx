@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode, type Ref, type RefObject } from "react";
+import { memo, useEffect, useRef, useState, type ReactNode, type Ref, type RefObject } from "react";
 
 import { useSwipeBack } from "../hooks/useSwipeBack";
 import { ChevronLeft } from "./Icons";
@@ -20,7 +20,7 @@ import { ChevronLeft } from "./Icons";
  * left-edge gesture (installed iOS app only; see useSwipeBack), so the two
  * can never disagree about where "back" goes.
  */
-export function NavBar({
+export const NavBar = memo(function NavBar({
   title,
   large = false,
   leading,
@@ -188,7 +188,7 @@ export function NavBar({
       )}
     </>
   );
-}
+});
 
 /** Glass capsule back button: chevron plus a short label naming where it goes. */
 export function BackButton({
