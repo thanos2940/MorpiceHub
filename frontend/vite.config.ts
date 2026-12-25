@@ -78,6 +78,8 @@ const LAZY_SHARED_MODULES = new Set([
   "src/utils/maintenanceDegraded.ts",
   "src/pages/admin/adminFormatters.ts",
   "src/hooks/usePresence.ts",
+  "src/hooks/useScrollFade.ts",
+  "src/components/ScrollFadeOverlays.tsx",
   "src/components/MarkdownTableScroll.tsx",
   "src/components/ChunkErrorBoundary.tsx",
   "src/components/ChatBusyContext.tsx",
