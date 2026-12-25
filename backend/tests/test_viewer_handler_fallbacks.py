@@ -1361,3 +1361,284 @@ async def test_get_download_status_missing_query_gates_my_requests_chip(
         expected_check_label,
         expected_requests_label,
     ]
+
+
+# ---------------------------------------------------------------------------
+# Consolidated Plex watchlist fallback (_resolve_quota_watchlist)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fallback_mode", ["success", "breaker", "integration_error"])
+async def test_prepare_download_media_limited_plex_watchlist_fallback(
+    db: Session,
+    monkeypatch,
+    caplog,
+    fallback_mode: str,
+):
+    _enable_radarr(monkeypatch)
+    _enable_pulsarr(monkeypatch)
+    ctx = _make_ctx(db, locale="en", pulsarr_user_id="7", with_plex_token=True)
+    enrich_called = False
+
+    async def _lookup(_title: str):
+        return [{"title": "Future Film", "year": 2025, "tmdbId": 8888}]
+
+    async def _not_in_library(_ext_id):
+        return None
+
+    async def _limited_summary(_ctx):
+        return {
+            "any_exceeded": True,
+            "movie_exceeded": True,
+            "show_exceeded": False,
+            "movie": {"used": 3, "limit": 3, "remaining": 0, "exceeded": True},
+            "show": None,
+            "watchlist_items": [],
+        }
+
+    async def _get_wl(token: str):
+        assert token == "plex-token-secret"
+        if fallback_mode == "breaker":
+            raise CircuitBreakerOpenError("plex-discover", retry_after=15)
+        if fallback_mode == "integration_error":
+            raise IntegrationError("plex-discover", "plex.tv down")
+        return [{"rating_key": "rk-old", "title": "Old Film", "year": 2022, "media_type": "movie"}]
+
+    async def _enrich(items):
+        nonlocal enrich_called
+        enrich_called = True
+        return [
+            {
+                "title": it["title"],
+                "year": it["year"],
+                "media_type": it["media_type"],
+                "rating_key": it["rating_key"],
+                "on_server": False,
+                "status": "watchlisted",
+            }
+            for it in items
+        ]
+
+    monkeypatch.setattr(radarr, "lookup", _lookup)
+    monkeypatch.setattr(radarr, "get_by_external_id", _not_in_library)
+    monkeypatch.setattr(handlers, "_fetch_limit_summary", _limited_summary)
+    monkeypatch.setattr(plex_discover, "get_watchlist", _get_wl)
+    monkeypatch.setattr(handlers, "_enrich_watchlist_items", _enrich)
+
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        res = await handlers.prepare_download_media(ctx, title="Future Film", media_type="movie")
+
+    assert res["ok"] is False
+    assert res["blocked_by_limit"] is True
+    widget = res["_widgets"][0]
+    assert widget["kind"] == "quota_watchlist"
+    assert widget["limited"] is True
+    assert widget["media_type_limited"] == "movie"
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+    if fallback_mode == "success":
+        assert enrich_called is True
+        assert [it["title"] for it in widget["items"]] == ["Old Film"]
+    elif fallback_mode == "breaker":
+        assert enrich_called is False
+        assert widget["items"] == []
+        info_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+        assert any("Plex watchlist fallback skipped" in msg for msg in info_msgs)
+    else:
+        assert enrich_called is False
+        assert widget["items"] == []
+
+
+async def test_prepare_download_media_limited_preserves_lazy_token_decryption(
+    db: Session,
+    monkeypatch,
+):
+    _enable_radarr(monkeypatch)
+    _enable_pulsarr(monkeypatch)
+    ctx = _make_ctx(db, locale="en", pulsarr_user_id="7", with_plex_token=True)
+    token_called = False
+
+    def _fail_token():
+        nonlocal token_called
+        token_called = True
+        raise AssertionError("plex_token() should not be decrypted when watchlist_items exist")
+
+    async def _lookup(_title: str):
+        return [{"title": "Future Film", "year": 2025, "tmdbId": 8888}]
+
+    async def _not_in_library(_ext_id):
+        return None
+
+    async def _limited_summary(_ctx):
+        return {
+            "any_exceeded": True,
+            "movie_exceeded": True,
+            "show_exceeded": False,
+            "movie": {"used": 3, "limit": 3, "remaining": 0, "exceeded": True},
+            "show": None,
+            "watchlist_items": [
+                {"rating_key": "rk-1", "title": "Existing Item", "year": 2023, "media_type": "movie"}
+            ],
+        }
+
+    async def _enrich(items):
+        return [
+            {
+                **it,
+                "on_server": False,
+                "status": "watchlisted",
+            }
+            for it in items
+        ]
+
+    monkeypatch.setattr(ctx, "plex_token", _fail_token)
+    monkeypatch.setattr(radarr, "lookup", _lookup)
+    monkeypatch.setattr(radarr, "get_by_external_id", _not_in_library)
+    monkeypatch.setattr(handlers, "_fetch_limit_summary", _limited_summary)
+    monkeypatch.setattr(handlers, "_enrich_watchlist_items", _enrich)
+
+    res = await handlers.prepare_download_media(ctx, title="Future Film", media_type="movie")
+    assert token_called is False
+    assert res["blocked_by_limit"] is True
+    assert [it["title"] for it in res["_widgets"][0]["items"]] == ["Existing Item"]
+
+
+@pytest.mark.parametrize("fallback_mode", ["success", "breaker", "integration_error"])
+async def test_prepare_request_media_limited_plex_watchlist_fallback(
+    db: Session,
+    monkeypatch,
+    caplog,
+    fallback_mode: str,
+):
+    _enable_pulsarr(monkeypatch)
+    ctx = _make_ctx(db, locale="en", pulsarr_user_id="7", with_plex_token=True)
+    enrich_called = False
+
+    async def _search(_query: str, token: str, media_type: str | None = None):
+        assert token == "plex-token-secret"
+        return [
+            {
+                "title": "Future Film",
+                "year": 2025,
+                "media_type": media_type or "movie",
+                "rating_key": "rk-fut",
+            }
+        ]
+
+    async def _limited_summary(_ctx):
+        return {
+            "any_exceeded": True,
+            "movie_exceeded": True,
+            "show_exceeded": False,
+            "movie": {"used": 3, "limit": 3, "remaining": 0, "exceeded": True},
+            "show": None,
+            "watchlist_items": [],
+        }
+
+    async def _get_wl(token: str):
+        assert token == "plex-token-secret"
+        if fallback_mode == "breaker":
+            raise CircuitBreakerOpenError("plex-discover", retry_after=12)
+        if fallback_mode == "integration_error":
+            raise IntegrationError("plex-discover", "plex.tv down")
+        return [{"rating_key": "rk-old", "title": "Old Film", "year": 2022, "media_type": "movie"}]
+
+    async def _enrich(items):
+        nonlocal enrich_called
+        enrich_called = True
+        return [
+            {
+                "title": it["title"],
+                "year": it["year"],
+                "media_type": it["media_type"],
+                "rating_key": it["rating_key"],
+                "on_server": False,
+                "status": "watchlisted",
+            }
+            for it in items
+        ]
+
+    monkeypatch.setattr(plex_discover, "search", _search)
+    monkeypatch.setattr(handlers, "_fetch_limit_summary", _limited_summary)
+    monkeypatch.setattr(plex_discover, "get_watchlist", _get_wl)
+    monkeypatch.setattr(handlers, "_enrich_watchlist_items", _enrich)
+
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        res = await handlers.prepare_request_media(ctx, title="Future Film", media_type="movie")
+
+    assert res["confirmation"]["quota_warning"]["exceeded"] is True
+    widget = res["_widgets"][0]
+    assert widget["kind"] == "quota_watchlist"
+    assert widget["limited"] is True
+    assert widget["media_type_limited"] == "movie"
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+    if fallback_mode == "success":
+        assert enrich_called is True
+        assert [it["title"] for it in widget["items"]] == ["Old Film"]
+    elif fallback_mode == "breaker":
+        assert enrich_called is False
+        assert widget["items"] == []
+        info_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+        assert any("Plex watchlist fallback skipped" in msg for msg in info_msgs)
+    else:
+        assert enrich_called is False
+        assert widget["items"] == []
+
+
+async def test_get_my_requests_watchlist_fallback_propagates_telemetry_state(
+    db: Session,
+    monkeypatch,
+):
+    _enable_pulsarr(monkeypatch)
+    ctx = _make_ctx(db, locale="en", pulsarr_user_id="7", with_plex_token=True)
+
+    async def _get_pid(_user, _session, **_kwargs):
+        return "7"
+
+    async def _ok_requests(_pid):
+        return [{"title": "Dune", "media_type": "movie", "status": "approved"}]
+
+    async def _empty_wl_limits(_pid):
+        return {
+            "any_exceeded": False,
+            "movie_exceeded": False,
+            "show_exceeded": False,
+            "movie": {"used": 1, "limit": 5, "remaining": 4, "exceeded": False},
+            "show": None,
+            "watchlist_items": [],
+        }
+
+    async def _get_wl(token: str):
+        assert token == "plex-token-secret"
+        return [{"rating_key": "rk-1", "title": "Dune", "year": 2021, "media_type": "movie"}]
+
+    async def _enrich(items, *, user=None, telemetry_state=None):
+        assert user is ctx.user
+        assert telemetry_state is not None
+        telemetry_state["unavailable"] = True
+        telemetry_state["reason"] = "qBittorrent offline"
+        telemetry_state["degraded"] = {"qbittorrent": "qBittorrent offline"}
+        return [
+            {
+                "title": it["title"],
+                "year": it["year"],
+                "media_type": it["media_type"],
+                "rating_key": it["rating_key"],
+                "on_server": False,
+                "status": "watchlisted",
+            }
+            for it in items
+        ]
+
+    monkeypatch.setattr(handlers, "ensure_pulsarr_user_id", _get_pid)
+    monkeypatch.setattr(pulsarr, "get_user_requests", _ok_requests)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", _empty_wl_limits)
+    monkeypatch.setattr(plex_discover, "get_watchlist", _get_wl)
+    monkeypatch.setattr(handlers, "_enrich_watchlist_items", _enrich)
+
+    res = await get_my_requests(ctx)
+    assert res["degraded"]["qbittorrent"] == "qBittorrent offline"
+    assert "Live download telemetry is temporarily unavailable" in res["note"]
+    assert [it["title"] for it in res["_widgets"][0]["items"]] == ["Dune"]
+
