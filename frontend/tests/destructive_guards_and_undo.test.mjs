@@ -396,10 +396,10 @@ test("Toast renders generic action pill with 8000ms minimum duration, no undo sh
       onClose: () => {},
     }),
   );
-  assert.match(
+  assert.doesNotMatch(
     defaultActionHtml,
-    /animation-duration:8000ms/,
-    "Toast must default to 8000ms when durationMs is omitted on a generic action toast",
+    /data-toast-progress/,
+    "Toast must stay persistent by default (no auto-dismiss progress bar) when durationMs is omitted on a generic action toast",
   );
 
   const longerActionHtml = renderToStaticMarkup(
@@ -492,7 +492,11 @@ test("Requests.tsx wires role-aware partial-failure cancel toast actions, diagno
   assert.ok(cancelMatch, "handleConfirmCancel must exist");
   const block = cancelMatch[0];
 
-  assert.match(block, /durationMs:\s*10000/, "Partial-failure cancel toast must stay visible for at least 8000ms");
+  assert.doesNotMatch(
+    block,
+    /durationMs:\s*[1-9]\d*/,
+    "Partial-failure cancel toast must stay persistent instead of setting a finite auto-dismiss durationMs",
+  );
   assert.match(
     block,
     /t\("requests\.cancelPartialWarningAdmin",\s*\{\s*title:\s*cancelledTitle\s*\}\)/,

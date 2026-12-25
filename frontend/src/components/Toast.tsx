@@ -71,14 +71,48 @@ function isEditableElement(el: Element | null): boolean {
   );
 }
 
-export function formatToastAnnouncement(toast: Pick<ToastData, "title" | "message">): string {
+function isFocusInsideToastRegion(card: HTMLElement | null): boolean {
+  if (typeof document === "undefined") return false;
+  const active = document.activeElement;
+  if (!active) return false;
+  if (card?.contains(active)) return true;
+  if (active.closest?.('[data-toast-region="true"]')) return true;
+  const regions = document.querySelectorAll?.('[data-toast-region="true"]') ?? [];
+  return Array.from(regions).some((region) => region.contains(active));
+}
+
+export function formatToastAnnouncement(
+  toast: Pick<ToastData, "title" | "message" | "onUndo" | "undoLabel" | "action">,
+  actionSuffix?: string | ((label: string) => string),
+): string {
   const title = toast.title.trim();
   const message = toast.message.trim();
+  let base = "";
   if (title && message) {
-    if (title === message) return title;
-    return /[.!?…]$/.test(title) ? `${title} ${message}` : `${title}. ${message}`;
+    if (title === message) {
+      base = title;
+    } else {
+      base = /[.!?…]$/.test(title) ? `${title} ${message}` : `${title}. ${message}`;
+    }
+  } else {
+    base = title || message;
   }
-  return title || message;
+
+  const interactiveLabel =
+    toast.onUndo && toast.undoLabel?.trim()
+      ? toast.undoLabel.trim()
+      : toast.action?.label?.trim() || "";
+
+  if (!interactiveLabel) return base;
+
+  const rawSuffix =
+    typeof actionSuffix === "function"
+      ? actionSuffix(interactiveLabel)
+      : actionSuffix ?? `Action available: ${interactiveLabel}.`;
+  const suffix = rawSuffix.trim();
+  if (!suffix) return base;
+  if (!base) return suffix;
+  return /[.!?…]$/.test(base) ? `${base} ${suffix}` : `${base}. ${suffix}`;
 }
 
 export function Toast({ toast, onClose, showDiagnostics = false, onPauseChange }: ToastProps) {
@@ -160,8 +194,8 @@ export function Toast({ toast, onClose, showDiagnostics = false, onPauseChange }
       (activeToast.durationMs === 0 ||
         activeToast.durationMs === Infinity ||
         (activeToast.durationMs === undefined &&
-          activeToast.type === "error" &&
-          Boolean(diagnosticText))),
+          ((activeToast.type === "error" && Boolean(diagnosticText)) ||
+            (Boolean(activeToast.action) && !activeToast.onUndo)))),
   );
   const rawDurationMs =
     activeToast?.durationMs ??
@@ -205,12 +239,33 @@ export function Toast({ toast, onClose, showDiagnostics = false, onPauseChange }
     }
   };
 
+  const hasUndo = Boolean(toast?.onUndo);
+  const interactiveActionLabel =
+    hasUndo && toast?.undoLabel?.trim()
+      ? toast.undoLabel.trim()
+      : toast?.action?.label?.trim() || "";
+  const localizedActionSuffix = interactiveActionLabel
+    ? tr("common.toastActionAvailable", `Action available: ${interactiveActionLabel}.`, {
+        label: interactiveActionLabel,
+      })
+    : undefined;
+
   useEffect(() => {
     if (!toast) return;
-    const text = formatToastAnnouncement(toast);
+    const text = formatToastAnnouncement(toast, localizedActionSuffix);
     if (!text) return;
     announce(text, toast.type === "error" ? "assertive" : "polite");
-  }, [toast?.id, toast?.type, toast?.title, toast?.message, announce]);
+  }, [
+    toast?.id,
+    toast?.type,
+    toast?.title,
+    toast?.message,
+    hasUndo,
+    toast?.undoLabel,
+    toast?.action?.label,
+    localizedActionSuffix,
+    announce,
+  ]);
 
   useEffect(() => {
     setIsPaused(false);
@@ -260,17 +315,24 @@ export function Toast({ toast, onClose, showDiagnostics = false, onPauseChange }
   }, [toast, isPaused, durationMs, isPersistent]);
 
   useEffect(() => {
-    const onUndo = toast?.onUndo;
-    if (!onUndo) return;
+    if (!toast) return;
+    const onUndo = toast.onUndo;
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.repeat) return;
       if (event.key === "Escape") {
+        const rootEl = document.getElementById("root") as
+          | (HTMLElement & { inert?: boolean })
+          | null;
+        if (rootEl?.inert && !isFocusInsideToastRegion(cardRef.current)) {
+          return;
+        }
         event.preventDefault();
         onCloseRef.current();
         return;
       }
       if (
+        onUndo &&
         (event.ctrlKey || event.metaKey) &&
         !event.altKey &&
         !event.shiftKey &&
@@ -423,7 +485,7 @@ export function Toast({ toast, onClose, showDiagnostics = false, onPauseChange }
               <p className="text-subhead font-semibold text-label">{item.title}</p>
               {item.badge && (
                 <span
-                  className={`tag h-5 px-2 ${
+                  className={`tag px-2 ${
                     item.createdNew
                       ? "bg-accent/[0.16] text-accent-text ring-1 ring-inset ring-accent/30"
                       : tone.badge
@@ -433,7 +495,7 @@ export function Toast({ toast, onClose, showDiagnostics = false, onPauseChange }
                 </span>
               )}
               {resolveActionLabel(item) && (
-                <span className="tag tag-gray h-5 px-2">{resolveActionLabel(item)}</span>
+                <span className="tag tag-gray px-2">{resolveActionLabel(item)}</span>
               )}
             </div>
 

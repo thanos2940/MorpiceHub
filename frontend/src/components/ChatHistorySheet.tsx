@@ -1,11 +1,10 @@
-import { forwardRef, memo } from "react";
+import { memo } from "react";
 import { useTranslation } from "react-i18next";
 
 import { UNDO_DELETE_DURATION_SECONDS } from "../utils/undo";
 
 import { ComposeIcon, TrashIcon } from "./Icons";
 import { InlineErrorBanner } from "./InlineErrorBanner";
-import { Drawer, type DrawerHandle } from "./Drawer";
 
 const NOOP = () => {};
 
@@ -37,72 +36,6 @@ export interface ChatHistoryContentProps {
   onOpenConversation: (id: number) => void;
   onRemoveConversation: (id: number) => void;
 }
-
-/**
- * Chat history on phones and tablets: a drawer from the left. It opens from
- * the History button by the composer, or by swiping right on the chat, and
- * swiping it left puts it away (see the gesture design). Rows keep a visible
- * delete button rather than swipe-to-delete, so a swipe left on the list
- * always means "close".
- */
-export const ChatHistorySheet = memo(
-  forwardRef<
-    DrawerHandle,
-    ChatHistoryContentProps & {
-      open: boolean;
-      /** Mounted closed while a swipe on the chat decides whether to open it. */
-      peeking?: boolean;
-    }
-  >(function ChatHistorySheet(
-    {
-      open,
-      peeking = false,
-      onClose,
-      history,
-      loading = false,
-      error = false,
-      offline = false,
-      onRetry = NOOP,
-      conversationId,
-      lang,
-      onNewChat,
-      onOpenConversation,
-      onRemoveConversation,
-    },
-    ref,
-  ) {
-    const { t } = useTranslation();
-
-    return (
-      <Drawer
-        ref={ref}
-        open={open}
-        peeking={peeking}
-        onClose={onClose}
-        title={t("chat.history")}
-        footer={
-          <p className="pb-1 text-center text-footnote text-label-3 [@media(hover:hover)]:hidden">
-            {t("chat.historySwipeClose")}
-          </p>
-        }
-      >
-        <ChatHistoryContent
-          onClose={onClose}
-          history={history}
-          loading={loading}
-          error={error}
-          offline={offline}
-          onRetry={onRetry}
-          conversationId={conversationId}
-          lang={lang}
-          onNewChat={onNewChat}
-          onOpenConversation={onOpenConversation}
-          onRemoveConversation={onRemoveConversation}
-        />
-      </Drawer>
-    );
-  }),
-);
 
 /**
  * Inner body of the mobile Chat History drawer: New chat button, error/retry
