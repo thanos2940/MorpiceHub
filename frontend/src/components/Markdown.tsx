@@ -74,7 +74,6 @@ function decodeHtmlEntities(value: string): string {
 const CONTROL_AND_SPACE_RE = /[\u0000-\u001f\u007f\s]+/g;
 const SAFE_EXTERNAL_SCHEME_RE = /^https?:\/\//i;
 const SAFE_MAILTO_SCHEME_RE = /^mailto:/i;
-const HAS_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 
 type ClassifiedHref =
   | { kind: "internal"; href: string }
@@ -82,10 +81,12 @@ type ClassifiedHref =
   | { kind: "mailto"; href: string }
   | { kind: "unsafe" };
 
+const UNSAFE_HREF: ClassifiedHref = { kind: "unsafe" };
+
 function classifyHref(rawHref: string | undefined): ClassifiedHref {
-  if (!rawHref) return { kind: "unsafe" };
+  if (!rawHref) return UNSAFE_HREF;
   const trimmed = rawHref.trim();
-  if (!trimmed) return { kind: "unsafe" };
+  if (!trimmed) return UNSAFE_HREF;
 
   const normalized = trimmed.replace(CONTROL_AND_SPACE_RE, "");
   if (normalized.startsWith("#")) {
@@ -100,10 +101,7 @@ function classifyHref(rawHref: string | undefined): ClassifiedHref {
   if (SAFE_MAILTO_SCHEME_RE.test(normalized)) {
     return { kind: "mailto", href: trimmed };
   }
-  if (HAS_SCHEME_RE.test(normalized) || normalized.startsWith("//")) {
-    return { kind: "unsafe" };
-  }
-  return { kind: "unsafe" };
+  return UNSAFE_HREF;
 }
 
 const WORD_SPLIT_RE = /(\s+)/;
@@ -248,6 +246,10 @@ function renderInlineTokens(
               src={classified.href}
               alt={decodeHtmlEntities(imgToken.text)}
               title={imgToken.title || undefined}
+              loading="lazy"
+              decoding="async"
+              {...({ fetchpriority: "low" } as Record<string, string>)}
+              className="max-w-full h-auto rounded-xl"
             />,
           );
         }

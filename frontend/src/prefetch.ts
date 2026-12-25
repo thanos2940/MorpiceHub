@@ -184,6 +184,13 @@ export function prefetchAdminTabChunk(
 }
 
 function enqueueAdminTabDataTasks(tasks: Promise<unknown>[], tab: AdminTab): void {
+  if (tab === "streams") {
+    tasks.push(
+      api.adminOverview().catch(() => undefined),
+      api.adminSessions().catch(() => undefined),
+    );
+    return;
+  }
   tasks.push(api.adminSummary().catch(() => undefined));
   if (tab === "escalations") {
     tasks.push(api.escalations().catch(() => undefined));
@@ -191,8 +198,6 @@ function enqueueAdminTabDataTasks(tasks: Promise<unknown>[], tab: AdminTab): voi
     tasks.push(api.adminApprovals().catch(() => undefined));
   } else if (tab === "downloads") {
     tasks.push(api.adminDownloads().catch(() => undefined));
-  } else if (tab === "streams") {
-    tasks.push(api.adminSessions().catch(() => undefined));
   } else if (tab === "quotas") {
     tasks.push(api.adminQuotas().catch(() => undefined));
   } else if (tab === "mutations") {

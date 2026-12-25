@@ -90,6 +90,7 @@ const LAZY_SHARED_MODULES = new Set([
   "src/hooks/useModalDialog.ts",
   "src/hooks/usePresence.ts",
   "src/hooks/useSwipeBack.ts",
+  "src/utils/dragFrame.ts",
   "src/utils/gestureLock.ts",
   "src/utils/haptics.ts",
   "src/hooks/useOfflineActionGuard.ts",

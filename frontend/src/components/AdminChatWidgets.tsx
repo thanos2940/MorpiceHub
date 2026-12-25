@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { ChatWidget } from "../api";
@@ -43,7 +43,7 @@ export type AdminChatWidgetData =
   | AdminEscalationsData
   | AdminQuotasData;
 
-export function AdminChatWidget({
+export const AdminChatWidget = memo(function AdminChatWidget({
   widget,
   onActionPrompt,
   resolvedApprovalIds,
@@ -90,7 +90,7 @@ export function AdminChatWidget({
     default:
       return null;
   }
-}
+});
 
 export default AdminChatWidget;
 

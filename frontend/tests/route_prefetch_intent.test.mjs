@@ -53,6 +53,18 @@ function mockPayloadForPath(url) {
   if (url.endsWith("/api/subtitles/me")) return { configured: true, language: "el", requests: [] };
   if (url.endsWith("/api/subtitles/recent")) return { items: [], degraded: {}, maintenance: [] };
   if (url.endsWith("/api/admin/summary")) return { open_escalations: 1, pending_approvals: 2, active_streams: 1 };
+  if (url.endsWith("/api/admin/overview")) {
+    return {
+      open_escalations: 1,
+      unresolved_escalations: 1,
+      pending_approvals: 2,
+      stuck_downloads: 0,
+      active_streams: 1,
+      services: { plex: { configured: true, reachable: true, maintenance: false } },
+      disks: [],
+      arr_health: { radarr: [], sonarr: [] },
+    };
+  }
   if (url.endsWith("/api/admin/escalations")) return { escalations: [] };
   if (url.endsWith("/api/admin/approvals")) return { configured: true, approvals: [] };
   if (url.endsWith("/api/admin/downloads")) return { available: true, downloads: [] };
@@ -173,13 +185,25 @@ test(
         expectedTabChunks: ["integrations"],
       },
       {
+        pathname: "/admin",
+        search: "?tab=streams",
+        expectedUrls: [
+          "/api/auth/me",
+          "/api/config",
+          "/api/subtitles/unseen",
+          "/api/admin/overview",
+          "/api/admin/sessions",
+        ],
+        expectedTabChunks: ["streams"],
+      },
+      {
         pathname: "/status",
         search: "",
         expectedUrls: [
           "/api/auth/me",
           "/api/config",
           "/api/subtitles/unseen",
-          "/api/admin/summary",
+          "/api/admin/overview",
           "/api/admin/sessions",
         ],
         expectedTabChunks: ["streams"],
@@ -345,7 +369,7 @@ test(
     });
     assert.deepEqual(chunks, ["admin"]);
     assert.deepEqual(tabChunks, ["streams"]);
-    assert.deepEqual(new Set(fetches), new Set(["/api/admin/summary", "/api/admin/sessions"]));
+    assert.deepEqual(new Set(fetches), new Set(["/api/admin/overview", "/api/admin/sessions"]));
   }),
 );
 

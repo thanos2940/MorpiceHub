@@ -580,7 +580,7 @@ if (!fs.existsSync(assetsDir)) {
   }
 
   const lazySharedChunkCeilings = [
-    ["lazy-shared", 23 * 1024],
+    ["lazy-shared", 24 * 1024],
     ["lazy-focus", 4 * 1024],
   ];
   const uiChunkCeilings = [
@@ -859,5 +859,5 @@ if (failures.length > 0) {
 }
 
 console.log(
-  "Chunk split verification passed: Chat, Login (isolated from lazy-shared), lazy-shared (<=23 kB), lazy-focus (<=4 kB), useTabSwipe, Markdown (<=25 kB raw, isolated from lazy-shared), MarkdownTableScroll, ChatWidgets (<=38 kB raw), AdminChatWidgets, ChatConfirmationCards, ui-primitives (<=10 kB), ui-notifications (<=10 kB), ui-sheet (<=12 kB), Toast (<=13 kB), PWAInstallPrompt (<=4 kB), PWAInstallModal (<=4 kB), media-posters (<=8 kB), media-requests (<=12 kB), QuotaMeterRow (<=4 kB), Admin + 8 lazy tabs, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks, dist/index.html preloads no lazy-shared/lazy-focus/core-shared chunk, and all lazy routes stay within 6 non-vendor chunks.",
+  "Chunk split verification passed: Chat, Login (isolated from lazy-shared), lazy-shared (<=24 kB), lazy-focus (<=4 kB), useTabSwipe, Markdown (<=25 kB raw, isolated from lazy-shared), MarkdownTableScroll, ChatWidgets (<=38 kB raw), AdminChatWidgets, ChatConfirmationCards, ui-primitives (<=10 kB), ui-notifications (<=10 kB), ui-sheet (<=12 kB), Toast (<=13 kB), PWAInstallPrompt (<=4 kB), PWAInstallModal (<=4 kB), media-posters (<=8 kB), media-requests (<=12 kB), QuotaMeterRow (<=4 kB), Admin + 8 lazy tabs, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks, dist/index.html preloads no lazy-shared/lazy-focus/core-shared chunk, and all lazy routes stay within 6 non-vendor chunks.",
 );
