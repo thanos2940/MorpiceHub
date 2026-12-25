@@ -17,7 +17,7 @@ import { EmptyState } from "../../components/EmptyState";
 import { InlineErrorBanner } from "../../components/InlineErrorBanner";
 import { Poster } from "../../components/Poster";
 import { ScrollFadeStrip } from "../../components/ScrollFadeStrip";
-import { ServiceStatusNotice } from "../../components/ServiceStatusNotice";
+import { ServiceStatusNotice, resolveStatusBanner } from "../../components/ServiceStatusNotice";
 import { SearchRowsSkeleton } from "../../components/MediaSkeletons";
 import { RowsSkeleton } from "../../components/RowsSkeleton";
 import {
@@ -265,6 +265,30 @@ export default function SubtitleLibraryPicker({
   canOfferRedo,
 }: SubtitleLibraryPickerProps) {
   const { t } = useTranslation();
+  const searchBanner = resolveStatusBanner({
+    hasMaintenance: maintenanceServices !== null,
+    hasDegraded: degradedServices !== null,
+    maintenanceServices,
+    degradedServices,
+    maintenanceMessage:
+      maintenanceServices !== null
+        ? t("requests.statusBanner.maintenance", { services: maintenanceServices })
+        : null,
+    maintenanceSubmessage: t("requests.statusBanner.resultsIncomplete"),
+    degradedMessage:
+      degradedServices !== null
+        ? t("requests.statusBanner.degraded", { services: degradedServices })
+        : null,
+    degradedSubmessage: t("requests.statusBanner.resultsIncomplete"),
+    mixedMessage:
+      maintenanceServices !== null && degradedServices !== null
+        ? t("requests.statusBanner.mixed", {
+            maintenance: maintenanceServices,
+            degraded: degradedServices,
+          })
+        : null,
+    mixedSubmessage: t("requests.statusBanner.resultsIncomplete"),
+  });
 
   return (
     <>
@@ -273,19 +297,13 @@ export default function SubtitleLibraryPicker({
         <section className="animate-fade-in">
           {candidates.length > 0 ? (
             <div className="space-y-3">
-              {maintenanceServices !== null && (
+              {searchBanner && (
                 <ServiceStatusNotice
-                  kind="maintenance"
+                  kind={searchBanner.kind}
                   variant="banner"
-                  message={t("subtitles.searchMaintenanceBanner", { services: maintenanceServices })}
-                  onRetry={onRetrySearch}
-                />
-              )}
-              {degradedServices !== null && (
-                <ServiceStatusNotice
-                  kind="degraded"
-                  variant="banner"
-                  message={t("subtitles.searchDegradedBanner", { services: degradedServices })}
+                  message={searchBanner.message}
+                  submessage={searchBanner.submessage}
+                  retrying={searching}
                   onRetry={onRetrySearch}
                 />
               )}
