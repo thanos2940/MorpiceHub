@@ -166,11 +166,28 @@ test("History and New chat sit in the mobile NavBar so the composer keeps full w
   );
 });
 
-test("touch screens pull to refresh instead of reaching for a corner button", () => {
+test("Requests, Subtitles, and Admin keep PullToRefresh and always render the NavBar refresh BarButton", () => {
+  const navBar = readSrc("components/NavBar.tsx");
+  assert.match(navBar, /aria-busy=\{busy \|\| undefined\}/, "BarButton must expose aria-busy when busy");
+  assert.match(readSrc("utils/platform.ts"), /export function isTouchDevice\(\)/, "platform.ts keeps isTouchDevice for PullToRefresh");
+  assert.match(readSrc("components/PullToRefresh.tsx"), /isTouchDevice\(\)/, "PullToRefresh still checks isTouchDevice()");
+
   for (const page of ["pages/Requests.tsx", "pages/Subtitles.tsx", "pages/Admin.tsx"]) {
     const src = readSrc(page);
     assert.match(src, /<PullToRefresh onRefresh=/, `${page} keeps pull to refresh`);
-    assert.match(src, /(isTouchDevice\(\)|pullRefreshes) \? undefined : \(/, `${page} hides the refresh button on touch`);
+    assert.doesNotMatch(src, /\bisTouchDevice\b/, `${page} must not import or gate refresh button on isTouchDevice`);
+    assert.doesNotMatch(src, /\bpullRefreshes\b/, `${page} must not hide refresh button behind pullRefreshes`);
+    assert.match(
+      src,
+      /trailing=\{\s*<BarButton\s+label=\{t\("requests\.refresh"\)\}\s+busy=\{refreshing\}\s+onClick=\{\(\) => void handleManualRefresh\(\)\}\s*>/,
+      `${page} must unconditionally render the trailing NavBar refresh BarButton with busy={refreshing}`,
+    );
+    assert.match(src, /useLiveAnnouncer/, `${page} must use LiveAnnouncer for polite refresh feedback`);
+    assert.match(
+      src,
+      /announce\(t\("common\.pullRefreshing",\s*\{\s*defaultValue:\s*"Refreshing…"\s*\}\),\s*"polite"\)/,
+      `${page} must politely announce refresh start via common.pullRefreshing`,
+    );
   }
   // Request cards fill the Requests screen, so a sideways swipe on them must
   // stay a tab swipe; each card keeps its visible Cancel button instead.

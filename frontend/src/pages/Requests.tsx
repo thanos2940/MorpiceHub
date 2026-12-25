@@ -82,7 +82,7 @@ import { BarButton, NavBar } from "../components/NavBar";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { Poster } from "../components/Poster";
 import { PullToRefresh } from "../components/PullToRefresh";
-import { isTouchDevice } from "../utils/platform";
+import { useLiveAnnouncer } from "../components/LiveAnnouncer";
 import { FilterStripSkeleton } from "../components/FilterStripSkeleton";
 import {
   LeavingSoonCardSkeleton,
@@ -1477,6 +1477,7 @@ export default function RequestsPage() {
   const [kickstartCooldownKeys, setKickstartCooldownKeys] = useState<Record<string, boolean>>({});
   const [postKickstartFastPoll, setPostKickstartFastPoll] = useState(false);
   const { showToast, dismissToast } = useToast();
+  const { announce } = useLiveAnnouncer();
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -1912,6 +1913,7 @@ export default function RequestsPage() {
   const handleManualRefresh = async () => {
     if (refreshing) return;
     setRefreshing(true);
+    announce(t("common.pullRefreshing", { defaultValue: "Refreshing…" }), "polite");
     try {
       await refreshAll(true);
     } finally {
@@ -2818,8 +2820,6 @@ export default function RequestsPage() {
       )}${activeSheetItem.year != null ? `&year=${activeSheetItem.year}` : ""}`
     : "/subtitles";
 
-  const pullRefreshes = isTouchDevice();
-
   return (
     <div className="pb-tabbar" data-no-tab-swipe={searchActive ? "" : undefined}>
       <PullToRefresh onRefresh={() => refreshAll(true)} />
@@ -2827,16 +2827,13 @@ export default function RequestsPage() {
         title={t("requests.title")}
         large
         trailing={
-          // On touch screens pulling the list down refreshes it, so the
-          // corner keeps no button a thumb would have to stretch for.
-          pullRefreshes ? undefined : (
-            <BarButton
-              label={t("requests.refresh")}
-              onClick={() => void handleManualRefresh()}
-            >
-              <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
-            </BarButton>
-          )
+          <BarButton
+            label={t("requests.refresh")}
+            busy={refreshing}
+            onClick={() => void handleManualRefresh()}
+          >
+            <RefreshIcon className={`h-5 w-5 ${refreshing ? "animate-spin text-accent-text" : ""}`} />
+          </BarButton>
         }
       >
         <DebouncedSearchInput

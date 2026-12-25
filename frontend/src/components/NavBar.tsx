@@ -220,6 +220,7 @@ export function BarButton({
   onClick,
   children,
   active = false,
+  busy = false,
   className = "",
   badge,
 }: {
@@ -227,6 +228,7 @@ export function BarButton({
   onClick: () => void;
   children: ReactNode;
   active?: boolean;
+  busy?: boolean;
   className?: string;
   badge?: ReactNode;
 }) {
@@ -237,6 +239,7 @@ export function BarButton({
       aria-label={label}
       title={label}
       aria-pressed={active || undefined}
+      aria-busy={busy || undefined}
       className={`bar-btn bar-btn-icon ${active ? "!bg-accent/[0.16] text-accent-text" : ""} ${className}`}
     >
       {children}
