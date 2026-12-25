@@ -1324,6 +1324,37 @@ async def check_media(
     breaker_labels: list[str] = []
     breaker_errors: list[CircuitBreakerOpenError] = []
 
+    def _consume_lookup_outcome(
+        outcome: Any,
+        log_prefix: str,
+        label_en: str,
+        label_el: str,
+        error_label: str | None = None,
+    ) -> tuple[bool, Any]:
+        if isinstance(outcome, ServiceMaintenanceError):
+            log.info("%s skipped for %r: service in maintenance mode", log_prefix, title)
+            maintenance_errors.append(outcome)
+            maintenance_labels.append(label_el if el else label_en)
+            return False, None
+        if isinstance(outcome, CircuitBreakerOpenError):
+            log.info(
+                "%s skipped for %r: circuit breaker open (retry in %ds)",
+                log_prefix,
+                title,
+                outcome.retry_after,
+            )
+            breaker_errors.append(outcome)
+            breaker_labels.append(label_el if el else label_en)
+            return False, None
+        if isinstance(outcome, IntegrationError):
+            log.warning("%s failed for %r: %s", log_prefix, title, outcome)
+            if error_label is not None:
+                errors.append(error_label)
+            return False, None
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return True, outcome
+
     want_radarr = media_type in (None, "movie") and radarr.configured
     want_sonarr = media_type in (None, "show") and sonarr.configured
     want_plex = plex.configured
@@ -1345,75 +1376,39 @@ async def check_media(
 
     radarr_ok = False
     if want_radarr:
-        radarr_res = outcomes["radarr"]
-        if isinstance(radarr_res, ServiceMaintenanceError):
-            log.info("Radarr lookup skipped for %r: service in maintenance mode", title)
-            maintenance_errors.append(radarr_res)
-            maintenance_labels.append("η διαχείριση ταινιών" if el else "the movie manager")
-        elif isinstance(radarr_res, CircuitBreakerOpenError):
-            log.info(
-                "Radarr lookup skipped for %r: circuit breaker open (retry in %ds)",
-                title,
-                radarr_res.retry_after,
-            )
-            breaker_errors.append(radarr_res)
-            breaker_labels.append("η διαχείριση ταινιών" if el else "the movie manager")
-        elif isinstance(radarr_res, IntegrationError):
-            log.warning("Radarr lookup failed for %r: %s", title, radarr_res)
-            errors.append("the movie manager")
-        elif isinstance(radarr_res, BaseException):
-            raise radarr_res
-        else:
-            radarr_ok = True
-            if radarr_res:
-                results.append(radarr_res)
+        radarr_ok, radarr_res = _consume_lookup_outcome(
+            outcomes["radarr"],
+            "Radarr lookup",
+            "the movie manager",
+            "η διαχείριση ταινιών",
+            "the movie manager",
+        )
+        if radarr_ok and radarr_res:
+            results.append(radarr_res)
 
     sonarr_ok = False
     if want_sonarr:
-        sonarr_res = outcomes["sonarr"]
-        if isinstance(sonarr_res, ServiceMaintenanceError):
-            log.info("Sonarr lookup skipped for %r: service in maintenance mode", title)
-            maintenance_errors.append(sonarr_res)
-            maintenance_labels.append("η διαχείριση σειρών" if el else "the series manager")
-        elif isinstance(sonarr_res, CircuitBreakerOpenError):
-            log.info(
-                "Sonarr lookup skipped for %r: circuit breaker open (retry in %ds)",
-                title,
-                sonarr_res.retry_after,
-            )
-            breaker_errors.append(sonarr_res)
-            breaker_labels.append("η διαχείριση σειρών" if el else "the series manager")
-        elif isinstance(sonarr_res, IntegrationError):
-            log.warning("Sonarr lookup failed for %r: %s", title, sonarr_res)
-            errors.append("the series manager")
-        elif isinstance(sonarr_res, BaseException):
-            raise sonarr_res
-        else:
-            sonarr_ok = True
-            if sonarr_res:
-                results.append(sonarr_res)
+        sonarr_ok, sonarr_res = _consume_lookup_outcome(
+            outcomes["sonarr"],
+            "Sonarr lookup",
+            "the series manager",
+            "η διαχείριση σειρών",
+            "the series manager",
+        )
+        if sonarr_ok and sonarr_res:
+            results.append(sonarr_res)
 
     # Plex is authoritative for anything added by hand, outside the *arrs.
     plex_hits: list[dict] = []
     if want_plex:
-        plex_res = outcomes["plex"]
-        if isinstance(plex_res, ServiceMaintenanceError):
-            log.info("Plex search skipped for %r: service in maintenance mode", title)
-            maintenance_errors.append(plex_res)
-            maintenance_labels.append("το Plex" if el else "Plex")
-        elif isinstance(plex_res, CircuitBreakerOpenError):
-            log.info(
-                "Plex search skipped for %r: circuit breaker open (retry in %ds)",
-                title,
-                plex_res.retry_after,
-            )
-            breaker_errors.append(plex_res)
-            breaker_labels.append("το Plex" if el else "Plex")
-        elif isinstance(plex_res, IntegrationError):
-            log.warning("Plex search failed for %r: %s", title, plex_res)
-        elif isinstance(plex_res, BaseException):
-            raise plex_res
-        else:
+        plex_ok, plex_res = _consume_lookup_outcome(
+            outcomes["plex"],
+            "Plex search",
+            "Plex",
+            "το Plex",
+            None,
+        )
+        if plex_ok:
             plex_hits = plex_res
 
     deferred_errors: list[IntegrationError] = [*maintenance_errors, *breaker_errors]
