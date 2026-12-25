@@ -111,7 +111,7 @@ const DiscoverCandidateRow = memo(function DiscoverCandidateRow({
           }}
           className={[
             "btn btn-sm shrink-0 disabled:opacity-100",
-            "self-start whitespace-nowrap sm:self-center",
+            "max-w-full self-start whitespace-normal sm:self-center",
             statusToneClass,
           ].join(" ")}
         >

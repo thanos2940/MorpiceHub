@@ -617,7 +617,7 @@ export default function InteractiveGuideViewer({
                 <button
                   type="button"
                   onClick={() => goToStep(safeStepIndex + 1)}
-                  className="btn btn-lg btn-filled flex-1"
+                  className="btn btn-lg btn-filled min-w-0 flex-1"
                 >
                   <span>{t("guides.nextStep")}</span>
                   <ChevronRight className="h-5 w-5 [stroke-width:2.2]" />
@@ -630,7 +630,7 @@ export default function InteractiveGuideViewer({
                     setShowCelebration(true);
                     scrollPaneToTop(viewerRef.current);
                   }}
-                  className="btn btn-lg btn-filled flex-1"
+                  className="btn btn-lg btn-filled min-w-0 flex-1"
                 >
                   <CheckIcon className="h-5 w-5 [stroke-width:2.4]" />
                   <span>{t("guides.finishGuide")}</span>

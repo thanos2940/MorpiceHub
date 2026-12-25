@@ -85,7 +85,7 @@ export function Segmented<T extends string>({
             tabIndex={index === activeIndex ? 0 : -1}
             onClick={() => selectValue(option.value)}
             onKeyDown={handleKeyDown(index)}
-            className={`relative z-10 flex min-h-[44px] min-w-0 items-center justify-center truncate rounded-full px-3 py-1.5 text-subhead transition-[color,transform] duration-200 active:scale-[0.97] ${
+            className={`relative z-10 flex min-h-[44px] min-w-0 items-center justify-center truncate rounded-full px-2.5 py-1.5 text-subhead transition-[color,transform] duration-200 active:scale-[0.97] ${
               selected ? "font-semibold text-label" : "font-medium text-label-2 hover:text-label"
             }`}
           >

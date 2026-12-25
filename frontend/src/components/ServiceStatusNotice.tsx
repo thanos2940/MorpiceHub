@@ -73,7 +73,7 @@ export function ServiceStatusNotice({
             : "bg-warning/[0.1] ring-warning/25"
         }${className ? ` ${className}` : ""}`}
       >
-        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+        <div className="status-banner-body">
           <span aria-hidden="true" className="status-banner-icon">
             <BannerIcon className="h-4 w-4 text-warning" />
           </span>

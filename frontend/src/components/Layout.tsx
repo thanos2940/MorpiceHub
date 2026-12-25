@@ -557,7 +557,7 @@ export default function Layout({
         <nav
           aria-label={t("nav.tabBarAria", { defaultValue: "Tabs" })}
           className={[
-            "pointer-events-none absolute inset-x-0 bottom-0 z-40 flex justify-center px-5 transition-[transform,opacity] duration-300 ease-smooth sm:px-6 lg:hidden",
+            "pointer-events-none absolute inset-x-0 bottom-0 z-40 flex justify-center px-3 transition-[transform,opacity] duration-300 ease-smooth min-[375px]:px-4 sm:px-6 lg:hidden",
             keyboardOpen ? "translate-y-[calc(100%+24px)] opacity-0" : "translate-y-0 opacity-100",
           ].join(" ")}
           style={{ paddingBottom: "var(--tabbar-bottom)" }}

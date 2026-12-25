@@ -81,6 +81,11 @@
   [data-keyboard="open"] {
     --tabbar-space: 0px;
   }
+  @media (max-width: 639px), (max-height: 500px) {
+    [data-keyboard="open"] .chat-landing-chips {
+      display: none;
+    }
+  }
   /* When an in-flow top status banner is active, the banner slot absorbs
      --safe-top so NavBar and signed-out screens below omit duplicate padding. */
   [data-status-banner="active"] {
@@ -406,7 +411,7 @@
     transform: translateY(-1px) scale(1.08);
   }
   .tab-label {
-    @apply max-w-full truncate px-1 text-[11px] font-semibold leading-[13px] tracking-[-0.01em];
+    @apply max-w-full truncate px-0.5 text-[10px] font-semibold leading-[13px] tracking-[-0.01em] min-[375px]:text-[11px];
   }
   @media (orientation: landscape) and (max-height: 500px) {
     .tab-label {
@@ -476,7 +481,10 @@
 
   /* Compact inline service-status strip primitives (44x44px mobile retry target). */
   .status-banner {
-    @apply flex items-center justify-between gap-2.5 rounded-card px-3.5 py-2.5 ring-1 ring-inset;
+    @apply flex flex-wrap items-center justify-between gap-2.5 rounded-card px-3.5 py-2.5 ring-1 ring-inset;
+  }
+  .status-banner-body {
+    @apply flex min-w-[min(100%,11rem)] flex-1 items-center gap-2.5;
   }
   .status-banner-icon {
     @apply flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-warning/[0.12] ring-1 ring-inset ring-warning/20;

@@ -394,12 +394,12 @@ export default function GuidesPage() {
                     </span>
                     <span className="mt-1.5 flex flex-wrap items-center gap-1.5">
                       {hasMultiplePlatforms && (
-                        <span className="tag tag-gray h-5 px-2 text-caption2 tabular-nums">
+                        <span className="tag tag-gray px-2 text-caption2 tabular-nums">
                           {t("guides.devicesCount", { count: guide.platforms.length })}
                         </span>
                       )}
                       {uniformStepCount && firstStepCount > 0 && (
-                        <span className="tag tag-gray h-5 px-2 text-caption2 tabular-nums">
+                        <span className="tag tag-gray px-2 text-caption2 tabular-nums">
                           {t("guides.stepsCount", { count: firstStepCount })}
                         </span>
                       )}
@@ -442,7 +442,7 @@ function GuestBrand() {
   return (
     <Link
       to="/login"
-      className="hit-44 -ml-1.5 flex h-11 w-11 items-center justify-center rounded-full"
+      className="hit-44 -ml-1.5 flex h-11 w-11 shrink-0 items-center justify-center rounded-full"
       aria-label="MorpiceHub"
     >
       <BrandMark size={32} />
@@ -471,7 +471,7 @@ function GuestActions({
       </button>
       <Link
         to="/login"
-        className="bar-btn whitespace-nowrap bg-accent px-3.5 text-subhead text-accent-on hover:bg-accent-hover sm:px-4"
+        className="bar-btn whitespace-nowrap bg-accent px-3 text-subhead text-accent-on hover:bg-accent-hover sm:px-4"
       >
         {t("guides.signIn")}
       </Link>

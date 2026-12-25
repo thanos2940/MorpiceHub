@@ -295,6 +295,7 @@ export default function App() {
       <div
         data-status-banner={hasStatusBanner ? "active" : undefined}
         className="relative flex h-full w-full flex-col overflow-hidden bg-canvas"
+        style={{ paddingLeft: "var(--safe-left)", paddingRight: "var(--safe-right)" }}
       >
         <StatusBannerSlot />
         <div role="status" aria-live="polite" className="relative flex min-h-0 flex-1 items-center justify-center">
@@ -315,6 +316,7 @@ export default function App() {
       <div
         data-status-banner={hasStatusBanner ? "active" : undefined}
         className="relative flex h-full w-full flex-col overflow-hidden bg-canvas"
+        style={{ paddingLeft: "var(--safe-left)", paddingRight: "var(--safe-right)" }}
       >
         {/* Signed-out screens have no shell, so they bring their own scroller
          (the document itself never scrolls — see index.css). */}

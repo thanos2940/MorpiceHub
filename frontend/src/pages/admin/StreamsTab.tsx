@@ -215,7 +215,7 @@ export default function StreamsTab({
                 <span
                   key={name}
                   title={`${displayName} — ${statusText}`}
-                  className={`tag h-7 gap-1.5 px-2.5 ${
+                  className={`tag min-h-7 gap-1.5 px-2.5 ${
                     !state.configured
                       ? "tag-gray"
                       : state.maintenance

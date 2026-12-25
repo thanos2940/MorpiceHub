@@ -68,7 +68,7 @@ export default function AccountPage() {
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
                 <p className="break-words text-title3 font-semibold text-label">{user?.username}</p>
-                <span className={`tag h-5 px-2 text-caption2 ${isAdmin ? "tag-orange" : "tag-gray"}`}>
+                <span className={`tag px-2 text-caption2 ${isAdmin ? "tag-orange" : "tag-gray"}`}>
                   {isAdmin ? t("account.owner") : t("account.member")}
                 </span>
               </div>

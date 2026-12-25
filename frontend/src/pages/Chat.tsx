@@ -3640,7 +3640,7 @@ const ChatPage = memo(function ChatPage({
                 <div className="mx-auto flex w-full max-w-3xl flex-col gap-3.5 px-4 pb-11 pt-1.5 sm:gap-7 sm:px-0 sm:pb-0 sm:pt-0">
                   <div className="min-w-0 px-0.5">
                     <p className="break-words [overflow-wrap:anywhere] text-subhead text-label-2 sm:text-body">{greeting}</p>
-                    <h2 className="headline-gradient mt-1 text-[calc(31px*var(--dt,1))] font-bold leading-[1.15] tracking-[-0.026em] sm:mt-1.5 sm:text-large md:text-[calc(44px*var(--dt,1))]">
+                    <h2 className="headline-gradient mt-1 break-words [overflow-wrap:anywhere] text-[calc(31px*var(--dt,1))] font-bold leading-[1.15] tracking-[-0.026em] sm:mt-1.5 sm:text-large md:text-[calc(44px*var(--dt,1))]">
                       {t("home.question")}
                     </h2>
                   </div>
@@ -3845,7 +3845,7 @@ const ChatPage = memo(function ChatPage({
                   </div>
 
                   {(!offline || isSmUp) && (
-                    <div className="flex flex-wrap items-center justify-center gap-2 sm:justify-start sm:gap-2.5">
+                    <div className="chat-landing-chips flex flex-wrap items-center justify-center gap-2 sm:justify-start sm:gap-2.5">
                       {quickAsks.map(({ key, label, prompt, stream }) => (
                         <button
                           key={key}
@@ -3862,7 +3862,7 @@ const ChatPage = memo(function ChatPage({
                             }
                             void send(prompt, streamOverride);
                           }}
-                          className={`inline-flex min-h-[44px] min-w-[44px] items-center gap-1.5 whitespace-nowrap rounded-full px-3.5 py-2 text-footnote font-medium transition-[transform,background-color,opacity] duration-500 ease-spring active:scale-95 disabled:opacity-45 sm:px-4 sm:py-2.5 sm:text-subhead ${
+                          className={`inline-flex min-h-[44px] min-w-[44px] max-w-full items-center gap-1.5 whitespace-nowrap rounded-full px-3.5 py-2 text-footnote font-medium transition-[transform,background-color,opacity] duration-500 ease-spring active:scale-95 disabled:opacity-45 sm:px-4 sm:py-2.5 sm:text-subhead ${
                             key === "owner"
                               ? "bg-accent/[0.14] text-accent-text shadow-[inset_0_0_0_1px_rgb(235_166_118/0.28)] hover:bg-accent/[0.2]"
                               : "bg-surface-2 text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.12),inset_0_0_0_1px_rgb(255_255_255/0.08)] hover:bg-surface-3 disabled:hover:bg-surface-2"
@@ -3878,7 +3878,7 @@ const ChatPage = memo(function ChatPage({
                             <FilmIcon className="h-4 w-4 shrink-0 text-accent-text/90" />
                           )}
                           {key === "owner" && <SendIcon className="h-4 w-4 shrink-0" />}
-                          {label}
+                          <span className="truncate">{label}</span>
                         </button>
                       ))}
                     </div>

@@ -3150,7 +3150,7 @@ export default function RequestsPage() {
                             type="button"
                             onClick={() => void handleLoadOlder()}
                             {...loadOlderOfflineGuard.getActionProps(loadingMore)}
-                            className="btn btn-gray min-w-[200px]"
+                            className="btn btn-gray min-w-[min(200px,100%)]"
                           >
                             {loadingMore ? (
                               <span className="inline-flex items-center gap-2">
@@ -3259,7 +3259,7 @@ export default function RequestsPage() {
                                 type="button"
                                 onClick={() => void handleLoadOlder()}
                                 {...loadOlderOfflineGuard.getActionProps(loadingMore)}
-                                className="btn btn-filled min-w-[200px]"
+                                className="btn btn-filled min-w-[min(200px,100%)]"
                               >
                                 {loadingMore ? (
                                   <span className="inline-flex items-center gap-2">
