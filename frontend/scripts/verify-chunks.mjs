@@ -7,6 +7,14 @@ const appSrc = fs.readFileSync(path.join(root, "src/App.tsx"), "utf8");
 const layoutSrc = fs.readFileSync(path.join(root, "src/components/Layout.tsx"), "utf8");
 const chatSrc = fs.readFileSync(path.join(root, "src/pages/Chat.tsx"), "utf8");
 const chatWidgetsSrc = fs.readFileSync(path.join(root, "src/components/ChatWidgets.tsx"), "utf8");
+const adminChatWidgetsSrc = fs.readFileSync(
+  path.join(root, "src/components/AdminChatWidgets.tsx"),
+  "utf8",
+);
+const chatConfirmationCardsSrc = fs.readFileSync(
+  path.join(root, "src/components/ChatConfirmationCards.tsx"),
+  "utf8",
+);
 const guidesSrc = fs.readFileSync(path.join(root, "src/pages/Guides.tsx"), "utf8");
 const adminSrc = fs.readFileSync(path.join(root, "src/pages/Admin.tsx"), "utf8");
 const accountSrc = fs.readFileSync(path.join(root, "src/pages/Account.tsx"), "utf8");
@@ -174,6 +182,23 @@ checkHasLazyImport(
   "ChatConfirmationCards (../components/ChatConfirmationCards)",
 );
 
+const chatUserWidgetModules = [
+  "ChatQuotaWidget",
+  "ChatMediaStatusWidgets",
+  "ChatMediaDetailWidgets",
+  "ChatListWidgets",
+];
+const chatAdminWidgetModules = [
+  "AdminQuotasWidget",
+  "AdminQueueWidgets",
+  "AdminStatusWidgets",
+];
+const chatOverlaySubChunks = [
+  ...chatUserWidgetModules,
+  ...chatAdminWidgetModules,
+  "AdminConfirmationCards",
+];
+
 checkNoStaticImport(
   chatWidgetsSrc,
   "src/components/ChatWidgets.tsx",
@@ -185,6 +210,102 @@ checkHasLazyImport(
   "src/components/ChatWidgets.tsx",
   "\\./AdminChatWidgets",
   "AdminChatWidgets (./AdminChatWidgets)",
+);
+checkNoStaticImport(
+  chatWidgetsSrc,
+  "src/components/ChatWidgets.tsx",
+  "\\./QuotaMeterRow",
+  "QuotaMeterRow (./QuotaMeterRow)",
+);
+checkNoStaticImport(
+  chatWidgetsSrc,
+  "src/components/ChatWidgets.tsx",
+  "\\./Motion",
+  "Motion / ui-primitives (./Motion)",
+);
+checkNoStaticImport(
+  chatWidgetsSrc,
+  "src/components/ChatWidgets.tsx",
+  "\\./Poster",
+  "Poster / media-posters (./Poster)",
+);
+for (const modName of chatUserWidgetModules) {
+  checkNoStaticImport(
+    chatWidgetsSrc,
+    "src/components/ChatWidgets.tsx",
+    `\\./chat/${modName}`,
+    `${modName} (./chat/${modName})`,
+  );
+  checkHasLazyImport(
+    chatWidgetsSrc,
+    "src/components/ChatWidgets.tsx",
+    `\\./chat/${modName}`,
+    `${modName} (./chat/${modName})`,
+  );
+}
+
+checkNoStaticImport(
+  adminChatWidgetsSrc,
+  "src/components/AdminChatWidgets.tsx",
+  "\\./QuotaMeterRow",
+  "QuotaMeterRow (./QuotaMeterRow)",
+);
+checkNoStaticImport(
+  adminChatWidgetsSrc,
+  "src/components/AdminChatWidgets.tsx",
+  "\\./Motion",
+  "Motion / ui-primitives (./Motion)",
+);
+checkNoStaticImport(
+  adminChatWidgetsSrc,
+  "src/components/AdminChatWidgets.tsx",
+  "\\./Poster",
+  "Poster / media-posters (./Poster)",
+);
+for (const modName of chatAdminWidgetModules) {
+  checkNoStaticImport(
+    adminChatWidgetsSrc,
+    "src/components/AdminChatWidgets.tsx",
+    `\\./chat/${modName}`,
+    `${modName} (./chat/${modName})`,
+  );
+  checkHasLazyImport(
+    adminChatWidgetsSrc,
+    "src/components/AdminChatWidgets.tsx",
+    `\\./chat/${modName}`,
+    `${modName} (./chat/${modName})`,
+  );
+}
+
+checkNoStaticImport(
+  chatConfirmationCardsSrc,
+  "src/components/ChatConfirmationCards.tsx",
+  "\\./Notifications",
+  "NotifyPrompt (./Notifications)",
+);
+checkHasLazyImport(
+  chatConfirmationCardsSrc,
+  "src/components/ChatConfirmationCards.tsx",
+  "\\./Notifications",
+  "NotifyPrompt (./Notifications)",
+);
+checkNoStaticImport(
+  chatConfirmationCardsSrc,
+  "src/components/ChatConfirmationCards.tsx",
+  "\\.\\./utils/widgetI18n",
+  "widgetI18n (../utils/widgetI18n)",
+);
+checkNoStaticImport(
+  chatConfirmationCardsSrc,
+  "src/components/ChatConfirmationCards.tsx",
+  "\\./chat/AdminConfirmationCards",
+  "AdminConfirmationCards (./chat/AdminConfirmationCards)",
+);
+checkHasLazyImport(
+  chatConfirmationCardsSrc,
+  "src/components/ChatConfirmationCards.tsx",
+  "\\./chat/AdminConfirmationCards",
+  "AdminConfirmationCards (./chat/AdminConfirmationCards)",
 );
 
 checkNoStaticImport(
@@ -501,6 +622,7 @@ if (!fs.existsSync(assetsDir)) {
     "ChatWidgets",
     "AdminChatWidgets",
     "ChatConfirmationCards",
+    ...chatOverlaySubChunks,
     "ChatHistorySheet",
     ...uiDomainChunks,
     ...mediaDomainChunks,
@@ -555,6 +677,7 @@ if (!fs.existsSync(assetsDir)) {
       "ChatWidgets",
       "AdminChatWidgets",
       "ChatConfirmationCards",
+      ...chatOverlaySubChunks,
       "ChatHistorySheet",
       ...uiDomainChunks,
       ...mediaDomainChunks,
@@ -606,18 +729,21 @@ if (!fs.existsSync(assetsDir)) {
       );
     }
     const chatWidgetsCode = fs.readFileSync(chatWidgetsPath, "utf8");
-    checkNoStaticChunkEdge(
-      `ChatWidgets chunk ${foundChunks.ChatWidgets}`,
-      chatWidgetsCode,
+    for (const name of [
       "AdminChatWidgets",
-      foundChunks.AdminChatWidgets,
-    );
-    checkNoStaticChunkEdge(
-      `ChatWidgets chunk ${foundChunks.ChatWidgets}`,
-      chatWidgetsCode,
       "Chat",
-      foundChunks.Chat,
-    );
+      "QuotaMeterRow",
+      "ui-primitives",
+      "media-posters",
+      ...chatOverlaySubChunks,
+    ]) {
+      checkNoStaticChunkEdge(
+        `ChatWidgets chunk ${foundChunks.ChatWidgets}`,
+        chatWidgetsCode,
+        name,
+        foundChunks[name],
+      );
+    }
   }
 
   if (foundChunks.AdminChatWidgets) {
@@ -625,17 +751,46 @@ if (!fs.existsSync(assetsDir)) {
       path.join(assetsDir, foundChunks.AdminChatWidgets),
       "utf8",
     );
-    checkNoStaticChunkEdge(
-      `AdminChatWidgets chunk ${foundChunks.AdminChatWidgets}`,
-      adminChatWidgetsCode,
+    for (const name of [
       "Chat",
-      foundChunks.Chat,
+      "ChatWidgets",
+      "QuotaMeterRow",
+      "ui-primitives",
+      "media-posters",
+      ...chatAdminWidgetModules,
+    ]) {
+      checkNoStaticChunkEdge(
+        `AdminChatWidgets chunk ${foundChunks.AdminChatWidgets}`,
+        adminChatWidgetsCode,
+        name,
+        foundChunks[name],
+      );
+    }
+  }
+
+  if (foundChunks.ChatConfirmationCards) {
+    const confirmCode = fs.readFileSync(
+      path.join(assetsDir, foundChunks.ChatConfirmationCards),
+      "utf8",
+    );
+    const widgetI18nFile = files.find((f) => /^widgetI18n-[^.]+\.js$/.test(f));
+    checkNoStaticChunkEdge(
+      `ChatConfirmationCards chunk ${foundChunks.ChatConfirmationCards}`,
+      confirmCode,
+      "ui-notifications",
+      foundChunks["ui-notifications"],
     );
     checkNoStaticChunkEdge(
-      `AdminChatWidgets chunk ${foundChunks.AdminChatWidgets}`,
-      adminChatWidgetsCode,
-      "ChatWidgets",
-      foundChunks.ChatWidgets,
+      `ChatConfirmationCards chunk ${foundChunks.ChatConfirmationCards}`,
+      confirmCode,
+      "widgetI18n",
+      widgetI18nFile,
+    );
+    checkNoStaticChunkEdge(
+      `ChatConfirmationCards chunk ${foundChunks.ChatConfirmationCards}`,
+      confirmCode,
+      "AdminConfirmationCards",
+      foundChunks.AdminConfirmationCards,
     );
   }
 
@@ -779,15 +934,22 @@ if (!fs.existsSync(assetsDir)) {
     return [...visited];
   }
 
-  for (const routeName of lazyRouteChunks) {
-    const routeFile = foundChunks[routeName];
-    if (!routeFile) continue;
-    const nonVendorClosure = getStaticClosure(routeFile).filter(
+  const waveCheckedChunks = [
+    ...lazyRouteChunks,
+    "ChatWidgets",
+    "AdminChatWidgets",
+    "ChatConfirmationCards",
+    ...chatOverlaySubChunks,
+  ];
+  for (const chunkName of waveCheckedChunks) {
+    const chunkFile = foundChunks[chunkName];
+    if (!chunkFile) continue;
+    const nonVendorClosure = getStaticClosure(chunkFile).filter(
       (f) => !/^vendor-[^.]+\.js$/.test(f) && f !== entryChunk,
     );
     if (nonVendorClosure.length > MAX_ROUTE_NON_VENDOR_CHUNKS) {
       failures.push(
-        `Lazy route ${routeName} (${routeFile}) static import closure has ${nonVendorClosure.length} non-vendor chunks (max ${MAX_ROUTE_NON_VENDOR_CHUNKS}): ${nonVendorClosure.join(", ")}`,
+        `Lazy chunk ${chunkName} (${chunkFile}) static import closure has ${nonVendorClosure.length} non-vendor chunks (max ${MAX_ROUTE_NON_VENDOR_CHUNKS}): ${nonVendorClosure.join(", ")}`,
       );
     }
   }

@@ -636,8 +636,8 @@ test("AuthProvider and localized error resolvers classify RequestTimeoutError as
   assert.equal(isUnavailableLoginError(new NetworkError()), false);
   assert.equal(classifyLoginError(new NetworkError()), "offline");
 
-  // 5. ChatWidgets maps RequestTimeoutError to common.requestTimeout before NetworkError.
-  const chatWidgetsSrc = fs.readFileSync("./src/components/ChatWidgets.tsx", "utf-8");
+  // 5. ChatQuotaWidget maps RequestTimeoutError to common.requestTimeout before NetworkError.
+  const chatWidgetsSrc = fs.readFileSync("./src/components/chat/ChatQuotaWidget.tsx", "utf-8");
   assert.match(
     chatWidgetsSrc,
     /else\s+if\s*\(err\s+instanceof\s+RequestTimeoutError\)\s*\{\s*msg\s*=\s*t\("common\.requestTimeout"\);/,

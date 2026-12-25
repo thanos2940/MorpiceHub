@@ -359,9 +359,11 @@ describe("Chat streaming memoization, resolution stabilization, and chrome isola
 
       const adminMod = await server.ssrLoadModule("/src/components/AdminChatWidgets.tsx");
       AdminChatWidget = adminMod.AdminChatWidget;
+      await adminMod.preloadAllAdminChatWidgets();
 
       const widgetsMod = await server.ssrLoadModule("/src/components/ChatWidgets.tsx");
       ChatWidgets = widgetsMod.ChatWidgets;
+      await widgetsMod.preloadAllUserChatWidgets();
 
       const effectsMod = await server.ssrLoadModule("/src/components/ChatEffects.tsx");
       ChatStage = effectsMod.ChatStage;

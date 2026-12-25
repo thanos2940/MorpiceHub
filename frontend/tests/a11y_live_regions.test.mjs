@@ -138,7 +138,7 @@ test("All 13 error and loading banners across 8 files expose role=alert or role=
   const admin = readSrc("pages/Admin.tsx");
   assert.match(admin, /currentTabError && !loadedTabs\.has\(tab\) \? \(\s*<div role="alert"/);
 
-  const chatWidgets = readSrc("components/ChatWidgets.tsx");
+  const chatWidgets = readSrc("components/chat/ChatQuotaWidget.tsx");
   assert.match(chatWidgets, /\{errMsg && <p role="alert"/);
 });
 

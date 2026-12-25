@@ -246,6 +246,11 @@ before(async () => {
   const adminWidgetsMod = await server.ssrLoadModule("/src/components/AdminChatWidgets.tsx");
   AdminChatWidget = adminWidgetsMod.AdminChatWidget;
 
+  await Promise.all([
+    widgetsMod.preloadAllUserChatWidgets(),
+    adminWidgetsMod.preloadAllAdminChatWidgets(),
+  ]);
+
   const authMod = await server.ssrLoadModule("/src/auth.tsx");
   AuthProvider = authMod.AuthProvider;
 

@@ -25,7 +25,8 @@ const server = await createServer({
 
 const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
 const i18n = i18nMod.default;
-const { AdminChatWidget } = await server.ssrLoadModule("./src/components/AdminChatWidgets.tsx");
+const { AdminChatWidget, preloadAllAdminChatWidgets } = await server.ssrLoadModule("./src/components/AdminChatWidgets.tsx");
+await preloadAllAdminChatWidgets();
 const {
   filterDegradedForMaintenance,
   isCompositeDegradedKeyInMaintenance,
