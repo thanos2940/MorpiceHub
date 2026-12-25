@@ -1995,6 +1995,15 @@ const ChatPage = memo(function ChatPage({
       const hasImage = Boolean(
         imageToUse?.base64 || (chatOptions?.imageBase64 && chatOptions?.imageMimeType),
       );
+      if (offlineRef.current && trimmed) {
+        if (landingComposerRef.current) {
+          landingComposerRef.current.setDraft(trimmed);
+        } else if (threadComposerRef.current) {
+          threadComposerRef.current.setDraft(trimmed);
+        } else {
+          pendingDraftRef.current = trimmed;
+        }
+      }
       if (offlineRef.current) {
         notifyOfflineAction();
         return;
