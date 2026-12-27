@@ -783,6 +783,22 @@ def async_ttl_cache(
             payload = json.dumps([key_args, sorted(kwargs.items())], default=str)
             return hashlib.sha256(payload.encode()).hexdigest()
 
+        def _cache_service_name(args: tuple) -> str | None:
+            if args and isinstance(args[0], ServiceClient):
+                return args[0].name
+            return normalized_service
+
+        def _deadline_exceeded_error(args: tuple) -> Exception:
+            service_name = _cache_service_name(args)
+            if service_name is not None:
+                return IntegrationError(
+                    service_name,
+                    format_transport_error(
+                        httpx.TimeoutException("request deadline exceeded")
+                    ),
+                )
+            return TimeoutError("request deadline exceeded")
+
         @functools.wraps(func)
         async def wrapper(*args, **kwargs) -> T:
             paused_service = _paused_service_name(args)
@@ -796,6 +812,10 @@ def async_ttl_cache(
             if hit is not None and now - hit[0] < ttl:
                 entries.move_to_end(key)
                 return hit[1]
+
+            deadline = _request_deadline_var.get()
+            if deadline is not None and deadline - now <= 0:
+                raise _deadline_exceeded_error(args)
 
             entry = inflight.get(key)
             if entry is None:
@@ -826,7 +846,18 @@ def async_ttl_cache(
 
             entry.waiters += 1
             try:
-                return await asyncio.shield(entry.task)
+                if deadline is None:
+                    return await asyncio.shield(entry.task)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise _deadline_exceeded_error(args)
+                try:
+                    return await asyncio.wait_for(
+                        asyncio.shield(entry.task),
+                        timeout=remaining,
+                    )
+                except TimeoutError as exc:
+                    raise _deadline_exceeded_error(args) from exc
             finally:
                 entry.waiters -= 1
                 if entry.waiters == 0 and not entry.task.done():

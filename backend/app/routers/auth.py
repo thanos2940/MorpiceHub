@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel
 from sqlmodel import Session, select
 
@@ -17,8 +18,9 @@ from app.integrations.base import (
     CircuitBreakerOpenError,
     IntegrationError,
     ServiceMaintenanceError,
+    scoped_request_deadline,
 )
-from app.integrations.pulsarr import pulsarr
+from app.integrations.pulsarr import ensure_pulsarr_user_id, pulsarr
 from app.models import Role, User, utcnow
 from app.security import (
     COOKIE_NAME,
@@ -32,6 +34,13 @@ from app.security import (
 
 log = logging.getLogger(__name__)
 router = APIRouter(tags=["auth"])
+
+# Shared monotonic budget for POST /auth/claim so backend upstream calls
+# always finish strictly under the frontend's 15s DEFAULT_TIMEOUT_MS abort.
+CLAIM_LOGIN_DEADLINE_SECONDS = 12.0
+
+# Short budget for post-response Pulsarr user mapping so it never lingers.
+PULSARR_BACKGROUND_DEADLINE_SECONDS = 3.5
 
 
 class PublicUser(BaseModel):
@@ -98,10 +107,54 @@ async def start_login(response: Response) -> dict:
     }
 
 
+async def _resolve_pulsarr_user_id_background(
+    *,
+    user_id: int,
+    username: str,
+    plex_uuid: str,
+    plex_user_id: str,
+) -> None:
+    """Best-effort post-login Pulsarr user mapping under a short deadline."""
+    user_ref = User(
+        id=user_id,
+        username=username,
+        plex_uuid=plex_uuid,
+        plex_user_id=plex_user_id,
+        pulsarr_user_id=None,
+    )
+    try:
+        with scoped_request_deadline(PULSARR_BACKGROUND_DEADLINE_SECONDS):
+            await asyncio.wait_for(
+                ensure_pulsarr_user_id(user_ref, raise_on_error=True),
+                timeout=PULSARR_BACKGROUND_DEADLINE_SECONDS,
+            )
+    except ServiceMaintenanceError as exc:
+        log.info(
+            "Skipped Pulsarr user mapping for %s (maintenance mode): %s",
+            username,
+            exc,
+        )
+    except CircuitBreakerOpenError as exc:
+        log.info(
+            "Skipped Pulsarr user mapping for %s (circuit breaker open): %s",
+            username,
+            exc,
+        )
+    except TimeoutError:
+        log.warning(
+            "Could not map %s onto a Pulsarr user: timed out after %.1fs",
+            username,
+            PULSARR_BACKGROUND_DEADLINE_SECONDS,
+        )
+    except Exception as exc:  # noqa: BLE001 - non-fatal background mapping
+        log.warning("Could not map %s onto a Pulsarr user: %s", username, exc)
+
+
 @router.post("/claim", response_model=PublicUser)
 async def claim_login(
     request: Request,
     response: Response,
+    background_tasks: BackgroundTasks,
 ) -> PublicUser:
     """Exchange an approved PIN for a hub session.
 
@@ -112,33 +165,35 @@ async def claim_login(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "No login in progress")
 
     pin_id, code = pin
-    try:
-        token = await plex_tv.check_pin(pin_id, code)
-    except IntegrationError as exc:
-        raise map_integration_error(
-            exc,
-            fallback_error_code="plex_auth_failed",
-            logger=log,
-            log_context="Plex PIN claim failed",
-        ) from exc
+    with scoped_request_deadline(CLAIM_LOGIN_DEADLINE_SECONDS):
+        try:
+            token = await plex_tv.check_pin(pin_id, code)
+        except IntegrationError as exc:
+            raise map_integration_error(
+                exc,
+                fallback_error_code="plex_auth_failed",
+                logger=log,
+                log_context="Plex PIN claim failed",
+            ) from exc
 
-    if not token:
-        # Still waiting on the user to approve in the Plex tab.
-        raise HTTPException(status.HTTP_202_ACCEPTED, "Waiting for Plex approval")
+        if not token:
+            # Still waiting on the user to approve in the Plex tab.
+            raise HTTPException(status.HTTP_202_ACCEPTED, "Waiting for Plex approval")
 
-    try:
-        account = await plex_tv.get_account(token)
-    except IntegrationError as exc:
-        raise map_integration_error(
-            exc,
-            fallback_error_code="plex_auth_failed",
-            logger=log,
-            log_context="Plex account lookup failed",
-        ) from exc
-    if not account.get("plex_uuid"):
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Plex returned no account")
+        try:
+            account = await plex_tv.get_account(token)
+        except IntegrationError as exc:
+            raise map_integration_error(
+                exc,
+                fallback_error_code="plex_auth_failed",
+                logger=log,
+                log_context="Plex account lookup failed",
+            ) from exc
+        if not account.get("plex_uuid"):
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Plex returned no account")
 
-    decision = await authorise(account, token)
+        decision = await authorise(account, token)
+
     if decision.get("upstream_error"):
         # upstream_error is built from IntegrationError.public_message only.
         detail = f"Unable to verify server access right now: {decision['upstream_error']}"
@@ -168,41 +223,7 @@ async def claim_login(
             "Ask the owner for an invite first.",
         )
 
-    def _load_existing_user(session: Session) -> tuple[str | None, str]:
-        existing_user = session.exec(
-            select(User).where(User.plex_uuid == account["plex_uuid"])
-        ).first()
-        existing_pid = existing_user.pulsarr_user_id if existing_user else None
-        username = account["username"] or (
-            existing_user.username if existing_user else "Unknown"
-        )
-        return existing_pid, username
-
-    existing_pulsarr_user_id, lookup_username = await run_db(_load_existing_user)
-
-    resolved_pulsarr_user_id: str | None = existing_pulsarr_user_id
-    if pulsarr.configured and not resolved_pulsarr_user_id:
-        try:
-            if (
-                record := await pulsarr.find_user(lookup_username, account["plex_uuid"])
-            ) and record.get("id") is not None:
-                resolved_pulsarr_user_id = str(record["id"])
-        except ServiceMaintenanceError as exc:
-            log.info(
-                "Skipped Pulsarr user mapping for %s (maintenance mode): %s",
-                lookup_username,
-                exc,
-            )
-        except CircuitBreakerOpenError as exc:
-            log.info(
-                "Skipped Pulsarr user mapping for %s (circuit breaker open): %s",
-                lookup_username,
-                exc,
-            )
-        except Exception as exc:  # noqa: BLE001 - non-fatal mapping
-            log.warning("Could not map %s onto a Pulsarr user: %s", lookup_username, exc)
-
-    def _upsert_user(session: Session) -> tuple[int | None, str, PublicUser]:
+    def _upsert_user(session: Session) -> tuple[int | None, str, str | None, PublicUser]:
         user = session.exec(
             select(User).where(User.plex_uuid == account["plex_uuid"])
         ).first()
@@ -230,15 +251,21 @@ async def claim_login(
         # only input. Encrypted at rest; never returned by any endpoint.
         user.plex_token_encrypted = encrypt_token(token)
 
-        if resolved_pulsarr_user_id and not user.pulsarr_user_id:
-            user.pulsarr_user_id = resolved_pulsarr_user_id
-
         session.add(user)
         session.commit()
         session.refresh(user)
-        return user.id, user.username, PublicUser.of(user)
+        return user.id, user.username, user.pulsarr_user_id, PublicUser.of(user)
 
-    user_id, user_username, public_user = await run_db(_upsert_user)
+    user_id, user_username, user_pulsarr_id, public_user = await run_db(_upsert_user)
+
+    if pulsarr.configured and not user_pulsarr_id and user_id is not None:
+        background_tasks.add_task(
+            _resolve_pulsarr_user_id_background,
+            user_id=user_id,
+            username=user_username,
+            plex_uuid=account["plex_uuid"],
+            plex_user_id=account["plex_user_id"],
+        )
 
     response.delete_cookie(PIN_COOKIE_NAME)
     response.set_cookie(
