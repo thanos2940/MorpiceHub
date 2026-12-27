@@ -17,7 +17,7 @@ import json
 import logging
 import re
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -298,6 +298,13 @@ async def _enrich_watchlist_items(
                 degraded_map = telemetry_state.setdefault("degraded", {})
                 for src, err_msg in telemetry["degraded"].items():
                     degraded_map.setdefault(str(src), sanitize_error_message(err_msg))
+        maint_services = _extract_maintenance_services(telemetry)
+        if maint_services and telemetry_state is not None:
+            existing_maint = telemetry_state.setdefault("maintenance_services", [])
+            for svc in maint_services:
+                if svc not in existing_maint:
+                    existing_maint.append(svc)
+            telemetry_state["maintenance"] = True
         if telemetry.get("available") is False:
             if telemetry_state is not None:
                 telemetry_state["unavailable"] = True
@@ -941,6 +948,87 @@ def build_integration_exec_error(
     return None
 
 
+def _viewer_service_label(
+    service: str,
+    locale: str = "en",
+    *,
+    capitalize: bool = False,
+) -> str:
+    """Return a plain, viewer-safe localized service label from _MAINTENANCE_SERVICE_LABELS."""
+    key = (service or "").strip().lower()
+    en_label, el_label, _ = _MAINTENANCE_SERVICE_LABELS.get(
+        key,
+        ("This service", "Αυτή η υπηρεσία", False),
+    )
+    label = el_label if locale == "el" else en_label
+    if capitalize:
+        return label
+    if key == "plex":
+        return "το Plex" if locale == "el" else "Plex"
+    return label[0].lower() + label[1:] if label else label
+
+
+def _is_plural_service_list(services: Sequence[str]) -> bool:
+    if len(services) > 1:
+        return True
+    if len(services) == 1:
+        key = (services[0] or "").strip().lower()
+        return bool(_MAINTENANCE_SERVICE_LABELS.get(key, ("", "", False))[2])
+    return False
+
+
+def _join_localized_labels(labels: Sequence[str], locale: str = "en") -> str:
+    items = [label for label in labels if label]
+    if not items:
+        return ""
+    if len(items) == 1:
+        return items[0]
+    conj = "και" if locale == "el" else "and"
+    if len(items) == 2:
+        return f"{items[0]} {conj} {items[1]}"
+    return f"{', '.join(items[:-1])} {conj} {items[-1]}"
+
+
+def _extract_maintenance_services(payload: Mapping[str, Any] | None) -> list[str]:
+    if not isinstance(payload, Mapping):
+        return []
+    raw = payload.get("maintenance_services")
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    seen: list[str] = []
+    for item in raw:
+        key = str(item or "").strip().lower()
+        if key and key not in seen:
+            seen.append(key)
+    return seen
+
+
+def _format_partial_unresponsive_sentence(services: Sequence[str], locale: str = "en") -> str:
+    labels = [_viewer_service_label(svc, locale) for svc in services]
+    joined = _join_localized_labels(labels, locale)
+    if locale == "el":
+        verb = "δεν ανταποκρίθηκαν" if _is_plural_service_list(services) else "δεν ανταποκρίθηκε"
+        return f"{joined} {verb}."
+    return f"{joined} did not respond."
+
+
+def _partial_degraded_note(services: Sequence[str], locale: str = "en") -> str:
+    labels = [_viewer_service_label(svc, locale) for svc in services]
+    joined = _join_localized_labels(labels, locale)
+    plural = _is_plural_service_list(services)
+    if locale == "el":
+        verb = "δεν ανταποκρίνονται" if plural else "δεν ανταποκρίνεται"
+        return (
+            f"Τα στοιχεία λήψεων είναι μερικώς μη διαθέσιμα ({joined} {verb} προσωρινά), "
+            "οπότε ορισμένες πληροφορίες ενδέχεται να είναι ελλιπείς."
+        )
+    verb = "are" if plural else "is"
+    return (
+        f"Download telemetry is partially degraded ({joined} {verb} unavailable), "
+        "so some download details may be incomplete."
+    )
+
+
 def _partial_maintenance_note(labels: list[str], locale: str = "en") -> str:
     joined = ", ".join(labels)
     if locale == "el":
@@ -1318,7 +1406,7 @@ async def check_media(
         return {"error": "No title was provided."}
 
     results: list[dict] = []
-    errors: list[str] = []
+    error_services: list[str] = []
     maintenance_labels: list[str] = []
     maintenance_errors: list[ServiceMaintenanceError] = []
     breaker_labels: list[str] = []
@@ -1327,14 +1415,15 @@ async def check_media(
     def _consume_lookup_outcome(
         outcome: Any,
         log_prefix: str,
-        label_en: str,
-        label_el: str,
-        error_label: str | None = None,
+        service_key: str,
+        *,
+        record_error: bool = True,
     ) -> tuple[bool, Any]:
+        label = _viewer_service_label(service_key, ctx.locale)
         if isinstance(outcome, ServiceMaintenanceError):
             log.info("%s skipped for %r: service in maintenance mode", log_prefix, title)
             maintenance_errors.append(outcome)
-            maintenance_labels.append(label_el if el else label_en)
+            maintenance_labels.append(label)
             return False, None
         if isinstance(outcome, CircuitBreakerOpenError):
             log.info(
@@ -1344,12 +1433,12 @@ async def check_media(
                 outcome.retry_after,
             )
             breaker_errors.append(outcome)
-            breaker_labels.append(label_el if el else label_en)
+            breaker_labels.append(label)
             return False, None
         if isinstance(outcome, IntegrationError):
             log.warning("%s failed for %r: %s", log_prefix, title, outcome)
-            if error_label is not None:
-                errors.append(error_label)
+            if record_error and service_key not in error_services:
+                error_services.append(service_key)
             return False, None
         if isinstance(outcome, BaseException):
             raise outcome
@@ -1379,9 +1468,7 @@ async def check_media(
         radarr_ok, radarr_res = _consume_lookup_outcome(
             outcomes["radarr"],
             "Radarr lookup",
-            "the movie manager",
-            "η διαχείριση ταινιών",
-            "the movie manager",
+            "radarr",
         )
         if radarr_ok and radarr_res:
             results.append(radarr_res)
@@ -1391,9 +1478,7 @@ async def check_media(
         sonarr_ok, sonarr_res = _consume_lookup_outcome(
             outcomes["sonarr"],
             "Sonarr lookup",
-            "the series manager",
-            "η διαχείριση σειρών",
-            "the series manager",
+            "sonarr",
         )
         if sonarr_ok and sonarr_res:
             results.append(sonarr_res)
@@ -1404,9 +1489,8 @@ async def check_media(
         plex_ok, plex_res = _consume_lookup_outcome(
             outcomes["plex"],
             "Plex search",
-            "Plex",
-            "το Plex",
-            None,
+            "plex",
+            record_error=False,
         )
         if plex_ok:
             plex_hits = plex_res
@@ -1481,7 +1565,7 @@ async def check_media(
         # Fallback to direct qBittorrent lookup in qBittorrent-only mode, or
         # privacy-filtered find_user_download when an Arr lookup failed.
         if qbittorrent.configured and (
-            (not radarr.configured and not sonarr.configured) or bool(errors)
+            (not radarr.configured and not sonarr.configured) or bool(error_services)
         ):
             try:
                 if not radarr.configured and not sonarr.configured:
@@ -1490,19 +1574,39 @@ async def check_media(
                     qb_match = await find_user_download(ctx.user, title)
                 if qb_match:
                     st = qb_match["state"]
+                    dl_svc_label = _viewer_service_label("qbittorrent", ctx.locale)
                     if st == "downloading":
                         note = (
-                            f"Currently downloading in qBittorrent ({qb_match['progress']}%, "
-                            f"speed: {qb_match['download_speed_human']}, ETA: {qb_match['eta_human']})."
+                            f"Αυτή τη στιγμή γίνεται λήψη από την υπηρεσία λήψεων "
+                            f"({qb_match['progress']}%, ταχύτητα: {qb_match['download_speed_human']}, "
+                            f"ETA: {qb_match['eta_human']})."
+                            if el
+                            else (
+                                f"Currently downloading via {dl_svc_label} ({qb_match['progress']}%, "
+                                f"speed: {qb_match['download_speed_human']}, ETA: {qb_match['eta_human']})."
+                            )
                         )
                     elif st == "paused":
-                        note = f"Download is paused in qBittorrent ({qb_match['progress']}%)."
+                        note = (
+                            f"Η λήψη είναι σε παύση στην υπηρεσία λήψεων ({qb_match['progress']}%)."
+                            if el
+                            else f"Download is paused in {dl_svc_label} ({qb_match['progress']}%)."
+                        )
                     elif st in ("seeding", "completed"):
-                        note = f"Download is complete in qBittorrent ({st}, {qb_match['progress']}%)."
+                        note = (
+                            f"Η λήψη ολοκληρώθηκε στην υπηρεσία λήψεων ({qb_match['progress']}%)."
+                            if el
+                            else f"Download is complete in {dl_svc_label} ({st}, {qb_match['progress']}%)."
+                        )
                     else:
                         note = (
-                            f"Download status in qBittorrent: {st} ({qb_match['progress']}%, "
-                            f"ETA: {qb_match['eta_human']})."
+                            f"Κατάσταση λήψης στην υπηρεσία λήψεων: {st} "
+                            f"({qb_match['progress']}%, ETA: {qb_match['eta_human']})."
+                            if el
+                            else (
+                                f"Download status in {dl_svc_label}: {st} "
+                                f"({qb_match['progress']}%, ETA: {qb_match['eta_human']})."
+                            )
                         )
 
                     clean_match_title = qb_match.get("title") or qb_match["name"]
@@ -1556,13 +1660,16 @@ async def check_media(
                             }
                         ],
                     }
-                    if errors:
-                        fallback_payload["partial"] = f"{' and '.join(errors)} did not respond."
+                    if error_services:
+                        fallback_payload["partial"] = _format_partial_unresponsive_sentence(
+                            error_services, ctx.locale
+                        )
                     _attach_partial_deferred(fallback_payload)
                     return fallback_payload
             except TRANSIENT_SERVICE_ERRORS as exc:
                 if not tasks:
                     raise
+                dl_label = _viewer_service_label("qbittorrent", ctx.locale)
                 if isinstance(exc, CircuitBreakerOpenError):
                     log.info(
                         "qBittorrent fallback lookup skipped for %r: circuit breaker open (retry in %ds)",
@@ -1570,14 +1677,14 @@ async def check_media(
                         exc.retry_after,
                     )
                     breaker_errors.append(exc)
-                    breaker_labels.append("η υπηρεσία λήψεων" if el else "the download service")
+                    breaker_labels.append(dl_label)
                 else:
                     log.info(
                         "qBittorrent fallback lookup skipped for %r: service in maintenance mode",
                         title,
                     )
                     maintenance_errors.append(exc)
-                    maintenance_labels.append("η υπηρεσία λήψεων" if el else "the download service")
+                    maintenance_labels.append(dl_label)
             except IntegrationError:
                 pass
         clean_title = title.strip()
@@ -1606,10 +1713,16 @@ async def check_media(
                 intent="prompt",
             )
         )
-        if errors or not can_request:
+        if error_services or not can_request:
             not_found_options.append(_escalate_option(ctx.locale))
-        if can_request:
+        if can_request and not error_services:
             not_found_note = "No match. Check the spelling with the user, or offer to request it."
+        elif can_request:
+            not_found_note = (
+                "Δεν βρέθηκε αντιστοιχία. Έλεγξε την ορθογραφία με τον χρήστη ή πρότεινε να το ζητήσει."
+                if el
+                else "No match. Check the spelling with the user, or offer to request it."
+            )
         else:
             not_found_note = (
                 f"Δεν βρέθηκε αντιστοιχία. Έλεγξε την ορθογραφία με τον χρήστη. "
@@ -1622,8 +1735,11 @@ async def check_media(
                     f"offer to notify {settings.owner_display_name} instead."
                 )
             )
-        if errors:
-            not_found_note += f" Note: {' and '.join(errors)} did not respond."
+        if error_services:
+            err_sentence = _format_partial_unresponsive_sentence(error_services, ctx.locale)
+            not_found_note += (
+                f" Σημείωση: {err_sentence}" if el else f" Note: {err_sentence}"
+            )
         if maintenance_labels:
             not_found_note += f" {_partial_maintenance_note(maintenance_labels, ctx.locale)}"
         if breaker_labels:
@@ -1908,8 +2024,8 @@ async def check_media(
                     "Tracked by the server but no file yet — nothing is downloading "
                     "at the moment."
                 )
-    if errors:
-        payload["partial"] = f"{' and '.join(errors)} did not respond."
+    if error_services:
+        payload["partial"] = _format_partial_unresponsive_sentence(error_services, ctx.locale)
     _attach_partial_deferred(payload)
 
     dl_widget: dict[str, Any] | None = None
@@ -2647,8 +2763,9 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
     raw_degraded = telemetry.get("degraded")
     degraded: dict[str, str] = (
         {
-            str(src): sanitize_error_message(err_msg)
+            str(src).strip().lower(): sanitize_error_message(err_msg)
             for src, err_msg in raw_degraded.items()
+            if str(src).strip()
         }
         if isinstance(raw_degraded, dict)
         else {}
@@ -2663,16 +2780,60 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         if isinstance(raw_breakers, dict)
         else {}
     )
-    non_breaker_degraded = [
-        src for src in (k.strip().lower() for k in degraded) if src not in circuit_breakers
-    ]
+    maintenance_services = _extract_maintenance_services(telemetry)
+    non_breaker_degraded = sorted(
+        src for src in degraded if src not in circuit_breakers
+    )
+
+    def _append_note(target_payload: dict[str, Any], fragment: str) -> None:
+        text = fragment.strip()
+        if not text:
+            return
+        existing = str(target_payload.get("note") or "").strip()
+        if not existing:
+            target_payload["note"] = text
+        elif text not in existing:
+            target_payload["note"] = f"{existing} {text}"
+
+    def _attach_partial_maintenance(target_payload: dict[str, Any]) -> None:
+        if not maintenance_services:
+            return
+        labels = [_viewer_service_label(svc, ctx.locale) for svc in sorted(maintenance_services)]
+        maint_note = _partial_maintenance_note(labels, ctx.locale)
+        target_payload["maintenance"] = True
+        target_payload["maintenance_note"] = maint_note
+        _append_note(target_payload, maint_note)
+
+    def _attach_partial_breakers(target_payload: dict[str, Any]) -> None:
+        if not circuit_breakers:
+            return
+        labels = [
+            _viewer_service_label(svc, ctx.locale)
+            for svc in sorted(circuit_breakers)
+        ]
+        max_retry = max(circuit_breakers.values())
+        target_payload["circuit_breaker_open"] = True
+        target_payload["retry_after"] = max_retry
+        breaker_note = _partial_circuit_breaker_note(labels, max_retry, ctx.locale)
+        target_payload["circuit_breaker_note"] = breaker_note
+        _append_note(target_payload, breaker_note)
+
+    def _attach_partial_degraded(target_payload: dict[str, Any]) -> None:
+        if not non_breaker_degraded:
+            return
+        deg_note = _partial_degraded_note(non_breaker_degraded, ctx.locale)
+        target_payload["degraded_note"] = deg_note
+        _append_note(target_payload, deg_note)
 
     if telemetry.get("available") is False:
         if telemetry.get("maintenance"):
+            service_name = (
+                maintenance_services[0] if len(maintenance_services) == 1 else "downloads"
+            )
             log.info("get_download_status skipped: download services in maintenance mode")
             return {
                 "available": False,
-                **build_maintenance_tool_result("downloads", ctx.locale),
+                **build_maintenance_tool_result(service_name, ctx.locale),
             }
         if circuit_breakers and not non_breaker_degraded:
             service_name = (
@@ -2686,53 +2847,60 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
                 service_name,
                 max_retry,
             )
-            return {
+            cb_out: dict[str, Any] = {
                 "available": False,
                 **build_circuit_breaker_tool_result(service_name, max_retry, ctx.locale),
             }
-        reason = telemetry.get("reason")
-        sanitized_reason = sanitize_error_message(reason) if reason else ""
-        error_msg = (
-            f"Download telemetry is currently unavailable ({sanitized_reason})."
-            if sanitized_reason
-            else "Download telemetry is currently unavailable because the download services are not responding."
-        )
+            _attach_partial_maintenance(cb_out)
+            return cb_out
+        if degraded:
+            log.info(
+                "get_download_status unavailable (degraded=%s, maintenance=%s)",
+                sorted(degraded),
+                maintenance_services,
+            )
+        if non_breaker_degraded:
+            deg_labels = [_viewer_service_label(svc, ctx.locale) for svc in non_breaker_degraded]
+            joined_deg = _join_localized_labels(deg_labels, ctx.locale)
+            plural_deg = _is_plural_service_list(non_breaker_degraded)
+            if el:
+                verb = "δεν ανταποκρίνονται" if plural_deg else "δεν ανταποκρίνεται"
+                error_msg = (
+                    f"Η κατάσταση λήψεων δεν είναι διαθέσιμη αυτή τη στιγμή επειδή "
+                    f"{joined_deg} {verb}."
+                )
+            else:
+                verb = "are" if plural_deg else "is"
+                error_msg = (
+                    f"Download status is currently unavailable because "
+                    f"{joined_deg} {verb} not responding."
+                )
+        else:
+            error_msg = (
+                "Η κατάσταση λήψεων δεν είναι διαθέσιμη αυτή τη στιγμή επειδή οι υπηρεσίες λήψεων δεν ανταποκρίνονται."
+                if el
+                else "Download status is currently unavailable because the download services are not responding."
+            )
         out_unavail: dict[str, Any] = {
             "error": error_msg,
             "available": False,
             "_options": [_escalate_option(ctx.locale)],
         }
-        if degraded:
-            out_unavail["degraded"] = degraded
+        _attach_partial_maintenance(out_unavail)
         return out_unavail
 
-    _download_breaker_labels: dict[str, tuple[str, str]] = {
-        "radarr": ("the movie manager", "η διαχείριση ταινιών"),
-        "sonarr": ("the series manager", "η διαχείριση σειρών"),
-        "qbittorrent": ("the download service", "η υπηρεσία λήψεων"),
-    }
-
-    def _attach_partial_breakers(target_payload: dict[str, Any]) -> None:
-        if not circuit_breakers:
-            return
-        labels = [
-            _download_breaker_labels.get(svc, (svc, svc))[1 if el else 0]
-            for svc in sorted(circuit_breakers)
-        ]
-        max_retry = max(circuit_breakers.values())
-        target_payload["circuit_breaker_open"] = True
-        target_payload["retry_after"] = max_retry
-        target_payload["circuit_breaker_note"] = _partial_circuit_breaker_note(
-            labels, max_retry, ctx.locale
-        )
-
-    has_live_speed = qbittorrent.configured and "qbittorrent" not in degraded
+    has_live_speed = (
+        qbittorrent.configured
+        and "qbittorrent" not in degraded
+        and "qbittorrent" not in maintenance_services
+    )
     downloads = telemetry.get("downloads", [])
     total_dl_speed = _display_speed(
         telemetry.get("total_download_speed_human"),
         has_live_speed=has_live_speed,
     )
-    degraded_sources_text = ", ".join(sorted(degraded.keys()))
+    degraded_labels = [_viewer_service_label(svc, ctx.locale) for svc in non_breaker_degraded]
+    degraded_sources_text = _join_localized_labels(degraded_labels, ctx.locale)
 
     clean_q = query.strip().lower() if query else ""
     if clean_q in GENERIC_DOWNLOAD_QUERIES:
@@ -2765,21 +2933,40 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
                     }
                 ],
             }
-            if degraded:
-                out["degraded"] = degraded
-            _attach_partial_breakers(out)
             if stuck_info.get("stuck"):
                 out["note"] = _stuck_note([match])
                 stuck_options = _stuck_download_options(ctx.locale, [match], ctx.user)
                 if stuck_options:
                     out["_options"] = stuck_options
+            _attach_partial_degraded(out)
+            _attach_partial_maintenance(out)
+            _attach_partial_breakers(out)
             return out
         clean_missing_q = query.strip()
-        missing_note = (
-            f"No download matching '{query}' was found, but download telemetry is partially degraded ({degraded_sources_text} unavailable)."
-            if degraded
-            else f"No download matching '{query}' was found for your requests."
-        )
+        if non_breaker_degraded:
+            if el:
+                verb = (
+                    "δεν ανταποκρίνονται"
+                    if _is_plural_service_list(non_breaker_degraded)
+                    else "δεν ανταποκρίνεται"
+                )
+                missing_note = (
+                    f"Δεν βρέθηκε ενεργή λήψη για «{clean_missing_q}», αλλά τα στοιχεία λήψεων "
+                    f"είναι μερικώς μη διαθέσιμα ({degraded_sources_text} {verb} προσωρινά)."
+                )
+            else:
+                missing_note = (
+                    f"No download matching '{query}' was found, but download telemetry is "
+                    f"partially degraded ({degraded_sources_text} unavailable)."
+                )
+        elif maintenance_services or circuit_breakers:
+            missing_note = (
+                f"Δεν βρέθηκε ενεργή λήψη που να ταιριάζει με «{clean_missing_q}» στις διαθέσιμες υπηρεσίες."
+                if el
+                else f"No download matching '{query}' was found in the available services."
+            )
+        else:
+            missing_note = f"No download matching '{query}' was found for your requests."
         missing_options = [
             _opt(
                 f"Έλεγχος «{clean_missing_q}»" if el else f"Check {clean_missing_q}",
@@ -2808,8 +2995,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
             "note": missing_note,
             "_options": missing_options,
         }
-        if degraded:
-            out_missing["degraded"] = degraded
+        _attach_partial_maintenance(out_missing)
         _attach_partial_breakers(out_missing)
         if downloads:
             out_missing["_widgets"] = [
@@ -2828,23 +3014,43 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         return out_missing
 
     if not downloads:
-        empty_note = (
-            f"Download telemetry is partially degraded ({degraded_sources_text} unavailable), so active downloads may be incomplete."
-            if degraded
-            else (
-                "You have no active downloads in progress right now."
-                if getattr(ctx.user, "role", None) != Role.ADMIN
-                else "There are no active downloads in progress right now."
+        if non_breaker_degraded:
+            if el:
+                verb = (
+                    "δεν ανταποκρίνονται"
+                    if _is_plural_service_list(non_breaker_degraded)
+                    else "δεν ανταποκρίνεται"
+                )
+                empty_note = (
+                    f"Τα στοιχεία λήψεων είναι μερικώς μη διαθέσιμα ({degraded_sources_text} "
+                    f"{verb} προσωρινά), οπότε οι ενεργές λήψεις ενδέχεται να είναι ελλιπείς."
+                )
+            else:
+                empty_note = (
+                    f"Download telemetry is partially degraded ({degraded_sources_text} unavailable), "
+                    "so active downloads may be incomplete."
+                )
+        elif maintenance_services or circuit_breakers:
+            empty_note = (
+                "Δεν βρέθηκαν ενεργές λήψεις στις διαθέσιμες υπηρεσίες αυτή τη στιγμή, "
+                "αλλά τα αποτελέσματα ενδέχεται να είναι ελλιπή."
+                if el
+                else (
+                    "No active downloads were found in the available services right now, "
+                    "though results may be incomplete."
+                )
             )
-        )
+        elif getattr(ctx.user, "role", None) != Role.ADMIN:
+            empty_note = "You have no active downloads in progress right now."
+        else:
+            empty_note = "There are no active downloads in progress right now."
         out_empty: dict[str, Any] = {
             "active_downloads": [],
             "count": 0,
             "total_download_speed": total_dl_speed if not has_live_speed else (total_dl_speed or "0 B/s"),
             "note": empty_note,
         }
-        if degraded:
-            out_empty["degraded"] = degraded
+        _attach_partial_maintenance(out_empty)
         _attach_partial_breakers(out_empty)
         return out_empty
 
@@ -2891,9 +3097,6 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
             }
         ],
     }
-    if degraded:
-        payload["degraded"] = degraded
-    _attach_partial_breakers(payload)
     if len(downloads) > len(llm_downloads):
         payload["omitted_active_count"] = len(downloads) - len(llm_downloads)
     if stuck:
@@ -2901,6 +3104,9 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         stuck_options = _stuck_download_options(ctx.locale, stuck, ctx.user)
         if stuck_options:
             payload["_options"] = stuck_options
+    _attach_partial_degraded(payload)
+    _attach_partial_maintenance(payload)
+    _attach_partial_breakers(payload)
     return payload
 
 
@@ -3421,31 +3627,72 @@ async def get_my_requests(ctx: ToolContext) -> dict:
                 "system is currently degraded; warn the user that some quota details could not be loaded."
             )
 
+    telemetry_maint_services = _extract_maintenance_services(telemetry_state)
+    telemetry_maint_labels = [
+        _viewer_service_label(svc, ctx.locale) for svc in telemetry_maint_services
+    ]
+    telemetry_maint_note: str | None = None
     if telemetry_state.get("degraded"):
         for src, err_msg in telemetry_state["degraded"].items():
             degraded.setdefault(str(src), err_msg)
     if telemetry_state.get("unavailable"):
-        if telemetry_state.get("maintenance"):
-            note = (
-                f"{note} Live download telemetry is temporarily unavailable due to planned "
-                "maintenance (not an outage); mention this plainly and do NOT offer to notify "
-                "the server owner about maintenance."
-            )
+        if telemetry_state.get("maintenance") and not telemetry_state.get("degraded"):
+            labels = telemetry_maint_labels or [_viewer_service_label("downloads", ctx.locale)]
+            telemetry_maint_note = _partial_maintenance_note(labels, ctx.locale)
+            if el:
+                note = (
+                    f"{note} Τα ζωντανά στοιχεία λήψεων δεν είναι προσωρινά διαθέσιμα λόγω "
+                    f"προγραμματισμένης συντήρησης. {telemetry_maint_note}"
+                )
+            else:
+                note = (
+                    f"{note} Live download telemetry is temporarily unavailable due to planned "
+                    f"maintenance (not an outage). {telemetry_maint_note}"
+                )
         else:
             if not telemetry_state.get("degraded"):
                 degraded.setdefault(
                     "downloads",
                     str(telemetry_state.get("reason") or "Download telemetry unavailable"),
                 )
-            note = (
-                f"{note} Live download telemetry is temporarily unavailable right now, so "
-                "active download progress and ETA could not be loaded."
-            )
-    elif telemetry_state.get("degraded"):
-        note = (
-            f"{note} Live download telemetry is partially unavailable right now, so some "
-            "active download progress or ETA details may be incomplete."
-        )
+            if el:
+                note = (
+                    f"{note} Τα ζωντανά στοιχεία λήψεων δεν είναι διαθέσιμα αυτή τη στιγμή, "
+                    "οπότε η πρόοδος λήψης και το ETA δεν μπόρεσαν να φορτωθούν."
+                )
+            else:
+                note = (
+                    f"{note} Live download telemetry is temporarily unavailable right now, so "
+                    "active download progress and ETA could not be loaded."
+                )
+            if telemetry_maint_labels:
+                telemetry_maint_note = _partial_maintenance_note(telemetry_maint_labels, ctx.locale)
+                note = f"{note} {telemetry_maint_note}"
+    else:
+        if telemetry_state.get("degraded"):
+            if el:
+                note = (
+                    f"{note} Τα ζωντανά στοιχεία λήψεων είναι μερικώς μη διαθέσιμα αυτή τη στιγμή, "
+                    "οπότε ορισμένες λεπτομέρειες προόδου λήψης ή ETA ενδέχεται να είναι ελλιπείς."
+                )
+            else:
+                note = (
+                    f"{note} Live download telemetry is partially unavailable right now, so some "
+                    "active download progress or ETA details may be incomplete."
+                )
+        if telemetry_state.get("maintenance") or telemetry_maint_labels:
+            labels = telemetry_maint_labels or [_viewer_service_label("downloads", ctx.locale)]
+            telemetry_maint_note = _partial_maintenance_note(labels, ctx.locale)
+            if el:
+                note = (
+                    f"{note} Τα ζωντανά στοιχεία λήψεων είναι μερικώς μη διαθέσιμα λόγω "
+                    f"προγραμματισμένης συντήρησης. {telemetry_maint_note}"
+                )
+            else:
+                note = (
+                    f"{note} Live download details are partially unavailable due to planned "
+                    f"maintenance (not an outage). {telemetry_maint_note}"
+                )
 
     compact_requests = [
         {
@@ -3478,6 +3725,9 @@ async def get_my_requests(ctx: ToolContext) -> dict:
     }
     if degraded:
         out_req["degraded"] = degraded
+    if telemetry_maint_note is not None:
+        out_req["maintenance"] = True
+        out_req["maintenance_note"] = telemetry_maint_note
     if limit_breaker is not None:
         out_req["circuit_breaker_open"] = True
         out_req["retry_after"] = max(0, int(limit_breaker.retry_after))

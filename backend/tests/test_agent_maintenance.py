@@ -241,8 +241,10 @@ async def test_get_download_status_outage_without_maintenance_keeps_escalation_c
 
     assert result["available"] is False
     assert "maintenance" not in result
+    assert "degraded" not in result
     assert result.get("_options")
-    assert result.get("degraded") == {"radarr": "timeout"}
+    assert "the movie manager" in result["error"].lower()
+    assert "radarr" not in result["error"].lower()
 
 
 # ---------------------------------------------------------------------------
