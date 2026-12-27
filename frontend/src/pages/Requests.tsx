@@ -261,6 +261,7 @@ function applyLiveTelemetryToItem(
   const nextStatus = live.status;
   const nextProgress = live.progress;
   const nextSpeed = live.download_speed ?? null;
+  const nextHasLiveSpeed = live.has_live_speed ?? null;
   const nextEta = live.eta ?? null;
   const nextStuckReason = live.stuck_reason ?? null;
   const nextStuckMessage = live.stuck_message ?? null;
@@ -275,6 +276,7 @@ function applyLiveTelemetryToItem(
     existing.status === nextStatus &&
     existing.progress === nextProgress &&
     (existing.download_speed ?? null) === nextSpeed &&
+    (existing.has_live_speed ?? null) === nextHasLiveSpeed &&
     (existing.eta ?? null) === nextEta &&
     (existing.stuck_reason ?? null) === nextStuckReason &&
     (existing.stuck_message ?? null) === nextStuckMessage &&
@@ -303,6 +305,7 @@ function applyLiveTelemetryToItem(
     status: nextStatus,
     progress: nextProgress,
     download_speed: nextSpeed,
+    has_live_speed: nextHasLiveSpeed,
     eta: nextEta,
     stuck_reason: nextStuckReason,
     stuck_message: nextStuckMessage,
@@ -464,6 +467,7 @@ export function reconcileRetainedOlderRequests(
         status: "queued" as const,
         progress: 0,
         download_speed: null,
+        has_live_speed: null,
         eta: null,
         stuck_reason: null,
         stuck_message: null,
@@ -1226,6 +1230,7 @@ export function isIdleDownload(item: UserRequestItem): boolean {
   return isIdleDownloadState({
     progress: item.progress,
     speed: item.download_speed as string | number | null | undefined,
+    hasLiveSpeed: item.has_live_speed,
     stuck: false,
   });
 }
@@ -1244,6 +1249,9 @@ export function canKickstart(item: UserRequestItem): boolean {
     return true;
   }
   if (item.status === "downloading") {
+    if (item.has_live_speed === false) {
+      return false;
+    }
     return isIdleDownloadSpeed(item.download_speed as string | number | null | undefined);
   }
   return false;
@@ -3492,6 +3500,7 @@ export const RequestCard = memo(function RequestCard({
         {
           progress: item.progress,
           speed: item.download_speed as string | number | null | undefined,
+          hasLiveSpeed: item.has_live_speed,
           state: item.status,
           stuck: false,
         },

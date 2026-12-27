@@ -30,7 +30,9 @@ if (!globalThis.localStorage) {
 
 const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
 const i18n = i18nMod.default;
-const { RequestCard, canKickstart } = await server.ssrLoadModule("./src/pages/Requests.tsx");
+const { RequestCard, canKickstart, isIdleDownload } = await server.ssrLoadModule(
+  "./src/pages/Requests.tsx",
+);
 
 test.after(() => server.close());
 
@@ -579,6 +581,101 @@ test("RequestsPage gates mutations and renders status banner when user.can_reque
       assert.ok(typeof value === "string" && value.trim().length > 0 && value !== key, `Missing ${lang}:${key}`);
     }
   }
+});
+
+test("isIdleDownload, canKickstart, and RequestCard distinguish Arr-only has_live_speed=false from live zero-speed downloads", async () => {
+  const arrOnlyDownloadingZero = makeItem({
+    status: "downloading",
+    progress: 0,
+    download_speed: null,
+    has_live_speed: false,
+    in_library: true,
+    monitored: true,
+    stuck_reason: null,
+    stuck_message: null,
+    stuck_for_seconds: null,
+  });
+  const arrOnlyDownloadingMid = makeItem({
+    status: "downloading",
+    progress: 45,
+    download_speed: null,
+    has_live_speed: false,
+    in_library: true,
+    monitored: true,
+    stuck_reason: null,
+    stuck_message: null,
+    stuck_for_seconds: null,
+  });
+  const liveZeroSpeed = makeItem({
+    status: "downloading",
+    progress: 0,
+    download_speed: "0 B/s",
+    has_live_speed: true,
+    in_library: true,
+    monitored: true,
+    stuck_reason: null,
+    stuck_message: null,
+    stuck_for_seconds: null,
+  });
+  const legacyOmittedSpeedFlag = makeItem({
+    status: "downloading",
+    progress: 0,
+    download_speed: null,
+    in_library: true,
+    monitored: true,
+    stuck_reason: null,
+    stuck_message: null,
+    stuck_for_seconds: null,
+  });
+
+  // Arr-only downloads (has_live_speed: false) are neither idle nor kickstartable mid-download
+  assert.equal(isIdleDownload(arrOnlyDownloadingZero), false);
+  assert.equal(isIdleDownload(arrOnlyDownloadingMid), false);
+  assert.equal(canKickstart(arrOnlyDownloadingZero), false);
+  assert.equal(canKickstart(arrOnlyDownloadingMid), false);
+
+  // Confirmed zero-speed qBittorrent transfers (has_live_speed: true) and legacy omitted payloads stay idle & kickstartable
+  assert.equal(isIdleDownload(liveZeroSpeed), true);
+  assert.equal(canKickstart(liveZeroSpeed), true);
+  assert.equal(isIdleDownload(legacyOmittedSpeedFlag), true);
+  assert.equal(canKickstart(legacyOmittedSpeedFlag), true);
+
+  // Stuck, queued, and unmonitored Arr-only items still allow kickstart
+  assert.equal(
+    canKickstart(makeItem({ status: "stuck", has_live_speed: false, needs_owner: false, in_library: true })),
+    true,
+  );
+  assert.equal(
+    canKickstart(makeItem({ status: "queued", has_live_speed: false, in_library: true, stuck_reason: null })),
+    true,
+  );
+  assert.equal(
+    canKickstart(
+      makeItem({
+        status: "downloading",
+        progress: 25,
+        download_speed: null,
+        has_live_speed: false,
+        monitored: false,
+        in_library: true,
+        stuck_reason: null,
+      }),
+    ),
+    true,
+  );
+
+  // RequestCard keeps 0%-progress Arr-only download active without Search Now
+  const arrOnlyHtml = await renderCard(arrOnlyDownloadingZero);
+  assert.match(arrOnlyHtml, /class="tag tag-orange">/);
+  assert.ok(arrOnlyHtml.includes(i18n.t("requests.status.downloading")));
+  assert.ok(!arrOnlyHtml.includes(i18n.t("requests.waitingToStart")));
+  assert.ok(!arrOnlyHtml.includes(i18n.t("requests.searchNow")));
+
+  // RequestCard labels confirmed live 0 B/s 0%-progress transfer as Waiting to start and shows Search Now
+  const liveZeroHtml = await renderCard(liveZeroSpeed);
+  assert.match(liveZeroHtml, /class="tag tag-gray">/);
+  assert.ok(liveZeroHtml.includes(i18n.t("requests.waitingToStart")));
+  assert.ok(liveZeroHtml.includes(i18n.t("requests.searchNow")));
 });
 
 

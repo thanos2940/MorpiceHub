@@ -4946,6 +4946,17 @@ def test_get_my_requests_preserves_queued_paused_status_and_arr_eta(
             detail=json.dumps({"year": 2025}),
         )
     )
+    db.add(
+        RequestAudit(
+            user_id=linked_viewer.id,
+            media_type="movie",
+            title="Live Idle Audit Movie",
+            external_id="rk-live-idle-audit",
+            backend="pulsarr",
+            result="submitted",
+            detail=json.dumps({"year": 2025}),
+        )
+    )
     db.commit()
 
     async def fake_telemetry(_user, **_kwargs):
@@ -5000,6 +5011,38 @@ def test_get_my_requests_preserves_queued_paused_status_and_arr_eta(
                     "state": "paused",
                     "stuck": False,
                 },
+                {
+                    "hash": "hash-live-idle-audit",
+                    "name": "Live Idle Audit Movie (2025)",
+                    "title": "Live Idle Audit Movie (2025)",
+                    "base_title": "Live Idle Audit Movie",
+                    "year": 2025,
+                    "media_type": "movie",
+                    "progress": 0.0,
+                    "download_speed": 0,
+                    "download_speed_human": "0 B/s",
+                    "has_live_speed": True,
+                    "eta": None,
+                    "eta_human": None,
+                    "state": "downloading",
+                    "stuck": False,
+                },
+                {
+                    "hash": "hash-unmatched-live-idle",
+                    "name": "Unmatched Live Idle Movie (2025)",
+                    "title": "Unmatched Live Idle Movie (2025)",
+                    "base_title": "Unmatched Live Idle Movie",
+                    "year": 2025,
+                    "media_type": "movie",
+                    "progress": 0.0,
+                    "download_speed": 0,
+                    "download_speed_human": "0 B/s",
+                    "has_live_speed": True,
+                    "eta": None,
+                    "eta_human": None,
+                    "state": "downloading",
+                    "stuck": False,
+                },
             ],
         }
 
@@ -5010,16 +5053,33 @@ def test_get_my_requests_preserves_queued_paused_status_and_arr_eta(
     monkeypatch.setattr(plex_discover, "get_watchlist", empty_watchlist)
 
     client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
-    resp = client.get("/api/requests/me")
-    assert resp.status_code == 200
-    by_title = {item["title"]: item for item in resp.json()["requests"]}
+    for scope in ("full", "live"):
+        resp = client.get(f"/api/requests/me?scope={scope}")
+        assert resp.status_code == 200
+        by_title = {item["title"]: item for item in resp.json()["requests"]}
 
-    assert by_title["Queued Audit Movie"]["status"] == "queued"
-    assert by_title["Queued Audit Movie"]["eta"] == "15m 30s"
-    assert by_title["Paused Audit Movie"]["status"] == "queued"
-    assert by_title["Paused Audit Movie"]["eta"] == "1h 5m"
-    assert by_title["Unmatched Paused Movie (2024)"]["status"] == "queued"
-    assert by_title["Unmatched Paused Movie (2024)"]["eta"] == "10m"
+        assert by_title["Queued Audit Movie"]["status"] == "queued"
+        assert by_title["Queued Audit Movie"]["eta"] == "15m 30s"
+        assert by_title["Queued Audit Movie"]["download_speed"] is None
+        assert by_title["Queued Audit Movie"]["has_live_speed"] is False
+
+        assert by_title["Paused Audit Movie"]["status"] == "queued"
+        assert by_title["Paused Audit Movie"]["eta"] == "1h 5m"
+        assert by_title["Paused Audit Movie"]["download_speed"] is None
+        assert by_title["Paused Audit Movie"]["has_live_speed"] is False
+
+        assert by_title["Unmatched Paused Movie (2024)"]["status"] == "queued"
+        assert by_title["Unmatched Paused Movie (2024)"]["eta"] == "10m"
+        assert by_title["Unmatched Paused Movie (2024)"]["download_speed"] is None
+        assert by_title["Unmatched Paused Movie (2024)"]["has_live_speed"] is False
+
+        assert by_title["Live Idle Audit Movie"]["status"] == "downloading"
+        assert by_title["Live Idle Audit Movie"]["download_speed"] == "0 B/s"
+        assert by_title["Live Idle Audit Movie"]["has_live_speed"] is True
+
+        assert by_title["Unmatched Live Idle Movie (2025)"]["status"] == "downloading"
+        assert by_title["Unmatched Live Idle Movie (2025)"]["download_speed"] == "0 B/s"
+        assert by_title["Unmatched Live Idle Movie (2025)"]["has_live_speed"] is True
 
 
 def test_cancel_dl_hash_radarr_removes_watchlist_and_prevents_reappearance(

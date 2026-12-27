@@ -1329,6 +1329,7 @@ async def get_my_requests(
         status_val = "queued"
         progress_val = 0.0
         speed_val: str | None = None
+        has_live_speed_val: bool | None = None
         eta_val: str | None = None
         matched_dl: dict | None = None
         stuck_source: dict | None = None
@@ -1367,7 +1368,9 @@ async def get_my_requests(
             if matched_dl:
                 status_val = _download_item_status(matched_dl)
                 progress_val = float(matched_dl.get("progress", 0.0))
-                speed_val = matched_dl.get("download_speed_human")
+                has_live_speed_val = bool(matched_dl.get("has_live_speed", True))
+                # Arr-only telemetry has no live rate; "0 B/s" there means "unknown".
+                speed_val = matched_dl.get("download_speed_human") if has_live_speed_val else None
                 eta_val = matched_dl.get("eta_human")
                 stuck_source = matched_dl
             else:
@@ -1391,6 +1394,7 @@ async def get_my_requests(
                 else:
                     status_val = "queued"
                 progress_val = _progress(matched_queue)
+                has_live_speed_val = False
                 eta_val = matched_queue.get("timeleft")
         elif is_cancelled_audit and not has_live_signal:
             status_val = "cancelled"
@@ -1436,7 +1440,11 @@ async def get_my_requests(
                 if matched_dl:
                     status_val = _download_item_status(matched_dl)
                     progress_val = float(matched_dl.get("progress", 0.0))
-                    speed_val = matched_dl.get("download_speed_human")
+                    has_live_speed_val = bool(matched_dl.get("has_live_speed", True))
+                    # Arr-only telemetry has no live rate; "0 B/s" there means "unknown".
+                    speed_val = (
+                        matched_dl.get("download_speed_human") if has_live_speed_val else None
+                    )
                     eta_val = matched_dl.get("eta_human")
                     stuck_source = matched_dl
                 else:
@@ -1461,6 +1469,7 @@ async def get_my_requests(
                         else:
                             status_val = "queued"
                         progress_val = _progress(matched_queue)
+                        has_live_speed_val = False
                         eta_val = matched_queue.get("timeleft")
                     elif is_complete:
                         status_val = "completed"
@@ -1573,6 +1582,7 @@ async def get_my_requests(
                 "status": status_val,
                 "progress": progress_val,
                 "download_speed": speed_val,
+                "has_live_speed": has_live_speed_val,
                 "eta": eta_val,
                 "monitored": monitored_val,
                 "created_at": ensure_utc(audit.created_at).isoformat(),
@@ -1759,6 +1769,7 @@ async def get_my_requests(
                 )
             )
 
+            dl_has_live_speed = bool(dl.get("has_live_speed", True))
             items.append(
                 {
                     "id": _synthetic_download_id(
@@ -1783,7 +1794,10 @@ async def get_my_requests(
                     "held_reason": None,
                     "status": _download_item_status(dl),
                     "progress": float(dl.get("progress", 0.0)),
-                    "download_speed": dl.get("download_speed_human"),
+                    "download_speed": (
+                        dl.get("download_speed_human") if dl_has_live_speed else None
+                    ),
+                    "has_live_speed": dl_has_live_speed,
                     "eta": dl.get("eta_human"),
                     "monitored": monitored_val,
                     "created_at": _extract_timestamp(dl, "created_at", "added_at", "added", "added_on"),
@@ -1849,6 +1863,7 @@ async def get_my_requests(
                             "status": q_status,
                             "progress": _progress(q_rec),
                             "download_speed": None,
+                            "has_live_speed": False,
                             "eta": q_rec.get("timeleft"),
                             "monitored": None,
                             "created_at": _extract_timestamp(q_rec, "added", "created_at"),
@@ -1939,6 +1954,7 @@ async def get_my_requests(
                     "status": wl_status,
                     "progress": wl_progress,
                     "download_speed": None,
+                    "has_live_speed": False if wl_resolution.get("matched_queue") is not None else None,
                     "eta": wl_eta,
                     "monitored": monitored_val,
                     "created_at": _extract_timestamp(wl, "created_at", "added_at", "addedAt", "watchlisted_at"),

@@ -241,6 +241,7 @@ export interface UserRequestItem {
   status: "downloading" | "importing" | "queued" | "completed" | "cancelled" | "stuck";
   progress: number;
   download_speed: string | null;
+  has_live_speed?: boolean | null;
   eta: string | null;
   monitored?: boolean | null;
   created_at: string | null;

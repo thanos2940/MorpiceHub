@@ -230,9 +230,10 @@ export function getActiveDownloadSpeed(speed: string | null | undefined): string
 export function isIdleDownloadState(params: {
   progress?: number | null;
   speed?: string | number | null;
+  hasLiveSpeed?: boolean | null;
   stuck?: boolean | null;
 }): boolean {
-  if (params.stuck) return false;
+  if (params.stuck || params.hasLiveSpeed === false) return false;
   const progress = Number(params.progress ?? 0);
   const isZeroProgress = !Number.isFinite(progress) || progress <= 0;
   return isZeroProgress && isIdleDownloadSpeed(params.speed);
@@ -243,6 +244,7 @@ export type DownloadPresentationPhase = "stuck" | "importing" | "idle" | "active
 export interface DownloadPresentationInput {
   progress?: number | null;
   speed?: string | number | null;
+  hasLiveSpeed?: boolean | null;
   state?: string | null;
   stuck?: boolean | null;
 }
@@ -308,6 +310,7 @@ export function resolveDownloadPresentation(
     isIdleDownloadState({
       progress: item.progress,
       speed: item.speed,
+      hasLiveSpeed: item.hasLiveSpeed,
       stuck: item.stuck,
     });
   const isActive = !isStuck && !isImporting && !isIdle;
