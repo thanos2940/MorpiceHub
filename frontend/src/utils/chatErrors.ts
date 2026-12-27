@@ -16,11 +16,33 @@ export type ChatActionErrorCode =
   | "request_timeout"
   | "offline"
   | "conversation_not_found"
+  | "empty_message"
+  | "invalid_image"
+  | "unsupported_image_type"
+  | "image_too_large"
+  | "subtitle_request_not_found"
+  | "subtitle_request_forbidden"
   | "rate_limited"
   | "assistant_unavailable"
   | "escalation_failed"
   | "assistant_error"
   | (string & {});
+
+const NON_RETRYABLE_CHAT_ERROR_CODES: ReadonlySet<string> = new Set([
+  "empty_message",
+  "invalid_image",
+  "unsupported_image_type",
+  "image_too_large",
+  "subtitle_request_not_found",
+  "subtitle_request_forbidden",
+  "conversation_not_found",
+]);
+
+export function isNonRetryableChatErrorCode(code?: string): boolean {
+  if (!code) return false;
+  const base = code.split(":")[0];
+  return NON_RETRYABLE_CHAT_ERROR_CODES.has(base);
+}
 
 export interface ClassifyChatActionErrorOptions {
   /** Fallback error code when the thrown error does not match a specific HTTP/transport case. */
@@ -44,6 +66,10 @@ export function classifyChatActionError(
   if (err instanceof ApiError) {
     if (err.status === 401) {
       return "unauthorized";
+    }
+    const structuredCode = err.errorCode?.trim();
+    if (structuredCode && NON_RETRYABLE_CHAT_ERROR_CODES.has(structuredCode)) {
+      return structuredCode;
     }
     if (conversationScoped && err.status === 404) {
       return "conversation_not_found";

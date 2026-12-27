@@ -175,6 +175,10 @@ def test_fresh_schema_enforces_on_delete_set_null_for_escalations(viewer, db):
 def test_delete_conversation_returns_404_for_missing_id(as_viewer):
     resp = as_viewer.delete("/api/chat/conversations/999999")
     assert resp.status_code == 404
+    assert resp.json() == {
+        "detail": "Conversation not found",
+        "error_code": "conversation_not_found",
+    }
 
 
 def test_delete_conversation_returns_404_for_foreign_conversation(as_viewer, owner, db):
@@ -185,6 +189,10 @@ def test_delete_conversation_returns_404_for_foreign_conversation(as_viewer, own
 
     resp = as_viewer.delete(f"/api/chat/conversations/{owners_conv.id}")
     assert resp.status_code == 404
+    assert resp.json() == {
+        "detail": "Conversation not found",
+        "error_code": "conversation_not_found",
+    }
 
     db.expire_all()
     assert db.get(Conversation, owners_conv.id) is not None

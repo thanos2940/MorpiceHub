@@ -2046,6 +2046,182 @@ def test_arr_and_downloads_share_stuck_tracker_identity_key():
     assert queue_record_identity(record, "show", torrent={"hash": "AbCd1234"}) == "abcd1234"
 
 
+def test_stream_chat_returns_structured_validation_and_lookup_errors(as_viewer, owner, db):
+    import base64
+
+    from app.models import Conversation, SubtitleRequest
+
+    # 1. Empty message without image -> 400 empty_message
+    empty_resp = as_viewer.post("/api/chat/stream", json={"message": "   "})
+    assert empty_resp.status_code == 400
+    assert empty_resp.json() == {
+        "detail": "Message or image is required.",
+        "error_code": "empty_message",
+    }
+
+    # 2. Missing image_mime_type / image_base64 pair -> 400 invalid_image
+    partial_img = as_viewer.post(
+        "/api/chat/stream",
+        json={"message": "check this", "image_base64": base64.b64encode(b"abc").decode()},
+    )
+    assert partial_img.status_code == 400
+    assert partial_img.json() == {
+        "detail": "Both image_base64 and image_mime_type are required when attaching an image.",
+        "error_code": "invalid_image",
+    }
+
+    # 3. Unsupported image MIME type -> 400 unsupported_image_type
+    bad_mime = as_viewer.post(
+        "/api/chat/stream",
+        json={
+            "message": "check this",
+            "image_base64": base64.b64encode(b"abc").decode(),
+            "image_mime_type": "image/gif",
+        },
+    )
+    assert bad_mime.status_code == 400
+    assert bad_mime.json() == {
+        "detail": "Unsupported image_mime_type. Allowed: image/jpeg, image/png, image/webp.",
+        "error_code": "unsupported_image_type",
+    }
+
+    # 4. Invalid base64 payload -> 400 invalid_image
+    bad_b64 = as_viewer.post(
+        "/api/chat/stream",
+        json={
+            "message": "check this",
+            "image_base64": "not!!valid@@base64",
+            "image_mime_type": "image/png",
+        },
+    )
+    assert bad_b64.status_code == 400
+    assert bad_b64.json() == {
+        "detail": "Invalid base64 image payload.",
+        "error_code": "invalid_image",
+    }
+
+    # 5. Empty decoded image payload -> 400 invalid_image
+    empty_img = as_viewer.post(
+        "/api/chat/stream",
+        json={
+            "message": "check this",
+            "image_base64": "data:image/png;base64,",
+            "image_mime_type": "image/png",
+        },
+    )
+    assert empty_img.status_code == 400
+    assert empty_img.json() == {
+        "detail": "Image size must be between 1 byte and 4 MB.",
+        "error_code": "invalid_image",
+    }
+
+    # 6. Oversized image (> 4 MB) -> 400 image_too_large
+    oversized_b64 = base64.b64encode(b"\x00" * (4 * 1024 * 1024 + 1)).decode("ascii")
+    too_large = as_viewer.post(
+        "/api/chat/stream",
+        json={
+            "message": "check this",
+            "image_base64": oversized_b64,
+            "image_mime_type": "image/jpeg",
+        },
+    )
+    assert too_large.status_code == 400
+    assert too_large.json() == {
+        "detail": "Image size must be between 1 byte and 4 MB.",
+        "error_code": "image_too_large",
+    }
+
+    # 7. Missing subtitle_request_id -> 404 subtitle_request_not_found
+    missing_sub = as_viewer.post(
+        "/api/chat/stream",
+        json={"message": "help with subtitles", "subtitle_request_id": 999999},
+    )
+    assert missing_sub.status_code == 404
+    assert missing_sub.json() == {
+        "detail": "Subtitle request not found",
+        "error_code": "subtitle_request_not_found",
+    }
+
+    # 8. Foreign subtitle_request_id -> 403 subtitle_request_forbidden
+    owner_sub = SubtitleRequest(
+        user_id=owner.id,
+        omnisub_id="od-owner-private",
+        media_type="movie",
+        title="Arrival",
+        year=2016,
+        status="in_progress",
+    )
+    db.add(owner_sub)
+    db.commit()
+    db.refresh(owner_sub)
+
+    forbidden_sub = as_viewer.post(
+        "/api/chat/stream",
+        json={"message": "help with subtitles", "subtitle_request_id": owner_sub.id},
+    )
+    assert forbidden_sub.status_code == 403
+    assert forbidden_sub.json() == {
+        "detail": "Not allowed to access this subtitle request",
+        "error_code": "subtitle_request_forbidden",
+    }
+
+    # 9. Missing and foreign conversation_id -> 404 conversation_not_found
+    missing_conv = as_viewer.post(
+        "/api/chat/stream",
+        json={"message": "hello", "conversation_id": 999999},
+    )
+    assert missing_conv.status_code == 404
+    assert missing_conv.json() == {
+        "detail": "Conversation not found",
+        "error_code": "conversation_not_found",
+    }
+
+    owner_conv = Conversation(user_id=owner.id, title="Owner thread")
+    db.add(owner_conv)
+    db.commit()
+    db.refresh(owner_conv)
+
+    foreign_conv = as_viewer.post(
+        "/api/chat/stream",
+        json={"message": "hello", "conversation_id": owner_conv.id},
+    )
+    assert foreign_conv.status_code == 404
+    assert foreign_conv.json() == {
+        "detail": "Conversation not found",
+        "error_code": "conversation_not_found",
+    }
+
+
+def test_chat_prepare_escalation_and_conversation_detail_return_structured_404(
+    as_viewer, owner, db
+):
+    from app.models import Conversation
+
+    owner_conv = Conversation(user_id=owner.id, title="Private owner chat")
+    db.add(owner_conv)
+    db.commit()
+    db.refresh(owner_conv)
+
+    for conv_id in (999999, owner_conv.id):
+        prep_resp = as_viewer.post(
+            "/api/chat/prepare-escalation",
+            json={"summary": "Buffering on Apple TV", "conversation_id": conv_id},
+        )
+        assert prep_resp.status_code == 404
+        assert prep_resp.json() == {
+            "detail": "Conversation not found",
+            "error_code": "conversation_not_found",
+        }
+
+        detail_resp = as_viewer.get(f"/api/chat/conversations/{conv_id}")
+        assert detail_resp.status_code == 404
+        assert detail_resp.json() == {
+            "detail": "Conversation not found",
+            "error_code": "conversation_not_found",
+        }
+
+
+
 
 
 

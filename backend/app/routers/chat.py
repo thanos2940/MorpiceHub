@@ -122,16 +122,18 @@ def _validate_image(
     if image_base64 is None and image_mime_type is None:
         return None
     if not image_base64 or not image_mime_type:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
-            "Both image_base64 and image_mime_type are required when attaching an image.",
+        raise StructuredHTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="invalid_image",
+            detail="Both image_base64 and image_mime_type are required when attaching an image.",
         )
 
     mime = image_mime_type.strip().lower()
     if mime not in ALLOWED_IMAGE_MIMES:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
-            "Unsupported image_mime_type. Allowed: image/jpeg, image/png, image/webp.",
+        raise StructuredHTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="unsupported_image_type",
+            detail="Unsupported image_mime_type. Allowed: image/jpeg, image/png, image/webp.",
         )
 
     raw_b64 = image_base64.strip()
@@ -141,14 +143,23 @@ def _validate_image(
     try:
         decoded = base64.b64decode(raw_b64, validate=True)
     except (ValueError, binascii.Error) as exc:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST, "Invalid base64 image payload."
+        raise StructuredHTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="invalid_image",
+            detail="Invalid base64 image payload.",
         ) from exc
 
-    if not decoded or len(decoded) > MAX_IMAGE_BYTES:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
-            "Image size must be between 1 byte and 4 MB.",
+    if not decoded:
+        raise StructuredHTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="invalid_image",
+            detail="Image size must be between 1 byte and 4 MB.",
+        )
+    if len(decoded) > MAX_IMAGE_BYTES:
+        raise StructuredHTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="image_too_large",
+            detail="Image size must be between 1 byte and 4 MB.",
         )
 
     return {
@@ -164,10 +175,16 @@ def _format_request_context(
     if payload.subtitle_request_id is not None:
         sub_row = session.get(SubtitleRequest, payload.subtitle_request_id)
         if sub_row is None:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Subtitle request not found")
+            raise StructuredHTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                error_code="subtitle_request_not_found",
+                detail="Subtitle request not found",
+            )
         if sub_row.user_id != user.id and not subtitles.is_admin(user):
-            raise HTTPException(
-                status.HTTP_403_FORBIDDEN, "Not allowed to access this subtitle request"
+            raise StructuredHTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                error_code="subtitle_request_forbidden",
+                detail="Not allowed to access this subtitle request",
             )
         sub_rows = subtitles.batch_rows(session, sub_row)
         sub_ctx = subtitles.chat_context(sub_rows, admin=subtitles.is_admin(user))
@@ -240,7 +257,11 @@ def _resolve_conversation(
     if conversation_id is not None:
         conversation = session.get(Conversation, conversation_id)
         if conversation is None or conversation.user_id != user.id:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
+            raise StructuredHTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                error_code="conversation_not_found",
+                detail="Conversation not found",
+            )
         return conversation
 
     conversation = Conversation(user_id=user.id or 0)
@@ -269,8 +290,10 @@ async def stream_chat(
     """
     image = _validate_image(payload.image_base64, payload.image_mime_type)
     if not payload.message.strip() and image is None:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST, "Message or image is required."
+        raise StructuredHTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="empty_message",
+            detail="Message or image is required.",
         )
 
     def _prepare_stream(session: Session) -> tuple[str | None, int | None]:
@@ -284,7 +307,11 @@ async def stream_chat(
         if payload.conversation_id is not None:
             conversation = session.get(Conversation, payload.conversation_id)
             if conversation is None or conversation.user_id != user.id:
-                raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
+                raise StructuredHTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    error_code="conversation_not_found",
+                    detail="Conversation not found",
+                )
             conv_id = conversation.id
         return ctx_text, conv_id
 
@@ -770,7 +797,11 @@ def conversation_detail(
 ) -> dict:
     conversation = session.get(Conversation, conversation_id)
     if conversation is None or conversation.user_id != user.id:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
+        raise StructuredHTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            error_code="conversation_not_found",
+            detail="Conversation not found",
+        )
 
     stmt = select(Message).where(Message.conversation_id == conversation_id)
     if before_id is not None:
@@ -834,7 +865,11 @@ def delete_conversation(
 ) -> dict:
     conversation = session.get(Conversation, conversation_id)
     if conversation is None or conversation.user_id != user.id:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
+        raise StructuredHTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            error_code="conversation_not_found",
+            detail="Conversation not found",
+        )
 
     for escalation in session.exec(
         select(Escalation).where(Escalation.conversation_id == conversation_id)
