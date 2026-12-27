@@ -1030,9 +1030,20 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
       undefined,
       "degraded overview.services must evict stale /status/integrations cache",
     );
-    assert.ok(apiMod.peekApiCache("/admin/overview"));
+    assert.equal(
+      apiMod.peekApiCache("/admin/overview"),
+      undefined,
+      "degraded overview.services must not cache /admin/overview",
+    );
 
-    // Forced integration re-probe must invalidate /admin/overview and seed /status/integrations with fresh healthy probe
+    // Subsequent healthy adminOverview() caches /admin/overview and cross-populates /status/integrations
+    const freshOverview = await apiMod.api.adminOverview();
+    assert.equal(freshOverview.services.plex.reachable, true);
+    assert.equal(overviewCalls, 2);
+    assert.ok(apiMod.peekApiCache("/admin/overview"));
+    assert.equal(apiMod.peekApiCache("/status/integrations")?.plex.reachable, true);
+
+    // Forced integration re-probe must invalidate cached /admin/overview and seed /status/integrations with fresh healthy probe
     await apiMod.api.integrations(true);
     assert.equal(
       apiMod.peekApiCache("/status/integrations")?.plex.detail,
@@ -1045,10 +1056,10 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
       "api.integrations(true) must invalidate /admin/overview",
     );
 
-    // Subsequent adminOverview() hits the network even within the LIVE TTL window and cross-populates healthy services
-    const freshOverview = await apiMod.api.adminOverview();
-    assert.equal(freshOverview.services.plex.reachable, true);
-    assert.equal(overviewCalls, 2);
+    // Subsequent adminOverview() hits the network even within the LIVE TTL window
+    const afterForcedOverview = await apiMod.api.adminOverview();
+    assert.equal(afterForcedOverview.services.plex.reachable, true);
+    assert.equal(overviewCalls, 3);
     assert.equal(apiMod.peekApiCache("/status/integrations")?.plex.reachable, true);
   });
 
@@ -2176,6 +2187,261 @@ describe("api.ts in-flight deduplication and SWR cache", () => {
       apiMod.peekApiCache("/status/integrations"),
       undefined,
       "degraded background revalidation must evict stale /status/integrations cache",
+    );
+  });
+
+  it("bypasses cache and evicts /status/integrations for degraded /admin/overview services while caching healthy or maintenance services", async () => {
+    const makeOverview = (services) => ({
+      open_escalations: 1,
+      unresolved_escalations: 1,
+      pending_approvals: 2,
+      stuck_downloads: 0,
+      active_streams: 1,
+      services,
+      disks: [],
+      degraded: {},
+      arr_health: {
+        radarr: [],
+        sonarr: [],
+        degraded: {},
+        status: { radarr: "healthy", sonarr: "healthy" },
+      },
+    });
+
+    const healthyServices = {
+      plex: {
+        configured: true,
+        reachable: true,
+        maintenance: false,
+        circuit_breaker: { state: "closed", failures: 0, threshold: 3, retry_after_seconds: 0 },
+      },
+      omnisub: {
+        configured: true,
+        reachable: true,
+        maintenance: false,
+        circuit_breaker: { state: "closed", failures: 0, threshold: 3, retry_after_seconds: 0 },
+      },
+      maintainerr: {
+        configured: false,
+        reachable: false,
+      },
+    };
+
+    const maintenanceServices = {
+      plex: {
+        configured: true,
+        reachable: true,
+        maintenance: false,
+        circuit_breaker: { state: "closed", failures: 0, threshold: 3, retry_after_seconds: 0 },
+      },
+      omnisub: {
+        configured: true,
+        reachable: false,
+        maintenance: true,
+        circuit_breaker: { state: "open", failures: 3, threshold: 3, retry_after_seconds: 20 },
+      },
+    };
+
+    let currentOverview = makeOverview({
+      plex: {
+        configured: true,
+        reachable: false,
+        maintenance: false,
+        circuit_breaker: { state: "closed", failures: 1, threshold: 3, retry_after_seconds: 0 },
+      },
+    });
+
+    globalThis.fetch = async (url, init) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      if (url.endsWith("/admin/overview")) {
+        return jsonResponse(currentOverview);
+      }
+      return jsonResponse({ ok: true });
+    };
+
+    // 1. Degraded /admin/overview with degraded: {} and unreachable plex bypasses cache
+    await apiMod.api.adminOverview();
+    assert.equal(
+      apiMod.peekApiCache("/admin/overview"),
+      undefined,
+      "degraded /admin/overview services must not be cached",
+    );
+    assert.equal(
+      apiMod.peekApiCache("/status/integrations"),
+      undefined,
+      "degraded /admin/overview services must not populate /status/integrations",
+    );
+
+    // 2. Healthy /admin/overview caches under LIVE TTL and cross-populates /status/integrations and /admin/summary
+    currentOverview = makeOverview(healthyServices);
+    await apiMod.api.adminOverview();
+    assert.ok(apiMod.peekApiCache("/admin/overview"), "healthy /admin/overview must cache");
+    assert.ok(
+      apiMod.peekApiCache("/status/integrations"),
+      "healthy /admin/overview must populate /status/integrations",
+    );
+    assert.ok(
+      apiMod.peekApiCache("/admin/summary"),
+      "healthy /admin/overview must cross-populate /admin/summary",
+    );
+    const callsAfterHealthy = fetchCalls.length;
+    now += 2_000;
+    await apiMod.api.adminOverview();
+    assert.equal(
+      fetchCalls.length,
+      callsAfterHealthy,
+      "healthy /admin/overview must serve from LIVE cache within 4s TTL",
+    );
+
+    // 3. Transitioning from healthy to degraded embedded services (e.g. omnisub open breaker) evicts both /admin/overview and /status/integrations, leaving /admin/summary intact
+    currentOverview = makeOverview({
+      ...healthyServices,
+      omnisub: {
+        configured: true,
+        reachable: true,
+        maintenance: false,
+        circuit_breaker: { state: "open", failures: 3, threshold: 3, retry_after_seconds: 30 },
+      },
+    });
+    await apiMod.api.adminOverview({ force: true });
+    assert.equal(
+      apiMod.peekApiCache("/admin/overview"),
+      undefined,
+      "degraded /admin/overview must evict prior /admin/overview cache",
+    );
+    assert.equal(
+      apiMod.peekApiCache("/status/integrations"),
+      undefined,
+      "degraded /admin/overview services must evict prior /status/integrations cache",
+    );
+    assert.ok(
+      apiMod.peekApiCache("/admin/summary"),
+      "degraded /admin/overview services must not evict /admin/summary cache",
+    );
+
+    // 4. Maintenance-only /admin/overview services remain cached and populate /status/integrations
+    currentOverview = makeOverview(maintenanceServices);
+    await apiMod.api.adminOverview();
+    assert.ok(
+      apiMod.peekApiCache("/admin/overview"),
+      "maintenance /admin/overview services must remain cached",
+    );
+    assert.equal(
+      apiMod.peekApiCache("/status/integrations")?.omnisub?.maintenance,
+      true,
+      "maintenance /admin/overview services must populate /status/integrations",
+    );
+
+    // 5. setApiCache with degraded /admin/overview services also evicts both /admin/overview and /status/integrations
+    apiMod.setApiCache(
+      "/admin/overview",
+      makeOverview({
+        ...healthyServices,
+        maintainerr: {
+          configured: true,
+          reachable: false,
+          maintenance: false,
+          circuit_breaker: { state: "closed", failures: 1, threshold: 3, retry_after_seconds: 0 },
+        },
+      }),
+    );
+    assert.equal(
+      apiMod.peekApiCache("/admin/overview"),
+      undefined,
+      "setApiCache with degraded /admin/overview services must evict /admin/overview",
+    );
+    assert.equal(
+      apiMod.peekApiCache("/status/integrations"),
+      undefined,
+      "setApiCache with degraded /admin/overview services must evict /status/integrations",
+    );
+  });
+
+  it("bypasses and evicts SLOW cache for /admin/quotas maintenance while caching healthy quotas", async () => {
+    let quotasPayload = {
+      configured: true,
+      maintenance: true,
+      users: [],
+      degraded: {},
+    };
+
+    globalThis.fetch = async (url, init) => {
+      fetchCalls.push({ url, method: init?.method ?? "GET" });
+      if (url.endsWith("/admin/quotas")) {
+        return jsonResponse(quotasPayload);
+      }
+      return jsonResponse({ ok: true });
+    };
+
+    // 1. /admin/quotas with maintenance: true and degraded: {} bypasses SLOW cache
+    const maintRes = await apiMod.api.adminQuotas();
+    assert.equal(maintRes.maintenance, true);
+    assert.equal(
+      apiMod.peekApiCache("/admin/quotas"),
+      undefined,
+      "/admin/quotas maintenance response must not be cached",
+    );
+    const callsAfterFirstMaint = fetchCalls.length;
+    now += 1_000;
+    await apiMod.api.adminQuotas();
+    assert.equal(
+      fetchCalls.length,
+      callsAfterFirstMaint + 1,
+      "subsequent /admin/quotas call after maintenance response must refetch",
+    );
+
+    // 2. Healthy /admin/quotas caches normally under SLOW TTL (30s fresh)
+    quotasPayload = {
+      configured: true,
+      maintenance: false,
+      users: [{ username: "alice", plex_id: "1" }],
+      degraded: {},
+    };
+    const healthyRes = await apiMod.api.adminQuotas();
+    assert.equal(healthyRes.maintenance, false);
+    assert.ok(apiMod.peekApiCache("/admin/quotas"), "healthy /admin/quotas must cache");
+    const callsAfterHealthy = fetchCalls.length;
+    now += 15_000;
+    await apiMod.api.adminQuotas();
+    assert.equal(
+      fetchCalls.length,
+      callsAfterHealthy,
+      "healthy /admin/quotas must serve from SLOW cache within 30s TTL",
+    );
+
+    // 3. Forced or stale revalidation returning maintenance: true evicts prior cached /admin/quotas
+    quotasPayload = {
+      configured: true,
+      maintenance: true,
+      users: [],
+      degraded: {},
+    };
+    await apiMod.api.adminQuotas({ force: true });
+    assert.equal(
+      apiMod.peekApiCache("/admin/quotas"),
+      undefined,
+      "maintenance /admin/quotas response must evict prior cached entry",
+    );
+
+    // 4. setApiCache with maintenance: true also evicts cached /admin/quotas
+    quotasPayload = {
+      configured: true,
+      maintenance: false,
+      users: [{ username: "alice", plex_id: "1" }],
+      degraded: {},
+    };
+    await apiMod.api.adminQuotas();
+    assert.ok(apiMod.peekApiCache("/admin/quotas"));
+    apiMod.setApiCache("/admin/quotas", {
+      configured: true,
+      maintenance: true,
+      users: [],
+      degraded: {},
+    });
+    assert.equal(
+      apiMod.peekApiCache("/admin/quotas"),
+      undefined,
+      "setApiCache with maintenance: true must evict /admin/quotas",
     );
   });
 
