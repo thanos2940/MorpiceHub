@@ -174,7 +174,7 @@ export default function Layout({
   const isChatPane = location.pathname === "/";
   useEffect(() => {
     mainRef.current?.scrollTo({ top: 0 });
-  }, [section, isChatPane]);
+  }, [location.pathname, isChatPane]);
 
   // Mobile browsers can still nudge window scroll when focusing an input even
   // with overflow hidden on html/body; snap it straight back so the shell stays

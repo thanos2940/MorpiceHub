@@ -253,9 +253,10 @@ export default function InteractiveGuideViewer({
     };
   }, [guide.id, lang, reloadToken, loadGuideContent]);
 
-  // Reset celebration when switching platforms and scroll the active device pill into view
+  // Reset celebration, scroll the pane to the top, and center the active device pill
   useEffect(() => {
     setShowCelebration(false);
+    scrollPaneToTop(viewerRef.current);
     scrollElementIntoView(platformButtonRefs.current[platformId], {
       inline: "center",
       block: "nearest",
@@ -372,7 +373,13 @@ export default function InteractiveGuideViewer({
       <NavBar
         title={guide.title[lang]}
         large
-        back={{ label: t("nav.guides"), onClick: () => navigate(backTarget) }}
+        back={{
+          label: t("nav.guides"),
+          onClick: () => {
+            scrollPaneToTop(viewerRef.current);
+            navigate(backTarget);
+          },
+        }}
         trailing={
           signedIn ? (
             <BarButton label={shareLabel} onClick={() => void share()}>
@@ -444,7 +451,10 @@ export default function InteractiveGuideViewer({
               )}
               <button
                 type="button"
-                onClick={() => navigate("/guides")}
+                onClick={() => {
+                  scrollPaneToTop(viewerRef.current);
+                  navigate("/guides");
+                }}
                 className={`btn btn-lg ${signedIn ? "btn-filled" : "btn-gray"} w-full`}
               >
                 {t("guides.allGuides")}

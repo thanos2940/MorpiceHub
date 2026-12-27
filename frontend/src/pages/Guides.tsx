@@ -183,6 +183,12 @@ export default function GuidesPage() {
     warmGuideContent(targetGuide.id, lang);
   }, [activeGuide, wizardSelectedGuide, lang]);
 
+  // Reset the active scroll pane on wizard/guide transitions (covers signed-out
+  // guests outside Layout as well as browser Back/Forward navigation).
+  useEffect(() => {
+    scrollPaneToTop(rootRef.current);
+  }, [guideId, issueParam]);
+
   // Signed-out visitors have no tab bar, only the home indicator to clear.
   const pageClass = user ? "pb-tabbar" : "pb-[calc(var(--safe-bottom)+32px)]";
   const guest = !user ? <GuestActions lang={lang} setLocale={setLocale} /> : undefined;
@@ -193,7 +199,13 @@ export default function GuidesPage() {
       <div ref={rootRef} className={pageClass}>
         <NavBar
           title={t("nav.guides")}
-          back={{ label: t("nav.guides"), onClick: () => navigate("/guides") }}
+          back={{
+            label: t("nav.guides"),
+            onClick: () => {
+              scrollPaneToTop(rootRef.current);
+              navigate("/guides");
+            },
+          }}
           trailing={guest}
         />
         <div className="mx-auto flex max-w-md flex-col items-center px-6 py-16 text-center animate-fade-up">
@@ -218,11 +230,17 @@ export default function GuidesPage() {
         resetKey={activeGuide.id}
         onRetry={LazyInteractiveGuideViewer.reset}
         renderFallback={({ retry }) => (
-          <div className={pageClass}>
+          <div ref={rootRef} className={pageClass}>
             <NavBar
               title={activeGuide.title[lang]}
               large
-              back={{ label: t("nav.guides"), onClick: () => navigate(backTarget) }}
+              back={{
+                label: t("nav.guides"),
+                onClick: () => {
+                  scrollPaneToTop(rootRef.current);
+                  navigate(backTarget);
+                },
+              }}
               trailing={guest}
             />
             <div className="mx-auto w-full max-w-3xl px-5 sm:px-6 lg:px-8">
@@ -249,7 +267,10 @@ export default function GuidesPage() {
               lang={lang}
               pageClass={pageClass}
               backLabel={t("nav.guides")}
-              onBack={() => navigate(backTarget)}
+              onBack={() => {
+                scrollPaneToTop(rootRef.current);
+                navigate(backTarget);
+              }}
               guest={guest}
             />
           }
@@ -311,6 +332,7 @@ export default function GuidesPage() {
                 onFocus={warmWizardGuide}
                 onClick={() => {
                   warmWizardGuide();
+                  scrollPaneToTop(rootRef.current);
                   navigate(`/guides/${wizardSelectedGuide.id}?device=${platform.id}`);
                 }}
                 className="row row-press py-3"
@@ -376,6 +398,7 @@ export default function GuidesPage() {
                   onClick={() => {
                     warmGuide();
                     if (guide.platforms.length === 1) {
+                      scrollPaneToTop(rootRef.current);
                       navigate(`/guides/${guide.id}?device=${guide.platforms[0].id}`);
                     } else {
                       setSearchParams({ issue: guide.id });

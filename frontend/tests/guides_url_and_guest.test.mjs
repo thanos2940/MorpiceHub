@@ -214,3 +214,41 @@ test("Guides resets scroll on step/device changes, auto-scrolls active device pi
     "NavBar trailing slot must use min-w-max so controls do not shrink or collide on narrow viewports",
   );
 });
+
+test("Layout, Guides, and InteractiveGuideViewer reset pane scroll on pathname changes, walkthrough entry, guide switch, and Back navigation", () => {
+  const layoutSrc = fs.readFileSync(path.join(srcDir, "components/Layout.tsx"), "utf8");
+  assert.match(
+    layoutSrc,
+    /useEffect\(\(\) => \{\s*mainRef\.current\?\.scrollTo\(\{ top: 0 \}\);\s*\}, \[location\.pathname, isChatPane\]\);/,
+    "Layout.tsx must reset mainRef scroll on [location.pathname, isChatPane] changes",
+  );
+
+  const guidesSrc = fs.readFileSync(path.join(srcDir, "pages/Guides.tsx"), "utf8");
+  assert.match(
+    guidesSrc,
+    /useEffect\(\(\) => \{\s*scrollPaneToTop\(rootRef\.current\);\s*\}, \[guideId, issueParam\]\);/,
+    "Guides.tsx must reset pane scroll in a useEffect keyed on [guideId, issueParam]",
+  );
+  assert.match(
+    guidesSrc,
+    /warmWizardGuide\(\);\s*scrollPaneToTop\(rootRef\.current\);\s*navigate\(`\/guides\/\$\{wizardSelectedGuide\.id\}\?device=\$\{platform\.id\}`\);/,
+    "Guides.tsx Step 2 device click must reset pane scroll before navigating to a walkthrough",
+  );
+  assert.match(
+    guidesSrc,
+    /if \(guide\.platforms\.length === 1\) \{\s*scrollPaneToTop\(rootRef\.current\);\s*navigate\(`\/guides\/\$\{guide\.id\}\?device=\$\{guide\.platforms\[0\]\.id\}`\);/,
+    "Guides.tsx Step 1 single-platform click must reset pane scroll before navigating to a walkthrough",
+  );
+
+  const viewerSrc = fs.readFileSync(path.join(srcDir, "pages/guides/InteractiveGuideViewer.tsx"), "utf8");
+  assert.match(
+    viewerSrc,
+    /useEffect\(\(\) => \{\s*setShowCelebration\(false\);\s*scrollPaneToTop\(viewerRef\.current\);\s*scrollElementIntoView\(\s*platformButtonRefs\.current\[platformId\],\s*\{\s*inline:\s*"center",\s*block:\s*"nearest",?\s*\}\s*\);\s*\}, \[platformId, guide\.id\]\);/,
+    "InteractiveGuideViewer.tsx must call scrollPaneToTop(viewerRef.current) before scrollElementIntoView on mount/guide switch",
+  );
+  assert.match(
+    viewerSrc,
+    /back=\{\{\s*label: t\("nav\.guides"\),\s*onClick: \(\) => \{\s*scrollPaneToTop\(viewerRef\.current\);\s*navigate\(backTarget\);\s*\},\s*\}\}/,
+    "InteractiveGuideViewer.tsx Back button must call scrollPaneToTop(viewerRef.current) before navigate(backTarget)",
+  );
+});
