@@ -2092,7 +2092,7 @@ def test_older_page_cancelled_audit_does_not_drop_live_page_one_items_or_skip_pl
 
     warmed_titles: list[str] = []
 
-    async def spy_warm(titles, gate=None):
+    async def spy_warm(titles, gate=None, **_kwargs):
         warmed_titles.extend(titles)
 
     async def fake_watchlist(_token, *, limit=50):
@@ -2246,7 +2246,7 @@ def test_older_page_active_and_stuck_non_cancelled_audits_pinned_on_page_one(
 
     warmed_titles: list[str] = []
 
-    async def spy_warm(titles, gate=None):
+    async def spy_warm(titles, gate=None, **_kwargs):
         warmed_titles.extend(titles)
 
     async def fake_dl(_user):

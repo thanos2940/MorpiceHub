@@ -71,6 +71,7 @@ from app.media_requests import (
     _normalize_title,
     _resolve_plex_url,
     _type_matches,
+    PlexWarmupOutcome,
     build_availability_index,
     dispatch_arr_auto_search,
     fetch_upcoming_and_recent,
@@ -78,6 +79,7 @@ from app.media_requests import (
     is_media_available_on_server,
     remove_watchlist_request,
     resolve_media_completion_and_queue_status,
+    scope_plex_warmup_outcome,
     submit_watchlist_request,
     warm_plex_lookups,
 )
@@ -350,6 +352,7 @@ async def _enrich_watchlist_items(
         )
 
     resolve_plex_urls = bool(plex.configured and settings.plex_machine_id)
+    warmup_outcome = PlexWarmupOutcome()
     if plex.configured:
         titles_to_warm = [
             item["title"]
@@ -362,7 +365,13 @@ async def _enrich_watchlist_items(
         ]
         if titles_to_warm:
             try:
-                await warm_plex_lookups(titles_to_warm)
+                raw_warmup = await warm_plex_lookups(
+                    titles_to_warm,
+                    deadline_seconds=4.0,
+                    max_titles=50,
+                )
+                if isinstance(raw_warmup, PlexWarmupOutcome):
+                    warmup_outcome = raw_warmup
             except Exception:  # noqa: BLE001
                 pass
 
@@ -388,52 +397,56 @@ async def _enrich_watchlist_items(
         resolution: dict[str, Any] | None = None
 
         if title:
+            allow_plex = not warmup_outcome.should_skip(title)
             async with sem:
-                try:
-                    on_server = await is_media_available_on_server(
-                        title=title,
-                        year=year,
-                        media_type=media_type,
-                        index=index,
-                        tmdb_id=tmdb_id,
-                        tvdb_id=tvdb_id,
-                    )
-                except Exception:  # noqa: BLE001
-                    on_server = False
+                with scope_plex_warmup_outcome(warmup_outcome):
+                    try:
+                        on_server = await is_media_available_on_server(
+                            title=title,
+                            year=year,
+                            media_type=media_type,
+                            index=index,
+                            tmdb_id=tmdb_id,
+                            tvdb_id=tvdb_id,
+                        )
+                    except Exception:  # noqa: BLE001
+                        on_server = False
 
-                fallback_status = (
-                    "queued"
-                    if raw_normalized in {"available", "completed"}
-                    else raw_normalized
-                )
-                try:
-                    resolution = await resolve_media_completion_and_queue_status(
-                        title=title,
-                        year=year,
-                        media_type=media_type,
-                        availability=index,
-                        on_server=on_server,
-                        season=season,
-                        tmdb_id=tmdb_id,
-                        tvdb_id=tvdb_id,
-                        download_index=download_index,
-                        queue_index=queue_index,
-                        user_radarr_queue=user_radarr_queue,
-                        user_sonarr_queue=user_sonarr_queue,
-                        consume_download=False,
-                        fallback_status=fallback_status,
-                        completed_status="available",
+                    fallback_status = (
+                        "queued"
+                        if raw_normalized in {"available", "completed"}
+                        else raw_normalized
                     )
-                    is_complete = bool(resolution["is_complete"])
-                except Exception:  # noqa: BLE001
-                    is_complete = bool(on_server) and media_type != "show"
-                    resolution = None
+                    try:
+                        resolution = await resolve_media_completion_and_queue_status(
+                            title=title,
+                            year=year,
+                            media_type=media_type,
+                            availability=index,
+                            on_server=on_server,
+                            season=season,
+                            tmdb_id=tmdb_id,
+                            tvdb_id=tvdb_id,
+                            download_index=download_index,
+                            queue_index=queue_index,
+                            user_radarr_queue=user_radarr_queue,
+                            user_sonarr_queue=user_sonarr_queue,
+                            consume_download=False,
+                            fallback_status=fallback_status,
+                            completed_status="available",
+                        )
+                        is_complete = bool(resolution["is_complete"])
+                    except Exception:  # noqa: BLE001
+                        is_complete = bool(on_server) and media_type != "show"
+                        resolution = None
 
                 if not thumb:
                     meta = index.get_metadata(title, year, media_type)
                     thumb = meta.get("poster")
 
-                if on_server and resolve_plex_urls:
+                if on_server and resolve_plex_urls and (
+                    allow_plex or _resolve_plex_url.cache_has(title, year, media_type)
+                ):
                     try:
                         plex_url = await _resolve_plex_url(title, year, media_type)
                     except Exception:  # noqa: BLE001

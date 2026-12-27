@@ -505,7 +505,7 @@ async def test_no_open_sessions_during_network_awaits(
     async def fake_index():
         observed_during_io.append(("build_availability_index", active_sessions))
 
-    async def fake_warm(titles):
+    async def fake_warm(titles, **_kwargs):
         observed_during_io.append(("warm_plex_lookups", active_sessions))
 
     async def fake_available(
@@ -657,7 +657,7 @@ async def test_check_ready_once_warms_plex_checks_subs_concurrently_and_commits_
     async def fake_index():
         return FakeIndex()
 
-    async def fake_warm(titles_list):
+    async def fake_warm(titles_list, **_kwargs):
         warmed_titles.extend(titles_list)
 
     async def fake_available(
@@ -886,7 +886,7 @@ async def test_ready_watcher_skips_partial_tv_show_and_notifies_when_complete(
     async def fake_index():
         return current_index
 
-    async def fake_warm(titles):
+    async def fake_warm(titles, **_kwargs):
         warmed.extend(titles)
 
     async def fake_plex_has(_title, _year, _media_type):
