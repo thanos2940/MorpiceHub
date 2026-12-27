@@ -202,6 +202,20 @@ export function resolveSubtitleErrorMessage(
   return resolveSubtitleError(err, t, fallback).message;
 }
 
+const SUBTITLE_REASON_CODE_RE = /^[a-z][a-z0-9_]*$/;
+
+/**
+ * Localize known Omnisub machine reason codes (e.g. `image_subtitles_only`) via
+ * `subtitles.reason.*`, falling back to the trimmed original string for unknown
+ * codes or free-form diagnostic text.
+ */
+export function formatSubtitleReason(value: string, t: TFunction): string {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  if (!SUBTITLE_REASON_CODE_RE.test(trimmed)) return trimmed;
+  return t(`subtitles.reason.${trimmed}`, { defaultValue: trimmed });
+}
+
 const clockTimeFormatters = new Map<string, Intl.DateTimeFormat>();
 
 /** "14:00", or "Tue 14:00" when it is not today, in the device's own time. */
@@ -1920,14 +1934,21 @@ export const RequestCard = memo(function RequestCard({
   const movieQueuePosition = resolveMovieQueuePosition(request);
 
   const inlineError = useMemo(() => {
-    if (request.error) return request.error;
+    if (request.error) {
+      const formatted = formatSubtitleReason(request.error, t);
+      if (formatted) return formatted;
+    }
     for (const ep of request.episodes) {
-      if (ep.error) return ep.error;
+      if (ep.error) {
+        const formatted = formatSubtitleReason(ep.error, t);
+        if (formatted) return formatted;
+      }
       if (
         (ep.state === "failed" || ep.state === "errored" || ep.state === "unavailable") &&
         ep.detail
       ) {
-        return t(`subtitles.reason.${ep.detail}`, { defaultValue: ep.detail });
+        const formatted = formatSubtitleReason(ep.detail, t);
+        if (formatted) return formatted;
       }
     }
     return null;
@@ -2040,10 +2061,13 @@ export const RequestCard = memo(function RequestCard({
               e.progress != null && e.progress > 0 && e.progress < 100
                 ? ` ${Math.round(e.progress)}%`
                 : "";
+            const episodeReason =
+              (e.error ? formatSubtitleReason(e.error, t) : "") ||
+              (e.detail ? formatSubtitleReason(e.detail, t) : "");
             const stateSummary = [
               t(`subtitles.state.${e.state}`, { defaultValue: e.state }),
               e.queue_position ? t("subtitles.queuePosition", { n: e.queue_position }) : "",
-              e.error ?? (e.detail ? t(`subtitles.reason.${e.detail}`, { defaultValue: e.detail }) : ""),
+              episodeReason,
             ]
               .filter(Boolean)
               .join(" · ");
@@ -2135,7 +2159,7 @@ export const RequestCard = memo(function RequestCard({
                   {...offlineGuard.getActionProps(retrying)}
                   onClick={() => onRetry(request)}
                   aria-label={`${t("common.retry")} — ${request.title}`}
-                  className="btn btn-filled btn-wrap min-w-0 flex-1 gap-1.5 px-4"
+                  className="btn btn-filled btn-wrap min-w-[180px] flex-1 max-w-full gap-1.5 px-4"
                 >
                   {retrying ? (
                     <Spinner className="h-4 w-4 shrink-0" />
@@ -2149,7 +2173,7 @@ export const RequestCard = memo(function RequestCard({
                   type="button"
                   {...offlineGuard.getActionProps()}
                   onClick={() => onAskAi(request)}
-                  className="btn btn-tinted btn-wrap min-w-0 flex-1 gap-1.5 px-4"
+                  className="btn btn-tinted btn-wrap min-w-[180px] flex-1 max-w-full gap-1.5 px-4"
                 >
                   <ChatIcon className="h-4 w-4 shrink-0" />
                   <span>{t("subtitles.askAi")}</span>
@@ -2161,7 +2185,7 @@ export const RequestCard = memo(function RequestCard({
                 aria-haspopup="dialog"
                 aria-expanded={actionsOpen}
                 aria-label={`${t("common.moreActions")} — ${request.title}`}
-                className="btn btn-gray btn-wrap min-w-0 max-w-full gap-1.5 px-4"
+                className="btn btn-gray btn-wrap min-w-0 max-w-full flex-auto gap-1.5 px-4 sm:flex-none"
               >
                 <MoreHorizontalIcon className="h-4 w-4 shrink-0" />
                 <span>{t("common.moreActions")}</span>

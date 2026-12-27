@@ -4,6 +4,9 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { I18nextProvider } from "react-i18next";
 import { createServer } from "vite";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -30,7 +33,12 @@ const apiMod = await server.ssrLoadModule("./src/api.ts");
 const subtitlesMod = await server.ssrLoadModule("./src/pages/Subtitles.tsx");
 const i18n = i18nMod.default;
 const { ApiError, NetworkError, RequestTimeoutError } = apiMod;
-const { resolveSubtitleError, resolveSubtitleErrorMessage } = subtitlesMod;
+const {
+  RequestCard,
+  formatSubtitleReason,
+  resolveSubtitleError,
+  resolveSubtitleErrorMessage,
+} = subtitlesMod;
 
 test.after(() => server.close());
 
@@ -134,4 +142,160 @@ test("Subtitles.tsx wires typed error resolution across action handlers, list lo
     "Root ToastProvider must derive showDiagnostics from admin role",
   );
   assert.match(src, /if\s*\(isAbortError\(err\)\)/, "fetchMine must preserve isAbortError filtering");
+});
+
+const SUBTITLE_REASON_KEYS = [
+  "image_subtitles_only",
+  "no_subtitles",
+  "no_source_language",
+  "media_unreachable",
+  "ffmpeg_unavailable",
+  "probe_failed",
+  "embedded_text",
+  "embedded_image",
+  "daily_quota",
+  "postponed",
+];
+
+test("formatSubtitleReason translates all subtitles.reason.* keys in English and Greek and preserves unknown/free-text errors", async () => {
+  for (const lng of ["en", "el"]) {
+    await i18n.changeLanguage(lng);
+    const t = i18n.t.bind(i18n);
+
+    for (const key of SUBTITLE_REASON_KEYS) {
+      const expected = t(`subtitles.reason.${key}`);
+      assert.notEqual(expected, `subtitles.reason.${key}`, `Missing translation for ${key} (${lng})`);
+      assert.equal(formatSubtitleReason(key, t), expected);
+      assert.equal(formatSubtitleReason(`  ${key}  `, t), expected);
+      if (lng === "el") {
+        assert.match(expected, /[\u0370-\u03FF]/, `Expected Greek copy for subtitles.reason.${key}`);
+      }
+    }
+
+    // Unknown snake_case reason code falls back to the trimmed code
+    assert.equal(formatSubtitleReason("unknown_future_reason", t), "unknown_future_reason");
+
+    // Free-form diagnostic messages (spaces, dots, colons) pass through unchanged
+    for (const freeText of [
+      "ffmpeg exited with code 1.",
+      "Connection timed out: upstream closed",
+      "file.not.found",
+    ]) {
+      assert.equal(formatSubtitleReason(freeText, t), freeText);
+      assert.equal(formatSubtitleReason(`  ${freeText}  `, t), freeText);
+    }
+
+    // Whitespace-only returns empty string
+    assert.equal(formatSubtitleReason("   ", t), "");
+  }
+});
+
+test("RequestCard localizes known reason codes in inline errors and episode tooltips and applies wrapping floor to action buttons", async () => {
+  const noop = () => {};
+
+  for (const lng of ["en", "el"]) {
+    await i18n.changeLanguage(lng);
+    const t = i18n.t.bind(i18n);
+    const expectedReason = t("subtitles.reason.image_subtitles_only");
+
+    // Unavailable movie with machine code promoted to request.error (Retry + More actions)
+    const unavailableMovie = {
+      id: 101,
+      title: "The Brutalist",
+      year: 2024,
+      media_type: "movie",
+      status: "unavailable",
+      done: 0,
+      total: 1,
+      progress: 0,
+      error: "image_subtitles_only",
+      episodes: [
+        {
+          season: null,
+          episode: null,
+          state: "unavailable",
+          detail: "image_subtitles_only",
+        },
+      ],
+    };
+
+    const movieHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nextProvider,
+        { i18n },
+        React.createElement(RequestCard, {
+          request: unavailableMovie,
+          onCancel: noop,
+          onAskAi: noop,
+          onRetry: noop,
+          onOpenActions: noop,
+          retrying: false,
+          offlineOverride: false,
+        }),
+      ),
+    );
+
+    assert.ok(
+      movieHtml.includes(expectedReason),
+      `Expected localized reason "${expectedReason}" in ${lng} movie card`,
+    );
+    assert.ok(
+      !movieHtml.includes("image_subtitles_only"),
+      `Raw reason code must not leak into ${lng} movie card`,
+    );
+    assert.match(
+      movieHtml,
+      /class="[^"]*\bmin-w-\[180px\] flex-1\b[^"]*"[^>]*>[\s\S]*?(?:Retry|Ξανά)/,
+      `Retry button must include min-w-[180px] flex-1 (${lng})`,
+    );
+
+    // Paused show with episode-level machine code in ep.error (Ask AI + More actions)
+    const pausedShow = {
+      id: 102,
+      title: "Severance",
+      year: 2022,
+      media_type: "show",
+      season: 2,
+      status: "paused",
+      done: 1,
+      total: 2,
+      progress: 50,
+      error: null,
+      throughput: { reason: "translator_stopped" },
+      episodes: [
+        { season: 2, episode: 1, state: "available" },
+        { season: 2, episode: 2, state: "unavailable", error: "image_subtitles_only" },
+      ],
+    };
+
+    const showHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nextProvider,
+        { i18n },
+        React.createElement(RequestCard, {
+          request: pausedShow,
+          onCancel: noop,
+          onAskAi: noop,
+          onRetry: noop,
+          onOpenActions: noop,
+          retrying: false,
+          offlineOverride: false,
+        }),
+      ),
+    );
+
+    assert.ok(
+      showHtml.includes(expectedReason),
+      `Expected localized episode reason "${expectedReason}" in ${lng} show card`,
+    );
+    assert.ok(
+      !showHtml.includes("image_subtitles_only"),
+      `Raw episode reason code must not leak into ${lng} show card`,
+    );
+    assert.match(
+      showHtml,
+      /class="[^"]*\bmin-w-\[180px\] flex-1\b[^"]*"[^>]*>[\s\S]*?(?:Ask AI|Ρώτα το AI)/,
+      `Ask AI button must include min-w-[180px] flex-1 (${lng})`,
+    );
+  }
 });
