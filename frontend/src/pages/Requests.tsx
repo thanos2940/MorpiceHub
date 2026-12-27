@@ -322,14 +322,16 @@ function applyLiveTelemetryToItem(
  *   1. A previously moving item (`downloading`, `importing`, `stuck`) disappears
  *      from the live payload (while download telemetry is healthy),
  *   2. A previously moving item transitions to a terminal state, or
- *   3. A new untracked live item appears that is not yet in `existingRequests`.
+ *   3. A new untracked live item appears that is not yet in `existingRequests`
+ *      (when `includeUntracked` is true, the default).
  */
 export function mergeLiveRequests(
   existingRequests: UserRequestItem[],
   liveRequests: UserRequestItem[],
-  options?: { downloadsDegraded?: boolean },
+  options?: { downloadsDegraded?: boolean; includeUntracked?: boolean },
 ): MergeLiveRequestsResult {
   const downloadsDegraded = Boolean(options?.downloadsDegraded);
+  const includeUntracked = options?.includeUntracked ?? true;
   const liveById = new Map<string, UserRequestItem>();
   const liveByIdentity = new Map<string, UserRequestItem>();
   for (const item of liveRequests) {
@@ -378,19 +380,25 @@ export function mergeLiveRequests(
   });
 
   const untrackedNew: UserRequestItem[] = [];
-  for (const live of liveRequests) {
-    if (!matchedLive.has(live)) {
-      untrackedNew.push(live);
+  if (includeUntracked) {
+    for (const live of liveRequests) {
+      if (!matchedLive.has(live)) {
+        untrackedNew.push(live);
+      }
+    }
+
+    if (untrackedNew.length > 0) {
+      changed = true;
+      needsFullReconcile = true;
     }
   }
 
-  if (untrackedNew.length > 0) {
-    changed = true;
-    needsFullReconcile = true;
-  }
-
   return {
-    items: changed ? [...untrackedNew, ...updatedExisting] : existingRequests,
+    items: changed
+      ? untrackedNew.length > 0
+        ? [...untrackedNew, ...updatedExisting]
+        : updatedExisting
+      : existingRequests,
     needsFullReconcile,
   };
 }
@@ -1784,7 +1792,7 @@ export default function RequestsPage() {
           const mergedOlder = mergeLiveRequests(
             retainedOlderRequestsRef.current,
             liveRes.requests,
-            { downloadsDegraded },
+            { downloadsDegraded, includeUntracked: false },
           );
           if (mergedOlder.items !== retainedOlderRequestsRef.current) {
             retainedOlderRequestsRef.current = mergedOlder.items;

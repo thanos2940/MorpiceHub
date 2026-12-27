@@ -647,6 +647,13 @@ try {
     fetchMyReqMatch[1].includes("const targetLimit = force ? loadedLimitRef.current : REQUESTS_PAGE_SIZE;"),
     "fetchMyRequests must fetch only page 0 unless force is true",
   );
+  const retainedLiveMergeMatch = fetchMyReqMatch[1].match(
+    /mergeLiveRequests\(\s*retainedOlderRequestsRef\.current,\s*liveRes\.requests,\s*\{([^}]*)\}/,
+  );
+  assert(
+    retainedLiveMergeMatch && retainedLiveMergeMatch[1].includes("includeUntracked: false"),
+    "fetchMyRequests scope=live branch must pass includeUntracked: false when merging retainedOlderRequestsRef",
+  );
   assert(
     fetchMyReqMatch[1].includes("reconcileRetainedOlderRequests("),
     "fetchMyRequests must reconcile retainedOlderRequestsRef against incoming page-1 results",
