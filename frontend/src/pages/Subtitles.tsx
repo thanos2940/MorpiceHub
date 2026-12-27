@@ -1373,7 +1373,7 @@ export default function SubtitlesPage() {
                   )}
                   <ScrollFadeStrip
                     data-no-tab-swipe=""
-                    scrollClassName="snap-x snap-mandatory gap-2.5 pb-1.5"
+                    scrollClassName="items-start snap-x snap-mandatory gap-2.5 pb-1.5"
                   >
                     {recentItems.map((item) => (
                       <button
@@ -1387,7 +1387,7 @@ export default function SubtitlesPage() {
                         onMouseEnter={offline ? undefined : prefetchSubtitlePicker}
                         onFocus={offline ? undefined : prefetchSubtitlePicker}
                         onClick={() => chooseFromUi(item)}
-                        className={`card-interactive group w-[118px] shrink-0 snap-start rounded-[14px] bg-surface p-2 text-left sm:w-[132px] ${
+                        className={`card-interactive group flex w-[118px] shrink-0 snap-start flex-col items-stretch justify-start rounded-[14px] bg-surface p-2 text-left sm:w-[132px] ${
                           offline ? "cursor-not-allowed opacity-50" : "active:scale-[0.97]"
                         }`}
                       >
@@ -1397,7 +1397,7 @@ export default function SubtitlesPage() {
                             className="aspect-[2/3] w-full rounded-[9px] transition-transform duration-300 ease-smooth group-hover:scale-[1.03]"
                           />
                         </div>
-                        <span className="mt-2 line-clamp-1 block text-footnote font-medium text-label">
+                        <span className="mt-2 block w-full truncate text-footnote font-medium text-label">
                           {item.title}
                         </span>
                         <span className="mt-0.5 block truncate text-caption text-label-2">

@@ -115,15 +115,9 @@ export function ScrollFadeStrip({
     onScroll?.(event);
   };
 
-  const outerClasses = ["relative -mx-5 sm:-mx-6 lg:-mx-8", className]
-    .filter(Boolean)
-    .join(" ");
-  const innerClasses = [
-    "flex gap-2 overflow-x-auto px-5 scrollbar-none sm:px-6 lg:px-8",
-    scrollClassName,
-  ]
-    .filter(Boolean)
-    .join(" ");
+  const outerClasses = `relative -mx-5 sm:-mx-6 lg:-mx-8${className ? ` ${className}` : ""}`;
+  const innerClasses = `flex gap-2 overflow-x-auto px-5 scrollbar-none sm:px-6 lg:px-8 scroll-px-5 sm:scroll-px-6 lg:scroll-px-8${scrollClassName ? ` ${scrollClassName}` : ""}`;
+  const fadeTail = "via-canvas/80 to-transparent transition-opacity duration-200";
 
   return (
     <div className={outerClasses}>
@@ -138,14 +132,14 @@ export function ScrollFadeStrip({
       <div
         aria-hidden="true"
         data-scroll-fade="left"
-        className={`pointer-events-none absolute inset-y-0 left-0 w-10 bg-gradient-to-r from-canvas via-canvas/80 to-transparent transition-opacity duration-200 ${
+        className={`pointer-events-none absolute inset-y-0 left-0 w-5 sm:w-6 lg:w-8 bg-gradient-to-r from-canvas ${fadeTail} ${
           scrollCue.left ? "opacity-100" : "opacity-0"
         }`}
       />
       <div
         aria-hidden="true"
         data-scroll-fade="right"
-        className={`pointer-events-none absolute inset-y-0 right-0 w-10 bg-gradient-to-l from-canvas via-canvas/80 to-transparent transition-opacity duration-200 ${
+        className={`pointer-events-none absolute inset-y-0 right-0 w-5 sm:w-6 lg:w-8 bg-gradient-to-l from-canvas ${fadeTail} ${
           scrollCue.right ? "opacity-100" : "opacity-0"
         }`}
       />
