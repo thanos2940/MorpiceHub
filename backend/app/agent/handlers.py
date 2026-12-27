@@ -6261,6 +6261,7 @@ async def prepare_admin_review_pulsarr_approval(
     else:
         return {"error": "decision must be 'approve' or 'reject'."}
 
+    el = ctx.locale == "el"
     matched: dict[str, Any] | None = None
     try:
         pending = await pulsarr.get_all_pending_approvals()
@@ -6276,18 +6277,34 @@ async def prepare_admin_review_pulsarr_approval(
                     break
     except TRANSIENT_SERVICE_ERRORS:
         raise
-    except IntegrationError:
-        matched = None
+    except IntegrationError as exc:
+        return build_integration_tool_error(
+            exc,
+            ctx.locale,
+            prefix=(
+                "Αδυναμία φόρτωσης αιτημάτων έγκρισης Pulsarr"
+                if el
+                else "Could not load Pulsarr approvals"
+            ),
+        )
 
-    el = ctx.locale == "el"
-    item_title = str((matched or {}).get("title") or f"Request #{clean_id}")
-    item_media_type = (matched or {}).get("media_type")
+    if matched is None:
+        return {
+            "error": (
+                f"Το αίτημα έγκρισης Pulsarr #{clean_id} δεν βρέθηκε."
+                if el
+                else f"Pulsarr approval request #{clean_id} was not found."
+            )
+        }
+
+    item_title = str(matched.get("title") or f"Request #{clean_id}")
+    item_media_type = matched.get("media_type")
     requester = (
-        (matched or {}).get("username")
-        or (matched or {}).get("requester")
+        matched.get("username")
+        or matched.get("requester")
         or (
-            str((matched or {}).get("user_id"))
-            if (matched or {}).get("user_id") is not None
+            str(matched.get("user_id"))
+            if matched.get("user_id") is not None
             else None
         )
     )

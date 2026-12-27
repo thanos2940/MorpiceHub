@@ -398,15 +398,67 @@ async def test_prepare_admin_review_pulsarr_approval_guards_and_paths(
     assert prep_reject["confirmation"]["title"] == "The Bear"
     assert prep_reject["confirmation"]["requester"] == "7"
 
-    # Lookup raises IntegrationError -> still prepares fallback title
+    # Valid matched dict without title still falls back to Request #<id>
+    async def fake_untitled():
+        return [{"id": "55", "media_type": "movie", "username": "maria"}]
+
+    monkeypatch.setattr(handlers.pulsarr, "get_all_pending_approvals", fake_untitled)
+    owner.locale = "en"
+    prep_untitled = await prepare_admin_review_pulsarr_approval(
+        ToolContext(user=owner, session=db), "55", "approve"
+    )
+    assert prep_untitled["confirmation"]["title"] == "Request #55"
+    assert prep_untitled["confirmation"]["media_type"] == "movie"
+    assert prep_untitled["confirmation"]["requester"] == "maria"
+
+    # Unmatched request ID fails closed in EN and EL without a confirmation card
+    monkeypatch.setattr(handlers.pulsarr, "get_all_pending_approvals", fake_pending)
+    monkeypatch.setattr(handlers.pulsarr, "get_approval_requests", fake_all)
+    owner.locale = "en"
+    not_found_en = await prepare_admin_review_pulsarr_approval(
+        ToolContext(user=owner, session=db), "404", "approve"
+    )
+    assert "confirmation" not in not_found_en
+    assert "404" in not_found_en["error"]
+    assert "not found" in not_found_en["error"].lower()
+
+    owner.locale = "el"
+    not_found_el = await prepare_admin_review_pulsarr_approval(
+        ToolContext(user=owner, session=db), "404", "approve"
+    )
+    assert "confirmation" not in not_found_el
+    assert "404" in not_found_el["error"]
+    assert "δεν βρέθηκε" in not_found_el["error"]
+
+    # Lookup raises IntegrationError -> fails closed in EN and EL without a confirmation card
     async def fail_lookup():
         raise IntegrationError("pulsarr", "timeout")
 
     monkeypatch.setattr(handlers.pulsarr, "get_all_pending_approvals", fail_lookup)
-    prep_fallback = await prepare_admin_review_pulsarr_approval(
+    owner.locale = "en"
+    err_en = await prepare_admin_review_pulsarr_approval(
         ToolContext(user=owner, session=db), "77", "approve"
     )
-    assert prep_fallback["confirmation"]["title"] == "Request #77"
+    assert "confirmation" not in err_en
+    assert "Could not load Pulsarr approvals" in err_en["error"]
+
+    owner.locale = "el"
+    err_el = await prepare_admin_review_pulsarr_approval(
+        ToolContext(user=owner, session=db), "77", "approve"
+    )
+    assert "confirmation" not in err_el
+    assert "Αδυναμία φόρτωσης αιτημάτων έγκρισης Pulsarr" in err_el["error"]
+
+    # Pending lookup misses and secondary lookup raises IntegrationError -> returns lookup error
+    monkeypatch.setattr(handlers.pulsarr, "get_all_pending_approvals", fake_pending)
+    monkeypatch.setattr(handlers.pulsarr, "get_approval_requests", fail_lookup)
+    owner.locale = "en"
+    err_secondary = await prepare_admin_review_pulsarr_approval(
+        ToolContext(user=owner, session=db), "77", "approve"
+    )
+    assert "confirmation" not in err_secondary
+    assert "Could not load Pulsarr approvals" in err_secondary["error"]
+    assert "not found" not in err_secondary["error"].lower()
 
 
 @pytest.mark.asyncio
