@@ -699,8 +699,16 @@ class QBittorrentClient(ServiceClient):
 
         size = _safe_int(torrent.get("total_size") or torrent.get("size"))
         downloaded = _safe_int(torrent.get("downloaded") or torrent.get("completed"))
-        seeds = _safe_int(torrent.get("num_seeds") or torrent.get("num_complete"))
-        peers = _safe_int(torrent.get("num_leechs") or torrent.get("num_incomplete"))
+        raw_seeds = torrent.get("num_seeds")
+        raw_peers = torrent.get("num_leechs")
+        seeds = max(
+            0,
+            _safe_int(raw_seeds if raw_seeds is not None else torrent.get("num_complete")),
+        )
+        peers = max(
+            0,
+            _safe_int(raw_peers if raw_peers is not None else torrent.get("num_incomplete")),
+        )
 
         return {
             "hash": str(torrent.get("hash") or ""),
