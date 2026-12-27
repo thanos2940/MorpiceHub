@@ -330,3 +330,130 @@ test("Subtitles.tsx askAi and large single-season retryFailedRequest fetch GET /
   assert.deepEqual(smallSeasonRetry, [2]);
   assert.deepEqual(fetchedIds, []);
 });
+
+test("Subtitles.tsx guards concurrent askAi taps, keeps overflow sheet open with spinner, and disables inline Ask AI while pending", async () => {
+  const src = fs.readFileSync(path.join(FRONTEND_ROOT, "src/pages/Subtitles.tsx"), "utf8");
+
+  // 1. In-flight state, ref guard, and mount guard around askAi
+  assert.match(src, /const\s+\[askingAiId,\s*setAskingAiId\]\s*=\s*useState<number \| null>\(null\)/);
+  assert.match(src, /const\s+askingAiIdRef\s*=\s*useRef\(askingAiId\)/);
+  assert.match(src, /const\s+mountedRef\s*=\s*useRef\(true\)/);
+
+  const askAiBlock = src.match(/const\s+askAi\s*=\s*useCallback\([\s\S]*?\n\s*\);/)?.[0] ?? "";
+  assert.ok(askAiBlock.length > 0, "Expected to find askAi useCallback in Subtitles.tsx");
+  assert.match(
+    askAiBlock,
+    /if\s*\(\s*askingAiIdRef\.current\s*!==\s*null\s*\|\|\s*offlineRef\.current\s*\)\s*return;/,
+    "askAi must return early when askingAiIdRef.current !== null or offline",
+  );
+  assert.match(
+    askAiBlock,
+    /askingAiIdRef\.current\s*=\s*req\.id;\s*setAskingAiId\(req\.id\);\s*try\s*\{\s*const\s+detailed\s*=\s*await\s+resolveAskAiRequest\(/,
+    "askAi must set askingAiIdRef and askingAiId synchronously before awaiting resolveAskAiRequest",
+  );
+  assert.match(
+    askAiBlock,
+    /if\s*\(\s*!mountedRef\.current\s*\)\s*return;\s*closeCardActions\(\);\s*navigate\("\/"/,
+    "askAi must check mountedRef and close the sheet right before navigate('/')",
+  );
+  assert.match(
+    askAiBlock,
+    /finally\s*\{\s*askingAiIdRef\.current\s*=\s*null;\s*if\s*\(\s*mountedRef\.current\s*\)\s*\{\s*setAskingAiId\(null\);\s*\}\s*\}/,
+    "askAi must reset askingAiIdRef and askingAiId in finally",
+  );
+
+  // 2. Overflow sheet stays open while askingAiId !== null and disables buttons with spinner on Ask AI
+  const sheetBlock =
+    src.match(/\{actionsTarget !== null && \([\s\S]*?<\/LazySheetSlot>\s*\)\}/)?.[0] ?? "";
+  assert.ok(sheetBlock.length > 0, "Expected to find actionsTarget LazySheetSlot block");
+  assert.doesNotMatch(
+    sheetBlock,
+    /closeCardActions\(\);\s*(?:void\s+)?askAi\(target\)/,
+    "Overflow sheet Ask AI button must not call closeCardActions() before askAi(target)",
+  );
+  assert.match(
+    sheetBlock,
+    /onClose=\{\(\)\s*=>\s*\{\s*if\s*\(\s*askingAiId\s*===\s*null/,
+    "Overflow sheet must block onClose while askingAiId !== null",
+  );
+  assert.match(
+    sheetBlock,
+    /\{\.\.\.sheetOfflineGuard\.getActionProps\(askingAiId !== null\)\}\s*aria-busy=\{askingAiId === activeSheetRequest\.id \|\| undefined\}/,
+    "Overflow sheet Ask AI button must disable via sheetOfflineGuard.getActionProps(askingAiId !== null) and set aria-busy",
+  );
+  assert.match(
+    sheetBlock,
+    /askingAiId === activeSheetRequest\.id\s*\?\s*\(?\s*<Spinner[\s\S]*?:\s*\(?\s*<ChatIcon/,
+    "Overflow sheet Ask AI button must render Spinner instead of ChatIcon while pending",
+  );
+  const sheetGuardCalls = sheetBlock.match(/sheetOfflineGuard\.getActionProps\(askingAiId !== null\)/g) ?? [];
+  assert.equal(
+    sheetGuardCalls.length,
+    3,
+    "All three overflow sheet action buttons must pass askingAiId !== null to sheetOfflineGuard.getActionProps",
+  );
+
+  // 3. RequestCard prop wiring and inline Ask AI button
+  assert.match(src, /askingAi=\{askingAiId === r\.id\}/);
+  assert.match(
+    src,
+    /\{\.\.\.offlineGuard\.getActionProps\(askingAi\)\}\s*aria-busy=\{askingAi \|\| undefined\}[\s\S]*?askingAi\s*\?\s*\(?\s*<Spinner[\s\S]*?:\s*\(?\s*<ChatIcon/,
+    "Inline RequestCard Ask AI button must pass askingAi to offlineGuard.getActionProps, set aria-busy, and swap ChatIcon for Spinner",
+  );
+
+  // 4. Rendered RequestCard markup confirms disabled, aria-busy, and Spinner when askingAi={true}
+  const React = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const pausedReq = {
+    id: 91,
+    batch_id: null,
+    media_type: "movie",
+    title: "Arrival",
+    year: 2016,
+    poster: null,
+    season: null,
+    seasons: [],
+    whole_show: false,
+    status: "paused",
+    stage: "paused",
+    progress: 0,
+    done: 0,
+    total: 1,
+    error: "quota_exceeded",
+    logs: [],
+    episodes: [],
+    can_cancel: false,
+    retranslate: false,
+    created_at: null,
+    updated_at: null,
+    unseen: false,
+    throughput: { reason: null },
+  };
+
+  const idleHtml = renderToStaticMarkup(
+    React.createElement(subtitlesMod.RequestCard, {
+      request: pausedReq,
+      offline: false,
+      askingAi: false,
+      onRetry() {},
+      onCancel() {},
+      onAskAi() {},
+    }),
+  );
+  assert.doesNotMatch(idleHtml, /aria-busy="true"/, "Idle RequestCard Ask AI button should not set aria-busy");
+  assert.doesNotMatch(idleHtml, /animate-spin/, "Idle RequestCard Ask AI button should not render Spinner");
+
+  const busyHtml = renderToStaticMarkup(
+    React.createElement(subtitlesMod.RequestCard, {
+      request: pausedReq,
+      offline: false,
+      askingAi: true,
+      onRetry() {},
+      onCancel() {},
+      onAskAi() {},
+    }),
+  );
+  assert.match(busyHtml, /disabled=""[^>]*aria-busy="true"/, "Pending RequestCard Ask AI button must be disabled and aria-busy");
+  assert.match(busyHtml, /animate-spin/, "Pending RequestCard Ask AI button must render Spinner");
+});
+

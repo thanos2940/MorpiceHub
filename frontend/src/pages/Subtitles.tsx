@@ -273,6 +273,7 @@ export default function SubtitlesPage() {
   const [refreshing, setRefreshing] = useState(false);
   const [requestFilter, setRequestFilter] = useState<RequestFilter>("all");
   const [retryingId, setRetryingId] = useState<number | null>(null);
+  const [askingAiId, setAskingAiId] = useState<number | null>(null);
 
   const [hasQuery, setHasQuery] = useState(false);
   const [committedQuery, setCommittedQuery] = useState("");
@@ -936,26 +937,57 @@ export default function SubtitlesPage() {
     [openReportIssue, owner, t],
   );
 
+  const askingAiIdRef = useRef(askingAiId);
+  askingAiIdRef.current = askingAiId;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const [actionsTarget, setActionsTarget] = useState<SubtitleRequestItem | null>(null);
+  // Kept apart from the target so the sheet keeps its rows while it slides out.
+  const [actionsOpen, setActionsOpen] = useState(false);
+  const handleOpenCardActions = useCallback((request: SubtitleRequestItem) => {
+    setActionsTarget(request);
+    setActionsOpen(true);
+  }, []);
+  const closeCardActions = useCallback(() => setActionsOpen(false), []);
+
   const askAi = useCallback(
     async (req: SubtitleRequestItem) => {
-      const detailed = await resolveAskAiRequest(req, (id) => api.subtitleRequest(id));
-      navigate("/", {
-        state: {
-          prompt: t("subtitles.askAiPrompt", { title: detailed.title }),
-          subtitleRequestId: detailed.id,
-          subtitleContext: {
-            request_id: detailed.id,
-            title: detailed.title,
-            media_type: detailed.media_type,
-            status: detailed.status,
-            stage: detailed.stage ?? null,
-            error: detailed.error ?? null,
-            logs: (detailed.logs ?? []).slice(-15),
+      if (askingAiIdRef.current !== null || offlineRef.current) return;
+      askingAiIdRef.current = req.id;
+      setAskingAiId(req.id);
+      try {
+        const detailed = await resolveAskAiRequest(req, (id) => api.subtitleRequest(id));
+        if (!mountedRef.current) return;
+        closeCardActions();
+        navigate("/", {
+          state: {
+            prompt: t("subtitles.askAiPrompt", { title: detailed.title }),
+            subtitleRequestId: detailed.id,
+            subtitleContext: {
+              request_id: detailed.id,
+              title: detailed.title,
+              media_type: detailed.media_type,
+              status: detailed.status,
+              stage: detailed.stage ?? null,
+              error: detailed.error ?? null,
+              logs: (detailed.logs ?? []).slice(-15),
+            },
           },
-        },
-      });
+        });
+      } finally {
+        askingAiIdRef.current = null;
+        if (mountedRef.current) {
+          setAskingAiId(null);
+        }
+      }
     },
-    [navigate, t],
+    [closeCardActions, navigate, t],
   );
 
   const retryingIdRef = useRef(retryingId);
@@ -1047,15 +1079,6 @@ export default function SubtitlesPage() {
     setCancelError(null);
     setCancelTarget(req);
   }, []);
-
-  const [actionsTarget, setActionsTarget] = useState<SubtitleRequestItem | null>(null);
-  // Kept apart from the target so the sheet keeps its rows while it slides out.
-  const [actionsOpen, setActionsOpen] = useState(false);
-  const handleOpenCardActions = useCallback((request: SubtitleRequestItem) => {
-    setActionsTarget(request);
-    setActionsOpen(true);
-  }, []);
-  const closeCardActions = useCallback(() => setActionsOpen(false), []);
 
   const activeSheetRequest = useMemo(() => {
     if (!actionsTarget) return null;
@@ -1630,6 +1653,7 @@ export default function SubtitlesPage() {
                     request={r}
                     offline={offline}
                     retrying={retryingId === r.id}
+                    askingAi={askingAiId === r.id}
                     onRetry={handleRetryRequest}
                     onCancel={handleCancelRequest}
                     onAskAi={askAi}
@@ -1682,11 +1706,19 @@ export default function SubtitlesPage() {
         <LazySheetSlot
           chunk={Sheet}
           open={actionsOpen}
-          onClose={closeCardActions}
+          onClose={() => {
+            if (askingAiId === null && askingAiIdRef.current === null) {
+              closeCardActions();
+            }
+          }}
         >
           <Sheet
             open={actionsOpen}
-            onClose={closeCardActions}
+            onClose={() => {
+              if (askingAiId === null && askingAiIdRef.current === null) {
+                closeCardActions();
+              }
+            }}
             title={
               activeSheetRequest
                 ? t("common.actionsSheetTitle", { title: activeSheetRequest.title })
@@ -1703,21 +1735,25 @@ export default function SubtitlesPage() {
                 {activeSheetIsFailure && (
                   <button
                     type="button"
-                    {...sheetOfflineGuard.getActionProps()}
+                    {...sheetOfflineGuard.getActionProps(askingAiId !== null)}
+                    aria-busy={askingAiId === activeSheetRequest.id || undefined}
                     onClick={() => {
                       const target = activeSheetRequest;
-                      closeCardActions();
-                      askAi(target);
+                      void askAi(target);
                     }}
                     className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
                   >
-                    <ChatIcon className="h-4 w-4 shrink-0 text-label-2" />
+                    {askingAiId === activeSheetRequest.id ? (
+                      <Spinner className="h-4 w-4 shrink-0 text-label-2" />
+                    ) : (
+                      <ChatIcon className="h-4 w-4 shrink-0 text-label-2" />
+                    )}
                     <span>{t("subtitles.askAi")}</span>
                   </button>
                 )}
                 <button
                   type="button"
-                  {...sheetOfflineGuard.getActionProps()}
+                  {...sheetOfflineGuard.getActionProps(askingAiId !== null)}
                   onClick={() => {
                     const target = activeSheetRequest;
                     closeCardActions();
@@ -1733,7 +1769,7 @@ export default function SubtitlesPage() {
                 {activeSheetCanCancel && (
                   <button
                     type="button"
-                    {...sheetOfflineGuard.getActionProps()}
+                    {...sheetOfflineGuard.getActionProps(askingAiId !== null)}
                     onClick={() => {
                       const target = activeSheetRequest;
                       closeCardActions();
@@ -1879,6 +1915,7 @@ export const RequestCard = memo(function RequestCard({
   request,
   offline: offlineOverride,
   retrying = false,
+  askingAi = false,
   onRetry,
   onCancel,
   onAskAi,
@@ -1888,6 +1925,7 @@ export const RequestCard = memo(function RequestCard({
   request: SubtitleRequestItem;
   offline?: boolean;
   retrying?: boolean;
+  askingAi?: boolean;
   onRetry: (req: SubtitleRequestItem) => void;
   onCancel: (req: SubtitleRequestItem) => void;
   onAskAi: (req: SubtitleRequestItem) => void;
@@ -2147,11 +2185,16 @@ export const RequestCard = memo(function RequestCard({
               ) : (
                 <button
                   type="button"
-                  {...offlineGuard.getActionProps()}
+                  {...offlineGuard.getActionProps(askingAi)}
+                  aria-busy={askingAi || undefined}
                   onClick={() => onAskAi(request)}
                   className="btn btn-tinted btn-wrap min-w-0 flex-1 gap-1.5 px-4"
                 >
-                  <ChatIcon className="h-4 w-4 shrink-0" />
+                  {askingAi ? (
+                    <Spinner className="h-4 w-4 shrink-0" />
+                  ) : (
+                    <ChatIcon className="h-4 w-4 shrink-0" />
+                  )}
                   <span>{t("subtitles.askAi")}</span>
                 </button>
               )}
