@@ -147,12 +147,12 @@ export default function StreamsTab({
           {
             "--dot-field-color":
               tone === "red"
-                ? "var(--danger)"
+                ? "var(--color-danger)"
                 : tone === "amber"
-                  ? "var(--warning)"
+                  ? "var(--color-warning)"
                   : tone === "gray"
-                    ? "var(--label-3)"
-                    : "var(--positive)",
+                    ? "var(--color-label-3)"
+                    : "var(--color-positive)",
           } as CSSProperties
         }
       >

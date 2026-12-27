@@ -5,6 +5,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  extractDeclaredCssVars,
+  findUndefinedCssVars,
   isLineHexExempt,
   runTokenChecks,
   scanSourceForViolations,
@@ -256,4 +258,94 @@ test("Chat, ChatWidgets, AdminChatWidgets, and Requests use canonical caption/wa
     2,
     "Both requests.loadOlderFailed error paragraphs must use text-warning and role='alert'",
   );
+});
+
+test("check-tokens indexes CSS custom properties and catches undefined var(--...) references", () => {
+  const indexCss = fs.readFileSync(path.join(frontendDir, "src/index.css"), "utf8");
+  const declared = extractDeclaredCssVars(indexCss, { isCss: true });
+
+  // Index inline TSX and programmatic setProperty declarations
+  const tsxSample = `
+    const elStyle = { "--dot-field-color": "var(--color-danger)", '--custom-inline': "12px" };
+    document.documentElement.style.setProperty("--dt", "1");
+  `;
+  for (const v of extractDeclaredCssVars(tsxSample, { isCss: false })) {
+    declared.add(v);
+  }
+
+  assert.ok(declared.has("--color-accent"));
+  assert.ok(declared.has("--color-danger"));
+  assert.ok(declared.has("--color-warning"));
+  assert.ok(declared.has("--color-label-3"));
+  assert.ok(declared.has("--color-positive"));
+  assert.ok(declared.has("--dot-field-color"));
+  assert.ok(declared.has("--custom-inline"));
+  assert.ok(declared.has("--dt"));
+
+  const validContent = `
+    <div
+      className="shadow-[inset_0_1px_0_color-mix(in_srgb,var(--color-accent)_25%,transparent)] text-[calc(31px*var(--dt,1))]"
+      style={{
+        "--dot-field-color": "var(--color-positive)",
+        paddingLeft: "var(--custom-inline)",
+      }}
+    />
+  `;
+  assert.deepEqual(
+    scanSourceForViolations({
+      relPath: "src/pages/Example.tsx",
+      content: validContent,
+      declaredCssVars: declared,
+    }),
+    [],
+  );
+
+  const undefinedViolations = scanSourceForViolations({
+    relPath: "src/pages/Example.tsx",
+    content: [
+      '<div className="shadow-[0_0_10px_color-mix(in_srgb,var(--accent)_55%,transparent)]" />',
+      '<div style={{ "--dot-field-color": "var(--danger)" }} />',
+      '<div style={{ color: "var(--dot-field-color, var(--missing-fallback))" }} />',
+    ].join("\n"),
+    declaredCssVars: declared,
+  });
+  assert.equal(undefinedViolations.length, 3);
+  assert.match(undefinedViolations[0], /src\/pages\/Example\.tsx:1:.*--accent/);
+  assert.match(undefinedViolations[1], /src\/pages\/Example\.tsx:2:.*--danger/);
+  assert.match(undefinedViolations[2], /src\/pages\/Example\.tsx:3:.*--missing-fallback/);
+
+  assert.deepEqual(
+    findUndefinedCssVars("// comment mentioning var(--not-real)", declared),
+    [],
+  );
+});
+
+test("StreamsTab, InteractiveGuideViewer, and Admin use --color-* custom properties instead of unprefixed tokens", () => {
+  const streamsTabSrc = fs.readFileSync(
+    path.join(frontendDir, "src/pages/admin/StreamsTab.tsx"),
+    "utf8",
+  );
+  const guidesSrc = fs.readFileSync(
+    path.join(frontendDir, "src/pages/guides/InteractiveGuideViewer.tsx"),
+    "utf8",
+  );
+  const adminSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Admin.tsx"), "utf8");
+
+  assert.match(streamsTabSrc, /var\(--color-danger\)/);
+  assert.match(streamsTabSrc, /var\(--color-warning\)/);
+  assert.match(streamsTabSrc, /var\(--color-label-3\)/);
+  assert.match(streamsTabSrc, /var\(--color-positive\)/);
+  assert.doesNotMatch(streamsTabSrc, /var\(--(?:danger|warning|label-3|positive)\)/);
+
+  assert.match(
+    guidesSrc,
+    /shadow-\[0_0_10px_color-mix\(in_srgb,var\(--color-accent\)_55%,transparent\)\]/,
+  );
+  assert.doesNotMatch(guidesSrc, /var\(--accent\)/);
+
+  assert.match(
+    adminSrc,
+    /shadow-\[inset_0_1px_0_color-mix\(in_srgb,var\(--color-accent\)_25%,transparent\)\]/,
+  );
+  assert.doesNotMatch(adminSrc, /var\(--accent\)/);
 });

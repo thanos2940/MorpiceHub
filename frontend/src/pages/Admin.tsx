@@ -1411,7 +1411,7 @@ export default function AdminPage() {
                           onKeyDown={handleTabKeyDown(index)}
                           className={`flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-left text-footnote font-medium transition-[background-color,border-color,color,box-shadow] ${
                             selected
-                              ? "border-accent/25 bg-accent/[0.12] text-accent-text shadow-[inset_0_1px_0_color-mix(in_srgb,var(--accent)_25%,transparent)]"
+                              ? "border-accent/25 bg-accent/[0.12] text-accent-text shadow-[inset_0_1px_0_color-mix(in_srgb,var(--color-accent)_25%,transparent)]"
                               : "border-transparent text-label-2 hover:bg-fill hover:text-label"
                           }`}
                         >
