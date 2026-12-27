@@ -26,7 +26,7 @@ from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Generic, Literal, TypeVar
+from typing import Any, Generic, Literal, Protocol, TypeVar, runtime_checkable
 
 import httpx
 
@@ -50,6 +50,9 @@ TTL_METADATA = 300  # TMDB/TVDB metadata, user lists
 # 3x 3.0s + 0.9s = 9.9s for connect failures; 2x 3.0s + 0.9s + 6.0s = 12.9s).
 DEFAULT_TIMEOUT = 6.0
 DEFAULT_CONNECT_TIMEOUT = 3.0
+# Short timeout for external diagnostic probes so slow external hosts never
+# stall /api/status/integrations or /api/admin/overview.
+EXTERNAL_PROBE_TIMEOUT = 4.0
 
 SAFE_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 CONNECT_RETRY_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout)
@@ -709,7 +712,7 @@ _SERVICE_CACHE_REGISTRY: dict[str, list[Callable[[], None]]] = {}
 
 def clear_service_caches(
     service: str,
-    client: ServiceClient | None = None,
+    client: DiagnosticClient | None = None,
 ) -> None:
     """Clear all method caches on ``client`` and registered module-level caches for ``service``."""
     key = (service or "").strip().lower()
@@ -874,6 +877,21 @@ def async_ttl_cache(
         return wrapper
 
     return decorator
+
+
+@runtime_checkable
+class DiagnosticClient(Protocol):
+    """Shared diagnostic contract for local and external integration clients."""
+
+    name: str
+    breaker: CircuitBreaker
+
+    @property
+    def configured(self) -> bool: ...
+
+    async def probe(self) -> dict[str, Any]: ...
+
+    def reset_recovery_state(self) -> None: ...
 
 
 class ServiceClient:

@@ -14,6 +14,7 @@ import httpx
 
 from app.config import settings
 from app.integrations.base import (
+    EXTERNAL_PROBE_TIMEOUT,
     IntegrationError,
     NotConfigured,
     ServiceClient,
@@ -83,7 +84,11 @@ class DiscordClient(ServiceClient):
 
     async def healthcheck(self) -> Any:
         # GET on a webhook URL returns its metadata without posting anything.
-        return await self._request_webhook("GET")
+        return await self._request_webhook(
+            "GET",
+            timeout=EXTERNAL_PROBE_TIMEOUT,
+            max_attempts=1,
+        )
 
     async def send_escalation(
         self,

@@ -36,6 +36,7 @@ from app.routers.status import (
     _probe_integrations,
     get_arr_health_summary,
     probe_single_integration,
+    resolve_maintenance_key,
 )
 from app.services import admin_ops
 from app.services.admin_ops import AdminOpsError
@@ -437,9 +438,12 @@ async def admin_reset_integration_breaker(
         )
 
     client = INTEGRATION_CLIENTS[key]
+    maintenance_key = resolve_maintenance_key(key)
     previous = client.breaker.snapshot()
     client.reset_recovery_state()
     clear_service_caches(key, client)
+    if maintenance_key != key:
+        clear_service_caches(maintenance_key)
 
     if admin.id is not None:
         audit = SharedMutationAudit(
@@ -492,9 +496,11 @@ async def admin_update_integration(
             detail=f"Integration is not configured: {key}",
         )
 
+    maintenance_key = resolve_maintenance_key(key)
+
     def _update_maintenance(session: Session) -> None:
         previous = set_service_maintenance(
-            key,
+            maintenance_key,
             payload.maintenance,
             user_id=admin.id,
             session=session,
@@ -522,6 +528,8 @@ async def admin_update_integration(
     if not payload.maintenance:
         client.reset_recovery_state()
     clear_service_caches(key, client)
+    if maintenance_key != key:
+        clear_service_caches(maintenance_key)
 
     fresh_status = await probe_single_integration(key)
     return {

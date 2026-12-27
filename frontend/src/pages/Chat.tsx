@@ -5706,6 +5706,7 @@ export function ErrorNotice({
     !rawMessage &&
     (base === "assistant_unreachable" ||
       base === "assistant_not_configured" ||
+      base === "assistant_maintenance" ||
       base === "assistant_rate_limited" ||
       base === "assistant_unavailable" ||
       base === "assistant_error" ||

@@ -32,6 +32,10 @@ from app.auth.deps import get_current_user
 from app.config import settings
 from app.db import get_session, open_session, run_db
 from app.errors import StructuredHTTPException
+from app.integrations.base import (
+    ensure_maintenance_state_loaded,
+    is_service_in_maintenance,
+)
 from app.models import (
     Conversation,
     Escalation,
@@ -274,6 +278,7 @@ async def stream_chat(
         )
 
     def _prepare_stream(session: Session) -> tuple[str | None, int | None]:
+        ensure_maintenance_state_loaded(session=session)
         if wait := check_rate_limit(session, user):
             raise HTTPException(
                 status.HTTP_429_TOO_MANY_REQUESTS,
@@ -292,6 +297,21 @@ async def stream_chat(
         _prepare_stream, session_factory=open_session
     )
     user_id = user.id
+
+    if gemini.configured and is_service_in_maintenance(gemini.name):
+        async def maintenance_generator() -> AsyncIterator[str]:
+            yield _sse({"type": "error", "code": "assistant_maintenance"})
+
+        return StreamingResponse(
+            maintenance_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                # Stops nginx buffering the stream into one lump.
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     if gemini.configured and breaker.is_open:
         retry_after = breaker.retry_after()
