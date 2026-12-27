@@ -94,14 +94,66 @@ def _ensure_static_dir() -> None:
 
 _ensure_static_dir()
 
+import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any
+
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
 from sqlmodel import Session, SQLModel
 
 from app.db import engine
 from app.main import app
 from app.models import Role, User
 from app.security import COOKIE_NAME, issue_session
+
+
+class EventLoopSQLiteError(AssertionError):
+    """Raised when synchronous SQLite SQL executes directly on an active asyncio event loop."""
+
+
+@contextmanager
+def guard_event_loop_sqlite(target_engine: Any = Engine) -> Iterator[list[str]]:
+    """Fail if any synchronous SQLite query executes on a thread with a running asyncio loop.
+
+    Worker threads spawned by ``run_db`` / ``asyncio.to_thread`` or FastAPI's
+    sync dependency threadpool have no running asyncio event loop and therefore
+    pass cleanly. Violations are also recorded so ``except Exception:`` blocks
+    inside best-effort helpers cannot silently swallow a regression.
+    """
+    violations: list[str] = []
+
+    def _before_cursor_execute(_conn, _cursor, statement, _parameters, _context, _executemany):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        compact_sql = " ".join(str(statement).split())[:180]
+        msg = f"Synchronous SQLite query executed on active asyncio event loop: {compact_sql}"
+        violations.append(msg)
+        raise EventLoopSQLiteError(msg)
+
+    event.listen(target_engine, "before_cursor_execute", _before_cursor_execute)
+    try:
+        yield violations
+    finally:
+        event.remove(target_engine, "before_cursor_execute", _before_cursor_execute)
+
+    if violations:
+        raise EventLoopSQLiteError(
+            "Detected synchronous SQLite execution on the active asyncio event loop:\n"
+            + "\n".join(f"  - {v}" for v in violations)
+        )
+
+
+@pytest.fixture
+def event_loop_sqlite_guard() -> Iterator[list[str]]:
+    """Pytest fixture activating ``guard_event_loop_sqlite`` for the duration of a test."""
+    with guard_event_loop_sqlite() as violations:
+        yield violations
 
 
 @pytest.fixture(autouse=True)

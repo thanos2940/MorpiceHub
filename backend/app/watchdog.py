@@ -19,7 +19,7 @@ from sqlmodel import Session, col, desc, select
 
 from app import push
 from app.config import settings
-from app.db import engine, prune_old_rate_limit_events
+from app.db import engine, prune_old_rate_limit_events, run_db
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
     CircuitBreakerOpenError,
@@ -462,8 +462,10 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
                 state.notified_user_stuck.clear()
             return sent
 
-        with Session(engine) as session:
-            regular_users = session.exec(select(User).where(User.role != Role.ADMIN)).all()
+        def _load_eligible_users(session: Session) -> list[User]:
+            regular_users = list(
+                session.exec(select(User).where(User.role != Role.ADMIN)).all()
+            )
             regular_user_ids = [u.id for u in regular_users if u.id is not None]
             subscribed_ids = (
                 set(
@@ -476,9 +478,14 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
                 if regular_user_ids
                 else set()
             )
-        eligible_users = [
-            u for u in regular_users if u.id is not None and u.id in subscribed_ids
-        ]
+            return [
+                u for u in regular_users if u.id is not None and u.id in subscribed_ids
+            ]
+
+        eligible_users = await run_db(
+            _load_eligible_users,
+            session_factory=lambda: Session(engine, expire_on_commit=False),
+        )
         arr_configured = radarr.configured or sonarr.configured
         if arr_configured:
             candidate_downloads: list[tuple[dict[str, Any], set[int] | None]] = []
@@ -719,23 +726,34 @@ async def _check_leaving_soon_notifications(state: WatchdogState) -> int:
             return 0
 
         audit_cutoff = utcnow() - timedelta(days=LEAVING_SOON_AUDIT_LOOKBACK_DAYS)
-        with Session(engine) as session:
-            user_rows = [
+
+        def _load_leaving_soon_candidates(
+            session: Session,
+        ) -> tuple[list[tuple[int, str | None]], list[tuple[int | None, str | None]]]:
+            users = [
                 (uid, pulsarr_uid)
                 for uid, pulsarr_uid in session.exec(
                     select(User.id, User.pulsarr_user_id)
                 ).all()
                 if uid is not None
             ]
-            audit_rows = session.exec(
-                select(RequestAudit.user_id, RequestAudit.title)
-                .where(
-                    RequestAudit.result != "cancelled",
-                    RequestAudit.created_at >= audit_cutoff,
-                )
-                .order_by(desc(RequestAudit.created_at))
-                .limit(LEAVING_SOON_AUDIT_LIMIT)
-            ).all()
+            audits = list(
+                session.exec(
+                    select(RequestAudit.user_id, RequestAudit.title)
+                    .where(
+                        RequestAudit.result != "cancelled",
+                        RequestAudit.created_at >= audit_cutoff,
+                    )
+                    .order_by(desc(RequestAudit.created_at))
+                    .limit(LEAVING_SOON_AUDIT_LIMIT)
+                ).all()
+            )
+            return users, audits
+
+        user_rows, audit_rows = await run_db(
+            _load_leaving_soon_candidates,
+            session_factory=lambda: Session(engine, expire_on_commit=False),
+        )
 
         titles_by_user: dict[int, set[str]] = {}
         for user_id, title in audit_rows:
@@ -1224,38 +1242,47 @@ async def check_quality_coach_once(
     cooldown_cutoff = now - timedelta(days=QUALITY_COACH_COOLDOWN_DAYS)
     history_cutoff_ts = (now - timedelta(days=30)).timestamp()
 
-    with Session(engine) as session:
+    def _load_quality_coach_candidates(
+        session: Session,
+    ) -> tuple[list[tuple[int, str, str]], set[int], dict[str, str]]:
         user_rows = session.exec(
             select(User.id, User.username, User.tautulli_user_id).where(
                 User.tautulli_user_id != None
             )
         ).all()
-        candidate_users = [
+        candidates = [
             (uid, uname, str(tid))
             for uid, uname, tid in user_rows
             if uid is not None and tid
         ]
-        if not candidate_users:
-            return 0
+        if not candidates:
+            return [], set(), {}
 
-        candidate_ids = [uid for uid, _, _ in candidate_users]
-        subscribed_ids = set(
+        candidate_ids = [uid for uid, _, _ in candidates]
+        subscribed = set(
             session.exec(
                 select(PushSubscription.user_id)
                 .where(col(PushSubscription.user_id).in_(candidate_ids))
                 .distinct()
             ).all()
         )
-        if not subscribed_ids:
-            return 0
+        if not subscribed:
+            return candidates, set(), {}
 
-        kv_keys = [f"quality_coach:{uid}" for uid in subscribed_ids]
+        kv_keys = [f"quality_coach:{uid}" for uid in subscribed]
         cooldown_rows = session.exec(
             select(WatchdogStateEntry.key, WatchdogStateEntry.value).where(
                 col(WatchdogStateEntry.key).in_(kv_keys)
             )
         ).all()
-        cooldown_by_key = {key: value for key, value in cooldown_rows}
+        return candidates, subscribed, {key: value for key, value in cooldown_rows}
+
+    candidate_users, subscribed_ids, cooldown_by_key = await run_db(
+        _load_quality_coach_candidates,
+        session_factory=lambda: Session(engine, expire_on_commit=False),
+    )
+    if not candidate_users or not subscribed_ids:
+        return 0
 
     eligible: list[tuple[int, str, str, str]] = []
     for uid, uname, tid in candidate_users:
@@ -1325,7 +1352,7 @@ async def check_quality_coach_once(
     notified_keys = [val for val in outcome.values if isinstance(val, str)]
 
     if notified_keys:
-        _set_kv_many({key: now.isoformat() for key in notified_keys})
+        await asyncio.to_thread(_set_kv_many, {key: now.isoformat() for key in notified_keys})
     return len(notified_keys)
 
 
@@ -1398,7 +1425,7 @@ async def throttle_loop() -> None:
 async def housekeeping_loop() -> None:
     """Background housekeeping loop: 5m health/disk/backup alerts, 1h Arr tag sync & pruning, 24h quality coach."""
     state = WatchdogState()
-    load_persisted_state(state)
+    await asyncio.to_thread(load_persisted_state, state)
     boot = time.monotonic()
     next_health_at = boot + HEALTH_INITIAL_DELAY_SECONDS
     next_tag_sync_at = boot + ARR_TAG_SYNC_INITIAL_DELAY_SECONDS
@@ -1415,7 +1442,7 @@ async def housekeeping_loop() -> None:
             try:
                 await watchdog_check_once(state)
                 await check_backup_freshness(state)
-                save_persisted_state(state)
+                await asyncio.to_thread(save_persisted_state, state)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001

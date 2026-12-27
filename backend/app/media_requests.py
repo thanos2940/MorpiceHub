@@ -15,7 +15,7 @@ import logging
 import re
 import time
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
 from typing import Any
@@ -23,7 +23,7 @@ from typing import Any
 from sqlmodel import Session, col, select
 
 from app.config import settings
-from app.db import open_session
+from app.db import run_with_session
 from app.integrations.arr import arr_poster as _arr_poster
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
@@ -1449,24 +1449,16 @@ async def is_library_item_research_allowed(
 
     # 3. Owned by caller via RequestAudit
     lib_id_str = str(library_item.get("id")) if library_item.get("id") is not None else None
-    if user.id is not None:
-        if session is not None:
-            ctx_mgr = nullcontext(session)
-        else:
-            from app.db import engine
-
-            ctx_mgr = (
-                session_factory()
-                if session_factory is not None
-                else Session(engine, expire_on_commit=False)
-            )
+    user_id = user.id
+    if user_id is not None:
         excluded_results = ("cancelled", "rejected")
-        with ctx_mgr as db_session:
+
+        def _check_audit_ownership(db_session: Session) -> bool:
             if request_id:
                 req_match = db_session.exec(
                     select(col(RequestAudit.id))
                     .where(RequestAudit.id == request_id)
-                    .where(RequestAudit.user_id == user.id)
+                    .where(RequestAudit.user_id == user_id)
                     .where(col(RequestAudit.result).notin_(excluded_results))
                     .limit(1)
                 ).first()
@@ -1477,7 +1469,7 @@ async def is_library_item_research_allowed(
             if ext_ids:
                 ext_match = db_session.exec(
                     select(col(RequestAudit.id))
-                    .where(RequestAudit.user_id == user.id)
+                    .where(RequestAudit.user_id == user_id)
                     .where(col(RequestAudit.external_id).in_(ext_ids))
                     .where(col(RequestAudit.result).notin_(excluded_results))
                     .limit(1)
@@ -1488,12 +1480,20 @@ async def is_library_item_research_allowed(
             if item_title:
                 titles = db_session.exec(
                     select(col(RequestAudit.title))
-                    .where(RequestAudit.user_id == user.id)
+                    .where(RequestAudit.user_id == user_id)
                     .where(col(RequestAudit.result).notin_(excluded_results))
                 ).all()
                 for audit_title in titles:
                     if _matches_title(audit_title, item_title):
                         return True
+            return False
+
+        if await run_with_session(
+            session,
+            _check_audit_ownership,
+            session_factory=session_factory,
+        ):
+            return True
 
     # 4. Owned by caller via Plex Watchlist
     if plex_token:
@@ -1740,11 +1740,14 @@ async def dispatch_arr_auto_search(
             if episode is not None:
                 detail_obj["episode"] = episode
 
-        with (nullcontext(session) if session is not None else open_session()) as db_session:
+        user_id = user.id
+        resolved_audit_title = str(res.get("title") or title)
+
+        def _persist_auto_search_audit(db_session: Session) -> dict[str, Any] | None:
             audit = None
             if request_id:
                 audit = db_session.get(RequestAudit, request_id)
-                if audit and audit.user_id != user.id:
+                if audit and audit.user_id != user_id:
                     audit = None
 
             if audit:
@@ -1767,9 +1770,9 @@ async def dispatch_arr_auto_search(
                 db_session.add(audit)
             else:
                 audit = RequestAudit(
-                    user_id=user.id if user.id is not None else 0,
+                    user_id=user_id if user_id is not None else 0,
                     media_type=media_kind,
-                    title=str(res.get("title") or title),
+                    title=resolved_audit_title,
                     external_id=audit_ext_id,
                     backend=effective_backend,
                     result=audit_result,
@@ -1786,6 +1789,11 @@ async def dispatch_arr_auto_search(
                     return {"blocked_reason": "audit_save_failed", "error": db_exc}
             else:
                 db_session.commit()
+            return None
+
+        commit_failure = await run_with_session(session, _persist_auto_search_audit)
+        if commit_failure is not None:
+            return commit_failure
 
     cmd_name = resolve_arr_command_name(
         res, is_movie=is_movie, season=season, episode=episode
@@ -1881,26 +1889,31 @@ async def submit_watchlist_request(
         else (json.dumps(detail_obj) if detail_obj else None)
     )
 
-    audit = RequestAudit(
-        user_id=user.id if user.id is not None else 0,
-        media_type=media_type,
-        title=title,
-        external_id=rating_key,
-        backend="pulsarr",
-        result=result,
-        detail=audit_detail,
-    )
-    with (nullcontext(session) if session is not None else open_session()) as db_session:
-        db_session.add(audit)
+    user_id = user.id if user.id is not None else 0
+
+    def _persist_watchlist_audit(db_session: Session) -> RequestAudit:
+        row = RequestAudit(
+            user_id=user_id,
+            media_type=media_type,
+            title=title,
+            external_id=rating_key,
+            backend="pulsarr",
+            result=result,
+            detail=audit_detail,
+        )
+        db_session.add(row)
         db_session.commit()
         if refresh_audit:
-            db_session.refresh(audit)
+            db_session.refresh(row)
             if session is not None:
                 # Release the read transaction opened by refresh() immediately so
                 # concurrent async requests do not pin QueuePool connections across
                 # the subsequent await or FastAPI's threadpool dependency teardown.
-                db_session.expunge(audit)
+                db_session.expunge(row)
                 db_session.rollback()
+        return row
+
+    audit = await run_with_session(session, _persist_watchlist_audit)
 
     if result == "error":
         return {
@@ -1948,11 +1961,13 @@ async def remove_watchlist_request(
     """Remove a title from the user's Plex Watchlist, cancel audits, and clear Pulsarr caches."""
     await plex_discover.remove_from_watchlist(rating_key, plex_token)
 
-    with (nullcontext(session) if session is not None else open_session()) as db_session:
+    user_id = user.id
+
+    def _cancel_watchlist_audits(db_session: Session) -> None:
         audits = list(
             db_session.exec(
                 select(RequestAudit)
-                .where(RequestAudit.user_id == user.id)
+                .where(RequestAudit.user_id == user_id)
                 .where(RequestAudit.external_id == rating_key)
             ).all()
         )
@@ -1960,7 +1975,7 @@ async def remove_watchlist_request(
         if not audits and title:
             for candidate in db_session.exec(
                 select(RequestAudit)
-                .where(RequestAudit.user_id == user.id)
+                .where(RequestAudit.user_id == user_id)
                 .where(col(RequestAudit.result).in_(ACTIVE_AUDIT_RESULTS))
             ).all():
                 if _matches_title(candidate.title, title):
@@ -1978,6 +1993,8 @@ async def remove_watchlist_request(
 
         if updated_audits or not preserve_terminal_external_id_audits:
             db_session.commit()
+
+    await run_with_session(session, _cancel_watchlist_audits)
 
     for attr in cache_targets:
         fn = getattr(pulsarr, attr, None)

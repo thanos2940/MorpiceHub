@@ -19,7 +19,7 @@ import contextvars
 import logging
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 from app.config import settings
@@ -892,43 +892,43 @@ async def ensure_pulsarr_user_id(
     pid = await resolve_pulsarr_user_id(user, raise_on_error=raise_on_error)
     if not pid:
         return None
+    from app.db import run_with_session
     from app.models import User as UserModel
 
-    if session is not None:
-        cm = nullcontext(session)
-    elif session_factory is not None:
-        cm = session_factory()
-    else:
-        from app.db import open_session
+    user_id = getattr(user, "id", None)
+    username = getattr(user, "username", "?")
 
-        cm = open_session()
-
-    with cm as db_session:
+    def _persist_pid(db_session: Session) -> str | None:
         try:
-            user.pulsarr_user_id = pid
-            db_user = (
-                db_session.get(UserModel, user.id)
-                if getattr(user, "id", None) is not None
-                else None
-            )
+            db_user = db_session.get(UserModel, user_id) if user_id is not None else None
             if db_user is not None:
                 db_user.pulsarr_user_id = pid
                 db_session.add(db_user)
             else:
+                user.pulsarr_user_id = pid
                 db_session.add(user)
             db_session.commit()
-            return user.pulsarr_user_id
+            return pid
         except Exception as exc:  # noqa: BLE001 - best-effort user resolution
             log.warning(
                 "Could not persist Pulsarr user id for %s: %s",
-                getattr(user, "username", "?"),
+                username,
                 exc,
             )
             try:
                 db_session.rollback()
             except Exception:  # noqa: BLE001
                 pass
-    return None
+            return None
+
+    persisted = await run_with_session(
+        session,
+        _persist_pid,
+        session_factory=session_factory,
+    )
+    if persisted is not None:
+        user.pulsarr_user_id = persisted
+    return persisted
 
 
 pulsarr = PulsarrClient()
