@@ -149,6 +149,7 @@ export const en = {
       openGuide: "Show 1-minute fix",
     },
     readyToHelp: "Ready to help",
+    scrollMore: "Scroll down for more",
     streamTelemetryMaintenance: "Live playback status is paused for maintenance",
   },
   push: {
@@ -1599,6 +1600,7 @@ export const el: typeof en = {
       openGuide: "Δες πώς φτιάχνεται σε 1 λεπτό",
     },
     readyToHelp: "Έτοιμος να βοηθήσω",
+    scrollMore: "Κύλιση προς τα κάτω για περισσότερα",
     streamTelemetryMaintenance: "Η ζωντανή κατάσταση αναπαραγωγής είναι σε συντήρηση",
   },
   push: {

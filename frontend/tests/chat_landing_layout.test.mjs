@@ -114,8 +114,58 @@ test("empty-conversation landing layout docks composer and quick prompts above -
   );
   assert.match(
     chatSrc,
-    /ref=\{landingScrollRef\}[\s\S]*?<div className="mx-auto flex w-full max-w-3xl flex-col gap-3\.5 px-4 pb-11 pt-1\.5 sm:gap-7 sm:px-0 sm:pb-0 sm:pt-0">/,
-    "Mobile landing scroll stack should apply pb-11 (44px) bottom clearance above the -top-7 h-7 (28px) composer gradient fade while preserving sm:pb-0 on desktop",
+    /ref=\{landingScrollRef\}[\s\S]*?<div className="mx-auto flex w-full max-w-3xl flex-col gap-2\.5 px-4 pb-9 pt-0\.5 sm:gap-7 sm:px-0 sm:pb-0 sm:pt-0">/,
+    "Mobile landing scroll stack should apply tightened vertical rhythm and pb-9 (36px) bottom clearance above the -top-7 h-7 (28px) composer gradient fade while preserving sm:pb-0 on desktop",
+  );
+});
+
+test("mobile quick-ask pills render in a single-row ScrollFadeStrip with touch-pan-x and desktop wrapping", () => {
+  assert.match(
+    chatSrc,
+    /<ScrollFadeStrip\s+bleed="dock"\s+data-horizontal-scroll=""\s+className="chat-landing-chips"\s+scrollClassName="[^"]*touch-pan-x[^"]*sm:flex-wrap[^"]*sm:overflow-visible[^"]*"/,
+    "Quick-ask pills should use ScrollFadeStrip with dock bleed, horizontal touch panning, and sm+ wrapping",
+  );
+  assert.match(
+    chatSrc,
+    /min-h-\[44px\] min-w-\[44px\] max-w-full shrink-0 items-center/,
+    "Quick-ask pill buttons should keep shrink-0 and 44x44px minimum tap targets inside the horizontal strip",
+  );
+});
+
+test("StatusCard stream row wraps action button full-width on narrow or scaled viewports and preserves inline sm+ layout", () => {
+  assert.match(
+    chatSrc,
+    /flex flex-wrap items-center gap-x-3\.5 gap-y-2\.5 p-3\.5 sm:gap-y-3 sm:p-4/,
+    "StatusCard stream row should wrap cleanly when space is constrained",
+  );
+  assert.match(
+    chatSrc,
+    /min-w-\[min\(100%,calc\(12\.5rem\*var\(--dt,1\)\)\)\] grow-\[999\] basis-0/,
+    "StatusCard poster and title block should enforce a --dt-aware minimum width before wrapping the action button",
+  );
+  assert.match(
+    chatSrc,
+    /btn min-h-\[44px\] min-w-\[44px\] shrink-0 grow px-4 py-2 text-subhead sm:grow-0/,
+    "StatusCard action button should grow full-width when wrapped on mobile while staying compact on sm+",
+  );
+});
+
+test("mobile landing overflow scroll cue has accessible 44x44px target and bilingual labels", () => {
+  assert.match(
+    chatSrc,
+    /data-landing-scroll-cue=""[\s\S]*?min-h-\[44px\] min-w-\[44px\]/,
+    "Landing scroll cue button should preserve a 44x44px minimum touch target",
+  );
+  assert.match(
+    chatSrc,
+    /aria-label=\{t\("home\.scrollMore"\)\}/,
+    "Landing scroll cue button should use localized home.scrollMore aria-label",
+  );
+  assert.match(i18nSrc, /scrollMore:\s*"Scroll down for more"/, "English home.scrollMore label must exist");
+  assert.match(
+    i18nSrc,
+    /scrollMore:\s*"Κύλιση προς τα κάτω για περισσότερα"/,
+    "Greek home.scrollMore label must exist",
   );
 });
 
