@@ -758,6 +758,184 @@ def test_qbittorrent_auth_cooldown_recovery_via_maintenance_unpause(
     assert transfer_route.call_count == 1
 
 
+def _configure_tautulli_for_root_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tautulli, "base_url", "http://tautulli.test:8181")
+    monkeypatch.setattr(tautulli, "api_key", "tautulli-secret-key")
+    monkeypatch.setattr(tautulli, "_failed_root_lookups", {})
+    tautulli.reset_recovery_state()
+
+
+def _trigger_tautulli_negative_root_cache(as_owner: TestClient) -> None:
+    resp = as_owner.get("/api/status/integrations?force=true")
+    assert resp.status_code == 200
+    assert resp.json()["tautulli"]["reachable"] is False
+    assert resp.json()["tautulli"]["status_code"] == 404
+    assert "http://tautulli.test:8181" in tautulli._failed_root_lookups
+    assert tautulli.breaker.state == "closed"
+
+
+@respx.mock
+def test_tautulli_root_cache_recovery_via_admin_test_and_maintenance_guard(
+    as_owner: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _configure_tautulli_for_root_recovery(monkeypatch)
+
+    allow_redirect = False
+
+    def root_handler(_request: httpx.Request) -> httpx.Response:
+        if allow_redirect:
+            return httpx.Response(302, headers={"location": "/tautulli/"})
+        return httpx.Response(404, text="Not Found")
+
+    respx.get("http://tautulli.test:8181/api/v2").mock(
+        return_value=httpx.Response(404, text="Not Found")
+    )
+    root_route = respx.get("http://tautulli.test:8181/").mock(side_effect=root_handler)
+    subpath_api_route = respx.get("http://tautulli.test:8181/tautulli/api/v2").mock(
+        return_value=httpx.Response(
+            200,
+            json={"response": {"result": "success", "data": "Morpice Plex"}},
+        )
+    )
+
+    _trigger_tautulli_negative_root_cache(as_owner)
+    assert root_route.call_count == 1
+
+    # While negatively cached, a normal forced probe skips root discovery.
+    r_cached = as_owner.get("/api/status/integrations?force=true")
+    assert r_cached.status_code == 200
+    assert r_cached.json()["tautulli"]["reachable"] is False
+    assert r_cached.json()["tautulli"]["status_code"] == 404
+    assert root_route.call_count == 1
+
+    # Manual Test Now clears _failed_root_lookups and discovers the subpath immediately.
+    allow_redirect = True
+    r_test = as_owner.post("/api/admin/integrations/tautulli/test")
+    assert r_test.status_code == 200
+    body = r_test.json()
+    assert body["ok"] is True
+    assert body["reachable"] is True
+    assert body["status_code"] == 200
+    assert tautulli._failed_root_lookups == {}
+    assert tautulli.base_url == "http://tautulli.test:8181/tautulli"
+    assert root_route.call_count == 2
+    assert subpath_api_route.call_count == 1
+
+    # Re-enter negative cache and verify maintenance mode preserves _failed_root_lookups.
+    allow_redirect = False
+    monkeypatch.setattr(tautulli, "base_url", "http://tautulli.test:8181")
+    _trigger_tautulli_negative_root_cache(as_owner)
+    cached_snapshot = dict(tautulli._failed_root_lookups)
+    calls_before_maint = root_route.call_count
+
+    r_maint = as_owner.patch("/api/admin/integrations/tautulli", json={"maintenance": True})
+    assert r_maint.status_code == 200
+    assert tautulli._failed_root_lookups == cached_snapshot
+
+    r_test_maint = as_owner.post("/api/admin/integrations/tautulli/test")
+    assert r_test_maint.status_code == 200
+    assert r_test_maint.json()["maintenance"] is True
+    assert tautulli._failed_root_lookups == cached_snapshot
+    assert root_route.call_count == calls_before_maint
+
+
+@respx.mock
+def test_tautulli_root_cache_recovery_via_reset_breaker(
+    as_owner: TestClient,
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _configure_tautulli_for_root_recovery(monkeypatch)
+
+    allow_redirect = False
+
+    def root_handler(_request: httpx.Request) -> httpx.Response:
+        if allow_redirect:
+            return httpx.Response(302, headers={"location": "/tautulli/"})
+        return httpx.Response(404, text="Not Found")
+
+    respx.get("http://tautulli.test:8181/api/v2").mock(
+        return_value=httpx.Response(404, text="Not Found")
+    )
+    root_route = respx.get("http://tautulli.test:8181/").mock(side_effect=root_handler)
+    subpath_api_route = respx.get("http://tautulli.test:8181/tautulli/api/v2").mock(
+        return_value=httpx.Response(
+            200,
+            json={"response": {"result": "success", "data": "Morpice Plex"}},
+        )
+    )
+
+    _trigger_tautulli_negative_root_cache(as_owner)
+    assert root_route.call_count == 1
+
+    allow_redirect = True
+    r_reset = as_owner.post("/api/admin/integrations/tautulli/reset-breaker")
+    assert r_reset.status_code == 200
+    body = r_reset.json()
+    assert body["ok"] is True
+    assert body["service"] == "tautulli"
+    assert body["status"]["reachable"] is True
+    assert body["status"]["status_code"] == 200
+    assert tautulli._failed_root_lookups == {}
+    assert tautulli.base_url == "http://tautulli.test:8181/tautulli"
+    assert root_route.call_count == 2
+    assert subpath_api_route.call_count == 1
+
+    audits = db.exec(
+        select(SharedMutationAudit).where(SharedMutationAudit.kind == "integration_breaker_reset")
+    ).all()
+    assert len(audits) == 1
+    assert "tautulli" in audits[0].title
+
+
+@respx.mock
+def test_tautulli_root_cache_recovery_via_maintenance_unpause(
+    as_owner: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _configure_tautulli_for_root_recovery(monkeypatch)
+
+    allow_redirect = False
+
+    def root_handler(_request: httpx.Request) -> httpx.Response:
+        if allow_redirect:
+            return httpx.Response(302, headers={"location": "/tautulli/"})
+        return httpx.Response(404, text="Not Found")
+
+    respx.get("http://tautulli.test:8181/api/v2").mock(
+        return_value=httpx.Response(404, text="Not Found")
+    )
+    root_route = respx.get("http://tautulli.test:8181/").mock(side_effect=root_handler)
+    subpath_api_route = respx.get("http://tautulli.test:8181/tautulli/api/v2").mock(
+        return_value=httpx.Response(
+            200,
+            json={"response": {"result": "success", "data": "Morpice Plex"}},
+        )
+    )
+
+    _trigger_tautulli_negative_root_cache(as_owner)
+    cached_snapshot = dict(tautulli._failed_root_lookups)
+
+    r_on = as_owner.patch("/api/admin/integrations/tautulli", json={"maintenance": True})
+    assert r_on.status_code == 200
+    assert tautulli._failed_root_lookups == cached_snapshot
+    assert root_route.call_count == 1
+
+    # Disabling maintenance clears _failed_root_lookups and discovers the subpath immediately.
+    allow_redirect = True
+    r_off = as_owner.patch("/api/admin/integrations/tautulli", json={"maintenance": False})
+    assert r_off.status_code == 200
+    payload = r_off.json()
+    assert payload["maintenance"] is False
+    assert payload["status"]["reachable"] is True
+    assert payload["status"]["status_code"] == 200
+    assert tautulli._failed_root_lookups == {}
+    assert tautulli.base_url == "http://tautulli.test:8181/tautulli"
+    assert root_route.call_count == 2
+    assert subpath_api_route.call_count == 1
+
+
 @respx.mock
 def test_admin_test_clears_service_caches_on_live_probe(
     as_owner: TestClient,

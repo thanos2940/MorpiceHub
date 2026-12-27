@@ -918,6 +918,71 @@ async def test_tautulli_root_discovery_negative_caching(monkeypatch):
     assert len(discovery_calls) == 2
 
 
+async def test_tautulli_reset_recovery_state_clears_negative_root_cache_and_breaker(monkeypatch):
+    now = [2000.0]
+    monkeypatch.setattr(tautulli_module.time, "monotonic", lambda: now[0])
+
+    allow_redirect = [False]
+
+    def handler(req: httpx.Request, _n: int) -> httpx.Response:
+        url = str(req.url).split("?")[0]
+        if url == "http://tautulli.local:8181/api/v2":
+            return httpx.Response(404, text="Not Found")
+        if url == "http://tautulli.local:8181/tautulli/api/v2":
+            return httpx.Response(
+                200,
+                json={"response": {"result": "success", "data": "Living Room Plex"}},
+            )
+        if allow_redirect[0]:
+            return httpx.Response(302, headers={"location": "/tautulli/"})
+        return httpx.Response(302, headers={"location": "https://sso.example.com/login"})
+
+    stub = _RecordingClient(handler)
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    client = TautulliClient()
+    client.base_url = "http://tautulli.local:8181"
+    client.api_key = "TAUTULLI_TEST_KEY"
+
+    # First 404 probes root once and populates the 300s negative cache.
+    with pytest.raises(IntegrationError) as exc1:
+        await client.command("get_server_friendly_name")
+    assert exc1.value.status_code == 404
+    assert "http://tautulli.local:8181" in client._failed_root_lookups
+
+    # Within ROOT_DISCOVERY_NEGATIVE_TTL, a retry skips discovery even after upstream is fixed.
+    allow_redirect[0] = True
+    now[0] += 10.0
+    with pytest.raises(IntegrationError) as exc2:
+        await client.command("get_server_friendly_name")
+    assert exc2.value.status_code == 404
+    discovery_calls = [c for c in stub.calls if c["url"] == "http://tautulli.local:8181"]
+    assert len(discovery_calls) == 1
+
+    # Trip the circuit breaker as well to verify reset_recovery_state resets both.
+    for _ in range(client.breaker.threshold):
+        client.breaker.record_failure()
+    assert client.breaker.is_open is True
+
+    # Calling reset_recovery_state clears both breaker and _failed_root_lookups immediately.
+    client.reset_recovery_state()
+    assert client.breaker.is_open is False
+    assert client.breaker.snapshot()["failures"] == 0
+    assert client._failed_root_lookups == {}
+
+    # Immediate rediscovery succeeds well before ROOT_DISCOVERY_NEGATIVE_TTL expires.
+    now[0] += 1.0
+    result = await client.command("get_server_friendly_name")
+    assert result == "Living Room Plex"
+    assert client.base_url == "http://tautulli.local:8181/tautulli"
+    discovery_calls = [c for c in stub.calls if c["url"] == "http://tautulli.local:8181"]
+    assert len(discovery_calls) == 2
+
+
 async def test_get_plex_libraries_enforces_20s_deadline_and_accepts_caller_deadline(monkeypatch):
     clock = [10_000.0]
     monkeypatch.setattr(base_module.time, "monotonic", lambda: clock[0])
