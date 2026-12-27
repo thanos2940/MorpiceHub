@@ -365,6 +365,7 @@ export interface AutoSearchResult {
   media_type?: string;
   blocked_by_limit?: boolean;
   warning?: string | null;
+  warning_code?: string | null;
   diagnostic?: string | null;
   quota?: UserQuotaSummary | null;
   item?: {

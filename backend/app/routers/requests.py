@@ -2492,6 +2492,28 @@ async def trigger_auto_search(
             message_key = "requests.errors.auto_search_failed"
         monitored_val = bool(res["monitored"]) if "monitored" in res else is_ok
 
+        is_admin = getattr(user, "role", None) in {Role.ADMIN, "admin"}
+        has_warning = bool(res.get("warning") or res.get("warning_code"))
+        if has_warning and not is_admin:
+            if command_sent:
+                message_text = (
+                    "Movie auto-search dispatched."
+                    if media_kind == "movie"
+                    else "Series auto-search dispatched."
+                )
+            else:
+                message_text = (
+                    "Movie is already in the library."
+                    if media_kind == "movie"
+                    else "Series is already in the library."
+                )
+        else:
+            message_text = res.get("message") or (
+                "Movie is monitored and auto-search dispatched."
+                if media_kind == "movie"
+                else "Series is monitored and auto-search dispatched."
+            )
+
         response_payload: dict[str, Any] = {
             # PROJECT.md contract fields
             "status": "success" if is_ok else "error",
@@ -2508,11 +2530,7 @@ async def trigger_auto_search(
             "already_existed": already_existed,
             "has_file": has_file,
             "search_initiated": command_sent,
-            "message": res.get("message") or (
-                "Movie is monitored and auto-search dispatched."
-                if media_kind == "movie"
-                else "Series is monitored and auto-search dispatched."
-            ),
+            "message": message_text,
             "item": {
                 "title": res.get("title") or payload.title,
                 "year": res.get("year") or payload.year,
@@ -2521,10 +2539,13 @@ async def trigger_auto_search(
                 "episode": payload.episode,
             },
         }
-        if res.get("warning"):
-            response_payload["warning"] = res["warning"]
-        if res.get("diagnostic"):
-            response_payload["diagnostic"] = res["diagnostic"]
+        if res.get("warning_code"):
+            response_payload["warning_code"] = res["warning_code"]
+        if is_admin:
+            if res.get("warning"):
+                response_payload["warning"] = res["warning"]
+            if res.get("diagnostic"):
+                response_payload["diagnostic"] = res["diagnostic"]
         return response_payload
     except HTTPException:
         raise

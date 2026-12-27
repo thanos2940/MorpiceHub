@@ -8,7 +8,7 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
-import type { TFunction } from "i18next";
+import type { i18n as I18nInstance, TFunction } from "i18next";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
 import { useAuth } from "../auth";
@@ -38,6 +38,7 @@ import {
   searchMediaCacheKey,
   subscribeApiCache,
   subscribeApiTransport,
+  type AutoSearchResult,
   type GetRequestOptions,
   type LeavingSoonItem,
   type RequestSearchCandidate,
@@ -103,7 +104,7 @@ import {
   type MobileAlertStripSkeletonVariant,
 } from "./requests/MobileAlertStripSkeleton";
 import { StuckBanner, StuckReasonBlock } from "../components/StuckNotice";
-import type { ToastDiagnostic } from "../components/Toast";
+import type { ToastData, ToastDiagnostic } from "../components/Toast";
 import { SnapshotFreshnessNotice } from "../components/SnapshotFreshnessNotice";
 import { useToast } from "../components/ToastProvider";
 
@@ -1249,6 +1250,110 @@ export function canKickstart(item: UserRequestItem): boolean {
   return false;
 }
 
+export function resolveAutoSearchWarningText(
+  warningCode: string | null | undefined,
+  hasRawWarning: boolean,
+  isMonitored: boolean,
+  t: TFunction,
+  i18nInstance: Pick<I18nInstance, "exists">,
+): string {
+  if (warningCode) {
+    const key = `requests.warnings.${warningCode}`;
+    const genericWarning = t("requests.warnings.generic");
+    if (i18nInstance.exists(key)) {
+      return t(key, { defaultValue: genericWarning });
+    }
+    return genericWarning;
+  }
+  if (hasRawWarning) {
+    return t("requests.warnings.generic");
+  }
+  if (!isMonitored) {
+    return t("requests.warnings.monitored_state_update_failed");
+  }
+  return "";
+}
+
+export function buildAutoSearchSuccessToast(params: {
+  id: string;
+  res: AutoSearchResult;
+  mediaType?: string | null;
+  season?: number | null;
+  episode?: number | null;
+  t: TFunction;
+  i18n: Pick<I18nInstance, "exists">;
+  resolveApiMessage: (
+    messageKey: string | null | undefined,
+    fallbackKey: string | null | undefined,
+    fallbackDefault: string,
+    rawMessage?: string | null,
+  ) => string;
+}): ToastData {
+  const { id, res, mediaType, season, episode, t, i18n: i18nInstance, resolveApiMessage } = params;
+  const isCreatedNew = Boolean(
+    res.created_new || (!res.already_existed && res.action?.includes("added")),
+  );
+  const actionLabel =
+    res.command_name === "EpisodeSearch" || episode != null
+      ? t("requests.actions.episodeSearch")
+      : res.command_name === "SeasonSearch" || season != null
+        ? t("requests.actions.seasonSearch")
+        : (res.media_type ?? mediaType) === "movie" || res.command_name === "MoviesSearch"
+          ? t("requests.actions.movieSearch")
+          : t("requests.actions.seriesSearch");
+  const reasonKey = res.reason_code ? `requests.reasons.${res.reason_code}` : null;
+  const fallbackMsg = isCreatedNew
+    ? t("requests.kickstartCreated")
+    : t("requests.kickstartDispatched");
+  const localizedMsg = resolveApiMessage(
+    res.message_key,
+    reasonKey,
+    fallbackMsg,
+    res.message,
+  );
+  const isMonitored = res.monitored !== false;
+  const hasWarning = Boolean(res.warning_code || res.warning);
+
+  if (!isMonitored || hasWarning) {
+    const warningText = resolveAutoSearchWarningText(
+      res.warning_code,
+      Boolean(res.warning),
+      isMonitored,
+      t,
+      i18nInstance,
+    );
+    const toastMessage = warningText
+      ? localizedMsg
+        ? `${localizedMsg} ${warningText}`
+        : warningText
+      : localizedMsg;
+    return {
+      id,
+      type: "error",
+      title: t("requests.kickstartMonitorWarningTitle"),
+      message: toastMessage,
+      actionLabel,
+      monitored: isMonitored,
+      diagnostic: res.diagnostic || res.warning || undefined,
+    };
+  }
+
+  return {
+    id,
+    type: "success",
+    title: isCreatedNew
+      ? t("requests.kickstartCreatedTitle")
+      : t("requests.kickstartExistingTitle"),
+    message: localizedMsg,
+    badge: isCreatedNew
+      ? t("requests.createdNewBadge")
+      : t("requests.existingBadge"),
+    actionLabel,
+    createdNew: isCreatedNew,
+    monitored: true,
+  };
+}
+
 export { formatDegradedServices };
 
 const REQUESTS_MOBILE_ALERT_HINT_KEY = "morpicehub:requests-mobile-alert-hint";
@@ -2168,53 +2273,18 @@ export default function RequestsPage() {
           setQuota(res.quota);
         }
         if (res.ok || res.status === "success") {
-          const isCreatedNew = Boolean(res.created_new || (!res.already_existed && res.action?.includes("added")));
-          const actionLabel =
-            res.command_name === "EpisodeSearch" || episode != null
-              ? t("requests.actions.episodeSearch")
-              : res.command_name === "SeasonSearch" || season != null
-                ? t("requests.actions.seasonSearch")
-                : (res.media_type ?? mediaType) === "movie" || res.command_name === "MoviesSearch"
-                  ? t("requests.actions.movieSearch")
-                  : t("requests.actions.seriesSearch");
-          const reasonKey = res.reason_code ? `requests.reasons.${res.reason_code}` : null;
-          const fallbackMsg = isCreatedNew
-            ? t("requests.kickstartCreated")
-            : t("requests.kickstartDispatched");
-          const localizedMsg = resolveApiMessage(
-            res.message_key,
-            reasonKey,
-            fallbackMsg,
-            res.message,
+          showToast(
+            buildAutoSearchSuccessToast({
+              id: `${Date.now()}-${id}`,
+              res,
+              mediaType,
+              season,
+              episode,
+              t,
+              i18n,
+              resolveApiMessage,
+            }),
           );
-          const isMonitored = res.monitored !== false;
-
-          if (!isMonitored || res.warning) {
-            showToast({
-              id: `${Date.now()}-${id}`,
-              type: "error",
-              title: t("requests.kickstartMonitorWarningTitle"),
-              message: localizedMsg,
-              actionLabel,
-              monitored: isMonitored,
-              diagnostic: res.diagnostic || res.warning || undefined,
-            });
-          } else {
-            showToast({
-              id: `${Date.now()}-${id}`,
-              type: "success",
-              title: isCreatedNew
-                ? t("requests.kickstartCreatedTitle")
-                : t("requests.kickstartExistingTitle"),
-              message: localizedMsg,
-              badge: isCreatedNew
-                ? t("requests.createdNewBadge")
-                : t("requests.existingBadge"),
-              actionLabel,
-              createdNew: isCreatedNew,
-              monitored: true,
-            });
-          }
           haptic();
           startKickstartCooldown(id);
           activatePostKickstartFastPoll();
@@ -2281,7 +2351,7 @@ export default function RequestsPage() {
         setAutoSearchingKeys((prev) => ({ ...prev, [id]: false }));
       }
     },
-    [canRequest, t, resolveApiMessage, startKickstartCooldown, activatePostKickstartFastPoll, fetchMyRequests, showToast, dismissToast],
+    [canRequest, t, i18n, resolveApiMessage, startKickstartCooldown, activatePostKickstartFastPoll, fetchMyRequests, showToast, dismissToast],
   );
 
   const handleCreateRequest = useCallback(
