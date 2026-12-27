@@ -1812,6 +1812,7 @@ const ChatPage = memo(function ChatPage({
       startNewChat();
     } else {
       scrollElementTo(scrollRef.current, { top: 0 });
+      scrollElementTo(landingScrollRef.current, { top: 0 });
     }
   });
 
