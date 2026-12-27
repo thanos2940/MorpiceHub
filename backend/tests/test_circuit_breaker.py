@@ -114,6 +114,42 @@ def test_circuit_breaker_cancel_probe_releases_slot():
     assert cb.try_acquire() == (True, True)
 
 
+def test_circuit_breaker_retry_after_half_open_floor_and_closed_zero():
+    cb = CircuitBreaker(threshold=1, cooldown=60, name="test")
+    assert cb.state == "closed"
+    assert cb.retry_after() == 0
+
+    cb.record_failure()
+    assert cb.state == "open"
+    assert cb.retry_after() > 0
+
+    # Expire cooldown and enter half_open probe -> concurrent rejections get positive backoff floor.
+    cb.opened_at = (cb.opened_at or 0.0) - 61.0
+    assert cb.try_acquire() == (True, True)
+    assert cb.state == "half_open"
+    assert cb.try_acquire() == (False, False)
+    assert cb.retry_after() == 5
+
+    # Small cooldown caps the floor to cooldown (with minimum of 1s).
+    cb_short = CircuitBreaker(threshold=1, cooldown=3, name="short")
+    cb_short.record_failure()
+    cb_short.opened_at = (cb_short.opened_at or 0.0) - 4.0
+    assert cb_short.try_acquire() == (True, True)
+    assert cb_short.retry_after() == 3
+
+    cb_zero = CircuitBreaker(threshold=1, cooldown=0, name="zero")
+    cb_zero.record_failure()
+    assert cb_zero.try_acquire() == (True, True)
+    assert cb_zero.retry_after() == 1
+
+    # When opened_at is None or breaker is closed, retry_after() returns 0.
+    cb.opened_at = None
+    assert cb.retry_after() == 0
+    cb.record_success()
+    assert cb.state == "closed"
+    assert cb.retry_after() == 0
+
+
 @respx.mock
 async def test_service_client_trips_on_5xx_and_fails_fast():
     svc = DummyService()

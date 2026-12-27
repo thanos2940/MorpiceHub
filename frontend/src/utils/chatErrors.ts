@@ -121,7 +121,7 @@ export function resolveConfirmationApiErrorMessage(
 export function parseCooldownSeconds(code?: string): number {
   if (!code) return 0;
   const [base, argument] = code.split(":");
-  if (base === "rate_limited") {
+  if (base === "rate_limited" || base === "assistant_rate_limited") {
     const parsed = Number(argument ?? 0);
     return Number.isFinite(parsed) && parsed > 0 ? Math.ceil(parsed) : 0;
   }
@@ -135,7 +135,11 @@ export function parseCooldownSeconds(code?: string): number {
 export function isCooldownErrorCode(code?: string): boolean {
   if (!code) return false;
   const base = code.split(":")[0];
-  return base === "rate_limited" || base === "assistant_unavailable";
+  return (
+    base === "rate_limited" ||
+    base === "assistant_rate_limited" ||
+    base === "assistant_unavailable"
+  );
 }
 
 export function formatCooldownDuration(seconds: number, language: string): string {

@@ -995,6 +995,19 @@ describe("Chat maintenance messages, confirmation catch Retry-After, and streamC
     await streamChat({ message: "hi", onEvent: (ev) => events.push(ev) });
     assert.deepEqual(events, [{ type: "error", code: "assistant_unreachable" }]);
 
+    // 429 without Retry-After, with Retry-After: 0, or malformed Retry-After -> bare rate_limited
+    for (const [body, headers] of [
+      [JSON.stringify({ detail: "Too many requests" }), { "Content-Type": "application/json" }],
+      [JSON.stringify({ detail: { code: "rate_limited", retry_after: 0 } }), { "Content-Type": "application/json" }],
+      ["rate limited", { "Retry-After": "0" }],
+      ["rate limited", { "Retry-After": "not-a-valid-header" }],
+    ]) {
+      globalThis.fetch = async () => new Response(body, { status: 429, headers });
+      events = [];
+      await streamChat({ message: "hi", onEvent: (ev) => events.push(ev) });
+      assert.deepEqual(events, [{ type: "error", code: "rate_limited" }]);
+    }
+
     // 503 with Retry-After: 0 or malformed header, and 502/504 -> assistant_unreachable
     for (const [status, headers] of [
       [503, { "Retry-After": "0" }],

@@ -13,11 +13,14 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import re
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import UTC
+from email.utils import parsedate_to_datetime
 from typing import Any, Literal
 
 import httpx
@@ -235,6 +238,50 @@ def _extract_error_detail(exc: interactions_errors.APIStatusError) -> str:
         except Exception:
             pass
     return " | ".join(parts)[:600]
+
+
+_MAX_RETRY_AFTER_SECONDS = 3600
+
+
+def _parse_retry_after_header(
+    value: str | None,
+    *,
+    now: float | None = None,
+    max_seconds: int = _MAX_RETRY_AFTER_SECONDS,
+) -> int | None:
+    """Parse an HTTP Retry-After header (delta-seconds or HTTP-date) into positive seconds."""
+    if not isinstance(value, str):
+        return None
+    trimmed = value.strip()
+    if not trimmed:
+        return None
+    if re.fullmatch(r"\d+", trimmed):
+        seconds = int(trimmed)
+        if seconds <= 0:
+            return None
+        return min(seconds, max_seconds)
+    try:
+        dt = parsedate_to_datetime(trimmed)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    now_ts = time.time() if now is None else now
+    delta = dt.timestamp() - now_ts
+    if not math.isfinite(delta) or delta <= 0:
+        return None
+    return min(math.ceil(delta), max_seconds)
+
+
+def _extract_retry_after_seconds(exc: interactions_errors.APIStatusError) -> int | None:
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        return None
+    raw = headers.get("Retry-After")
+    if raw is None:
+        raw = headers.get("retry-after")
+    return _parse_retry_after_header(raw)
 
 
 def _is_model_not_found_error(status_code: int, detail: str) -> bool:
@@ -615,15 +662,22 @@ class GeminiClient:
                     thinking_level=effective_thinking,
                 ):
                     if event.kind == "error":
+                        is_rate_limited = (
+                            event.text == "assistant_rate_limited"
+                            or event.text.startswith("assistant_rate_limited:")
+                        )
                         fallback_reasons = {
-                            "assistant_rate_limited",
                             "assistant_retryable_model_error",
                             "assistant_retryable_timeout",
                         }
-                        if event.text in fallback_reasons:
-                            last_fallback_reason = event.text
-                            if event.text == "assistant_rate_limited":
-                                mapped_error = "assistant_rate_limited"
+                        if is_rate_limited or event.text in fallback_reasons:
+                            last_fallback_reason = (
+                                "assistant_rate_limited"
+                                if is_rate_limited
+                                else event.text
+                            )
+                            if is_rate_limited:
+                                mapped_error = event.text
                             elif event.text == "assistant_retryable_timeout":
                                 mapped_error = "assistant_unreachable"
                             else:
@@ -955,7 +1009,13 @@ class GeminiClient:
                 log.error("Gemini HTTP %s (%s): %s", status_code, model, detail)
 
                 if status_code == 429:
-                    yield Event(kind="error", text="assistant_rate_limited")
+                    retry_after = _extract_retry_after_seconds(exc)
+                    code = (
+                        f"assistant_rate_limited:{retry_after}"
+                        if retry_after is not None and retry_after > 0
+                        else "assistant_rate_limited"
+                    )
+                    yield Event(kind="error", text=code)
                     return
 
                 if _is_google_search_rejection_error(

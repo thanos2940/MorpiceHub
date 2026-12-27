@@ -471,9 +471,13 @@ class CircuitBreaker:
         self._state = "closed"
 
     def retry_after(self) -> int:
-        if self.opened_at is None:
+        if self._state == "closed" or self.opened_at is None:
             return 0
-        return max(0, int(self.cooldown - (time.monotonic() - self.opened_at)))
+        remaining = max(0, int(self.cooldown - (time.monotonic() - self.opened_at)))
+        if self._state == "half_open":
+            probe_floor = max(1, min(5, int(self.cooldown)))
+            return max(remaining, probe_floor)
+        return remaining
 
     def snapshot(self) -> dict[str, Any]:
         """Return structured telemetry for diagnostics endpoints."""

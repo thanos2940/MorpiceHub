@@ -276,6 +276,21 @@ def test_rate_limited_user_gets_429(as_viewer, viewer, db, monkeypatch):
     assert response.json()["detail"]["code"] == "rate_limited"
 
 
+def test_rate_limited_stream_includes_retry_after_header(as_viewer, viewer, db, monkeypatch):
+    from app.agent.loop import record_usage
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "rate_limit_messages_per_hour", 1)
+    record_usage(db, viewer)
+
+    response = as_viewer.post("/api/chat/stream", json={"message": "hi"})
+    assert response.status_code == 429
+    detail = response.json()["detail"]
+    assert detail["code"] == "rate_limited"
+    assert int(detail["retry_after"]) > 0
+    assert response.headers.get("Retry-After") == str(detail["retry_after"])
+
+
 def test_conversation_history_is_scoped_to_its_owner(as_viewer, owner, db, client):
     from app.models import Conversation
     from app.security import COOKIE_NAME, issue_session

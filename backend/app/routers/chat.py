@@ -278,6 +278,7 @@ async def stream_chat(
             raise HTTPException(
                 status.HTTP_429_TOO_MANY_REQUESTS,
                 detail={"code": "rate_limited", "retry_after": wait},
+                headers={"Retry-After": str(wait)},
             )
         ctx_text = _format_request_context(session, user, payload)
         conv_id: int | None = None

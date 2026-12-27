@@ -825,4 +825,258 @@ describe("chat action error classifier and localized recovery", () => {
       globalThis.window.clearInterval = prev.clearInterval;
     }
   });
+
+  it("parseCooldownSeconds and isCooldownErrorCode support assistant_rate_limited:<seconds>", () => {
+    const { parseCooldownSeconds, isCooldownErrorCode } = chatErrorsMod;
+
+    assert.equal(isCooldownErrorCode("assistant_rate_limited"), true);
+    assert.equal(isCooldownErrorCode("assistant_rate_limited:30"), true);
+    assert.equal(isCooldownErrorCode("rate_limited"), true);
+    assert.equal(isCooldownErrorCode("assistant_unavailable:0"), true);
+    assert.equal(isCooldownErrorCode("assistant_error"), false);
+
+    assert.equal(parseCooldownSeconds("assistant_rate_limited"), 0);
+    assert.equal(parseCooldownSeconds("assistant_rate_limited:0"), 0);
+    assert.equal(parseCooldownSeconds("assistant_rate_limited:45"), 45);
+    assert.equal(parseCooldownSeconds("assistant_rate_limited:bad"), 0);
+    assert.equal(parseCooldownSeconds("rate_limited"), 0);
+    assert.equal(parseCooldownSeconds("rate_limited:0"), 0);
+    assert.equal(parseCooldownSeconds("assistant_unavailable:0"), 0);
+  });
+
+  it("ErrorNotice and ConfirmationCard never show cooldown_ready for zero-cooldown errors and transition to cooldown_ready only after positive countdowns in EN and EL", async () => {
+    const { stubDoc, StubHTMLElement } = createStubDom();
+    const prev = {
+      document: globalThis.document,
+      HTMLElement: globalThis.HTMLElement,
+      HTMLIFrameElement: globalThis.HTMLIFrameElement,
+      IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+      fetch: globalThis.fetch,
+      setInterval: globalThis.window.setInterval,
+      clearInterval: globalThis.window.clearInterval,
+      DateNow: Date.now,
+    };
+
+    let fakeNow = 1_700_000_000_000;
+    Date.now = () => fakeNow;
+
+    const activeTimers = new Map();
+    let nextTimerId = 1;
+    globalThis.window.setInterval = (fn) => {
+      const id = nextTimerId++;
+      activeTimers.set(id, fn);
+      return id;
+    };
+    globalThis.window.clearInterval = (id) => {
+      activeTimers.delete(id);
+    };
+
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    globalThis.document = stubDoc;
+    globalThis.HTMLElement = StubHTMLElement;
+    globalThis.HTMLIFrameElement = class extends StubHTMLElement {};
+    globalThis.window.HTMLElement = StubHTMLElement;
+    globalThis.window.HTMLIFrameElement = globalThis.HTMLIFrameElement;
+
+    const { createRoot } = await import("react-dom/client");
+    const { act } = React;
+    const i18n = i18nMod.default;
+    const { ConfirmationCard } = confirmCardsMod;
+    const container = stubDoc.createElement("div");
+    stubDoc.body.appendChild(container);
+    const root = createRoot(container);
+
+    const candidates = [{ rating_key: "rk-1", title: "Dune", year: 2021, media_type: "movie" }];
+
+    try {
+      for (const lng of ["en", "el"]) {
+        apiMod.clearApiCache();
+        globalThis.fetch = async (url) => {
+          if (url.endsWith("/auth/me")) {
+            return jsonResponse({ id: 1, username: "alex", role: "viewer", locale: lng }, 200);
+          }
+          return jsonResponse({}, 200);
+        };
+        await i18n.changeLanguage(lng);
+        const t = i18n.getFixedT(lng);
+        const cooldownReadyText = t("chat.errors.cooldown_ready");
+        const openHelpText = t("chat.errors.openHelp");
+
+        const renderElement = async (el) => {
+          await act(async () => {
+            root.render(
+              React.createElement(
+                I18nextProvider,
+                { i18n },
+                React.createElement(
+                  MemoryRouter,
+                  { initialEntries: ["/"] },
+                  React.createElement(authMod.AuthProvider, { key: lng }, el),
+                ),
+              ),
+            );
+            await flushMicrotasks();
+          });
+        };
+
+        // 1. ErrorNotice with zero-cooldown codes must NEVER render cooldown_ready and must keep Open Help visible.
+        const zeroNoticeCases = [
+          ["rate_limited", t("chat.errors.rate_limited_generic")],
+          ["rate_limited:0", t("chat.errors.rate_limited_generic")],
+          ["assistant_unavailable:0", t("chat.errors.assistant_unavailable_generic")],
+          ["assistant_rate_limited", t("chat.errors.assistant_rate_limited")],
+          ["assistant_rate_limited:0", t("chat.errors.assistant_rate_limited")],
+        ];
+
+        for (const [code, expectedCopy] of zeroNoticeCases) {
+          await renderElement(
+            React.createElement(chatMod.ErrorNotice, { code, onRetry: () => {} }),
+          );
+          const alertEl = findAll(container, (n) => n.getAttribute?.("role") === "alert")[0];
+          assert.ok(alertEl, `Expected alert for ${code} in ${lng}`);
+          assert.ok(
+            alertEl.textContent.includes(expectedCopy),
+            `Expected "${expectedCopy}" for ${code} in ${lng}, got "${alertEl.textContent}"`,
+          );
+          assert.ok(
+            !alertEl.textContent.includes(cooldownReadyText),
+            `Must not render cooldown_ready for zero-cooldown code ${code} in ${lng}`,
+          );
+          assert.ok(
+            alertEl.textContent.includes(openHelpText),
+            `Expected Open Help link for ${code} in ${lng}`,
+          );
+        }
+
+        // 2. ConfirmationCard with zero-cooldown codes must NEVER render cooldown_ready.
+        const zeroConfirmCases = [
+          ["rate_limited", t("chat.errors.confirm_rate_limited")],
+          ["rate_limited:0", t("chat.errors.confirm_rate_limited")],
+          ["assistant_unavailable:0", t("chat.errors.assistant_unavailable_generic")],
+          ["assistant_rate_limited", t("chat.errors.assistant_rate_limited")],
+          ["assistant_rate_limited:0", t("chat.errors.assistant_rate_limited")],
+        ];
+
+        for (const [errorCode, expectedCopy] of zeroConfirmCases) {
+          await renderElement(
+            React.createElement(ConfirmationCard, {
+              confirmation: {
+                token: `tok-${errorCode}`,
+                kind: "request_media",
+                candidates,
+                state: "pending",
+                errorCode,
+              },
+              username: "alex",
+              onConfirm: () => {},
+              onCancel: () => {},
+            }),
+          );
+          const alertEl = findAll(container, (n) => n.getAttribute?.("role") === "alert")[0];
+          assert.ok(alertEl, `Expected confirmation alert for ${errorCode} in ${lng}`);
+          assert.ok(
+            alertEl.textContent.includes(expectedCopy),
+            `Expected "${expectedCopy}" for confirmation ${errorCode} in ${lng}, got "${alertEl.textContent}"`,
+          );
+          assert.ok(
+            !alertEl.textContent.includes(cooldownReadyText),
+            `ConfirmationCard must not render cooldown_ready for ${errorCode} in ${lng}`,
+          );
+        }
+
+        // 3. ErrorNotice positive countdown (assistant_rate_limited:5) disables Retry, then shows cooldown_ready with Retry enabled at 0.
+        activeTimers.clear();
+        await renderElement(
+          React.createElement(chatMod.ErrorNotice, {
+            code: "assistant_rate_limited:5",
+            onRetry: () => {},
+          }),
+        );
+        let alertEl = findAll(container, (n) => n.getAttribute?.("role") === "alert")[0];
+        const expectedCountdown = t("chat.errors.assistant_rate_limited_countdown", {
+          time: chatErrorsMod.formatCooldownDuration(5, lng),
+        });
+        assert.ok(
+          alertEl.textContent.includes(expectedCountdown),
+          `Expected assistant_rate_limited_countdown in ${lng}, got "${alertEl.textContent}"`,
+        );
+        let retryBtn = findAll(container, (n) => n.tagName === "BUTTON")[0];
+        assert.notEqual(
+          retryBtn.getAttribute("disabled"),
+          null,
+          `Retry must be disabled during countdown in ${lng}`,
+        );
+
+        // Advance time past deadline and invoke active interval callback.
+        fakeNow += 6_000;
+        await act(async () => {
+          for (const fn of [...activeTimers.values()]) fn();
+          await flushMicrotasks();
+        });
+
+        alertEl = findAll(container, (n) => n.getAttribute?.("role") === "alert")[0];
+        assert.ok(
+          alertEl.textContent.includes(cooldownReadyText),
+          `Expected cooldown_ready after positive countdown finishes in ${lng}`,
+        );
+        retryBtn = findAll(container, (n) => n.tagName === "BUTTON")[0];
+        assert.equal(
+          retryBtn.getAttribute("disabled"),
+          null,
+          `Retry must be re-enabled after positive countdown finishes in ${lng}`,
+        );
+
+        // 4. ConfirmationCard positive countdown (assistant_unavailable:5) transitions to cooldown_ready and re-enables Retry at 0.
+        activeTimers.clear();
+        await renderElement(
+          React.createElement(ConfirmationCard, {
+            confirmation: {
+              token: "tok-countdown",
+              kind: "request_media",
+              candidates,
+              state: "pending",
+              errorCode: "assistant_unavailable:5",
+            },
+            username: "alex",
+            onConfirm: () => {},
+            onCancel: () => {},
+          }),
+        );
+        alertEl = findAll(container, (n) => n.getAttribute?.("role") === "alert")[0];
+        assert.ok(
+          alertEl.textContent.includes(t("chat.errors.assistant_unavailable", { seconds: 5 })),
+          `Expected assistant_unavailable countdown in ${lng}`,
+        );
+        let confirmRetryBtn = findAll(alertEl, (n) => n.tagName === "BUTTON")[0];
+        assert.notEqual(confirmRetryBtn.getAttribute("disabled"), null);
+
+        fakeNow += 6_000;
+        await act(async () => {
+          for (const fn of [...activeTimers.values()]) fn();
+          await flushMicrotasks();
+        });
+
+        alertEl = findAll(container, (n) => n.getAttribute?.("role") === "alert")[0];
+        assert.ok(
+          alertEl.textContent.includes(cooldownReadyText),
+          `Expected ConfirmationCard cooldown_ready after positive countdown in ${lng}`,
+        );
+        confirmRetryBtn = findAll(alertEl, (n) => n.tagName === "BUTTON")[0];
+        assert.equal(confirmRetryBtn.getAttribute("disabled"), null);
+      }
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      await i18n.changeLanguage("en");
+      Date.now = prev.DateNow;
+      globalThis.document = prev.document;
+      globalThis.HTMLElement = prev.HTMLElement;
+      globalThis.HTMLIFrameElement = prev.HTMLIFrameElement;
+      globalThis.IS_REACT_ACT_ENVIRONMENT = prev.IS_REACT_ACT_ENVIRONMENT;
+      globalThis.fetch = prev.fetch;
+      globalThis.window.setInterval = prev.setInterval;
+      globalThis.window.clearInterval = prev.clearInterval;
+    }
+  });
 });

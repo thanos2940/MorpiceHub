@@ -139,11 +139,16 @@ function ConfirmationErrorNotice({
       remainingSeconds > 0
         ? t("chat.errors.rate_limited_countdown", { time: countdownLabel })
         : t("chat.errors.confirm_rate_limited");
+  } else if (base === "assistant_rate_limited") {
+    text =
+      remainingSeconds > 0
+        ? t("chat.errors.assistant_rate_limited_countdown", { time: countdownLabel })
+        : t("chat.errors.assistant_rate_limited");
   } else if (base === "assistant_unavailable") {
     text =
       remainingSeconds > 0
         ? t("chat.errors.assistant_unavailable", { seconds: remainingSeconds })
-        : t("chat.errors.cooldown_ready");
+        : t("chat.errors.assistant_unavailable_generic");
   } else if (base === "unauthorized") {
     text = sessionExpired
       ? t("chat.errors.unauthorized")
@@ -314,15 +319,25 @@ export function ConfirmationCard({
     () => (isCooldown ? parseCooldownSeconds(confirmation.errorCode) : 0),
     [confirmation.errorCode, isCooldown],
   );
-  const [remainingSeconds, setRemainingSeconds] = useState(initialCooldownSeconds);
+  const [cooldownState, setCooldownState] = useState(() => ({
+    code: confirmation.errorCode,
+    remaining: initialCooldownSeconds,
+  }));
+  const remainingSeconds =
+    cooldownState.code === confirmation.errorCode
+      ? cooldownState.remaining
+      : initialCooldownSeconds;
 
   useEffect(() => {
-    setRemainingSeconds(initialCooldownSeconds);
+    setCooldownState({
+      code: confirmation.errorCode,
+      remaining: initialCooldownSeconds,
+    });
     if (initialCooldownSeconds <= 0) return;
     const deadline = Date.now() + initialCooldownSeconds * 1000;
     const timer = window.setInterval(() => {
       const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
-      setRemainingSeconds(left);
+      setCooldownState({ code: confirmation.errorCode, remaining: left });
       if (left <= 0) {
         window.clearInterval(timer);
       }

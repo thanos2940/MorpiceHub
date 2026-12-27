@@ -1498,3 +1498,132 @@ async def test_gemini_aclose_suppresses_close_exception_and_resets_state(gemini_
     assert gemini_client._loop is None
 
 
+def test_parse_retry_after_header_handles_delta_date_cap_and_malformed():
+    from app.agent.gemini import _parse_retry_after_header
+
+    now = 1_792_567_680.0  # Wed, 21 Oct 2026 07:28:00 GMT
+    assert _parse_retry_after_header("45", now=now) == 45
+    assert _parse_retry_after_header(" 120 ", now=now) == 120
+    assert _parse_retry_after_header("99999", now=now) == 3600
+    assert _parse_retry_after_header("Wed, 21 Oct 2026 07:28:35 GMT", now=now) == 35
+    assert _parse_retry_after_header("Thu, 22 Oct 2026 07:28:00 GMT", now=now) == 3600
+
+    # Zero, past, negative, fractional, empty, and malformed values return None.
+    for bad in (
+        None,
+        "",
+        "   ",
+        "0",
+        "-10",
+        "+10",
+        "12.5",
+        "not-a-date",
+        "Wed, 21 Oct 2026 07:27:00 GMT",
+        "Wed, 21 Oct 2026 07:28:00 GMT",
+    ):
+        assert _parse_retry_after_header(bad, now=now) is None
+
+
+@respx.mock
+async def test_gemini_429_forwards_retry_after_and_preserves_model_failover(
+    gemini_client, monkeypatch
+):
+    from datetime import UTC, datetime, timedelta
+    from email.utils import format_datetime
+
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    breaker.reset()
+
+    # 1. Primary returns 429 with Retry-After, fallback succeeds -> failover works, no breaker failure.
+    route = respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(429, json={"error": "quota"}, headers={"Retry-After": "42"}),
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_ok"}',
+                    '{"event_type":"step.delta","index":0,"delta":{"text":"Recovered"}}',
+                    '{"event_type":"interaction.completed","interaction":'
+                    '{"id":"int_ok","status":"completed","steps":[]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+    events = await collect(gemini_client, user_input="hi")
+    assert route.call_count == 2
+    assert events[-1].kind == "complete"
+    assert events[-1].result.text == "Recovered"
+    assert breaker.failures == 0
+
+    # 2. All models return 429 with delta-seconds Retry-After -> emits assistant_rate_limited:<seconds>.
+    breaker.reset()
+    calls_before = route.call_count
+    route.mock(
+        side_effect=[
+            httpx.Response(429, json={"error": "quota"}, headers={"Retry-After": "45"}),
+            httpx.Response(429, json={"error": "quota"}, headers={"Retry-After": "30"}),
+        ]
+    )
+    events = await collect(gemini_client, user_input="hi")
+    assert route.call_count == calls_before + 2
+    assert events[-1].kind == "error"
+    assert events[-1].text == "assistant_rate_limited:30"
+    assert breaker.failures == 1
+
+    # 3. Single model with HTTP-date Retry-After -> emits positive assistant_rate_limited:<seconds>.
+    breaker.reset()
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary"])
+    future_http_date = format_datetime(
+        datetime.now(UTC) + timedelta(seconds=25), usegmt=True
+    )
+    respx.post(ENDPOINT).mock(
+        return_value=httpx.Response(
+            429, json={"error": "quota"}, headers={"Retry-After": future_http_date}
+        )
+    )
+    events = await collect(gemini_client, user_input="hi")
+    assert events[-1].kind == "error"
+    assert events[-1].text.startswith("assistant_rate_limited:")
+    parsed_secs = int(events[-1].text.split(":", 1)[1])
+    assert 20 <= parsed_secs <= 30
+
+    # 4. Malformed or zero Retry-After -> falls back to bare assistant_rate_limited.
+    for bad_header in ("0", "garbage", "-5"):
+        breaker.reset()
+        respx.post(ENDPOINT).mock(
+            return_value=httpx.Response(
+                429, json={"error": "quota"}, headers={"Retry-After": bad_header}
+            )
+        )
+        events = await collect(gemini_client, user_input="hi")
+        assert events[-1].kind == "error"
+        assert events[-1].text == "assistant_rate_limited"
+
+
+async def test_gemini_half_open_concurrent_rejection_emits_positive_backoff(
+    gemini_client, monkeypatch
+):
+    from app.agent.gemini import breaker
+
+    breaker.reset()
+    monkeypatch.setattr(breaker, "threshold", 1)
+    monkeypatch.setattr(breaker, "cooldown", 60)
+    breaker.record_failure()
+    breaker.opened_at = (breaker.opened_at or 0.0) - 61.0
+    assert breaker.try_acquire() == (True, True)
+    assert breaker.state == "half_open"
+
+    try:
+        events = await collect(gemini_client, user_input="hi")
+        assert len(events) == 1
+        assert events[0].kind == "error"
+        assert events[0].text.startswith("assistant_unavailable:")
+        retry_secs = int(events[0].text.split(":", 1)[1])
+        assert retry_secs > 0
+    finally:
+        breaker.reset()
+
+
