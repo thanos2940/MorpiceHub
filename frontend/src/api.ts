@@ -331,6 +331,9 @@ export interface RequestSearchCandidate {
   thumb: string | null;
   summary: string;
   guid?: string;
+  existing_status?: "completed" | "downloading" | "importing" | "queued" | "stuck" | "held" | null;
+  held_reason?: "quota_exceeded" | "watchlist_cap" | "pending_approval" | null;
+  available_on_server?: boolean;
 }
 
 export interface AutoSearchPayload {

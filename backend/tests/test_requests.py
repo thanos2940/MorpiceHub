@@ -151,6 +151,170 @@ def test_search_media(client: TestClient, linked_viewer: User, stub_plex_discove
     assert len(candidates) == 1
     assert candidates[0]["title"] == "Dune: Part Two"
     assert candidates[0]["rating_key"] == "rk-dune-2"
+    assert candidates[0]["existing_status"] is None
+    assert candidates[0]["held_reason"] is None
+    assert candidates[0]["available_on_server"] is False
+
+
+def test_search_media_enriches_server_availability_history_and_held_state(
+    client: TestClient,
+    linked_viewer: User,
+    db: Session,
+    monkeypatch,
+):
+    from app.integrations.pulsarr import pulsarr
+
+    linked_viewer.pulsarr_user_id = "pulsarr-u-1"
+    db.add(linked_viewer)
+    # Create 55 historical requests so the oldest one is beyond page 1 (limit=50)
+    for i in range(55):
+        db.add(
+            RequestAudit(
+                user_id=linked_viewer.id,
+                media_type="movie",
+                title=f"Older Movie {i}",
+                external_id=f"rk-older-{i}",
+                backend="pulsarr",
+                result="submitted",
+                detail=json.dumps({"year": 2020}),
+            )
+        )
+    # Add a cancelled audit that must NOT show as existing_status
+    db.add(
+        RequestAudit(
+            user_id=linked_viewer.id,
+            media_type="movie",
+            title="Cancelled Dune",
+            external_id="rk-cancelled-dune",
+            backend="pulsarr",
+            result="cancelled",
+            detail=json.dumps({"year": 2021}),
+        )
+    )
+    db.commit()
+
+    async def fake_search(query, user_token=None, *, media_type=None, limit=10):
+        return [
+            {
+                "title": "Dune: Part Two",
+                "year": 2024,
+                "media_type": "movie",
+                "rating_key": "rk-dune-2",
+                "guid": "plex://movie/dune2",
+                "summary": "On Plex",
+                "thumb": None,
+            },
+            {
+                "title": "Dune: Prophecy",
+                "year": 2024,
+                "media_type": "show",
+                "rating_key": "rk-dune-prophecy",
+                "guid": "plex://show/prophecy",
+                "summary": "Held by quota",
+                "thumb": None,
+            },
+            {
+                "title": "Older Movie 0",
+                "year": 2020,
+                "media_type": "movie",
+                "rating_key": "rk-older-0",
+                "guid": "plex://movie/older0",
+                "summary": "Beyond page 1",
+                "thumb": None,
+            },
+            {
+                "title": "Cancelled Dune",
+                "year": 2021,
+                "media_type": "movie",
+                "rating_key": "rk-cancelled-dune",
+                "guid": "plex://movie/cancelled",
+                "summary": "Cancelled",
+                "thumb": None,
+            },
+        ]
+
+    async def fake_radarr_movies():
+        return [{"title": "Dune: Part Two", "year": 2024, "hasFile": True, "monitored": True}]
+
+    async def fake_pulsarr_limit(pid):
+        return {
+            "movie": {"used": 1, "limit": 5, "exceeded": False},
+            "show": {"used": 3, "limit": 3, "exceeded": True},
+            "any_exceeded": True,
+            "pending_items": [
+                {
+                    "title": "Dune: Prophecy",
+                    "year": 2024,
+                    "media_type": "show",
+                    "rating_key": "rk-dune-prophecy",
+                    "status": "quota_exceeded",
+                }
+            ],
+            "watchlist_items": [],
+        }
+
+    monkeypatch.setattr(plex_discover, "search", fake_search)
+    monkeypatch.setattr(radarr, "_configured_override", True, raising=False)
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_library_movies", fake_radarr_movies)
+    monkeypatch.setattr(type(pulsarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", fake_pulsarr_limit)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post("/api/requests/search", json={"query": "Dune"})
+    assert resp.status_code == 200
+    data = resp.json()
+    by_rk = {c["rating_key"]: c for c in data["candidates"]}
+
+    assert by_rk["rk-dune-2"]["available_on_server"] is True
+    assert by_rk["rk-dune-2"]["existing_status"] == "completed"
+    assert by_rk["rk-dune-2"]["held_reason"] is None
+
+    assert by_rk["rk-dune-prophecy"]["available_on_server"] is False
+    assert by_rk["rk-dune-prophecy"]["existing_status"] == "held"
+    assert by_rk["rk-dune-prophecy"]["held_reason"] == "quota_exceeded"
+
+    assert by_rk["rk-older-0"]["available_on_server"] is False
+    assert by_rk["rk-older-0"]["existing_status"] == "queued"
+    assert by_rk["rk-older-0"]["held_reason"] is None
+
+    assert by_rk["rk-cancelled-dune"]["available_on_server"] is False
+    assert by_rk["rk-cancelled-dune"]["existing_status"] is None
+    assert by_rk["rk-cancelled-dune"]["held_reason"] is None
+
+
+def test_search_media_degrades_gracefully_when_enrichment_fails_or_in_maintenance(
+    client: TestClient,
+    linked_viewer: User,
+    db: Session,
+    stub_plex_discover,
+    monkeypatch,
+):
+    from app.integrations.pulsarr import pulsarr
+
+    linked_viewer.pulsarr_user_id = "pulsarr-u-2"
+    db.add(linked_viewer)
+    db.commit()
+
+    async def failing_radarr_movies():
+        raise IntegrationError("radarr", "Radarr offline")
+
+    async def maintenance_pulsarr_limit(pid):
+        raise ServiceMaintenanceError("pulsarr")
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_library_movies", failing_radarr_movies)
+    monkeypatch.setattr(type(pulsarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", maintenance_pulsarr_limit)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post("/api/requests/search", json={"query": "Dune", "media_type": "movie"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert len(data["candidates"]) == 1
+    assert data["candidates"][0]["title"] == "Dune: Part Two"
+    assert "radarr" in data["degraded"]
+    assert "pulsarr" in data["maintenance"]
 
 
 def test_create_request(client: TestClient, linked_viewer: User, db: Session, stub_plex_discover):
