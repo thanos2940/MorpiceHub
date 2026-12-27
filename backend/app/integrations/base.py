@@ -913,6 +913,10 @@ class ServiceClient:
         """Return True when configured, not in maintenance, and circuit breaker is not open."""
         return self.unavailable_reason() is None
 
+    def has_active_recovery_state(self) -> bool:
+        """Return True when transient circuit-breaker failure state is active."""
+        return self.breaker.state != "closed" or self.breaker.failures > 0
+
     def reset_recovery_state(self) -> None:
         """Reset transient failure/backoff state before an operator-triggered recovery probe."""
         self.breaker.reset()

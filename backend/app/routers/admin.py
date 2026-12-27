@@ -20,6 +20,7 @@ from app.integrations.base import (
     IntegrationError,
     ServiceMaintenanceError,
     clear_service_caches,
+    is_service_in_maintenance,
     set_service_maintenance,
 )
 from app.integrations.pulsarr import pulsarr
@@ -405,10 +406,41 @@ async def admin_overview(
     }
 
 
+async def _audit_integration_recovery_reset(
+    *,
+    admin: User,
+    service: str,
+    previous: dict[str, Any],
+    source: Literal["integration_test", "reset_breaker"],
+) -> None:
+    """Persist a SharedMutationAudit entry for an integration recovery reset."""
+    if admin.id is None:
+        return
+    audit = SharedMutationAudit(
+        user_id=admin.id,
+        kind="integration_breaker_reset",
+        title=f"{service} circuit breaker reset",
+        detail_json=json.dumps(
+            {
+                "service": service,
+                "previous_state": previous["state"],
+                "previous_failures": previous["failures"],
+                "source": source,
+            }
+        ),
+    )
+
+    def _record_breaker_reset(session: Session) -> None:
+        session.add(audit)
+        session.commit()
+
+    await run_db(_record_breaker_reset)
+
+
 @router.post("/integrations/{service}/test")
 async def admin_test_integration(
     service: str,
-    _: User = Depends(require_admin),
+    admin: User = Depends(require_admin),
 ) -> dict[str, Any]:
     """Run an on-demand live probe for a single integration and refresh its cache."""
     key = service.strip().lower()
@@ -418,7 +450,22 @@ async def admin_test_integration(
             error_code="unknown_integration",
             detail=f"Unknown integration: {service}",
         )
-    result = await probe_single_integration(key, reset_breaker=True)
+
+    client = INTEGRATION_CLIENTS[key]
+    if not is_service_in_maintenance(key):
+        previous = client.breaker.snapshot()
+        had_recovery_state = client.has_active_recovery_state()
+        client.reset_recovery_state()
+        clear_service_caches(key, client)
+        if had_recovery_state:
+            await _audit_integration_recovery_reset(
+                admin=admin,
+                service=key,
+                previous=previous,
+                source="integration_test",
+            )
+
+    result = await probe_single_integration(key)
     return {"ok": True, "service": key, **result}
 
 
@@ -441,24 +488,12 @@ async def admin_reset_integration_breaker(
     client.reset_recovery_state()
     clear_service_caches(key, client)
 
-    if admin.id is not None:
-        audit = SharedMutationAudit(
-            user_id=admin.id,
-            kind="integration_breaker_reset",
-            title=f"{key} circuit breaker reset",
-            detail_json=json.dumps(
-                {
-                    "service": key,
-                    "previous_state": previous["state"],
-                    "previous_failures": previous["failures"],
-                }
-            ),
-        )
-        def _record_breaker_reset(session: Session) -> None:
-            session.add(audit)
-            session.commit()
-
-        await run_db(_record_breaker_reset)
+    await _audit_integration_recovery_reset(
+        admin=admin,
+        service=key,
+        previous=previous,
+        source="reset_breaker",
+    )
 
     fresh_status = await probe_single_integration(key)
     return {
