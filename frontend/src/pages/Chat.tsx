@@ -1022,7 +1022,6 @@ const ChatPage = memo(function ChatPage({
     begin: beginRequest,
     abort: abortRequest,
     isCurrent: isCurrentRequest,
-    getEpoch: getRequestEpoch,
     finish: finishRequest,
   } = useChatRequestLifecycle();
   const isDesktop = useIsDesktop();
@@ -1166,6 +1165,11 @@ const ChatPage = memo(function ChatPage({
   pendingImageRef.current = pendingImage;
   const conversationIdRef = useRef(conversationId);
   conversationIdRef.current = conversationId;
+  // Monotonic counter incremented only when the active thread context changes
+  // (reset, conversation switch, forceNew send, or restoring a deleted thread).
+  // Kept separate from the stream request epoch so same-thread follow-ups do
+  // not mark in-flight confirmations or cancellations as stale.
+  const threadEpochRef = useRef(0);
   const attachedStreamRef = useRef<PlaybackSession | null>(attachedStream);
   attachedStreamRef.current = attachedStream;
   const activeSessionRef = useRef<PlaybackSession | null>(activeSession);
@@ -1732,6 +1736,7 @@ const ChatPage = memo(function ChatPage({
   }, []);
 
   const resetChatLocal = useCallback(() => {
+    threadEpochRef.current += 1;
     abortRequest();
     cancelScheduledTextFlush();
     cancelPendingScrollUi();
@@ -2034,6 +2039,7 @@ const ChatPage = memo(function ChatPage({
       setThreadLoadError(null);
 
       if (forceNew) {
+        threadEpochRef.current += 1;
         resetPaginationState();
         cancelScheduledTextFlush();
         pendingTextRef.current = null;
@@ -2389,6 +2395,7 @@ const ChatPage = memo(function ChatPage({
   }, [reconcileConfirmation]);
 
   const openConversation = useCallback(async (id: number) => {
+    threadEpochRef.current += 1;
     clearReconcilingConfirmations();
     pendingSubtitleContextRef.current = null;
     pendingDraftRef.current = null;
@@ -2772,6 +2779,7 @@ const ChatPage = memo(function ChatPage({
           conversationIdRef.current === null &&
           messagesRef.current.length === 0
         ) {
+          threadEpochRef.current += 1;
           conversationIdRef.current = pending.previousConversationId;
           setConversationId(pending.previousConversationId);
           setHasMoreMessages(pending.previousHasMoreMessages);
@@ -2902,13 +2910,14 @@ const ChatPage = memo(function ChatPage({
       if (!targetConfirm) return;
 
       const snapshotConversationId = conversationIdRef.current;
-      const snapshotEpoch = getRequestEpoch();
+      const snapshotThreadEpoch = threadEpochRef.current;
       const isStaleContext = () =>
         isConfirmationContextStale({
           mounted: mountedRef.current,
           snapshotConversationId,
           currentConversationId: conversationIdRef.current,
-          isEpochCurrent: isCurrentRequest(snapshotEpoch),
+          snapshotThreadEpoch,
+          currentThreadEpoch: threadEpochRef.current,
         });
 
       setMessages((current) =>
@@ -3083,7 +3092,7 @@ const ChatPage = memo(function ChatPage({
         );
       }
     },
-    [getRequestEpoch, isBusy, isCurrentRequest, notifyOfflineAction, reconcileConfirmation, stopReconcilingToken, t],
+    [isBusy, notifyOfflineAction, reconcileConfirmation, stopReconcilingToken, t],
   );
 
   const checkConfirmationStatus = useCallback(
@@ -3146,7 +3155,7 @@ const ChatPage = memo(function ChatPage({
         return;
       }
       const snapshotConversationId = conversationIdRef.current;
-      const snapshotEpoch = getRequestEpoch();
+      const snapshotThreadEpoch = threadEpochRef.current;
       stopReconcilingToken(token);
       setMessages((current) =>
       current.map((m) =>
@@ -3175,7 +3184,8 @@ const ChatPage = memo(function ChatPage({
           mounted: mountedRef.current,
           snapshotConversationId,
           currentConversationId: conversationIdRef.current,
-          isEpochCurrent: isCurrentRequest(snapshotEpoch),
+          snapshotThreadEpoch,
+          currentThreadEpoch: threadEpochRef.current,
         })
       ) {
         return;
@@ -3206,7 +3216,7 @@ const ChatPage = memo(function ChatPage({
     } catch {
       /* keep local cancelled state so the card stays dismissed */
     }
-  }, [getRequestEpoch, isBusy, isCurrentRequest, notifyOfflineAction, stopReconcilingToken]);
+  }, [isBusy, notifyOfflineAction, stopReconcilingToken]);
 
   const isLandingVisible =
     !loadingConversation && threadLoadError === null && messages.length === 0;

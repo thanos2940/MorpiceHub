@@ -118,16 +118,21 @@ export function collectReconcilingConfirmations(
  * True when an in-flight confirmation resolution no longer belongs to the
  * active mounted thread (e.g. user switched conversations, started a new chat,
  * or navigated away before `api.confirm` settled).
+ *
+ * Uses the monotonic thread epoch (which advances only on thread switches or
+ * resets) rather than the chat stream request epoch, so sending a follow-up
+ * message in the same thread does not invalidate an in-flight confirmation.
  */
 export function isConfirmationContextStale(params: {
   mounted: boolean;
   snapshotConversationId: number | null;
   currentConversationId: number | null;
-  isEpochCurrent: boolean;
+  snapshotThreadEpoch: number;
+  currentThreadEpoch: number;
 }): boolean {
   return (
     !params.mounted ||
-    !params.isEpochCurrent ||
+    params.currentThreadEpoch !== params.snapshotThreadEpoch ||
     params.currentConversationId !== params.snapshotConversationId
   );
 }
