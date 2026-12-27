@@ -33,6 +33,7 @@ from app.integrations.base import (
     format_service_unavailable_reason,
     is_service_in_maintenance,
     log_integration_failure,
+    scoped_request_deadline,
 )
 from app.integrations.maintainerr import maintainerr
 from app.integrations.omnisub import omnisub
@@ -552,10 +553,17 @@ async def _analyze_playback_checkup_rows(rows: list[dict[str, Any]] | None) -> d
     return None
 
 
+# Shared deadline for GET /status/playback-checkup spanning Tautulli history
+# fetch and parallel stream-data lookups. Strictly under frontend
+# MULTI_STEP_READ_TIMEOUT_MS (25s) with transport headroom.
+PLAYBACK_CHECKUP_DEADLINE_SECONDS = 18.0
+
+
 @async_ttl_cache(ttl=TTL_METADATA, service="tautulli")
 async def _compute_playback_checkup(tautulli_user_id: str) -> dict | None:
-    rows = await tautulli.get_user_history(tautulli_user_id, length=10, grouping=0)
-    return await _analyze_playback_checkup_rows(rows)
+    with scoped_request_deadline(PLAYBACK_CHECKUP_DEADLINE_SECONDS):
+        rows = await tautulli.get_user_history(tautulli_user_id, length=10, grouping=0)
+        return await _analyze_playback_checkup_rows(rows)
 
 
 @router.get("/playback-checkup")

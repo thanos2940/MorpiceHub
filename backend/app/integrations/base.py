@@ -100,6 +100,14 @@ _request_deadline_var: contextvars.ContextVar[float | None] = contextvars.Contex
 )
 
 
+def effective_request_deadline(deadline: float | None = None) -> float | None:
+    """Return the tighter (earlier) of `deadline` and any active scoped deadline."""
+    ctx_deadline = _request_deadline_var.get()
+    if deadline is not None and ctx_deadline is not None:
+        return min(deadline, ctx_deadline)
+    return deadline if deadline is not None else ctx_deadline
+
+
 @contextmanager
 def scoped_request_deadline(seconds: float) -> Iterator[float]:
     """Scope a shared monotonic deadline in `_request_deadline_var`.
@@ -947,6 +955,7 @@ class ServiceClient:
         record_read_timeout_failure: bool = True,
         **kwargs,
     ) -> httpx.Response:
+        deadline = effective_request_deadline(deadline)
         if deadline is not None and deadline - time.monotonic() <= 0:
             raise httpx.TimeoutException("request deadline exceeded")
 
@@ -1031,11 +1040,7 @@ class ServiceClient:
         merged = {**self._headers(), **(headers or {})}
         body = json if json is not None else json_body
 
-        ctx_deadline = _request_deadline_var.get()
-        if deadline is not None and ctx_deadline is not None:
-            effective_deadline: float | None = min(deadline, ctx_deadline)
-        else:
-            effective_deadline = deadline if deadline is not None else ctx_deadline
+        effective_deadline = effective_request_deadline(deadline)
 
         try:
             response = await self._send(
