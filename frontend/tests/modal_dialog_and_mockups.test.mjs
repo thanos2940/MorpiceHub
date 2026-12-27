@@ -82,6 +82,54 @@ test("DeviceFrame portals lightbox, separates backdrop, names dialog, and encaps
   );
 });
 
+test("DeviceFrame lightbox applies horizontal safe-area insets and renders close button in an in-flow header row", () => {
+  const src = fs.readFileSync("./src/components/DeviceFrame.tsx", "utf-8");
+
+  // Backdrop applies all four safe-area insets (top, bottom, left, right) without bare p-4
+  const portalWrapperMatch = src.match(/createPortal\(\s*<div className="([^"]+)">/);
+  assert.ok(portalWrapperMatch, "DeviceFrame must render a lightbox portal wrapper div");
+  const portalWrapperClass = portalWrapperMatch[1];
+  assert.match(portalWrapperClass, /pt-\[max\(16px,var\(--safe-top\)\)\]/);
+  assert.match(portalWrapperClass, /pb-\[max\(16px,var\(--safe-bottom\)\)\]/);
+  assert.match(portalWrapperClass, /pl-\[max\(16px,var\(--safe-left\)\)\]/);
+  assert.match(portalWrapperClass, /pr-\[max\(16px,var\(--safe-right\)\)\]/);
+  assert.equal(
+    /\bp-4\b/.test(portalWrapperClass),
+    false,
+    "Lightbox backdrop must use explicit horizontal safe-area padding instead of p-4",
+  );
+
+  // Close button sits inside a shrink-0 right-aligned header row above the overflow-y-auto screen container
+  const headerRowMatch = src.match(
+    /<div className="flex shrink-0 items-center justify-end pb-2">\s*<button\b([\s\S]*?)<\/button>\s*<\/div>\s*<div className="min-h-0 overflow-y-auto/,
+  );
+  assert.ok(
+    headerRowMatch,
+    "Lightbox close button must sit in an in-flow shrink-0 header row above the overflow-y-auto screen container",
+  );
+  const closeButtonMarkup = headerRowMatch[1];
+  assert.equal(
+    /\babsolute\b/.test(closeButtonMarkup),
+    false,
+    "Lightbox close button must not use absolute positioning",
+  );
+  assert.match(closeButtonMarkup, /\bh-11\b/, "Lightbox close button must keep 44px height (h-11)");
+  assert.match(closeButtonMarkup, /\bw-11\b/, "Lightbox close button must keep 44px width (w-11)");
+  assert.match(
+    closeButtonMarkup,
+    /aria-label=\{lang === "el" \? "Κλείσιμο" : "Close"\}/,
+    "Lightbox close button must preserve bilingual EN/EL aria-label",
+  );
+
+  // Expanded screenshot images stay constrained to the safe-area-padded dialog width
+  assert.match(src, /max-h-\[84dvh\] max-w-full rounded-2xl object-contain/);
+  assert.equal(
+    src.includes("max-w-[92vw]"),
+    false,
+    "Expanded screenshot images must use max-w-full instead of max-w-[92vw]",
+  );
+});
+
 test("useModalDialog uses a shared stack and clears #root inert before restoring focus", () => {
   const src = fs.readFileSync("./src/hooks/useModalDialog.ts", "utf-8");
 
