@@ -4638,15 +4638,57 @@ async def prepare_download_media(
 
             rad_cand = [] if isinstance(rad_res, IntegrationError) else rad_res
             son_cand = [] if isinstance(son_res, IntegrationError) else son_res
-            resolved_type = "show" if son_cand and not rad_cand else "movie"
+            if son_cand and not rad_cand:
+                resolved_type = "show"
+            elif rad_cand:
+                resolved_type = "movie"
+            elif (
+                (
+                    isinstance(son_res, ServiceMaintenanceError)
+                    and not isinstance(rad_res, ServiceMaintenanceError)
+                )
+                or (
+                    isinstance(son_res, IntegrationError)
+                    and not isinstance(rad_res, IntegrationError)
+                )
+                or (sonarr.configured and not radarr.configured)
+            ):
+                resolved_type = "show"
+            else:
+                resolved_type = "movie"
 
     if resolved_type == "movie":
         service, client = "radarr", radarr
     else:
         service, client = "sonarr", sonarr
 
+    en_title, en_lower, el_title, el_lower, el_locative = _download_service_labels(service)
+
+    def _lookup_integration_failure(target_title: str, exc: IntegrationError) -> dict:
+        return _download_failure(
+            service,
+            target_title,
+            exc.public_message,
+            message=(
+                f"Δεν μπόρεσα να αναζητήσω το «{target_title}» γιατί {el_lower} επέστρεψε σφάλμα. Δοκίμασε ξανά σε λίγο."
+                if el
+                else f"Could not look up {target_title} because {en_lower} returned an error. Please try again shortly."
+            ),
+            retryable=True,
+        )
+
     if not client.configured:
-        return _download_failure(service, title, f"{service.title()} is not configured on this server.")
+        return _download_failure(
+            service,
+            title,
+            f"{service.title()} is not configured on this server.",
+            message=(
+                f"{el_title} δεν έχει ρυθμιστεί σε αυτόν τον διακομιστή."
+                if el
+                else f"{en_title} is not configured on this server."
+            ),
+            retryable=False,
+        )
 
     if service in inferred_candidates:
         cached_lookup = inferred_candidates[service]
@@ -4655,7 +4697,7 @@ async def prepare_download_media(
         if isinstance(cached_lookup, CircuitBreakerOpenError):
             return _download_breaker_failure(service, title, cached_lookup, ctx.locale)
         if isinstance(cached_lookup, IntegrationError):
-            return _download_failure(service, title, cached_lookup.public_message)
+            return _lookup_integration_failure(title, cached_lookup)
         candidates = cached_lookup
     else:
         try:
@@ -4665,14 +4707,24 @@ async def prepare_download_media(
         except CircuitBreakerOpenError as exc:
             return _download_breaker_failure(service, title, exc, ctx.locale)
         except IntegrationError as exc:
-            return _download_failure(service, title, exc.public_message)
+            return _lookup_integration_failure(title, exc)
 
     if year:
         exact = [c for c in candidates if c.get("year") == year]
         if exact:
             candidates = exact
     if not candidates:
-        return _download_failure(service, title, f"Not found on {service.title()} lookup for {title}.")
+        return _download_failure(
+            service,
+            title,
+            f"Not found on {service.title()} lookup for {title}.",
+            message=(
+                f"Δεν βρέθηκε το «{title}» {el_locative}."
+                if el
+                else f"Could not find {title} in {en_lower}."
+            ),
+            retryable=False,
+        )
 
     best = candidates[0]
     resolved_title = best.get("title") or title
@@ -4692,7 +4744,7 @@ async def prepare_download_media(
         except CircuitBreakerOpenError as exc:
             return _download_breaker_failure(service, resolved_title, exc, ctx.locale)
         except IntegrationError as exc:
-            return _download_failure(service, resolved_title, exc.public_message)
+            return _lookup_integration_failure(resolved_title, exc)
 
     if library is None:
         limit_summary = await _fetch_limit_summary(ctx)
