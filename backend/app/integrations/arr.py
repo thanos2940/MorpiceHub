@@ -500,32 +500,70 @@ class ArrClient(ServiceClient):
         remove_from_client: bool = True,
         blocklist: bool = False,
         deleted_ids: list[int] | None = None,
+        ignore_secondary_not_found: bool = False,
     ) -> bool:
         """Delete queue items via bounded parallel single-item deletes."""
 
-        async def _delete_one(qid: int) -> bool:
-            if blocklist:
-                try:
-                    result = await self.delete_queue_item(
-                        qid, remove_from_client=remove_from_client, blocklist=True
-                    )
-                except TypeError:
+        async def _delete_one(qid: int, *, ignore_not_found: bool = False) -> bool:
+            try:
+                if blocklist:
+                    try:
+                        result = await self.delete_queue_item(
+                            qid, remove_from_client=remove_from_client, blocklist=True
+                        )
+                    except TypeError:
+                        result = await self.delete_queue_item(
+                            qid, remove_from_client=remove_from_client
+                        )
+                else:
                     result = await self.delete_queue_item(
                         qid, remove_from_client=remove_from_client
                     )
-            else:
-                result = await self.delete_queue_item(
-                    qid, remove_from_client=remove_from_client
-                )
+            except IntegrationError as exc:
+                if ignore_not_found and exc.status_code == 404:
+                    log.debug(
+                        "[%s] Secondary queue item %s already removed (HTTP 404)",
+                        self.name,
+                        qid,
+                    )
+                    if deleted_ids is not None:
+                        deleted_ids.append(qid)
+                    return True
+                raise
             if result is False:
                 return False
             if deleted_ids is not None:
                 deleted_ids.append(qid)
             return True
 
+        remaining_ids = queue_ids
+        ignore_remaining_not_found = ignore_secondary_not_found and len(queue_ids) > 1
+        if ignore_remaining_not_found:
+            # Delete the primary item first without ignoring 404; once removed,
+            # sibling season-pack records sharing the same torrent may already
+            # be cleared in Sonarr and return HTTP 404.
+            try:
+                primary_ok = await _delete_one(queue_ids[0], ignore_not_found=False)
+            except IntegrationError:
+                raise
+            except Exception as exc:
+                log.warning(
+                    "[%s] Failed to delete queue item %s: %s",
+                    self.name,
+                    queue_ids[0],
+                    exc,
+                )
+                return False
+            if not primary_ok:
+                return False
+            remaining_ids = queue_ids[1:]
+
+        async def _delete_remaining(qid: int) -> bool:
+            return await _delete_one(qid, ignore_not_found=ignore_remaining_not_found)
+
         outcome = await run_bounded_batch(
-            queue_ids,
-            _delete_one,
+            remaining_ids,
+            _delete_remaining,
             concurrency=ARR_QUEUE_DELETE_CONCURRENCY,
         )
         if outcome.aborted and outcome.aborted_by is not None:
@@ -550,6 +588,7 @@ class ArrClient(ServiceClient):
         remove_from_client: bool = True,
         blocklist: bool = False,
         deleted_ids: list[int] | None = None,
+        ignore_secondary_not_found: bool = False,
     ) -> bool:
         """Bulk-delete queue items via /api/v3/queue/bulk with bounded fallback.
 
@@ -569,6 +608,7 @@ class ArrClient(ServiceClient):
                 remove_from_client=remove_from_client,
                 blocklist=blocklist,
                 deleted_ids=deleted_ids,
+                ignore_secondary_not_found=ignore_secondary_not_found,
             )
 
         params = {
@@ -600,6 +640,7 @@ class ArrClient(ServiceClient):
                     remove_from_client=remove_from_client,
                     blocklist=blocklist,
                     deleted_ids=deleted_ids,
+                    ignore_secondary_not_found=ignore_secondary_not_found,
                 )
             raise
         except Exception as exc:
@@ -622,28 +663,42 @@ class ArrClient(ServiceClient):
         self,
         queue_id: int,
         *,
+        queue_ids: Iterable[int] | None = None,
         item_id: int | None = None,
         episode_ids: list[int] | None = None,
         movie_id: int | None = None,
         series_id: int | None = None,
     ) -> dict[str, Any]:
-        """Delete & blocklist a bad/stuck queue item, then trigger a fresh search."""
+        """Delete & blocklist bad/stuck queue item(s), then trigger a fresh search."""
+        all_qids = list(
+            dict.fromkeys(
+                int(qid)
+                for qid in [queue_id, *(queue_ids or ())]
+                if qid is not None
+            )
+        )
+        primary_qid = all_qids[0]
         target_id = item_id if item_id is not None else (movie_id if movie_id is not None else series_id)
-        ep_ids = [int(eid) for eid in (episode_ids or []) if eid is not None]
+        ep_ids = list(dict.fromkeys(int(eid) for eid in (episode_ids or []) if eid is not None))
 
         with scoped_request_deadline(ARR_BLOCKLIST_DEADLINE_SECONDS):
             if target_id is None and not ep_ids:
+                qid_set = set(all_qids)
                 try:
                     for record in await self.get_queue():
-                        if record.get("id") == queue_id:
-                            if self.media_type == "movie":
+                        if record.get("id") not in qid_set:
+                            continue
+                        if self.media_type == "movie":
+                            if target_id is None:
                                 target_id = record.get("movieId") or (record.get("movie") or {}).get("id")
-                            else:
+                        else:
+                            if target_id is None:
                                 target_id = record.get("seriesId") or (record.get("series") or {}).get("id")
-                                ep = record.get("episode") or {}
-                                ep_id = record.get("episodeId") or ep.get("id")
-                                if ep_id is not None:
-                                    ep_ids = [int(ep_id)]
+                            ep = record.get("episode") or {}
+                            ep_id = record.get("episodeId") or ep.get("id")
+                            if ep_id is not None and int(ep_id) not in ep_ids:
+                                ep_ids.append(int(ep_id))
+                        if len(qid_set) == 1:
                             break
                 except Exception as exc:  # noqa: BLE001 - delete still proceeds
                     log_integration_failure(
@@ -655,27 +710,44 @@ class ArrClient(ServiceClient):
                     if isinstance(exc, TRANSIENT_SERVICE_ERRORS):
                         raise
 
-            deleted = await self.delete_queue_item(
-                queue_id, remove_from_client=True, blocklist=True
-            )
+            if len(all_qids) > 1:
+                deleted = await self.delete_queue_items(
+                    all_qids,
+                    remove_from_client=True,
+                    blocklist=True,
+                    ignore_secondary_not_found=True,
+                )
+            else:
+                deleted = await self.delete_queue_item(
+                    primary_qid, remove_from_client=True, blocklist=True
+                )
             if not deleted:
                 return {
                     "ok": False,
                     "deleted": False,
                     "searched": False,
-                    "queue_id": queue_id,
+                    "queue_id": primary_qid,
                     "item_id": target_id,
                 }
 
             cmd: dict | None = None
             if target_id is not None or ep_ids:
-                cmd = await self._trigger_research(target_id, ep_ids)
+                try:
+                    cmd = await self._trigger_research(target_id, ep_ids)
+                except (IntegrationError, TimeoutError) as exc:
+                    log_integration_failure(
+                        log,
+                        "Post-blocklist replacement search failed",
+                        exc,
+                        service=self.name,
+                    )
+                    cmd = None
 
         return {
             "ok": True,
             "deleted": True,
             "searched": cmd is not None,
-            "queue_id": queue_id,
+            "queue_id": primary_qid,
             "item_id": target_id,
             "command": cmd,
         }

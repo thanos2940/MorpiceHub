@@ -2100,6 +2100,66 @@ async def test_resume_torrent_404_fallback_and_error_propagation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("method_name", ["resume_torrent", "reannounce_torrent"])
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: IntegrationError("qbittorrent", "HTTP 403: Forbidden", status_code=403),
+        lambda: IntegrationError("qbittorrent", "HTTP 500: Internal Server Error", status_code=500),
+        lambda: IntegrationError("qbittorrent", "timed out: ReadTimeout"),
+        lambda: IntegrationError("qbittorrent", "timed out: request deadline exceeded"),
+    ],
+    ids=["http_403", "http_500", "timeout", "deadline_exceeded"],
+)
+async def test_resume_and_reannounce_propagate_upstream_integration_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    method_name: str,
+    exc_factory,
+):
+    client = QBittorrentClient(base_url=MOCK_QB_URL, username="admin", password="secret")
+    expected = exc_factory()
+
+    async def fail_request_qb(*args, **kwargs):
+        raise expected
+
+    monkeypatch.setattr(client, "request_qb", fail_request_qb)
+
+    with caplog.at_level(logging.WARNING, logger="app.integrations.qbittorrent"):
+        with pytest.raises(IntegrationError) as exc_info:
+            await getattr(client, method_name)("hash-upstream-err")
+
+    assert exc_info.value is expected
+    assert exc_info.value.status_code == expected.status_code
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [403, 500])
+async def test_resume_torrent_404_fallback_propagates_start_integration_error(
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+):
+    client = QBittorrentClient(base_url=MOCK_QB_URL, username="admin", password="secret")
+    paths: list[str] = []
+    expected = IntegrationError("qbittorrent", f"HTTP {status_code}", status_code=status_code)
+
+    async def fake_request_qb(method: str, path: str, **kwargs):
+        paths.append(path)
+        if path == "/api/v2/torrents/resume":
+            raise IntegrationError("qbittorrent", "Not Found", status_code=404)
+        raise expected
+
+    monkeypatch.setattr(client, "request_qb", fake_request_qb)
+
+    with pytest.raises(IntegrationError) as exc_info:
+        await client.resume_torrent("hash-v5-err")
+
+    assert exc_info.value is expected
+    assert paths == ["/api/v2/torrents/resume", "/api/v2/torrents/start"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("method_name", ["delete_torrent", "resume_torrent", "reannounce_torrent"])
 async def test_torrent_actions_generic_error_returns_false_and_redacts_secrets(
     monkeypatch: pytest.MonkeyPatch,
@@ -2454,7 +2514,9 @@ async def test_resume_torrent_404_fallback_shares_single_deadline(monkeypatch):
 
     monkeypatch.setattr(base_mod, "get_http_client", fake_exhausting_client)
 
-    assert await client.resume_torrent("hash-v5-slow") is False
+    with pytest.raises(IntegrationError) as exc_info:
+        await client.resume_torrent("hash-v5-slow")
+    assert "deadline" in str(exc_info.value).lower() or "timed out" in str(exc_info.value).lower()
     assert len(captured) == 1
     assert captured[0][0].endswith("/api/v2/torrents/resume")
 
