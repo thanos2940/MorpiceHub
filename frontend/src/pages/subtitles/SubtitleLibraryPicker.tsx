@@ -74,8 +74,8 @@ const SeasonRow = memo(function SeasonRow({
         onClick={() => onOpen(season.season)}
         className={`row row-press flex-1 ${selectable ? "pl-1" : ""}`}
       >
-        <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1.5 sm:flex-nowrap">
-          <span className="block min-w-0 flex-1">
+        <span className="row-wrap items-center">
+          <span className="row-wrap-body block">
             <span className="block text-body text-label">
               {t("subtitles.season", { season: season.season })}
             </span>
@@ -144,8 +144,8 @@ const EpisodeRow = memo(function EpisodeRow({
           {checked && <CheckIcon className="h-3.5 w-3.5 [stroke-width:3] animate-pop-in" />}
         </span>
       )}
-      <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1.5 sm:flex-nowrap">
-        <span className="block min-w-0 flex-1">
+      <span className="row-wrap items-center">
+        <span className="row-wrap-body block">
           {label && (
             <span className={`block font-mono text-footnote ${deemphasized ? "text-label-3" : "text-label-2"}`}>
               {label}

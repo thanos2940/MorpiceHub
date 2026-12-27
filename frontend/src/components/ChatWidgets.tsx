@@ -834,8 +834,8 @@ function DownloadsWidget({
               key={`${item.title}-${idx}`}
               className="rounded-[14px] bg-surface-2 p-3"
             >
-              <div className="flex items-start justify-between gap-2">
-                <p className="min-w-0 flex-1 truncate text-subhead font-semibold text-label" title={item.title}>
+              <div className="row-wrap items-start">
+                <p className="row-wrap-body truncate text-subhead font-semibold text-label" title={item.title}>
                   {item.title}
                 </p>
                 <span className={`tag shrink-0 ${badgeClass}`}>
@@ -1590,8 +1590,8 @@ function PlaybackHistoryWidget({
                   : null;
               return (
                 <li key={`${item.title}-${idx}`} className="px-3.5 py-2.5">
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <p className="min-w-0 flex-1 truncate text-subhead font-semibold text-label" title={item.title}>
+                  <div className="row-wrap items-start">
+                    <p className="row-wrap-body truncate text-subhead font-semibold text-label" title={item.title}>
                       {item.title}
                     </p>
                     <span className={`tag shrink-0 ${item.is_transcoding ? "tag-amber" : "tag-green"}`}>
