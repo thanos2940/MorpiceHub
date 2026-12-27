@@ -69,18 +69,23 @@ export function useSmoothReveal(
   const [lingering, setLingering] = useState(false);
   const [prevResetKey, setPrevResetKey] = useState(resetKey);
   const textRef = useRef(text);
+  const prevText = textRef.current;
   textRef.current = text;
   const shownRef = useRef(shownLen);
   const wasActiveRef = useRef(streaming && !reduced && !stopped);
 
   // Reset reveal progress whenever an in-place retry increments resetKey or
-  // text shrinks below the previously revealed offset.
+  // text is replaced with shorter unrelated content. If text only lost a
+  // stripped suffix (e.g. a trailing [Options: ...] block), clamp shownLen
+  // instead of blanking and replaying from 0.
   const resetKeyChanged = resetKey !== prevResetKey;
   const textShrank = text.length < shownLen;
+  const isPrefixShrink =
+    !resetKeyChanged && textShrank && text.length > 0 && prevText.startsWith(text);
   let currentShownLen = shownLen;
   let currentLingering = lingering;
 
-  if (resetKeyChanged || textShrank) {
+  if (resetKeyChanged || (textShrank && !isPrefixShrink)) {
     currentShownLen = streaming && !reduced && !stopped ? 0 : text.length;
     currentLingering = false;
     wasActiveRef.current = streaming && !reduced && !stopped;
@@ -93,6 +98,9 @@ export function useSmoothReveal(
     wasActiveRef.current = false;
     if (shownLen !== text.length) setShownLen(text.length);
     if (lingering) setLingering(false);
+  } else if (isPrefixShrink) {
+    currentShownLen = text.length;
+    if (shownLen !== currentShownLen) setShownLen(currentShownLen);
   }
 
   shownRef.current = currentShownLen;
