@@ -288,7 +288,7 @@ async def test_canonical_tmdb_and_tvdb_id_lookups_and_fallback():
 
 
 def test_per_season_get_monitored_and_fallback():
-    """get_monitored honors Sonarr season flags and falls back to series-level monitored."""
+    """get_monitored honors parent series monitored flag, Sonarr season flags, and fallbacks."""
     index = _AvailabilityIndex()
     index.add(
         "Severance",
@@ -310,17 +310,57 @@ def test_per_season_get_monitored_and_fallback():
         monitored=False,
         tvdb_id=176941,
     )
+    index.add(
+        "Dark",
+        2017,
+        "show",
+        has_file=True,
+        monitored=False,
+        tvdb_id=334824,
+        seasons=[
+            {"seasonNumber": 1, "monitored": True},
+            {"seasonNumber": 2, "monitored": False},
+        ],
+    )
+    index.add(
+        "Andor",
+        2022,
+        "show",
+        has_file=True,
+        monitored=None,
+        tvdb_id=393189,
+        seasons=[
+            {"seasonNumber": 1, "monitored": True},
+            {"seasonNumber": 2, "monitored": False},
+        ],
+    )
 
     assert index.get_monitored("Severance", year=2022, media_type="show", season=1) is True
     assert index.get_monitored("Severance", year=2022, media_type="show", season=2) is False
-    # Unlisted season falls back to series-level monitored (True).
+    # Unlisted or non-numeric season falls back to series-level monitored (True).
     assert index.get_monitored("Severance", year=2022, media_type="show", season=3) is True
+    assert index.get_monitored("Severance", year=2022, media_type="show", season="bad") is True  # type: ignore[arg-type]
     # No season requested uses series-level monitored.
     assert index.get_monitored("Severance", year=2022, media_type="show") is True
     # Canonical ID lookup also checks season flag.
     assert index.get_monitored("", media_type="show", season=2, tvdb_id=371980) is False
     # Series without seasons payload falls back to series-level monitored (False).
     assert index.get_monitored("Sherlock", year=2010, media_type="show", season=1) is False
+
+    # Unmonitored parent series overrides monitored season flags for both title and ID lookups.
+    assert index.get_monitored("Dark", year=2017, media_type="show", season=1) is False
+    assert index.get_monitored("Dark", year=2017, media_type="show", season=2) is False
+    assert index.get_monitored("Dark", year=2017, media_type="show", season=3) is False
+    assert index.get_monitored("Dark", year=2017, media_type="show", season="bad") is False  # type: ignore[arg-type]
+    assert index.get_monitored("Dark", year=2017, media_type="show") is False
+    assert index.get_monitored("", media_type="show", season=1, tvdb_id=334824) is False
+
+    # Unknown parent monitored (None) is not coerced to False; season flags apply when present.
+    assert index.get_monitored("Andor", year=2022, media_type="show", season=1) is True
+    assert index.get_monitored("Andor", year=2022, media_type="show", season=2) is False
+    assert index.get_monitored("", media_type="show", season=1, tvdb_id=393189) is True
+    assert index.get_monitored("Andor", year=2022, media_type="show", season=3) is None
+    assert index.get_monitored("Andor", year=2022, media_type="show") is None
 
 
 def test_series_and_per_season_completeness_in_index():
