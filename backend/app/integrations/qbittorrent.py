@@ -40,14 +40,17 @@ ACTIVE_DOWNLOAD_STATES = {
     "stalledDL",
     "queuedDL",
     "checkingDL",
+    "checkingUP",
+    "checkingResumeData",
     "forcedDL",
     "metaDL",
     "forcedMetaDL",
     "allocating",
+    "moving",
 }
 
 TORRENT_HASH_CHUNK_SIZE = 50
-NON_SEEDING_TORRENT_FILTERS = ("downloading", "paused", "errored")
+NON_SEEDING_TORRENT_FILTERS = ("downloading", "paused", "errored", "moving", "checking")
 _PARSED_SCOPED_CACHE_MAXSIZE = 64
 
 # Auth-failure guard: pause login attempts strictly below qBittorrent's default
@@ -736,7 +739,7 @@ class QBittorrentClient(ServiceClient):
         dl_speed = _safe_int(transfer.get("dl_info_speed"))
         up_speed = _safe_int(transfer.get("up_info_speed"))
 
-        # Active downloads are torrents that are currently downloading, stalled, queued, checking, or pausedDL
+        # Active downloads are torrents that are currently downloading, stalled, queued, checking, moving, or pausedDL
         # Torrents that are 100% complete and seeding/pausedUP are excluded.
         active_downloads = [
             t
@@ -768,7 +771,7 @@ class QBittorrentClient(ServiceClient):
         }
 
     async def get_non_seeding_torrents_summary(self) -> list[dict[str, Any]]:
-        """Return parsed summaries for non-seeding torrents (downloading, paused, errored).
+        """Return parsed summaries for non-seeding torrents (downloading, paused, errored, moving, checking).
 
         Queries ``NON_SEEDING_TORRENT_FILTERS`` in parallel and deduplicates
         torrents by lowercased hash. Callers must not mutate the returned dicts
@@ -873,7 +876,7 @@ class QBittorrentClient(ServiceClient):
             if ratio < 0.5:
                 continue
 
-            # Prioritize: downloading (4) > stalled/queued/checking (3) > paused (2) > seeding/completed (1)
+            # Prioritize: downloading (4) > stalled/queued/checking/moving (3) > paused (2) > seeding/completed (1)
             is_dl = item["state"] == "downloading"
             is_active = item["raw_state"] in ACTIVE_DOWNLOAD_STATES
             is_paused = item["state"] == "paused"
