@@ -15,6 +15,7 @@ from app.integrations.base import (
     ServiceClient,
     ServiceMaintenanceError,
     async_ttl_cache,
+    scoped_request_deadline,
     set_service_maintenance,
 )
 from app.integrations.discord import DiscordClient
@@ -1252,7 +1253,7 @@ async def test_plex_get_metadata_batch_retains_over_256_items_without_eviction(m
     assert len(requested_paths) == 6
 
 
-@pytest.mark.parametrize("status_code", [404, 414])
+@pytest.mark.parametrize("status_code", [400, 404, 414])
 async def test_plex_get_metadata_batch_falls_back_on_chunk_error(monkeypatch, status_code: int):
     client = PlexClient()
     client.base_url = "http://plex:32400"
@@ -1443,6 +1444,265 @@ async def test_maintainerr_get_leaving_soon_batches_plex_metadata_and_reuses_cac
     warm_by_id = {item["media_server_id"]: item for item in warm_items}
     assert warm_by_id["5000"]["title"] == "Film 5000"
     assert warm_by_id["5042"]["title"] == "Film 5042"
+
+
+@pytest.mark.parametrize(
+    "status_code,message",
+    [
+        (500, "HTTP 500: Internal Server Error"),
+        (503, "HTTP 503: Service Unavailable"),
+        (401, "HTTP 401: Unauthorized"),
+        (None, "request timed out"),
+    ],
+)
+async def test_plex_get_metadata_batch_skips_fallback_on_non_client_errors(
+    monkeypatch,
+    status_code: int | None,
+    message: str,
+):
+    client = PlexClient()
+    client.base_url = "http://plex:32400"
+    client.token = "secret-token"
+    client.get_metadata.cache_clear()
+
+    requested_paths: list[str] = []
+    fallback_calls: list[str] = []
+
+    async def fake_get(path: str, **kwargs: Any) -> Any:
+        requested_paths.append(path)
+        raise IntegrationError("plex", message, status_code=status_code)
+
+    async def spy_get_metadata(rating_key: str) -> dict | None:
+        fallback_calls.append(rating_key)
+        return None
+
+    monkeypatch.setattr(client, "get", fake_get)
+    monkeypatch.setattr(client, "get_metadata", spy_get_metadata)
+
+    with pytest.raises(IntegrationError) as exc_info:
+        await client.get_metadata_batch(["100", "101", "102"])
+
+    assert exc_info.value.service == "plex"
+    assert exc_info.value.status_code == status_code
+    assert requested_paths == ["/library/metadata/100,101,102"]
+    assert fallback_calls == []
+
+
+async def test_plex_get_metadata_batch_stops_outer_chunks_on_deadline_expiry(monkeypatch):
+    from app import resilience as resilience_mod
+    from app.integrations import base as base_mod
+
+    client = PlexClient()
+    client.base_url = "http://plex:32400"
+    client.token = "secret-token"
+    client.get_metadata.cache_clear()
+
+    now = [1000.0]
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(resilience_mod.time, "monotonic", lambda: now[0])
+
+    requested_paths: list[str] = []
+
+    async def fake_get(path: str, **kwargs: Any) -> Any:
+        requested_paths.append(path)
+        keys = path.rsplit("/", 1)[-1].split(",")
+        # Advance past the 12s deadline after the first wave starts so later chunks skip.
+        now[0] += 15.0
+        await asyncio.sleep(0)
+        return {
+            "MediaContainer": {
+                "Metadata": [
+                    {"ratingKey": rk, "title": f"Item {rk}", "year": 2024, "type": "movie"}
+                    for rk in keys
+                ]
+            }
+        }
+
+    monkeypatch.setattr(client, "get", fake_get)
+
+    # 8 chunks of 2 keys; concurrency=4 means wave 2 (chunks 5-8) must be skipped.
+    keys = [str(6000 + i) for i in range(16)]
+    result = await client.get_metadata_batch(keys, chunk_size=2)
+
+    assert len(requested_paths) < 8
+    assert len(result) > 0
+    assert len(result) < len(keys)
+
+
+async def test_plex_get_metadata_batch_stops_fallback_on_deadline_expiry(monkeypatch):
+    from app import resilience as resilience_mod
+    from app.integrations import base as base_mod
+
+    client = PlexClient()
+    client.base_url = "http://plex:32400"
+    client.token = "secret-token"
+    client.get_metadata.cache_clear()
+
+    now = [2000.0]
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(resilience_mod.time, "monotonic", lambda: now[0])
+
+    requested_paths: list[str] = []
+
+    async def fake_get(path: str, **kwargs: Any) -> Any:
+        requested_paths.append(path)
+        tail = path.rsplit("/", 1)[-1]
+        if "," in tail:
+            raise IntegrationError("plex", "HTTP 404: Not Found", status_code=404)
+        # Advance past the 12s deadline during the first fallback wave so later keys skip.
+        now[0] += 15.0
+        await asyncio.sleep(0)
+        return {
+            "MediaContainer": {
+                "Metadata": [
+                    {"ratingKey": tail, "title": f"Fallback {tail}", "year": 2024, "type": "movie"}
+                ]
+            }
+        }
+
+    monkeypatch.setattr(client, "get", fake_get)
+
+    # Single chunk of 10 keys -> 1 batch call + bounded per-key fallback capped by deadline.
+    keys = [str(7000 + i) for i in range(10)]
+    result = await client.get_metadata_batch(keys, chunk_size=50)
+
+    single_paths = [p for p in requested_paths if "," not in p]
+    assert len(single_paths) < len(keys)
+    assert len(result) > 0
+    assert len(result) < len(keys)
+
+
+async def test_plex_get_metadata_batch_raises_on_deadline_expiry_with_zero_resolved(monkeypatch):
+    from app import resilience as resilience_mod
+    from app.integrations import base as base_mod
+
+    client = PlexClient()
+    client.base_url = "http://plex:32400"
+    client.token = "secret-token"
+    client.get_metadata.cache_clear()
+
+    now = [3000.0]
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(resilience_mod.time, "monotonic", lambda: now[0])
+
+    requested_paths: list[str] = []
+
+    async def fake_get(path: str, **kwargs: Any) -> Any:
+        requested_paths.append(path)
+        return {"MediaContainer": {"Metadata": []}}
+
+    monkeypatch.setattr(client, "get", fake_get)
+
+    # Outer deadline already expired before batch starts -> 0 calls, IntegrationError raised.
+    with scoped_request_deadline(0.0):
+        with pytest.raises(IntegrationError) as exc_info:
+            await client.get_metadata_batch(["8000", "8001", "8002"])
+
+    assert exc_info.value.service == "plex"
+    assert "deadline" in str(exc_info.value).lower()
+    assert requested_paths == []
+
+
+async def test_maintainerr_get_leaving_soon_shares_deadline_and_preserves_partial_titles(
+    monkeypatch,
+):
+    from app import resilience as resilience_mod
+    from app.integrations import base as base_mod
+    from app.integrations import maintainerr as maintainerr_mod
+
+    plex_client = PlexClient()
+    plex_client.base_url = "http://plex:32400"
+    plex_client.token = "secret-token"
+    plex_client.get_metadata.cache_clear()
+
+    maint = MaintainerrClient()
+    maint.base_url = "http://maintainerr:6246"
+    maint.get_leaving_soon.cache_clear()
+
+    now = [4000.0]
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(resilience_mod.time, "monotonic", lambda: now[0])
+
+    media_items = [
+        {
+            "mediaServerId": str(9000 + i),
+            "tmdbId": 19000 + i,
+            "addDate": "2026-12-10T00:00:00Z",
+        }
+        for i in range(250)  # 5 chunks of 50
+    ]
+
+    observed_maint_deadline: list[float | None] = []
+    observed_plex_deadlines: list[float | None] = []
+
+    async def fake_maint_get(path: str, **kwargs: Any) -> Any:
+        assert path == "/api/collections"
+        observed_maint_deadline.append(base_mod._request_deadline_var.get())
+        # Simulate Maintainerr taking 5s out of the shared 12s budget.
+        now[0] += 5.0
+        return [
+            {
+                "id": 9,
+                "title": "Leaving Soon",
+                "isActive": True,
+                "deleteAfterDays": 30,
+                "type": 1,
+                "media": media_items,
+            }
+        ]
+
+    plex_paths: list[str] = []
+
+    async def fake_plex_get(path: str, **kwargs: Any) -> Any:
+        observed_plex_deadlines.append(base_mod._request_deadline_var.get())
+        plex_paths.append(path)
+        keys = path.rsplit("/", 1)[-1].split(",")
+        # Consume the remaining 7s budget during wave 1 so wave 2 (chunk 5) skips.
+        now[0] += 8.0
+        await asyncio.sleep(0)
+        return {
+            "MediaContainer": {
+                "Metadata": [
+                    {"ratingKey": rk, "title": f"Movie {rk}", "year": 2024, "type": "movie"}
+                    for rk in keys
+                ]
+            }
+        }
+
+    monkeypatch.setattr(maint, "get", fake_maint_get)
+    monkeypatch.setattr(plex_client, "get", fake_plex_get)
+    monkeypatch.setattr(maintainerr_mod, "plex", plex_client)
+
+    items = await maint.get_leaving_soon()
+
+    # Maintainerr and Plex share the exact same monotonic deadline (4000.0 + 12.0).
+    assert observed_maint_deadline == [4012.0]
+    assert observed_plex_deadlines
+    assert all(d == 4012.0 for d in observed_plex_deadlines)
+
+    # Wave 2 was skipped; resolved items have titles and skipped items fall back to Plex #<id>.
+    assert len(plex_paths) < 5
+    by_id = {item["media_server_id"]: item for item in items}
+    assert by_id["9000"]["title"] == "Movie 9000"
+    assert by_id["9249"]["title"] == "Plex #9249"
+    assert by_id["9249"]["year"] is None
+
+    # Tighter outer deadline is inherited without extension and raises IntegrationError when 0 resolve.
+    maint.get_leaving_soon.cache_clear()
+    plex_client.get_metadata.cache_clear()
+    now[0] = 5000.0
+    observed_maint_deadline.clear()
+    plex_paths.clear()
+
+    with scoped_request_deadline(4.0):
+        # fake_maint_get advances now by 5.0s, exhausting the 4.0s outer deadline before Plex runs.
+        with pytest.raises(IntegrationError) as exc_info:
+            await maint.get_leaving_soon()
+
+    assert observed_maint_deadline == [5004.0]
+    assert exc_info.value.service == "plex"
+    assert plex_paths == []
+
 
 
 

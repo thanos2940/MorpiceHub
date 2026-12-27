@@ -28,6 +28,7 @@ from app.integrations.base import (
     format_transport_error,
     is_service_in_maintenance,
     log_integration_failure,
+    scoped_request_deadline,
 )
 from app.resilience import run_bounded_batch
 
@@ -39,6 +40,16 @@ PLEX_DISCOVER = "https://discover.provider.plex.tv"
 # Diagnostics archive downloads ask Plex to zip up recent server logs on the
 # fly, which can easily exceed the 6s default read timeout on busy servers.
 DIAGNOSTICS_LOG_TIMEOUT = 30.0
+
+# Only fall back from a multi-key metadata batch to per-key lookups when Plex
+# rejects the batch request with a client error (e.g. a deleted ratingKey or
+# an overlong URL). Server errors, auth failures, and transport/timeout errors
+# must re-raise immediately so we never amplify load on an unhealthy server.
+_METADATA_BATCH_FALLBACK_STATUS_CODES = frozenset({400, 404, 414})
+
+# Shared monotonic deadline for metadata batch + per-key fallback so callers
+# (such as /requests/leaving-soon) stay strictly inside the 15s frontend budget.
+PLEX_METADATA_BATCH_DEADLINE_SECONDS = 12.0
 
 
 def client_identifier() -> str:
@@ -419,66 +430,86 @@ class PlexClient(ServiceClient):
         ]
         abort_event = asyncio.Event()
 
-        async def _fetch_chunk(chunk: list[str]) -> dict[str, dict[str, Any]]:
-            try:
-                payload = await self.get(f"/library/metadata/{','.join(chunk)}")
-            except (CircuitBreakerOpenError, ServiceMaintenanceError):
-                raise
-            except Exception as chunk_err:  # noqa: BLE001
-                if len(chunk) == 1:
-                    if isinstance(chunk_err, IntegrationError) and chunk_err.status_code == 404:
-                        return {}
+        with scoped_request_deadline(PLEX_METADATA_BATCH_DEADLINE_SECONDS) as deadline:
+            async def _fetch_chunk(chunk: list[str]) -> dict[str, dict[str, Any]]:
+                try:
+                    payload = await self.get(f"/library/metadata/{','.join(chunk)}")
+                except (CircuitBreakerOpenError, ServiceMaintenanceError):
                     raise
+                except Exception as chunk_err:  # noqa: BLE001
+                    if len(chunk) == 1:
+                        if isinstance(chunk_err, IntegrationError) and chunk_err.status_code == 404:
+                            return {}
+                        raise
 
-                fallback_outcome = await run_bounded_batch(
-                    chunk,
-                    self.get_metadata,
-                    concurrency=4,
-                    abort_event=abort_event,
-                )
-                if fallback_outcome.aborted and fallback_outcome.aborted_by is not None:
-                    raise fallback_outcome.aborted_by
+                    if not (
+                        isinstance(chunk_err, IntegrationError)
+                        and chunk_err.status_code in _METADATA_BATCH_FALLBACK_STATUS_CODES
+                    ):
+                        raise
 
-                fallback_results: dict[str, dict[str, Any]] = {}
-                for item_outcome in fallback_outcome.items:
-                    if item_outcome.ok and isinstance(item_outcome.value, dict):
-                        fallback_results[item_outcome.item] = item_outcome.value
-
-                if not fallback_outcome.succeeded:
-                    first_integration_error = next(
-                        (
-                            item_outcome.error
-                            for item_outcome in fallback_outcome.errors
-                            if isinstance(item_outcome.error, IntegrationError)
-                        ),
-                        None,
+                    log.debug(
+                        "Plex metadata batch chunk (%d keys) returned HTTP %s; falling back per key",
+                        len(chunk),
+                        chunk_err.status_code,
                     )
-                    if first_integration_error is not None:
-                        raise first_integration_error
-                    raise chunk_err
+                    fallback_outcome = await run_bounded_batch(
+                        chunk,
+                        self.get_metadata,
+                        concurrency=4,
+                        abort_event=abort_event,
+                        deadline=deadline,
+                    )
+                    if fallback_outcome.aborted and fallback_outcome.aborted_by is not None:
+                        raise fallback_outcome.aborted_by
 
-                return fallback_results
+                    fallback_results: dict[str, dict[str, Any]] = {}
+                    for item_outcome in fallback_outcome.items:
+                        if item_outcome.ok and isinstance(item_outcome.value, dict):
+                            fallback_results[item_outcome.item] = item_outcome.value
 
-            meta_list = ((payload or {}).get("MediaContainer") or {}).get("Metadata") or []
-            chunk_results: dict[str, dict[str, Any]] = {}
-            for item in meta_list:
-                if not isinstance(item, dict):
-                    continue
-                rk = str(item.get("ratingKey") or "").strip()
-                if not rk:
-                    continue
-                normalized = self._normalize_metadata_item(item, rk)
-                chunk_results[rk] = normalized
-                if callable(cache_set):
-                    cache_set(normalized, self, rk)
-            return chunk_results
+                    if not fallback_outcome.succeeded:
+                        first_integration_error = next(
+                            (
+                                item_outcome.error
+                                for item_outcome in fallback_outcome.errors
+                                if isinstance(item_outcome.error, IntegrationError)
+                            ),
+                            None,
+                        )
+                        if first_integration_error is not None:
+                            raise first_integration_error
+                        if fallback_outcome.skipped_count > 0:
+                            raise IntegrationError(
+                                self.name,
+                                "request timed out: metadata batch deadline exceeded",
+                            ) from chunk_err
+                        raise chunk_err
 
-        outcome = await run_bounded_batch(
-            chunks,
-            _fetch_chunk,
-            concurrency=4,
-            abort_event=abort_event,
-        )
+                    return fallback_results
+
+                meta_list = ((payload or {}).get("MediaContainer") or {}).get("Metadata") or []
+                chunk_results: dict[str, dict[str, Any]] = {}
+                for item in meta_list:
+                    if not isinstance(item, dict):
+                        continue
+                    rk = str(item.get("ratingKey") or "").strip()
+                    if not rk:
+                        continue
+                    normalized = self._normalize_metadata_item(item, rk)
+                    chunk_results[rk] = normalized
+                    if callable(cache_set):
+                        cache_set(normalized, self, rk)
+                return chunk_results
+
+            outcome = await run_bounded_batch(
+                chunks,
+                _fetch_chunk,
+                concurrency=4,
+                abort_event=abort_event,
+                deadline=deadline,
+            )
+
         if outcome.aborted and outcome.aborted_by is not None:
             raise outcome.aborted_by
 
@@ -497,6 +528,11 @@ class PlexClient(ServiceClient):
             )
             if first_integration_error is not None:
                 raise first_integration_error
+            if outcome.skipped_count > 0:
+                raise IntegrationError(
+                    self.name,
+                    "request timed out: metadata batch deadline exceeded",
+                )
 
         return resolved
 
