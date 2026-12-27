@@ -1112,3 +1112,112 @@ test("DownloadsWidget and MediaStatusWidget render unified idle copy and 0% bar 
   }
   await i18n.changeLanguage("en");
 });
+
+test("QuotaWatchlistWidget routes idle 0%, null-progress importing, and stuck rows through shared download presentation in EN and EL", async () => {
+  const renderWidgets = async (lang, widgets) => {
+    await i18n.changeLanguage(lang);
+    return renderToStaticMarkup(
+      React.createElement(
+        StaticRouter,
+        { location: "/" },
+        React.createElement(
+          I18nextProvider,
+          { i18n },
+          React.createElement(ChatWidgets, { widgets }),
+        ),
+      ),
+    );
+  };
+
+  const watchlistWidget = {
+    kind: "quota_watchlist",
+    limited: false,
+    media_type_limited: null,
+    movie_quota: null,
+    show_quota: null,
+    items: [
+      {
+        title: "Idle Zero Speed Show",
+        year: 2022,
+        media_type: "show",
+        rating_key: "rk-idle-1",
+        status: "downloading",
+        thumb: null,
+        on_server: false,
+        progress: 0,
+        download_speed: "0 B/s",
+        eta: null,
+      },
+      {
+        title: "Idle Null Speed Movie",
+        year: 2024,
+        media_type: "movie",
+        rating_key: "rk-idle-2",
+        status: "downloading",
+        thumb: null,
+        on_server: false,
+        progress: 0,
+        download_speed: null,
+        eta: null,
+      },
+      {
+        title: "Null Progress Importing Show",
+        year: 2022,
+        media_type: "show",
+        rating_key: "rk-imp-null",
+        status: "importing",
+        thumb: null,
+        on_server: false,
+        progress: null,
+        download_speed: null,
+        eta: null,
+      },
+      {
+        title: "Stuck With Residual Telemetry",
+        year: 2024,
+        media_type: "movie",
+        rating_key: "rk-stuck-res",
+        status: "stuck",
+        thumb: null,
+        on_server: false,
+        progress: 64,
+        download_speed: "24 KB/s",
+        eta: "12m",
+        stuck_reason: "no_seeders",
+      },
+    ],
+  };
+
+  for (const lang of ["en", "el"]) {
+    const t = i18n.getFixedT(lang);
+    const html = await renderWidgets(lang, [watchlistWidget]);
+
+    assert.match(
+      html,
+      new RegExp(`Idle Zero Speed Show[\\s\\S]*?tag tag-wrap tag-gray[^>]*>${t("requests.waitingToStart")}<`),
+    );
+    assert.match(
+      html,
+      new RegExp(`Idle Null Speed Movie[\\s\\S]*?tag tag-wrap tag-gray[^>]*>${t("requests.waitingToStart")}<`),
+    );
+    assert.ok(html.includes(t("requests.waitingForDownload")));
+    assert.match(html, /Idle Zero Speed Show[\s\S]*?aria-valuenow="0"/);
+    assert.match(html, /Idle Null Speed Movie[\s\S]*?aria-valuenow="0"/);
+
+    assert.match(
+      html,
+      new RegExp(`Null Progress Importing Show[\\s\\S]*?tag tag-wrap tag-blue[^>]*>${t("status.stateImporting")}<`),
+    );
+    assert.ok(html.includes(t("requests.importingToLibrary")));
+    assert.match(html, /Null Progress Importing Show[\s\S]*?100%[\s\S]*?aria-valuenow="100"[\s\S]*?hub-progress-info/);
+
+    assert.match(
+      html,
+      new RegExp(`Stuck With Residual Telemetry[\\s\\S]*?tag tag-wrap tag-amber[^>]*>${t("chat.widgets.stuckLabel")}<`),
+    );
+    assert.ok(html.includes(t("requests.stoppedAt", { progress: 64 })));
+    assert.match(html, /Stuck With Residual Telemetry[\s\S]*?aria-valuenow="64"[\s\S]*?hub-progress-warn/);
+    assert.doesNotMatch(html, /24 KB\/s|12 min|12 λεπτ/);
+  }
+  await i18n.changeLanguage("en");
+});
