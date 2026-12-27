@@ -73,8 +73,24 @@ test("Guides.tsx keeps GuestBrand unshrunk and avoids fixed h-5 metadata tags", 
   );
 });
 
-test("Account.tsx role tag avoids fixed h-5 for Dynamic Type", () => {
+test("Account.tsx identity card wraps long usernames and role tag avoids fixed h-5 for Dynamic Type", () => {
   const src = readSrc("pages/Account.tsx");
+
+  const usernameMatch = src.match(/<p className="([^"]+)">\s*\{user\?\.username\}\s*<\/p>/);
+  assert.ok(usernameMatch, "Could not locate username paragraph in Account.tsx");
+  assert.ok(
+    hasClass(usernameMatch[1], "min-w-0"),
+    `Account username must include "min-w-0", got: ${usernameMatch[1]}`,
+  );
+  assert.ok(
+    hasClass(usernameMatch[1], "max-w-full"),
+    `Account username must include "max-w-full", got: ${usernameMatch[1]}`,
+  );
+  assert.ok(
+    hasClass(usernameMatch[1], "[overflow-wrap:anywhere]"),
+    `Account username must include "[overflow-wrap:anywhere]", got: ${usernameMatch[1]}`,
+  );
+
   const roleTagMatch = src.match(/<span className=\{`([^`]+)`\}>\s*\{isAdmin \? t\("account\.owner"\)/);
   assert.ok(roleTagMatch, "Could not locate role tag in Account.tsx");
   const classes = roleTagMatch[1].replace(/\$\{[^}]+\}/g, "");
