@@ -1013,3 +1013,537 @@ async def test_check_media_compacts_downloads_caps_non_stuck_and_preserves_widge
         assert all(v is not None for v in item.values())
 
 
+async def test_get_download_status_caps_stuck_downloads_prioritizes_needs_owner_and_preserves_widget(
+    monkeypatch, db: Session, viewer: User
+):
+    ctx = ToolContext(user=viewer, session=db)
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb.test:8080")
+    monkeypatch.setattr(qbittorrent, "username", "admin")
+    monkeypatch.setattr(qbittorrent, "password", "pass")
+
+    # 20 stuck downloads: first 17 have needs_owner=False, last 3 have needs_owner=True
+    stuck_downloads = [
+        {
+            "name": f"Stalled.Show.S01E{i + 1:02d}.mkv",
+            "title": f"Stalled Show S01E{i + 1:02d}",
+            "progress": 12.0 + i,
+            "download_speed_human": "0 B/s",
+            "upload_speed_human": "0 B/s",
+            "eta_human": "∞",
+            "state": "stalledDL",
+            "stuck": True,
+            "stuck_reason": "slow_or_stalled" if i < 10 else "no_seeds",
+            "stuck_message": "Waiting for peers on this release.",
+            "needs_owner": False,
+            "stuck_for_seconds": 7200,
+        }
+        for i in range(17)
+    ] + [
+        {
+            "name": f"Owner.Stuck.S01E{i + 1:02d}.mkv",
+            "title": f"Owner Stuck S01E{i + 1:02d}",
+            "progress": 99.0,
+            "download_speed_human": "0 B/s",
+            "upload_speed_human": "0 B/s",
+            "eta_human": "∞",
+            "state": "pausedDL",
+            "stuck": True,
+            "stuck_reason": "import_failed",
+            "stuck_message": "The finished file could not be imported automatically.",
+            "needs_owner": True,
+            "stuck_for_seconds": 10800,
+        }
+        for i in range(3)
+    ]
+    healthy_downloads = [
+        {
+            "name": f"Healthy.Ep.{i + 1}.mkv",
+            "title": f"Healthy Ep {i + 1}",
+            "progress": 40.0 + i,
+            "download_speed_human": "4.0 MB/s",
+            "upload_speed_human": "100 KB/s",
+            "eta_human": "10m",
+            "state": "downloading",
+            "stuck": False,
+        }
+        for i in range(8)
+    ]
+
+    all_downloads = stuck_downloads + healthy_downloads
+
+    async def fake_tel(_user):
+        return {
+            "available": True,
+            "total_download_speed_human": "32.0 MB/s",
+            "downloads": all_downloads,
+        }
+
+    monkeypatch.setattr("app.integrations.downloads.get_filtered_download_telemetry", fake_tel)
+
+    result = await handlers.get_download_status(ctx)
+
+    # Widget preserves all 28 items untruncated.
+    assert result["_widgets"][0]["kind"] == "downloads"
+    assert len(result["_widgets"][0]["items"]) == 28
+
+    # Model payload caps stuck at 5 + non-stuck at 5 = 10 total.
+    assert result["count"] == 28
+    assert result["stuck_count"] == 20
+    assert result["omitted_stuck_count"] == 15
+    assert result["stuck_truncated"] is True
+    assert result["omitted_active_count"] == 18
+    assert result["stuck_reasons"] == ["import_failed", "slow_or_stalled", "no_seeds"]
+
+    stuck_out = [d for d in result["active_downloads"] if d.get("stuck")]
+    non_stuck_out = [d for d in result["active_downloads"] if not d.get("stuck")]
+    assert len(stuck_out) == 5
+    assert len(non_stuck_out) == 5
+    # All 3 needs_owner items appear first in the stuck sample.
+    assert [d["needs_owner"] for d in stuck_out] == [True, True, True, False, False]
+    assert all(d["name"].startswith("Owner Stuck") for d in stuck_out[:3])
+
+    llm_text = _llm_json(result)
+    assert len(llm_text) < 2800
+
+
+async def test_check_media_caps_stuck_downloads_prioritizes_needs_owner_and_preserves_widget(
+    monkeypatch, db: Session, viewer: User
+):
+    from app.integrations.arr import sonarr
+    from app.integrations.plex import plex
+
+    ctx = ToolContext(user=viewer, session=db)
+    monkeypatch.setattr(plex, "base_url", "")
+    monkeypatch.setattr(plex, "token", "")
+    monkeypatch.setattr(radarr, "base_url", "")
+    monkeypatch.setattr(radarr, "api_key", "")
+    monkeypatch.setattr(pulsarr, "base_url", "")
+    monkeypatch.setattr(pulsarr, "api_key", "")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "sk")
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb.test:8080")
+    monkeypatch.setattr(qbittorrent, "username", "admin")
+    monkeypatch.setattr(qbittorrent, "password", "pass")
+
+    async def fake_can_see(*_args, **_kwargs):
+        return True
+
+    monkeypatch.setattr("app.integrations.downloads.user_can_see_media_download", fake_can_see)
+
+    # 12 stuck (9 needs_owner=False, 3 needs_owner=True at the end) + 8 healthy = 20 total
+    raw_downloads = [
+        {
+            "season": 1,
+            "episode": i + 1,
+            "episode_title": f"Stuck Ep {i + 1}",
+            "status": "downloading",
+            "progress_percent": 20.0 + i,
+            "time_left": None,
+            "error": None,
+            "stuck": True,
+            "stuck_reason": "no_seeds",
+            "stuck_explanation": "No peers are currently sharing this release.",
+            "needs_owner": False,
+        }
+        for i in range(9)
+    ] + [
+        {
+            "season": 1,
+            "episode": 10 + i,
+            "episode_title": f"Owner Ep {i + 1}",
+            "status": "downloading",
+            "progress_percent": 99.0,
+            "time_left": None,
+            "error": "Import failed",
+            "stuck": True,
+            "stuck_reason": "import_failed",
+            "stuck_explanation": "Could not import completed episode.",
+            "needs_owner": True,
+        }
+        for i in range(3)
+    ] + [
+        {
+            "season": 2,
+            "episode": i + 1,
+            "episode_title": f"Healthy Ep {i + 1}",
+            "status": "downloading",
+            "progress_percent": 50.0 + i,
+            "time_left": "12m",
+            "error": None,
+            "stuck": False,
+            "stuck_reason": None,
+            "stuck_explanation": None,
+            "needs_owner": False,
+        }
+        for i in range(8)
+    ]
+
+    async def fake_sonarr_describe(_title, season=None):
+        return {
+            "media_type": "show",
+            "title": "Andor",
+            "year": 2022,
+            "available": False,
+            "in_library": True,
+            "episode_count": 20,
+            "episode_file_count": 0,
+            "seasons": [{"season": 1, "episode_file_count": 0, "episode_count": 12}],
+            "downloads": [dict(e) for e in raw_downloads],
+        }
+
+    async def fake_enrichment(_entries, **_kwargs):
+        return {}
+
+    monkeypatch.setattr(sonarr, "describe", fake_sonarr_describe)
+    monkeypatch.setattr("app.integrations.downloads.fetch_targeted_download_enrichment", fake_enrichment)
+
+    result = await handlers.check_media(ctx, title="Andor", media_type="show")
+    assert result["found"] is True
+    assert result["downloading_count"] == 20
+    assert result["stuck_count"] == 12
+    assert result["omitted_stuck_count"] == 7
+    assert result["omitted_downloading_count"] == 10
+    assert result["downloading_truncated"] is True
+    assert result["stuck_reasons"] == ["import_failed", "no_seeds"]
+
+    stuck_out = [d for d in result["downloading"] if d.get("stuck")]
+    healthy_out = [d for d in result["downloading"] if not d.get("stuck")]
+    assert len(stuck_out) == 5
+    assert len(healthy_out) == 5
+    assert [d["needs_owner"] for d in stuck_out] == [True, True, True, False, False]
+
+    # media_status widget keeps primary stuck+needs_owner item
+    dl_widget = result["_widgets"][0]["downloading"]
+    assert dl_widget["stuck"] is True
+    assert dl_widget["needs_owner"] is True
+    assert dl_widget["stuck_reason"] == "import_failed"
+
+    llm_text = _llm_json(result)
+    assert len(llm_text) < 2400
+
+
+async def test_get_my_requests_caps_prioritizes_truncates_text_and_preserves_widget(
+    monkeypatch, db: Session
+):
+    user = User(
+        plex_uuid="uuid-my-req-compact",
+        plex_user_id="601",
+        username="elena",
+        tautulli_user_id="601",
+        pulsarr_user_id="pul-601",
+        plex_token_encrypted=encrypt_token("tok-601"),
+        locale="en",
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    ctx = ToolContext(user=user, session=db)
+
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test:3003")
+    monkeypatch.setattr(pulsarr, "api_key", "pk")
+
+    long_reason = "R" * 240
+    long_notes = "N" * 260
+    long_stuck_explanation = "S" * 280
+
+    # 16 completed requests followed by 2 pending, 2 held, and 1 stuck (21 total)
+    req_items = [
+        {
+            "title": f"Completed Request {i}",
+            "media_type": "movie",
+            "status": "completed",
+            "reason": long_reason,
+            "notes": long_notes,
+        }
+        for i in range(16)
+    ] + [
+        {"title": "Pending Req 1", "media_type": "movie", "status": "pending", "reason": long_reason},
+        {"title": "Pending Req 2", "media_type": "show", "status": "pending", "notes": long_notes},
+        {"title": "Held Req 1", "media_type": "movie", "status": "held", "reason": long_reason},
+        {"title": "Held Req 2", "media_type": "show", "status": "quota_exceeded", "notes": long_notes},
+        {"title": "Stuck Req 1", "media_type": "movie", "status": "stuck", "reason": long_reason},
+    ]
+
+    # 12 completed watchlist items followed by 2 pending, 2 held, and 2 stuck (18 total)
+    enriched_items = [
+        {
+            "title": f"Watched Movie {i}",
+            "year": 2020 + (i % 5),
+            "media_type": "movie",
+            "status": "available",
+            "on_server": True,
+            "is_complete": True,
+        }
+        for i in range(12)
+    ] + [
+        {
+            "title": "Pending Watchlist 1",
+            "year": 2025,
+            "media_type": "movie",
+            "status": "pending",
+            "on_server": False,
+            "is_complete": False,
+        },
+        {
+            "title": "Pending Watchlist 2",
+            "year": 2025,
+            "media_type": "show",
+            "status": "downloading",
+            "on_server": False,
+            "is_complete": False,
+        },
+        {
+            "title": "Held Watchlist 1",
+            "year": 2025,
+            "media_type": "movie",
+            "status": "quota_exceeded",
+            "on_server": False,
+            "is_complete": False,
+        },
+        {
+            "title": "Held Watchlist 2",
+            "year": 2025,
+            "media_type": "show",
+            "status": "held",
+            "on_server": False,
+            "is_complete": False,
+        },
+        {
+            "title": "Stuck Watchlist 1",
+            "year": 2025,
+            "media_type": "movie",
+            "status": "downloading",
+            "on_server": False,
+            "is_complete": False,
+            "stuck": True,
+            "stuck_reason": "no_seeds",
+            "stuck_explanation": long_stuck_explanation,
+            "needs_owner": False,
+        },
+        {
+            "title": "Stuck Owner Watchlist",
+            "year": 2025,
+            "media_type": "movie",
+            "status": "downloading",
+            "on_server": False,
+            "is_complete": False,
+            "stuck": True,
+            "stuck_reason": "import_failed",
+            "stuck_explanation": long_stuck_explanation,
+            "needs_owner": True,
+        },
+    ]
+
+    async def fake_reqs(_pid):
+        return {"items": req_items, "degraded": False, "degraded_reason": None}
+
+    async def fake_limit(_pid):
+        return {
+            "any_exceeded": False,
+            "movie_exceeded": False,
+            "show_exceeded": False,
+            "movie": {"used": 1, "limit": 5},
+            "show": {"used": 0, "limit": 3},
+        }
+
+    async def fake_resolve(_ctx, _summary, **_kwargs):
+        widget = {
+            "kind": "quota_watchlist",
+            "limited": False,
+            "media_type_limited": None,
+            "movie_quota": {"used": 1, "limit": 5},
+            "show_quota": {"used": 0, "limit": 3},
+            "items": [dict(i) for i in enriched_items],
+        }
+        return [dict(i) for i in enriched_items], widget
+
+    monkeypatch.setattr(pulsarr, "get_user_requests_with_status", fake_reqs)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", fake_limit)
+    monkeypatch.setattr(handlers, "_resolve_quota_watchlist", fake_resolve)
+
+    result = await handlers.get_my_requests(ctx)
+
+    # Widget retains all 18 full watchlist items with untruncated stuck_explanation.
+    widget = result["_widgets"][0]
+    assert widget["kind"] == "quota_watchlist"
+    assert len(widget["items"]) == 18
+    widget_stuck = next(i for i in widget["items"] if i["title"] == "Stuck Owner Watchlist")
+    assert widget_stuck["stuck_explanation"] == long_stuck_explanation
+
+    # Model requests capped at 8, prioritized (stuck -> held -> pending -> completed), text truncated.
+    assert len(result["requests"]) == 8
+    assert result["requests_total"] == 21
+    assert result["requests_truncated"] is True
+    assert result["requests"][0]["title"] == "Stuck Req 1"
+    assert {r["title"] for r in result["requests"][1:3]} == {"Held Req 1", "Held Req 2"}
+    assert {r["title"] for r in result["requests"][3:5]} == {"Pending Req 1", "Pending Req 2"}
+    for r in result["requests"]:
+        if "reason" in r:
+            assert len(r["reason"]) <= 120
+            assert r["reason"].endswith("…")
+        if "notes" in r:
+            assert len(r["notes"]) <= 120
+            assert r["notes"].endswith("…")
+
+    # Model watchlist capped at 8, prioritized (stuck+owner -> stuck -> held -> pending), text truncated.
+    assert len(result["watchlist"]) == 8
+    assert result["watchlist_total"] == 18
+    assert result["watchlist_truncated"] is True
+    assert result["watchlist"][0]["title"] == "Stuck Owner Watchlist"
+    assert result["watchlist"][1]["title"] == "Stuck Watchlist 1"
+    assert {w["title"] for w in result["watchlist"][2:4]} == {"Held Watchlist 1", "Held Watchlist 2"}
+    assert {w["title"] for w in result["watchlist"][4:6]} == {"Pending Watchlist 1", "Pending Watchlist 2"}
+    assert len(result["watchlist"][0]["stuck_explanation"]) <= 140
+    assert result["watchlist"][0]["stuck_explanation"].endswith("…")
+
+    llm_text = _llm_json(result)
+    assert len(llm_text) < 4000
+
+
+async def test_get_media_tracks_compacts_samples_emits_counts_and_languages_and_preserves_widget(
+    monkeypatch, db: Session, viewer: User, owner: User
+):
+    from app.integrations.plex import plex
+
+    monkeypatch.setattr(plex, "base_url", "http://plex.test:32400")
+    monkeypatch.setattr(plex, "token", "plex-tok")
+
+    async def fake_search(_query, limit=8):
+        return [{"rating_key": "rk-dune", "title": "Dune: Part Two", "media_type": "movie", "year": 2024}]
+
+    audio_tracks = [
+        {
+            "language": lang,
+            "codec": "truehd" if idx == 0 else "eac3",
+            "channels": 8 if idx == 0 else 6,
+            "title": f"{lang} Surround Track " + ("X" * 90 if idx == 0 else str(idx)),
+        }
+        for idx, lang in enumerate(
+            ["English", "English", "French", "German", "Spanish", "Italian", "Japanese", "Korean", "Polish", "Greek"]
+        )
+    ]
+    subtitle_tracks = [
+        {
+            "language": lang,
+            "language_code": "el" if lang == "Greek" else lang[:2].lower(),
+            "codec": "srt",
+            "forced": idx == 1,
+            "external": idx % 3 == 0,
+        }
+        for idx, lang in enumerate(
+            [
+                "English", "English", "French", "German", "Spanish", "Italian",
+                "Portuguese", "Dutch", "Swedish", "Norwegian", "Danish", "Finnish",
+                "Polish", "Czech", "Hungarian", "Romanian", "Turkish", "Arabic",
+                "Japanese", "Greek",
+            ]
+        )
+    ]
+    video_track = {
+        "resolution": "4K",
+        "hdr": True,
+        "dovi": True,
+        "codec": "hevc",
+        "bitrate": 48500,
+    }
+
+    async def fake_get_tracks(_rk):
+        return {"video": video_track, "audio": audio_tracks, "subtitles": subtitle_tracks}
+
+    monkeypatch.setattr(plex, "search", fake_search)
+    monkeypatch.setattr(plex, "get_media_tracks", fake_get_tracks)
+
+    # 1. Viewer call: bounded samples, exact counts, distinct languages, no codec/bitrate.
+    viewer_res = await handlers.get_media_tracks(ToolContext(user=viewer, session=db), title="Dune: Part Two")
+    assert viewer_res["found"] is True
+    assert viewer_res["audio_count"] == 10
+    assert viewer_res["subtitle_count"] == 20
+    assert viewer_res["audio_truncated"] is True
+    assert viewer_res["subtitles_truncated"] is True
+    assert len(viewer_res["audio"]) == 5
+    assert len(viewer_res["subtitles"]) == 6
+    assert viewer_res["audio_languages"] == [
+        "English", "French", "German", "Spanish", "Italian", "Japanese", "Korean", "Polish", "Greek"
+    ]
+    assert "Greek" in viewer_res["subtitle_languages"]
+    assert len(viewer_res["subtitle_languages"]) == 19  # 20 tracks with duplicate English
+    assert len(viewer_res["audio"][0]["title"]) <= 80
+    assert "codec" not in viewer_res["video"]
+    assert "bitrate" not in viewer_res["video"]
+    assert all("codec" not in a for a in viewer_res["audio"])
+    assert all("codec" not in s for s in viewer_res["subtitles"])
+
+    # Full tracks stay intact in media_tracks widget.
+    widget = viewer_res["_widgets"][0]
+    assert widget["kind"] == "media_tracks"
+    assert len(widget["audio"]) == 10
+    assert len(widget["subtitles"]) == 20
+    assert widget["video"] == video_track
+
+    assert len(_llm_json(viewer_res)) < 1800
+
+    # 2. Admin call: technical fields (codec, bitrate) preserved on sampled tracks and video.
+    admin_res = await handlers.get_media_tracks(ToolContext(user=owner, session=db), title="Dune: Part Two")
+    assert admin_res["video"]["codec"] == "hevc"
+    assert admin_res["video"]["bitrate"] == 48500
+    assert admin_res["audio"][0]["codec"] == "truehd"
+    assert admin_res["subtitles"][0]["codec"] == "srt"
+    assert len(admin_res["audio"]) == 5
+    assert len(admin_res["subtitles"]) == 6
+
+
+async def test_check_subtitles_caps_20_season_overview_and_preserves_widget(
+    monkeypatch, db: Session, viewer: User
+):
+    ctx = ToolContext(user=viewer, session=db)
+
+    async def fake_find(*_args, **_kwargs):
+        return [
+            {
+                "media_type": "show",
+                "title": "Long Running Show",
+                "year": 2005,
+                "tmdb_id": None,
+                "tvdb_id": 12345,
+                "poster": "https://img.test/long.jpg",
+            }
+        ]
+
+    seasons = [
+        {"season": s, "downloaded": 20, "with_subtitle": 15 if s <= 10 else 5}
+        for s in range(1, 21)
+    ]
+
+    async def fake_lookup(*_args, **_kwargs):
+        return {"language": "el", "seasons": seasons, "summary": {"unavailable": 4}}
+
+    monkeypatch.setattr(subtitles, "find_library_titles", fake_find)
+    monkeypatch.setattr(subtitles, "lookup", fake_lookup)
+    monkeypatch.setattr("app.integrations.omnisub.omnisub.base_url", "http://omnisub.test:9000")
+    monkeypatch.setattr("app.integrations.omnisub.omnisub.api_key", "key")
+
+    result = await handlers.check_subtitles(ctx, title="Long Running Show")
+    assert result["found"] is True
+
+    # Widget preserves all 20 seasons and exact aggregate counts.
+    widget = result["_widgets"][0]
+    assert widget["kind"] == "subtitles_status"
+    assert len(widget["seasons"]) == 20
+    assert widget["available_count"] == 200
+    assert widget["requestable_count"] == 200
+    assert widget["unavailable_count"] == 4
+
+    # Model payload caps seasons at 12 with explicit totals, aggregate counts, and truncation flag.
+    assert result["total_seasons"] == 20
+    assert result["seasons_truncated"] is True
+    assert len(result["seasons"]) == 12
+    assert result["downloaded_episodes"] == 400
+    assert result["available_count"] == 200
+    assert result["requestable_count"] == 200
+    assert result["unavailable_count"] == 4
+
+    llm_text = _llm_json(result)
+    assert len(llm_text) < 1600
+
+
+

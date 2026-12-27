@@ -1952,10 +1952,10 @@ async def check_media(
             }
 
     if raw_dl is not None:
-        compacted_dl, total_dl_count = _compact_check_media_downloads(raw_dl)
+        compacted_dl, dl_meta = _compact_check_media_downloads(raw_dl)
         payload["downloading"] = compacted_dl
-        if total_dl_count is not None:
-            payload["downloading_count"] = total_dl_count
+        if dl_meta:
+            payload.update(dl_meta)
 
     resolved_title = str(payload.get("title") or title)
     if held_by_limit:
@@ -2030,6 +2030,7 @@ async def check_media(
 
 
 _CHECK_MEDIA_MAX_NON_STUCK_DOWNLOADS = 5
+_CHECK_MEDIA_MAX_STUCK_DOWNLOADS = 5
 
 
 def _compact_check_media_download_entry(entry: dict[str, Any]) -> dict[str, Any]:
@@ -2049,29 +2050,59 @@ def _compact_check_media_download_entry(entry: dict[str, Any]) -> dict[str, Any]
     return compact
 
 
-def _compact_check_media_downloads(raw_dl: Any) -> tuple[Any, int | None]:
-    """Compact ``check_media`` download entries and cap healthy list items at 5.
+def _compact_check_media_downloads(raw_dl: Any) -> tuple[Any, dict[str, Any]]:
+    """Compact ``check_media`` download entries and cap stuck/healthy list items at 5 each.
 
-    Returns ``(compacted_value, total_count_if_truncated)``.
+    Prioritizes stuck items with ``needs_owner=True`` first and returns
+    ``(compacted_value, truncation_metadata)``.
     """
     if isinstance(raw_dl, dict):
-        return _compact_check_media_download_entry(raw_dl), None
+        return _compact_check_media_download_entry(raw_dl), {}
     if isinstance(raw_dl, list):
-        kept: list[Any] = []
-        non_stuck_included = 0
-        for item in raw_dl:
-            if isinstance(item, dict):
-                if item.get("stuck"):
-                    kept.append(_compact_check_media_download_entry(item))
-                elif non_stuck_included < _CHECK_MEDIA_MAX_NON_STUCK_DOWNLOADS:
-                    kept.append(_compact_check_media_download_entry(item))
-                    non_stuck_included += 1
-            elif non_stuck_included < _CHECK_MEDIA_MAX_NON_STUCK_DOWNLOADS:
-                kept.append(item)
-                non_stuck_included += 1
-        truncated_total = len(raw_dl) if len(raw_dl) > len(kept) else None
-        return kept, truncated_total
-    return raw_dl, None
+        stuck_items = sorted(
+            (item for item in raw_dl if isinstance(item, dict) and item.get("stuck")),
+            key=lambda item: not bool(item.get("needs_owner")),
+        )
+        non_stuck_items = [
+            item for item in raw_dl if not (isinstance(item, dict) and item.get("stuck"))
+        ]
+        kept_stuck = stuck_items[:_CHECK_MEDIA_MAX_STUCK_DOWNLOADS]
+        kept_non_stuck = non_stuck_items[:_CHECK_MEDIA_MAX_NON_STUCK_DOWNLOADS]
+
+        kept: list[Any] = [
+            _compact_check_media_download_entry(item) for item in kept_stuck
+        ]
+        kept.extend(
+            _compact_check_media_download_entry(item) if isinstance(item, dict) else item
+            for item in kept_non_stuck
+        )
+
+        meta: dict[str, Any] = {}
+        if stuck_items:
+            meta["stuck_count"] = len(stuck_items)
+        if len(raw_dl) > len(kept):
+            meta["downloading_count"] = len(raw_dl)
+            meta["omitted_downloading_count"] = len(raw_dl) - len(kept)
+            meta["downloading_truncated"] = True
+            omitted_stuck = len(stuck_items) - len(kept_stuck)
+            if omitted_stuck > 0:
+                meta["omitted_stuck_count"] = omitted_stuck
+            if stuck_items:
+                distinct_reasons = list(
+                    dict.fromkeys(
+                        str(item["stuck_reason"])
+                        for item in stuck_items
+                        if item.get("stuck_reason")
+                    )
+                )
+                if distinct_reasons:
+                    meta["stuck_reasons"] = distinct_reasons
+        return kept, meta
+    return raw_dl, {}
+
+
+_MAX_MODEL_AUDIO_TRACKS = 5
+_MAX_MODEL_SUBTITLE_TRACKS = 6
 
 
 _MEDIA_YEAR_RE = re.compile(r"\s*[\(\[]\s*((?:19|20)\d{2})\s*[\)\]]\s*")
@@ -2226,6 +2257,23 @@ async def get_media_tracks(
     plex_url = plex.build_plex_web_url(target_rk) if settings.plex_machine_id else None
     is_admin = getattr(ctx.user, "role", None) == Role.ADMIN
 
+    audio_count = len(audio)
+    subtitle_count = len(subs)
+    audio_languages = list(
+        dict.fromkeys(
+            str(a["language"]).strip()
+            for a in audio
+            if a.get("language") and str(a["language"]).strip()
+        )
+    )
+    subtitle_languages = list(
+        dict.fromkeys(
+            str(s["language"]).strip()
+            for s in subs
+            if s.get("language") and str(s["language"]).strip()
+        )
+    )
+
     compact_audio = [
         {
             k: v
@@ -2233,11 +2281,11 @@ async def get_media_tracks(
                 "language": a.get("language"),
                 "codec": a.get("codec") if is_admin else None,
                 "channels": a.get("channels"),
-                "title": a.get("title"),
+                "title": _truncate_text(a.get("title"), 80),
             }.items()
             if v is not None
         }
-        for a in audio[:12]
+        for a in audio[:_MAX_MODEL_AUDIO_TRACKS]
     ]
     compact_subs = [
         {
@@ -2250,7 +2298,7 @@ async def get_media_tracks(
             }.items()
             if v is not None
         }
-        for s in subs[:20]
+        for s in subs[:_MAX_MODEL_SUBTITLE_TRACKS]
     ]
     compact_video = None
     if isinstance(video, dict):
@@ -2274,6 +2322,8 @@ async def get_media_tracks(
         "season": resolved_season,
         "episode": resolved_episode,
         "video": compact_video,
+        "audio_count": audio_count,
+        "subtitle_count": subtitle_count,
         "audio": compact_audio,
         "subtitles": compact_subs,
         "note": (
@@ -2297,6 +2347,14 @@ async def get_media_tracks(
             }
         ],
     }
+    if audio_languages:
+        out["audio_languages"] = audio_languages
+    if subtitle_languages:
+        out["subtitle_languages"] = subtitle_languages
+    if audio_count > _MAX_MODEL_AUDIO_TRACKS:
+        out["audio_truncated"] = True
+    if subtitle_count > _MAX_MODEL_SUBTITLE_TRACKS:
+        out["subtitles_truncated"] = True
     if not any(
         "greek" in str(s.get("language") or "").lower()
         or str(s.get("language_code") or "").lower() in {"el", "ell", "gre"}
@@ -2848,16 +2906,16 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         _attach_partial_breakers(out_empty)
         return out_empty
 
-    stuck = [d for d in downloads if d.get("stuck")]
+    stuck = sorted(
+        (d for d in downloads if d.get("stuck")),
+        key=lambda d: not bool(d.get("needs_owner")),
+    )
+    non_stuck = [d for d in downloads if not d.get("stuck")]
+    _max_stuck = _CHECK_MEDIA_MAX_STUCK_DOWNLOADS
     _max_non_stuck = 5
-    llm_downloads: list[dict[str, Any]] = []
-    non_stuck_included = 0
-    for d in downloads:
-        if d.get("stuck"):
-            llm_downloads.append(d)
-        elif non_stuck_included < _max_non_stuck:
-            llm_downloads.append(d)
-            non_stuck_included += 1
+    kept_stuck = stuck[:_max_stuck]
+    kept_non_stuck = non_stuck[:_max_non_stuck]
+    llm_downloads: list[dict[str, Any]] = kept_stuck + kept_non_stuck
 
     payload: dict[str, Any] = {
         "active_downloads": [
@@ -2894,8 +2952,20 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
     if degraded:
         payload["degraded"] = degraded
     _attach_partial_breakers(payload)
+    omitted_stuck_count = len(stuck) - len(kept_stuck)
+    if omitted_stuck_count > 0:
+        payload["omitted_stuck_count"] = omitted_stuck_count
+        payload["stuck_truncated"] = True
     if len(downloads) > len(llm_downloads):
         payload["omitted_active_count"] = len(downloads) - len(llm_downloads)
+        if stuck:
+            distinct_stuck_reasons = list(
+                dict.fromkeys(
+                    str(d["stuck_reason"]) for d in stuck if d.get("stuck_reason")
+                )
+            )
+            if distinct_stuck_reasons:
+                payload["stuck_reasons"] = distinct_stuck_reasons
     if stuck:
         payload["note"] = _stuck_note(stuck)
         stuck_options = _stuck_download_options(ctx.locale, stuck, ctx.user)
@@ -3062,7 +3132,44 @@ async def get_playback_logs(ctx: ToolContext) -> dict:
     return out
 
 
-def _compact_watchlist_for_model(items: list[dict]) -> list[dict[str, Any]]:
+_MAX_MODEL_REQUESTS = 8
+_MAX_MODEL_WATCHLIST_ITEMS = 8
+_MAX_REQUEST_TEXT_LEN = 120
+_MAX_STUCK_EXPLANATION_LEN = 140
+
+
+def _request_priority(req: dict[str, Any]) -> int:
+    status = str(req.get("status") or "").strip().lower()
+    if req.get("stuck") or status == "stuck":
+        return 0
+    if status in {"held", "quota_exceeded", "limit_reached", "on_hold"}:
+        return 1
+    if status in {"pending", "requested", "queued", "waiting", "downloading"}:
+        return 2
+    if status in {"failed", "denied", "declined", "error"}:
+        return 3
+    return 4
+
+
+def _watchlist_priority(item: dict[str, Any]) -> int:
+    if item.get("stuck") or item.get("stuck_reason") or item.get("needs_owner"):
+        return 0 if item.get("needs_owner") else 1
+    status = str(item.get("status") or "").strip().lower()
+    if status in {"held", "quota_exceeded", "limit_reached", "on_hold"}:
+        return 2
+    if status in {"pending", "requested", "queued", "downloading", "searching"}:
+        return 3
+    if not item.get("on_server") and not item.get("is_complete"):
+        return 4
+    return 5
+
+
+def _compact_watchlist_for_model(
+    items: list[dict],
+    *,
+    max_items: int = _MAX_MODEL_WATCHLIST_ITEMS,
+) -> list[dict[str, Any]]:
+    prioritized = sorted(items, key=_watchlist_priority)
     return [
         {
             k: v
@@ -3077,12 +3184,14 @@ def _compact_watchlist_for_model(items: list[dict]) -> list[dict[str, Any]]:
                 "download_speed": item.get("download_speed"),
                 "eta": item.get("eta"),
                 "stuck_reason": item.get("stuck_reason"),
-                "stuck_explanation": item.get("stuck_explanation"),
+                "stuck_explanation": _truncate_text(
+                    item.get("stuck_explanation"), _MAX_STUCK_EXPLANATION_LEN
+                ),
                 "needs_owner": item.get("needs_owner") if item.get("needs_owner") else None,
             }.items()
             if v is not None
         }
-        for item in items[:15]
+        for item in prioritized[:max_items]
     ]
 
 
@@ -3184,8 +3293,9 @@ async def _build_pulsarr_watchlist_fallback(
             "are shown in the interactive card below; inform the user that the "
             "request system is temporarily unavailable."
         )
-    if len(enriched) > 15:
+    if len(enriched) > _MAX_MODEL_WATCHLIST_ITEMS:
         out["watchlist_total"] = len(enriched)
+        out["watchlist_truncated"] = True
     return out
 
 
@@ -3259,8 +3369,9 @@ async def get_my_requests(ctx: ToolContext) -> dict:
                     "watchlist items are shown in the interactive card below."
                 ),
             }
-            if len(enriched) > 15:
+            if len(enriched) > _MAX_MODEL_WATCHLIST_ITEMS:
                 out_fb["watchlist_total"] = len(enriched)
+                out_fb["watchlist_truncated"] = True
             return out_fb
         return {
             "requests": [],
@@ -3447,6 +3558,8 @@ async def get_my_requests(ctx: ToolContext) -> dict:
             "active download progress or ETA details may be incomplete."
         )
 
+    dict_requests = [r for r in req_items if isinstance(r, dict)]
+    prioritized_requests = sorted(dict_requests, key=_request_priority)
     compact_requests = [
         {
             k: v
@@ -3454,14 +3567,13 @@ async def get_my_requests(ctx: ToolContext) -> dict:
                 "title": r.get("title"),
                 "media_type": r.get("media_type"),
                 "status": r.get("status"),
-                "reason": r.get("reason"),
-                "notes": r.get("notes"),
+                "reason": _truncate_text(r.get("reason"), _MAX_REQUEST_TEXT_LEN),
+                "notes": _truncate_text(r.get("notes"), _MAX_REQUEST_TEXT_LEN),
                 "expires_at": r.get("expires_at"),
             }.items()
             if v is not None
         }
-        for r in req_items[:20]
-        if isinstance(r, dict)
+        for r in prioritized_requests[:_MAX_MODEL_REQUESTS]
     ]
     compact_quota = (
         {"note": "Quota details are temporarily unavailable."}
@@ -3481,8 +3593,12 @@ async def get_my_requests(ctx: ToolContext) -> dict:
     if limit_breaker is not None:
         out_req["circuit_breaker_open"] = True
         out_req["retry_after"] = max(0, int(limit_breaker.retry_after))
-    if len(enriched_items) > 15:
+    if len(dict_requests) > _MAX_MODEL_REQUESTS:
+        out_req["requests_total"] = len(dict_requests)
+        out_req["requests_truncated"] = True
+    if len(enriched_items) > _MAX_MODEL_WATCHLIST_ITEMS:
         out_req["watchlist_total"] = len(enriched_items)
+        out_req["watchlist_truncated"] = True
 
     if any_exceeded:
         limit_opts: list[dict[str, str]] = []
@@ -3731,6 +3847,7 @@ def _subtitle_error(exc: OmnisubError, locale: str = "en") -> dict:
 
 
 _MAX_SUBTITLE_EPISODE_SAMPLE = 6
+_MAX_SUBTITLE_SEASONS_OVERVIEW = 12
 
 
 def _summarize_subtitle_rows(
@@ -4121,27 +4238,38 @@ async def check_subtitles(
     summary_note_params: dict[str, Any] | None = None
 
     if result.get("seasons"):
-        payload["seasons"] = [
-            {
-                "season": s["season"],
-                "downloaded_episodes": s.get("downloaded"),
-                "with_greek_subtitles": s.get("with_subtitle"),
-            }
-            for s in result["seasons"]
-        ]
+        all_seasons = result["seasons"]
         widget_seasons = [
             {
                 "season": s["season"],
                 "downloaded": int(s.get("downloaded") or 0),
                 "with_greek": int(s.get("with_subtitle") or 0),
             }
-            for s in result["seasons"]
+            for s in all_seasons
         ]
         available_count = sum(s["with_greek"] for s in widget_seasons)
         requestable_count = sum(
             max(0, s["downloaded"] - s["with_greek"]) for s in widget_seasons
         )
         unavailable_count = int((result.get("summary") or {}).get("unavailable") or 0)
+        total_downloaded = sum(s["downloaded"] for s in widget_seasons)
+
+        payload["total_seasons"] = len(all_seasons)
+        payload["downloaded_episodes"] = total_downloaded
+        payload["available_count"] = available_count
+        payload["requestable_count"] = requestable_count
+        if unavailable_count > 0:
+            payload["unavailable_count"] = unavailable_count
+        payload["seasons"] = [
+            {
+                "season": s["season"],
+                "downloaded_episodes": s.get("downloaded"),
+                "with_greek_subtitles": s.get("with_subtitle"),
+            }
+            for s in all_seasons[:_MAX_SUBTITLE_SEASONS_OVERVIEW]
+        ]
+        if len(all_seasons) > _MAX_SUBTITLE_SEASONS_OVERVIEW:
+            payload["seasons_truncated"] = True
         payload["note"] = "Per-season overview returned (no season specified)."
     else:
         rows = _subtitle_rows(result)
