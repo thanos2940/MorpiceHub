@@ -1476,4 +1476,142 @@ async def test_notify_user_stuck_download_uses_preloaded_locale_without_user_que
         event.remove(engine, "before_cursor_execute", _track_sql)
 
 
+def test_default_disk_usage_catches_oserror_on_exists_and_disk_usage(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    orig_exists = watchdog.Path.exists
+
+    def _boom_exists(self):
+        if str(self) == "/mnt/unmounted":
+            raise PermissionError(13, "Permission denied", str(self))
+        return orig_exists(self)
+
+    monkeypatch.setattr(watchdog.Path, "exists", _boom_exists)
+    with caplog.at_level(logging.WARNING, logger="app.watchdog"):
+        assert watchdog._default_disk_usage("/mnt/unmounted") is None
+    assert any("/mnt/unmounted" in rec.message for rec in caplog.records)
+
+    caplog.clear()
+    monkeypatch.setattr(watchdog.Path, "exists", lambda _self: True)
+
+    def _boom_disk_usage(path: str):
+        raise OSError(5, "Input/output error", path)
+
+    monkeypatch.setattr(watchdog.shutil, "disk_usage", _boom_disk_usage)
+    with caplog.at_level(logging.WARNING, logger="app.watchdog"):
+        assert watchdog._default_disk_usage("/mnt/failing") is None
+    assert any("/mnt/failing" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_watchdog_check_once_isolates_drive_oserror_and_continues_alerts_and_pushes(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    gib = 1024**3
+    monkeypatch.setattr(
+        watchdog,
+        "get_disk_thresholds",
+        lambda: [("D:\\", 50.0, 60.0), ("E:\\", 100.0, 120.0)],
+    )
+    monkeypatch.setattr(watchdog, "is_service_in_maintenance", lambda _name: False)
+
+    sent_alerts: list[tuple[str, str]] = []
+
+    async def fake_discord_alert(_state, context: str, *, title: str, **_kwargs):
+        sent_alerts.append((context, title))
+
+    monkeypatch.setattr(watchdog, "_send_discord_watchdog_alert", fake_discord_alert)
+
+    proactive_called = []
+
+    async def fake_stuck(_state) -> int:
+        proactive_called.append("stuck")
+        return 1
+
+    async def fake_approvals(_state) -> int:
+        proactive_called.append("approvals")
+        return 0
+
+    async def fake_leaving(_state) -> int:
+        proactive_called.append("leaving")
+        return 2
+
+    monkeypatch.setattr(watchdog, "_check_stuck_downloads_notifications", fake_stuck)
+    monkeypatch.setattr(watchdog, "_check_pending_approvals_notifications", fake_approvals)
+    monkeypatch.setattr(watchdog, "_check_leaving_soon_notifications", fake_leaving)
+
+    async def fake_prober() -> dict[str, bool]:
+        return {"plex": False}
+
+    def flaky_disk_reader(drive: str) -> tuple[int, int, int] | None:
+        if drive == "D:\\":
+            raise OSError(5, "Input/output error", drive)
+        return (500 * gib, 450 * gib, 50 * gib)
+
+    state = watchdog.WatchdogState()
+    # Pre-seed 1 failure so the next probe crosses STRIKES_BEFORE_ALERT (2).
+    state.failures["plex"] = watchdog.STRIKES_BEFORE_ALERT - 1
+
+    with caplog.at_level(logging.WARNING, logger="app.watchdog"):
+        result = await watchdog.watchdog_check_once(
+            state,
+            service_prober=fake_prober,
+            disk_reader=flaky_disk_reader,
+            now=2000.0,
+        )
+
+    assert result["newly_down"] == ["plex"]
+    assert result["low_disks"] == [("E:\\", 50.0, 100.0)]
+    assert result["proactive_pushes"] == 3
+    assert proactive_called == ["stuck", "approvals", "leaving"]
+    assert any(ctx == "Watchdog down alert" for ctx, _ in sent_alerts)
+    assert any(ctx == "Watchdog disk alert" for ctx, _ in sent_alerts)
+    assert any("D:\\" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_housekeeping_loop_runs_backup_and_state_persistence_when_watchdog_fails(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(watchdog, "HEALTH_INITIAL_DELAY_SECONDS", 0.0)
+    monkeypatch.setattr(watchdog, "ARR_TAG_SYNC_INITIAL_DELAY_SECONDS", 10.0)
+    monkeypatch.setattr(watchdog, "QUALITY_COACH_INITIAL_DELAY_SECONDS", 10.0)
+    monkeypatch.setattr(watchdog, "WATCHDOG_INTERVAL_SECONDS", 10.0)
+    monkeypatch.setattr(watchdog, "ARR_TAG_SYNC_INTERVAL_SECONDS", 10.0)
+    monkeypatch.setattr(watchdog, "QUALITY_COACH_INTERVAL_SECONDS", 10.0)
+    monkeypatch.setattr(watchdog, "load_persisted_state", lambda _s: None)
+
+    executed: list[str] = []
+    done = asyncio.Event()
+
+    async def boom_watchdog(_state):
+        executed.append("watchdog")
+        raise RuntimeError("unexpected watchdog failure")
+
+    async def ok_backup(_state):
+        executed.append("backup")
+        return {"ok": True}
+
+    def ok_save(_state):
+        executed.append("save")
+        done.set()
+
+    monkeypatch.setattr(watchdog, "watchdog_check_once", boom_watchdog)
+    monkeypatch.setattr(watchdog, "check_backup_freshness", ok_backup)
+    monkeypatch.setattr(watchdog, "save_persisted_state", ok_save)
+
+    task = asyncio.create_task(watchdog.housekeeping_loop())
+    try:
+        await asyncio.wait_for(done.wait(), timeout=1.0)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert executed == ["watchdog", "backup", "save"]
+
+
+
 

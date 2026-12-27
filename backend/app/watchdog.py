@@ -26,6 +26,7 @@ from app.integrations.base import (
     ServiceMaintenanceError,
     get_http_client,
     is_service_in_maintenance,
+    sanitize_error_message,
 )
 from app.integrations.discord import discord
 from app.integrations.downloads import (
@@ -333,9 +334,17 @@ async def _probe_services() -> dict[str, bool]:
 
 
 def _default_disk_usage(path: str) -> tuple[int, int, int] | None:
-    if not Path(path).exists():
+    try:
+        if not Path(path).exists():
+            return None
+        usage = shutil.disk_usage(path)
+    except OSError as exc:
+        log.warning(
+            "Disk usage probe failed for drive %s: %s",
+            path,
+            sanitize_error_message(exc),
+        )
         return None
-    usage = shutil.disk_usage(path)
     return (usage.total, usage.used, usage.free)
 
 
@@ -892,7 +901,15 @@ async def watchdog_check_once(
     recovered_disks: list[tuple[str, float]] = []
 
     for drive, warn_gb, recover_gb in get_disk_thresholds():
-        usage = await asyncio.to_thread(disk_reader, drive)
+        try:
+            usage = await asyncio.to_thread(disk_reader, drive)
+        except OSError as exc:
+            log.warning(
+                "Watchdog disk probe failed for drive %s: %s",
+                drive,
+                sanitize_error_message(exc),
+            )
+            continue
         if usage is None:
             continue
         _total, _used, free_bytes = usage
@@ -1414,12 +1431,31 @@ async def housekeeping_loop() -> None:
         if now >= next_health_at:
             try:
                 await watchdog_check_once(state)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Watchdog health pass failed: %s", sanitize_error_message(exc))
+
+            try:
                 await check_backup_freshness(state)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "Watchdog backup freshness pass failed: %s",
+                    sanitize_error_message(exc),
+                )
+
+            try:
                 save_persisted_state(state)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
-                log.warning("Watchdog health/backup pass failed: %s", exc)
+                log.warning(
+                    "Watchdog state persistence failed: %s",
+                    sanitize_error_message(exc),
+                )
+
             next_health_at = time.monotonic() + WATCHDOG_INTERVAL_SECONDS
 
         now = time.monotonic()

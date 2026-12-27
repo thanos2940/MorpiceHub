@@ -33,6 +33,7 @@ from app.integrations.base import (
     format_service_unavailable_reason,
     is_service_in_maintenance,
     log_integration_failure,
+    sanitize_error_message,
 )
 from app.integrations.maintainerr import maintainerr
 from app.integrations.omnisub import omnisub
@@ -74,7 +75,15 @@ def get_disk_metrics() -> list[dict[str, Any]]:
 
     disks: list[dict[str, Any]] = []
     for drive, warn_gb, recover_gb in get_disk_thresholds():
-        usage = _default_disk_usage(drive)
+        try:
+            usage = _default_disk_usage(drive)
+        except OSError as exc:
+            log.warning(
+                "Disk metrics probe failed for drive %s: %s",
+                drive,
+                sanitize_error_message(exc),
+            )
+            continue
         if usage is None:
             continue
         total_b, used_b, free_b = usage
@@ -190,14 +199,29 @@ async def _unavailable_server_status(
         payload["retry_after"] = retry_after
     if is_admin:
         if arr_health is None and disks is None:
-            arr_health, disks = await asyncio.gather(
+            arr_health_res, disks_res = await asyncio.gather(
                 get_arr_health_summary(),
                 asyncio.to_thread(get_disk_metrics),
+                return_exceptions=True,
             )
+            if isinstance(arr_health_res, BaseException):
+                raise arr_health_res
+            arr_health = arr_health_res
+            if isinstance(disks_res, Exception):
+                log_integration_failure(log, "Disk metrics probe failed", disks_res)
+                disks = []
+            elif isinstance(disks_res, BaseException):
+                raise disks_res
+            else:
+                disks = disks_res
         elif arr_health is None:
             arr_health = await get_arr_health_summary()
         elif disks is None:
-            disks = await asyncio.to_thread(get_disk_metrics)
+            try:
+                disks = await asyncio.to_thread(get_disk_metrics)
+            except Exception as exc:  # noqa: BLE001
+                log_integration_failure(log, "Disk metrics probe failed", exc)
+                disks = []
         payload["sessions"] = []
         payload["arr_health"] = arr_health
         payload["disks"] = disks
@@ -271,8 +295,13 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
         raise snapshot_res
     if isinstance(arr_health_res, BaseException):
         raise arr_health_res
-    if isinstance(disks_res, BaseException):
+    if isinstance(disks_res, Exception):
+        log_integration_failure(log, "Disk metrics probe failed", disks_res)
+        disks: list[dict[str, Any]] = []
+    elif isinstance(disks_res, BaseException):
         raise disks_res
+    else:
+        disks = disks_res
 
     if isinstance(snapshot_res, ServiceMaintenanceError):
         meta = extract_degradation_metadata(snapshot_res, service_label="Tautulli")
@@ -282,7 +311,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
             is_admin=True,
             maintenance=True,
             arr_health=arr_health_res,
-            disks=disks_res,
+            disks=disks,
         )
     if isinstance(snapshot_res, IntegrationError):
         log_integration_failure(log, "Status unavailable", snapshot_res)
@@ -293,7 +322,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
             is_admin=True,
             retry_after=meta.retry_after,
             arr_health=arr_health_res,
-            disks=disks_res,
+            disks=disks,
         )
 
     load = snapshot_res["server_load"]
@@ -308,7 +337,7 @@ async def server_status(user: User = Depends(get_current_user)) -> dict:
         **load,
         "sessions": sessions,
         "arr_health": arr_health_res,
-        "disks": disks_res,
+        "disks": disks,
     }
 
 
