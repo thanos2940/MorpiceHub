@@ -137,7 +137,7 @@ function ChunkErrorOverlayDialog({
             <p id={descId} className="mt-1 text-footnote text-label-2">
               {message}
             </p>
-            <div className="mt-3 flex flex-wrap items-center gap-2">
+            <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-3">
               <button
                 type="button"
                 onClick={onRetry}

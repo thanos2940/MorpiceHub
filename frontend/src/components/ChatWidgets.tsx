@@ -392,7 +392,7 @@ function MediaStatusWidget({
       )}
 
       {hasActions && (
-        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-sep pt-3">
+        <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-3 border-t border-sep pt-3">
           {canWatch && (
             <a
               href={widget.plex_url!}
@@ -1223,7 +1223,7 @@ function MediaTracksWidget({
       </div>
 
       {(widget.plex_url || (!hasGreekSub && onActionPrompt)) && (
-        <div className="mt-3 flex flex-wrap gap-2 border-t border-sep pt-3">
+        <div className="mt-3 flex flex-wrap gap-x-2 gap-y-3 border-t border-sep pt-3">
           {widget.plex_url && (
             <a
               href={widget.plex_url}

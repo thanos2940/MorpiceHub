@@ -266,7 +266,7 @@ export default function DiscoverSearchSection({
               <AlertIcon className="h-6 w-6" />
             </span>
             <p className="mt-3 text-body font-semibold text-label">{t("requests.searchFailed")}</p>
-            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-x-2 gap-y-3">
               <button
                 type="button"
                 onClick={onRetrySearch}

@@ -459,6 +459,12 @@
   .btn-wrap {
     @apply h-auto min-h-[44px] whitespace-normal rounded-[22px] py-2.5 text-center leading-snug;
   }
+  /* Tall compact variants already meet the 44px vertical touch target, so drop
+     vertical hit-slop bleed while keeping the horizontal -2px inset. */
+  .btn-sm.btn-wrap::after,
+  .btn-sm.btn-plain::after {
+    inset: 0 -2px;
+  }
 
   .btn-filled {
     @apply bg-accent text-accent-on shadow-[0_6px_20px_-6px_rgb(216_140_90/0.45)] hover:bg-accent-hover hover:shadow-[0_10px_26px_-6px_rgb(216_140_90/0.6)] active:bg-accent-active;
