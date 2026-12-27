@@ -2787,3 +2787,495 @@ async def test_twenty_concurrent_requests_to_refactored_routes_do_not_exhaust_sq
     )
     assert app_engine.pool.checkedout() == 0
 
+
+def test_shared_session_read_tools_membership():
+    """SHARED_SESSION_READ_TOOLS contains only read tools that may touch ctx.session."""
+    from app.agent.tools import WRITE_TOOLS
+
+    assert loop_module.SHARED_SESSION_READ_TOOLS == frozenset(
+        {
+            "check_media",
+            "get_my_requests",
+            "get_playback_logs",
+            "admin_get_server_health",
+            "admin_get_escalations",
+        }
+    )
+    assert "check_subtitles" not in loop_module.SHARED_SESSION_READ_TOOLS
+    assert "admin_get_all_quotas" not in loop_module.SHARED_SESSION_READ_TOOLS
+    assert loop_module.SHARED_SESSION_READ_TOOLS.isdisjoint(WRITE_TOOLS)
+    assert not hasattr(loop_module, "SESSION_TOUCHING_TOOLS")
+
+
+@pytest.mark.asyncio
+async def test_read_tools_run_concurrently_when_ctx_session_is_none(
+    viewer, db, monkeypatch
+):
+    """With ctx.session=None, check_media, check_subtitles, and get_my_requests overlap in asyncio.gather."""
+    viewer_id = viewer.id
+    db.commit()
+    db.close()
+
+    with Session(app_engine, expire_on_commit=False) as s:
+        detached_user = s.get(User, viewer_id)
+    assert detached_user is not None
+
+    entered: set[str] = set()
+    all_entered = asyncio.Event()
+
+    async def _barrier_tool(name: str, payload: dict) -> dict:
+        entered.add(name)
+        if len(entered) == 3:
+            all_entered.set()
+        await asyncio.wait_for(all_entered.wait(), timeout=2.0)
+        return payload
+
+    async def fake_check_media(ctx: ToolContext, title: str):
+        return await _barrier_tool("check_media", {"tool": "check_media", "title": title})
+
+    async def fake_check_subtitles(ctx: ToolContext, title: str):
+        return await _barrier_tool(
+            "check_subtitles", {"tool": "check_subtitles", "title": title}
+        )
+
+    async def fake_get_my_requests(ctx: ToolContext):
+        return await _barrier_tool("get_my_requests", {"tool": "get_my_requests"})
+
+    monkeypatch.setitem(loop_module.READ_HANDLERS, "check_media", fake_check_media)
+    monkeypatch.setitem(loop_module.READ_HANDLERS, "check_subtitles", fake_check_subtitles)
+    monkeypatch.setitem(loop_module.READ_HANDLERS, "get_my_requests", fake_get_my_requests)
+
+    received_results: list[dict] = []
+    round_num = 0
+
+    async def fake_stream(**kwargs):
+        nonlocal round_num
+        round_num += 1
+        if round_num == 1:
+            yield Event(
+                kind="complete",
+                result=InteractionResult(
+                    interaction_id="int_par_1",
+                    status="requires_action",
+                    function_calls=[
+                        FunctionCall(
+                            id="call_1",
+                            name="check_media",
+                            arguments={"title": "Dune"},
+                        ),
+                        FunctionCall(
+                            id="call_2",
+                            name="check_subtitles",
+                            arguments={"title": "Dune"},
+                        ),
+                        FunctionCall(
+                            id="call_3",
+                            name="get_my_requests",
+                            arguments={},
+                        ),
+                    ],
+                ),
+            )
+        else:
+            received_results.extend(kwargs.get("user_input") or [])
+            yield Event(kind="text", text="All three checks completed.")
+            yield Event(
+                kind="complete",
+                result=InteractionResult(
+                    interaction_id="int_par_2",
+                    status="completed",
+                ),
+            )
+
+    monkeypatch.setattr(gemini, "stream", fake_stream)
+
+    ctx = ToolContext(user=detached_user, session=None)
+    events = [ev async for ev in run_turn(ctx, None, "Check Dune, Greek subs, and my requests")]
+
+    assert events[-1]["type"] == "done"
+    assert entered == {"check_media", "check_subtitles", "get_my_requests"}
+    assert [r["call_id"] for r in received_results] == ["call_1", "call_2", "call_3"]
+    assert [r["name"] for r in received_results] == [
+        "check_media",
+        "check_subtitles",
+        "get_my_requests",
+    ]
+    assert app_engine.pool.checkedout() == 0
+
+
+@pytest.mark.asyncio
+async def test_admin_read_tools_run_concurrently_when_ctx_session_is_none(
+    owner, db, monkeypatch
+):
+    """With ctx.session=None, admin health, quotas, and escalations run concurrently."""
+    owner_id = owner.id
+    db.commit()
+    db.close()
+
+    with Session(app_engine, expire_on_commit=False) as s:
+        detached_owner = s.get(User, owner_id)
+    assert detached_owner is not None
+
+    entered: set[str] = set()
+    all_entered = asyncio.Event()
+
+    async def _barrier_admin(name: str) -> dict:
+        entered.add(name)
+        if len(entered) == 3:
+            all_entered.set()
+        await asyncio.wait_for(all_entered.wait(), timeout=2.0)
+        return {"tool": name, "ok": True}
+
+    async def fake_health(ctx: ToolContext):
+        return await _barrier_admin("admin_get_server_health")
+
+    async def fake_quotas(ctx: ToolContext):
+        return await _barrier_admin("admin_get_all_quotas")
+
+    async def fake_escalations(ctx: ToolContext):
+        return await _barrier_admin("admin_get_escalations")
+
+    monkeypatch.setitem(loop_module.READ_HANDLERS, "admin_get_server_health", fake_health)
+    monkeypatch.setitem(loop_module.READ_HANDLERS, "admin_get_all_quotas", fake_quotas)
+    monkeypatch.setitem(
+        loop_module.READ_HANDLERS, "admin_get_escalations", fake_escalations
+    )
+
+    received_results: list[dict] = []
+    round_num = 0
+
+    async def fake_stream(**kwargs):
+        nonlocal round_num
+        round_num += 1
+        if round_num == 1:
+            yield Event(
+                kind="complete",
+                result=InteractionResult(
+                    interaction_id="int_adm_par_1",
+                    status="requires_action",
+                    function_calls=[
+                        FunctionCall(
+                            id="adm_1",
+                            name="admin_get_server_health",
+                            arguments={},
+                        ),
+                        FunctionCall(
+                            id="adm_2",
+                            name="admin_get_all_quotas",
+                            arguments={},
+                        ),
+                        FunctionCall(
+                            id="adm_3",
+                            name="admin_get_escalations",
+                            arguments={},
+                        ),
+                    ],
+                ),
+            )
+        else:
+            received_results.extend(kwargs.get("user_input") or [])
+            yield Event(kind="text", text="Server status summary.")
+            yield Event(
+                kind="complete",
+                result=InteractionResult(
+                    interaction_id="int_adm_par_2",
+                    status="completed",
+                ),
+            )
+
+    monkeypatch.setattr(gemini, "stream", fake_stream)
+
+    ctx = ToolContext(user=detached_owner, session=None)
+    events = [ev async for ev in run_turn(ctx, None, "Give me full server status")]
+
+    assert events[-1]["type"] == "done"
+    assert entered == {
+        "admin_get_server_health",
+        "admin_get_all_quotas",
+        "admin_get_escalations",
+    }
+    assert [r["call_id"] for r in received_results] == ["adm_1", "adm_2", "adm_3"]
+    assert app_engine.pool.checkedout() == 0
+
+
+@pytest.mark.asyncio
+async def test_shared_session_reads_serialize_while_non_session_reads_stay_parallel(
+    owner, db, monkeypatch
+):
+    """When ctx.session is live, SHARED_SESSION_READ_TOOLS serialize while check_subtitles and admin_get_all_quotas overlap."""
+    parallel_entered: set[str] = set()
+    parallel_both_entered = asyncio.Event()
+    timeline: list[str] = []
+    serial_in_flight = 0
+    max_serial_in_flight = 0
+
+    async def fake_check_subtitles(ctx: ToolContext, title: str):
+        timeline.append("start:check_subtitles")
+        parallel_entered.add("check_subtitles")
+        if len(parallel_entered) == 2:
+            parallel_both_entered.set()
+        await asyncio.wait_for(parallel_both_entered.wait(), timeout=2.0)
+        timeline.append("end:check_subtitles")
+        return {"tool": "check_subtitles", "title": title}
+
+    async def fake_admin_quotas(ctx: ToolContext):
+        timeline.append("start:admin_get_all_quotas")
+        parallel_entered.add("admin_get_all_quotas")
+        if len(parallel_entered) == 2:
+            parallel_both_entered.set()
+        await asyncio.wait_for(parallel_both_entered.wait(), timeout=2.0)
+        timeline.append("end:admin_get_all_quotas")
+        return {"tool": "admin_get_all_quotas"}
+
+    async def fake_check_media(ctx: ToolContext, title: str):
+        nonlocal serial_in_flight, max_serial_in_flight
+        serial_in_flight += 1
+        max_serial_in_flight = max(max_serial_in_flight, serial_in_flight)
+        timeline.append("start:check_media")
+        try:
+            await asyncio.sleep(0.02)
+            return {"tool": "check_media", "title": title}
+        finally:
+            timeline.append("end:check_media")
+            serial_in_flight -= 1
+
+    async def fake_get_my_requests(ctx: ToolContext):
+        nonlocal serial_in_flight, max_serial_in_flight
+        serial_in_flight += 1
+        max_serial_in_flight = max(max_serial_in_flight, serial_in_flight)
+        timeline.append("start:get_my_requests")
+        try:
+            await asyncio.sleep(0.02)
+            return {"tool": "get_my_requests"}
+        finally:
+            timeline.append("end:get_my_requests")
+            serial_in_flight -= 1
+
+    monkeypatch.setitem(loop_module.READ_HANDLERS, "check_subtitles", fake_check_subtitles)
+    monkeypatch.setitem(
+        loop_module.READ_HANDLERS, "admin_get_all_quotas", fake_admin_quotas
+    )
+    monkeypatch.setitem(loop_module.READ_HANDLERS, "check_media", fake_check_media)
+    monkeypatch.setitem(loop_module.READ_HANDLERS, "get_my_requests", fake_get_my_requests)
+
+    received_results: list[dict] = []
+    round_num = 0
+
+    async def fake_stream(**kwargs):
+        nonlocal round_num
+        round_num += 1
+        if round_num == 1:
+            yield Event(
+                kind="complete",
+                result=InteractionResult(
+                    interaction_id="int_ser_1",
+                    status="requires_action",
+                    function_calls=[
+                        FunctionCall(
+                            id="s_1",
+                            name="check_media",
+                            arguments={"title": "Dune"},
+                        ),
+                        FunctionCall(
+                            id="s_2",
+                            name="check_subtitles",
+                            arguments={"title": "Dune"},
+                        ),
+                        FunctionCall(
+                            id="s_3",
+                            name="get_my_requests",
+                            arguments={},
+                        ),
+                        FunctionCall(
+                            id="s_4",
+                            name="admin_get_all_quotas",
+                            arguments={},
+                        ),
+                    ],
+                ),
+            )
+        else:
+            received_results.extend(kwargs.get("user_input") or [])
+            yield Event(kind="text", text="Done.")
+            yield Event(
+                kind="complete",
+                result=InteractionResult(
+                    interaction_id="int_ser_2",
+                    status="completed",
+                ),
+            )
+
+    monkeypatch.setattr(gemini, "stream", fake_stream)
+
+    ctx = ToolContext(user=owner, session=db)
+    events = [ev async for ev in run_turn(ctx, None, "Check everything")]
+
+    assert events[-1]["type"] == "done"
+    assert parallel_entered == {"check_subtitles", "admin_get_all_quotas"}
+    assert max_serial_in_flight == 1
+    # Both non-session parallel tools finish before any shared-session serial tool begins.
+    assert timeline.index("end:check_subtitles") < timeline.index("start:check_media")
+    assert timeline.index("end:admin_get_all_quotas") < timeline.index("start:check_media")
+    # Shared-session read tools execute strictly one after the other.
+    assert timeline.index("end:check_media") < timeline.index("start:get_my_requests")
+    # Output order sent back to Gemini matches the original function_calls order.
+    assert [r["call_id"] for r in received_results] == ["s_1", "s_2", "s_3", "s_4"]
+    assert [r["name"] for r in received_results] == [
+        "check_media",
+        "check_subtitles",
+        "get_my_requests",
+        "admin_get_all_quotas",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_mixed_read_and_write_tools_run_reads_in_parallel_then_writes_serially(
+    viewer, db, monkeypatch
+):
+    """When a turn mixes read tools with WRITE_TOOLS, parallel reads finish first and writes serialize afterwards."""
+    viewer_id = viewer.id
+    db.commit()
+    db.close()
+
+    with Session(app_engine, expire_on_commit=False) as s:
+        detached_user = s.get(User, viewer_id)
+    assert detached_user is not None
+
+    read_entered: set[str] = set()
+    reads_both_entered = asyncio.Event()
+    timeline: list[str] = []
+    write_in_flight = 0
+    max_write_in_flight = 0
+
+    async def fake_check_media(ctx: ToolContext, title: str):
+        timeline.append("start:check_media")
+        read_entered.add("check_media")
+        if len(read_entered) == 2:
+            reads_both_entered.set()
+        await asyncio.wait_for(reads_both_entered.wait(), timeout=2.0)
+        timeline.append("end:check_media")
+        return {"tool": "check_media", "title": title}
+
+    async def fake_check_subtitles(ctx: ToolContext, title: str):
+        timeline.append("start:check_subtitles")
+        read_entered.add("check_subtitles")
+        if len(read_entered) == 2:
+            reads_both_entered.set()
+        await asyncio.wait_for(reads_both_entered.wait(), timeout=2.0)
+        timeline.append("end:check_subtitles")
+        return {"tool": "check_subtitles", "title": title}
+
+    async def fake_prepare_contact_owner(ctx: ToolContext, summary: str):
+        nonlocal write_in_flight, max_write_in_flight
+        write_in_flight += 1
+        max_write_in_flight = max(max_write_in_flight, write_in_flight)
+        timeline.append("start:contact_owner")
+        try:
+            await asyncio.sleep(0.02)
+            return {
+                "confirmation": {
+                    "kind": "contact_owner",
+                    "summary": summary,
+                    "severity": "ok",
+                    "diagnostics": {},
+                    "transcript": None,
+                },
+                "confirm_button_label": "Send",
+            }
+        finally:
+            timeline.append("end:contact_owner")
+            write_in_flight -= 1
+
+    async def fake_prepare_request_media(ctx: ToolContext, title: str):
+        nonlocal write_in_flight, max_write_in_flight
+        write_in_flight += 1
+        max_write_in_flight = max(max_write_in_flight, write_in_flight)
+        timeline.append("start:request_media")
+        try:
+            await asyncio.sleep(0.02)
+            return {"status": "prepared", "title": title}
+        finally:
+            timeline.append("end:request_media")
+            write_in_flight -= 1
+
+    monkeypatch.setitem(loop_module.READ_HANDLERS, "check_media", fake_check_media)
+    monkeypatch.setitem(loop_module.READ_HANDLERS, "check_subtitles", fake_check_subtitles)
+    monkeypatch.setitem(
+        loop_module.PREPARE_HANDLERS, "contact_owner", fake_prepare_contact_owner
+    )
+    monkeypatch.setitem(
+        loop_module.PREPARE_HANDLERS, "request_media", fake_prepare_request_media
+    )
+
+    received_results: list[dict] = []
+    round_num = 0
+
+    async def fake_stream(**kwargs):
+        nonlocal round_num
+        round_num += 1
+        if round_num == 1:
+            yield Event(
+                kind="complete",
+                result=InteractionResult(
+                    interaction_id="int_mix_1",
+                    status="requires_action",
+                    function_calls=[
+                        FunctionCall(
+                            id="m_1",
+                            name="contact_owner",
+                            arguments={"summary": "Need help"},
+                        ),
+                        FunctionCall(
+                            id="m_2",
+                            name="check_media",
+                            arguments={"title": "Dune"},
+                        ),
+                        FunctionCall(
+                            id="m_3",
+                            name="check_subtitles",
+                            arguments={"title": "Dune"},
+                        ),
+                        FunctionCall(
+                            id="m_4",
+                            name="request_media",
+                            arguments={"title": "Dune"},
+                        ),
+                    ],
+                ),
+            )
+        else:
+            received_results.extend(kwargs.get("user_input") or [])
+            yield Event(kind="text", text="Please confirm below.")
+            yield Event(
+                kind="complete",
+                result=InteractionResult(
+                    interaction_id="int_mix_2",
+                    status="completed",
+                ),
+            )
+
+    monkeypatch.setattr(gemini, "stream", fake_stream)
+
+    ctx = ToolContext(user=detached_user, session=None)
+    events = [ev async for ev in run_turn(ctx, None, "Check Dune and notify owner")]
+
+    assert events[-1]["type"] == "done"
+    assert any(ev["type"] == "confirmation" for ev in events)
+    assert read_entered == {"check_media", "check_subtitles"}
+    assert max_write_in_flight == 1
+    # Parallel read tools complete before either write-prep tool starts.
+    assert timeline.index("end:check_media") < timeline.index("start:contact_owner")
+    assert timeline.index("end:check_subtitles") < timeline.index("start:contact_owner")
+    # Write-prep tools run serially in order.
+    assert timeline.index("end:contact_owner") < timeline.index("start:request_media")
+    # Original call order is preserved in tool results sent back to Gemini.
+    assert [r["call_id"] for r in received_results] == ["m_1", "m_2", "m_3", "m_4"]
+    assert [r["name"] for r in received_results] == [
+        "contact_owner",
+        "check_media",
+        "check_subtitles",
+        "request_media",
+    ]
+    assert app_engine.pool.checkedout() == 0
+
+

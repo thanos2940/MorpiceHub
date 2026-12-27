@@ -86,20 +86,20 @@ _RETRY_IMAGE_OMITTED_NOTICE = (
     "it was already inspected in round 0.]"
 )
 
-# Tools that read or write SQLite via ctx.session (or call helpers like
-# ensure_pulsarr_user_id that touch ctx.session) must stay serialized so a single
-# SQLModel Session is never shared across concurrent coroutines.
-SESSION_TOUCHING_TOOLS = frozenset(
+# Read-only tools that may access ctx.session when a caller provides an
+# explicit SQLModel Session (e.g. unit tests) must be serialized when
+# ctx.session is active so one Session is never shared across concurrent
+# coroutines. When ctx.session is None (normal streaming turns), each tool
+# opens its own short-lived session as needed and can run concurrently.
+SHARED_SESSION_READ_TOOLS = frozenset(
     {
         "check_media",
         "get_my_requests",
         "get_playback_logs",
-        "check_subtitles",
         "admin_get_server_health",
-        "admin_get_all_quotas",
         "admin_get_escalations",
     }
-) | WRITE_TOOLS
+)
 
 
 @dataclass
@@ -1070,13 +1070,18 @@ async def run_turn(
                     }
                 else:
                     seen_calls.add(call_key)
-                    if call.name in SESSION_TOUCHING_TOOLS or call.name in WRITE_TOOLS:
+                    if call.name in WRITE_TOOLS or (
+                        ctx.session is not None
+                        and call.name in SHARED_SESSION_READ_TOOLS
+                    ):
                         serial_indices.append(idx)
                     else:
                         parallel_indices.append(idx)
 
-            # Pure read-only tools that do not touch ctx.session can run concurrently;
-            # any session-touching or write-prep tools run serially afterwards.
+            # Read-only tools run concurrently via asyncio.gather when
+            # ctx.session is None (or when they never touch ctx.session);
+            # shared-session reads with an active ctx.session and all
+            # WRITE_TOOLS run serially afterwards.
             if len(parallel_indices) > 1:
                 gathered = await asyncio.gather(
                     *(
