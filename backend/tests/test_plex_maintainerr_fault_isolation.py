@@ -222,10 +222,11 @@ async def test_maintainerr_skips_plex_calls_during_maintenance_and_does_not_cach
     assert exc_info.value.service == "plex"
     assert plex_calls == 0
 
-    # Recovery after maintenance ends must not hit any stale placeholder cache.
+    # Recovery after maintenance ends must not hit any stale placeholder cache
+    # while reusing the cached raw Maintainerr collection response.
     set_service_maintenance("plex", False, session=db)
     items = await client.get_leaving_soon()
-    assert collections_calls == 2
+    assert collections_calls == 1
     assert plex_calls == 1
     assert all(item["title"] == "Dune" for item in items)
 
@@ -273,7 +274,7 @@ async def test_maintainerr_skips_plex_calls_when_circuit_breaker_open_and_does_n
 
     plex.breaker.reset()
     items = await client.get_leaving_soon()
-    assert collections_calls == 2
+    assert collections_calls == 1
     assert plex_calls == 1
     assert all(item["title"] == "Arrival" for item in items)
 
@@ -321,9 +322,116 @@ async def test_maintainerr_aborts_mid_batch_when_plex_trips_breaker_or_maintenan
 
     monkeypatch.setattr(plex, "get_metadata", recovered_metadata)
     items = await client.get_leaving_soon()
-    assert collections_calls == 2
+    assert collections_calls == 1
     assert len(items) == 20
     assert items[0]["title"].startswith("Recovered ")
+
+
+@pytest.mark.asyncio
+async def test_maintainerr_fault_isolated_reuses_plex_cache_and_falls_back_during_breaker_open(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(plex, "base_url", "http://plex:32400")
+    monkeypatch.setattr(plex, "token", "token")
+    plex.get_metadata.cache_clear()
+    plex.get_metadata.cache_set(
+        {"rating_key": "100", "title": "Cached Dune", "year": 2021, "media_type": "movie"},
+        plex,
+        "100",
+    )
+    for _ in range(plex.breaker.threshold):
+        plex.breaker.record_failure()
+    assert plex.breaker.is_open
+
+    client = MaintainerrClient()
+    client.base_url = "http://maintainerr:6246"
+    client.get_leaving_soon.cache_clear()
+
+    collections_calls = 0
+
+    async def fake_collections(path: str, **kwargs: Any) -> Any:
+        nonlocal collections_calls
+        collections_calls += 1
+        return _collections_payload(3)
+
+    plex_calls = 0
+
+    async def fake_plex_get(path: str, **kwargs: Any) -> Any:
+        nonlocal plex_calls
+        plex_calls += 1
+        keys = path.rsplit("/", 1)[-1].split(",")
+        return {
+            "MediaContainer": {
+                "Metadata": [
+                    {"ratingKey": rk, "title": f"Live {rk}", "year": 2024, "type": "movie"}
+                    for rk in keys
+                ]
+            }
+        }
+
+    monkeypatch.setattr(client, "get", fake_collections)
+    monkeypatch.setattr(plex, "get", fake_plex_get)
+
+    res = await client.get_leaving_soon_with_status()
+    assert plex_calls == 0
+    assert res.plex_status == "degraded"
+    assert res.enriched is False
+    assert len(res.items) == 3
+
+    by_id = {item["media_server_id"]: item for item in res.items}
+    assert by_id["100"]["title"] == "Cached Dune"
+    assert by_id["100"]["year"] == 2021
+    assert by_id["101"]["title"] == "Plex #101"
+    assert by_id["101"]["year"] is None
+    assert by_id["101"]["poster"] == "https://image.tmdb.org/t/p/w342/poster1.jpg"
+    assert by_id["102"]["title"] == "Plex #102"
+
+    # Once Plex recovers, the next call immediately returns live titles without stale placeholders.
+    plex.breaker.reset()
+    recovered = await client.get_leaving_soon_with_status()
+    assert collections_calls == 1
+    assert plex_calls == 1
+    assert recovered.plex_status == "ok"
+    assert recovered.enriched is True
+    rec_by_id = {item["media_server_id"]: item for item in recovered.items}
+    assert rec_by_id["100"]["title"] == "Cached Dune"
+    assert rec_by_id["101"]["title"] == "Live 101"
+    assert rec_by_id["102"]["title"] == "Live 102"
+
+
+@pytest.mark.asyncio
+async def test_maintainerr_fault_isolated_aborts_mid_batch_and_returns_items(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(plex, "base_url", "http://plex:32400")
+    monkeypatch.setattr(plex, "token", "token")
+    plex.get_metadata.cache_clear()
+
+    client = MaintainerrClient()
+    client.base_url = "http://maintainerr:6246"
+    client.get_leaving_soon.cache_clear()
+
+    async def fake_collections(path: str, **kwargs: Any) -> Any:
+        return _collections_payload(20)
+
+    plex_calls = 0
+
+    async def fake_metadata(rating_key: str) -> dict[str, Any] | None:
+        nonlocal plex_calls
+        plex_calls += 1
+        if plex_calls >= 2:
+            raise CircuitBreakerOpenError("plex", 30)
+        await asyncio.sleep(0.01)
+        return {"title": f"Movie {rating_key}", "year": 2024, "media_type": "movie"}
+
+    monkeypatch.setattr(client, "get", fake_collections)
+    monkeypatch.setattr(plex, "get_metadata", fake_metadata)
+
+    res = await client.get_leaving_soon_with_status()
+    assert res.plex_status == "degraded"
+    assert res.enriched is False
+    assert len(res.items) == 20
+    assert plex_calls < 20
 
 
 @pytest.mark.asyncio
@@ -377,25 +485,59 @@ def test_get_leaving_soon_reports_plex_maintenance_and_degraded(
     monkeypatch.setattr(maintainerr, "base_url", "http://maintainerr:6246")
     monkeypatch.setattr(plex, "base_url", "http://plex:32400")
     monkeypatch.setattr(plex, "token", "token")
+    maintainerr.get_leaving_soon.cache_clear()
+    plex.get_metadata.cache_clear()
 
     async def fake_collections(path: str, **kwargs: Any) -> Any:
         return _collections_payload(2)
 
-    monkeypatch.setattr(maintainerr, "get", fake_collections)
+    plex_calls = 0
 
-    # Plex in maintenance -> maintenance: ["plex"], items: [].
+    async def fake_plex_ok(path: str, **kwargs: Any) -> Any:
+        nonlocal plex_calls
+        plex_calls += 1
+        keys = path.rsplit("/", 1)[-1].split(",")
+        return {
+            "MediaContainer": {
+                "Metadata": [
+                    {"ratingKey": rk, "title": f"Title {rk}", "year": 2023, "type": "movie"}
+                    for rk in keys
+                ]
+            }
+        }
+
+    monkeypatch.setattr(maintainerr, "get", fake_collections)
+    monkeypatch.setattr(plex, "get", fake_plex_ok)
+
+    # Plex in maintenance -> returns Maintainerr items with fallback titles + maintenance: ["plex"].
     set_service_maintenance("plex", True, session=db)
     resp_maint = as_viewer.get("/api/requests/leaving-soon")
     assert resp_maint.status_code == 200
     body_maint = resp_maint.json()
     assert body_maint["configured"] is True
-    assert body_maint["items"] == []
+    assert len(body_maint["items"]) == 2
+    assert {it["title"] for it in body_maint["items"]} == {"Plex #100", "Plex #101"}
+    assert all(it["poster"] is not None for it in body_maint["items"])
+    assert all(it["days_left"] == 2 for it in body_maint["items"])
     assert body_maint["maintenance"] == ["plex"]
     assert body_maint["degraded"] == {}
+    assert plex_calls == 0
 
-    # Plex outage (5xx) -> degraded: {"plex": ...}, items: [].
+    # Plex open circuit breaker -> returns Maintainerr items + degraded["plex"] with zero Plex calls.
     set_service_maintenance("plex", False, session=db)
+    for _ in range(plex.breaker.threshold):
+        plex.breaker.record_failure()
+    resp_cb = as_viewer.get("/api/requests/leaving-soon")
+    assert resp_cb.status_code == 200
+    body_cb = resp_cb.json()
+    assert body_cb["configured"] is True
+    assert len(body_cb["items"]) == 2
+    assert body_cb["maintenance"] == []
+    assert "plex" in body_cb["degraded"]
+    assert plex_calls == 0
+    plex.breaker.reset()
 
+    # Plex outage (5xx) -> returns Maintainerr items + degraded: {"plex": ...}.
     async def fake_plex_503(path: str, **kwargs: Any) -> Any:
         raise IntegrationError("plex", "HTTP 503: Service Unavailable", status_code=503)
 
@@ -404,9 +546,45 @@ def test_get_leaving_soon_reports_plex_maintenance_and_degraded(
     assert resp_deg.status_code == 200
     body_deg = resp_deg.json()
     assert body_deg["configured"] is True
-    assert body_deg["items"] == []
+    assert len(body_deg["items"]) == 2
+    assert {it["title"] for it in body_deg["items"]} == {"Plex #100", "Plex #101"}
     assert body_deg["maintenance"] == []
     assert "plex" in body_deg["degraded"]
+
+    # Plex recovery -> immediately returns real Plex titles without stale placeholder caching.
+    monkeypatch.setattr(plex, "get", fake_plex_ok)
+    resp_ok = as_viewer.get("/api/requests/leaving-soon")
+    assert resp_ok.status_code == 200
+    body_ok = resp_ok.json()
+    assert body_ok["configured"] is True
+    assert body_ok["maintenance"] == []
+    assert body_ok["degraded"] == {}
+    assert {it["title"] for it in body_ok["items"]} == {"Title 100", "Title 101"}
+    assert plex_calls == 1
+
+    # Maintainerr itself in maintenance -> returns items: [] and maintenance: ["maintainerr"].
+    set_service_maintenance("maintainerr", True, session=db)
+    resp_maint_self = as_viewer.get("/api/requests/leaving-soon")
+    assert resp_maint_self.status_code == 200
+    body_maint_self = resp_maint_self.json()
+    assert body_maint_self["items"] == []
+    assert body_maint_self["maintenance"] == ["maintainerr"]
+    assert body_maint_self["degraded"] == {}
+    set_service_maintenance("maintainerr", False, session=db)
+
+    # Maintainerr itself returning 502 -> returns items: [] and degraded: {"maintainerr": ...}.
+    maintainerr.get_leaving_soon.cache_clear()
+
+    async def fake_maint_502(path: str, **kwargs: Any) -> Any:
+        raise IntegrationError("maintainerr", "HTTP 502: Bad Gateway", status_code=502)
+
+    monkeypatch.setattr(maintainerr, "get", fake_maint_502)
+    resp_maint_err = as_viewer.get("/api/requests/leaving-soon")
+    assert resp_maint_err.status_code == 200
+    body_maint_err = resp_maint_err.json()
+    assert body_maint_err["items"] == []
+    assert body_maint_err["maintenance"] == []
+    assert "maintainerr" in body_maint_err["degraded"]
 
 
 def test_post_leaving_soon_rescue_succeeds_when_plex_metadata_fails(

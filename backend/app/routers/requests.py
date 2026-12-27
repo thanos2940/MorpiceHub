@@ -48,7 +48,7 @@ from app.integrations.downloads import (
 from app.integrations.download_health import (
     diagnose_arr_record,
 )
-from app.integrations.maintainerr import maintainerr
+from app.integrations.maintainerr import LeavingSoonResult, maintainerr
 from app.integrations.plex import plex
 from app.integrations.plex_discover import plex_discover
 from app.integrations.pulsarr import (
@@ -329,16 +329,35 @@ async def leaving_soon(_: User = Depends(get_current_user)) -> dict[str, Any]:
     maintenance: list[str] = []
     outcome = await call_integration(
         "maintainerr",
-        maintainerr.get_leaving_soon,
+        lambda: maintainerr.get_leaving_soon(fault_isolated=True),
         default=[],
         degraded=degraded,
         maintenance=maintenance,
         logger=log,
         context="Maintainerr leaving-soon fetch",
     )
+    if isinstance(outcome.value, LeavingSoonResult):
+        items = outcome.value.items
+        if outcome.value.plex_status == "maintenance":
+            log.debug("Maintainerr Plex metadata lookup skipped (plex in maintenance mode)")
+            record_maintenance(maintenance, "plex")
+        elif outcome.value.plex_status == "degraded":
+            if outcome.value.plex_exception is not None:
+                detail = log_integration_failure(
+                    log,
+                    "Maintainerr Plex metadata enrichment failed",
+                    outcome.value.plex_exception,
+                    service="plex",
+                    detail=outcome.value.plex_error,
+                )
+            else:
+                detail = outcome.value.plex_error or "Plex metadata unavailable"
+            degraded.setdefault("plex", detail)
+    else:
+        items = outcome.value
     return {
         "configured": True,
-        "items": outcome.value,
+        "items": items,
         "degraded": degraded,
         "maintenance": maintenance,
     }
