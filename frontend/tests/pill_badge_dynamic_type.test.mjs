@@ -124,3 +124,56 @@ test("PWAInstallModal.tsx step circles use min-h-7 and scaling min-w with aspect
     `Install step circle must not use fixed "w-7", got: ${circleClasses}`,
   );
 });
+
+test("MutationsTab.tsx stacks card header vertically on mobile with full-width wrapping text and shrink-0 badge", () => {
+  const mutationsSrc = readSrc("pages/admin/MutationsTab.tsx");
+  const headerBlockMatch = mutationsSrc.match(
+    /<article[^>]*>\s*<div className="([^"]+)">\s*<div className="([^"]+)">\s*<h2 className="([^"]+)">[\s\S]*?<\/h2>\s*<p className="([^"]+)">[\s\S]*?<\/p>\s*<\/div>\s*<span\s+className=\{`([^`]+)`\}/,
+  );
+  assert.ok(headerBlockMatch, "MutationsTab.tsx must render card header with title, metadata, and badge");
+
+  const [, headerClasses, textColClasses, titleClasses, metaClasses, rawBadgeClasses] =
+    headerBlockMatch;
+  const badgeClasses = rawBadgeClasses.replace(/\$\{[^}]+\}/g, "");
+
+  for (const required of [
+    "flex",
+    "flex-col",
+    "items-start",
+    "gap-2",
+    "sm:flex-row",
+    "sm:items-start",
+    "sm:justify-between",
+    "sm:gap-3",
+  ]) {
+    assert.ok(
+      hasClass(headerClasses, required),
+      `MutationsTab card header must include "${required}", got: ${headerClasses}`,
+    );
+  }
+
+  for (const required of ["w-full", "min-w-0", "flex-1", "sm:w-auto"]) {
+    assert.ok(
+      hasClass(textColClasses, required),
+      `MutationsTab text wrapper must include "${required}", got: ${textColClasses}`,
+    );
+  }
+
+  for (const required of ["whitespace-normal", "break-words"]) {
+    assert.ok(
+      hasClass(titleClasses, required),
+      `MutationsTab h2 title must include "${required}", got: ${titleClasses}`,
+    );
+    assert.ok(
+      hasClass(metaClasses, required),
+      `MutationsTab metadata p must include "${required}", got: ${metaClasses}`,
+    );
+  }
+
+  for (const required of ["tag", "shrink-0"]) {
+    assert.ok(
+      hasClass(badgeClasses, required),
+      `MutationsTab kind badge must include "${required}", got: ${badgeClasses}`,
+    );
+  }
+});
