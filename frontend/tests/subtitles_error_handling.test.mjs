@@ -245,8 +245,8 @@ test("RequestCard localizes known reason codes in inline errors and episode tool
     );
     assert.match(
       movieHtml,
-      /class="[^"]*\bmin-w-\[180px\] flex-1\b[^"]*"[^>]*>[\s\S]*?(?:Retry|Ξανά)/,
-      `Retry button must include min-w-[180px] flex-1 (${lng})`,
+      /class="[^"]*\bmin-w-0 flex-auto\b[^"]*"[^>]*>[\s\S]*?(?:Retry|Ξανά)/,
+      `Retry button must include min-w-0 flex-auto (${lng})`,
     );
 
     // Paused show with episode-level machine code in ep.error (Ask AI + More actions)
@@ -294,8 +294,8 @@ test("RequestCard localizes known reason codes in inline errors and episode tool
     );
     assert.match(
       showHtml,
-      /class="[^"]*\bmin-w-\[180px\] flex-1\b[^"]*"[^>]*>[\s\S]*?(?:Ask AI|Ρώτα το AI)/,
-      `Ask AI button must include min-w-[180px] flex-1 (${lng})`,
+      /class="[^"]*\bmin-w-0 flex-auto\b[^"]*"[^>]*>[\s\S]*?(?:Ask AI|Ρώτα το AI)/,
+      `Ask AI button must include min-w-0 flex-auto (${lng})`,
     );
   }
 });
