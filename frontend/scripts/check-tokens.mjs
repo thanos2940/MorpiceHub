@@ -113,6 +113,59 @@ export function isLineHexExempt(relPath, line) {
   return false;
 }
 
+/**
+ * Files whose undefined custom properties are reported as deferred, not failed.
+ * TODO: remove once Admin.tsx and StreamsTab.tsx use `--color-*` tokens.
+ */
+const CSS_VAR_DEFERRED_PREFIXES = ["src/pages/Admin.tsx", "src/pages/admin/"];
+
+export function isCssVarDeferred(relPath) {
+  const posix = toPosix(relPath);
+  return CSS_VAR_DEFERRED_PREFIXES.some((prefix) =>
+    prefix.endsWith("/") ? posix.startsWith(prefix) : posix === prefix,
+  );
+}
+
+/** Blank out block comments and whole-line `//` comments, keeping line numbers. */
+function stripComments(source) {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, (comment) => comment.replace(/[^\n]/g, " "))
+    .replace(/^[ \t]*\/\/.*$/gm, "");
+}
+
+/**
+ * Collect custom properties a source defines: CSS declarations (`--x: …`),
+ * inline style keys (`"--x": …`), `setProperty("--x", …)` and `[--x:…]` classes.
+ */
+export function collectCssVarDefinitions(source) {
+  const defined = new Set();
+  const re = /(?<![\w-])(--[a-zA-Z][\w-]*)["'`]?\]?\s*:|setProperty\(\s*["'`](--[a-zA-Z][\w-]*)/g;
+  for (const match of stripComments(source).matchAll(re)) {
+    defined.add(match[1] ?? match[2]);
+  }
+  return defined;
+}
+
+/**
+ * Find `var(--x)` references to properties nothing defines. A reference with a
+ * fallback (`var(--x, …)`) always resolves, so it is allowed.
+ */
+export function findUndefinedCssVars({ relPath, content, defined }) {
+  const violations = [];
+  stripComments(content)
+    .split(/\r?\n/)
+    .forEach((line, i) => {
+      for (const [, name] of line.matchAll(/var\(\s*(--[a-zA-Z][\w-]*)\s*\)/g)) {
+        if (!defined.has(name)) {
+          violations.push(
+            `${relPath}:${i + 1}: undefined CSS custom property (${name}) — use a --color-* token from :root in src/index.css`,
+          );
+        }
+      }
+    });
+  return violations;
+}
+
 function walkFiles(dir, predicate) {
   const results = [];
   if (!fs.existsSync(dir)) return results;
@@ -361,15 +414,30 @@ export function runTokenChecks() {
     failures.push(...scanSourceForViolations({ relPath, content, checkColors: false, checkVh: true }));
   }
 
+  // 5. Every var(--x) without a fallback must be defined somewhere in the app
+  const varSources = [...allSrcFiles, path.join(frontendDir, "tailwind.config.js")].map((fullPath) => ({
+    relPath: toPosix(path.relative(frontendDir, fullPath)),
+    content: fs.readFileSync(fullPath, "utf8"),
+  }));
+  const definedCssVars = new Set(
+    varSources.flatMap(({ content }) => [...collectCssVarDefinitions(content)]),
+  );
+  const deferred = [];
+  for (const { relPath, content } of varSources) {
+    const target = isCssVarDeferred(relPath) ? deferred : failures;
+    target.push(...findUndefinedCssVars({ relPath, content, defined: definedCssVars }));
+  }
+
   return {
     failures,
+    deferred,
     tokenCount: Object.keys(designColors).length,
     scannedFiles: allSrcFiles.length,
   };
 }
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
-  const { failures, tokenCount, scannedFiles } = runTokenChecks();
+  const { failures, deferred, tokenCount, scannedFiles } = runTokenChecks();
   if (failures.length > 0) {
     console.error("Design token compliance check FAILED:");
     for (const msg of failures) {
@@ -380,4 +448,8 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
   console.log(
     `Design token compliance check passed: ${tokenCount} semantic tokens synced across DESIGN.md, tailwind.config.js, and src/index.css (${scannedFiles} source files scanned).`,
   );
+  if (deferred.length > 0) {
+    console.log(`Deferred to the Admin token cleanup (${deferred.length}):`);
+    for (const msg of deferred) console.log(`  - ${msg}`);
+  }
 }

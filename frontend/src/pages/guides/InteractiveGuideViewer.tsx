@@ -533,7 +533,7 @@ export default function InteractiveGuideViewer({
                       "block h-[5px] w-full rounded-full transition-[background-color,box-shadow,opacity] duration-500",
                       idx <= safeStepIndex ? "bg-accent" : "bg-control-border",
                       idx === safeStepIndex
-                        ? "shadow-[0_0_10px_color-mix(in_srgb,var(--accent)_55%,transparent)]"
+                        ? "shadow-[0_0_10px_color-mix(in_srgb,var(--color-accent)_55%,transparent)]"
                         : "",
                       idx < safeStepIndex ? "opacity-60" : "",
                     ].join(" ")}
