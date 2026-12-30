@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -17,6 +18,8 @@ from app.integrations.base import (
     CircuitBreakerOpenError,
     IntegrationError,
     ServiceMaintenanceError,
+    remaining_deadline,
+    scoped_deadline,
 )
 from app.integrations.pulsarr import pulsarr
 from app.models import Role, User, utcnow
@@ -112,95 +115,108 @@ async def claim_login(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "No login in progress")
 
     pin_id, code = pin
-    try:
-        token = await plex_tv.check_pin(pin_id, code)
-    except IntegrationError as exc:
-        raise map_integration_error(
-            exc,
-            fallback_error_code="plex_auth_failed",
-            logger=log,
-            log_context="Plex PIN claim failed",
-        ) from exc
-
-    if not token:
-        # Still waiting on the user to approve in the Plex tab.
-        raise HTTPException(status.HTTP_202_ACCEPTED, "Waiting for Plex approval")
-
-    try:
-        account = await plex_tv.get_account(token)
-    except IntegrationError as exc:
-        raise map_integration_error(
-            exc,
-            fallback_error_code="plex_auth_failed",
-            logger=log,
-            log_context="Plex account lookup failed",
-        ) from exc
-    if not account.get("plex_uuid"):
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Plex returned no account")
-
-    decision = await authorise(account, token)
-    if decision.get("upstream_error"):
-        # upstream_error is built from IntegrationError.public_message only.
-        detail = f"Unable to verify server access right now: {decision['upstream_error']}"
-        log_context = f"Authorisation backends unavailable for {account.get('username')}"
-        primary_exc = decision.get("upstream_exception")
-        if isinstance(primary_exc, IntegrationError):
-            raise map_integration_error(
-                primary_exc,
-                fallback_error_code="plex_auth_failed",
-                fallback_detail=detail,
-                maintenance_detail=detail,
-                breaker_detail=detail,
-                logger=log,
-                log_context=log_context,
-            ) from primary_exc
-        log.warning("%s: %s", log_context, decision["upstream_error"])
-        raise StructuredHTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            error_code="plex_auth_failed",
-            detail=detail,
-        )
-    if not decision["allowed"]:
-        log.info("Rejected login for %s: %s", account.get("username"), decision["reason"])
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN,
-            "This Plex account does not have access to the server. "
-            "Ask the owner for an invite first.",
-        )
-
-    def _load_existing_user(session: Session) -> tuple[str | None, str]:
-        existing_user = session.exec(
-            select(User).where(User.plex_uuid == account["plex_uuid"])
-        ).first()
-        existing_pid = existing_user.pulsarr_user_id if existing_user else None
-        username = account["username"] or (
-            existing_user.username if existing_user else "Unknown"
-        )
-        return existing_pid, username
-
-    existing_pulsarr_user_id, lookup_username = await run_db(_load_existing_user)
-
-    resolved_pulsarr_user_id: str | None = existing_pulsarr_user_id
-    if pulsarr.configured and not resolved_pulsarr_user_id:
+    with scoped_deadline(12.0):
         try:
-            if (
-                record := await pulsarr.find_user(lookup_username, account["plex_uuid"])
-            ) and record.get("id") is not None:
-                resolved_pulsarr_user_id = str(record["id"])
-        except ServiceMaintenanceError as exc:
-            log.info(
-                "Skipped Pulsarr user mapping for %s (maintenance mode): %s",
-                lookup_username,
+            token = await plex_tv.check_pin(pin_id, code)
+        except IntegrationError as exc:
+            raise map_integration_error(
                 exc,
-            )
-        except CircuitBreakerOpenError as exc:
-            log.info(
-                "Skipped Pulsarr user mapping for %s (circuit breaker open): %s",
-                lookup_username,
+                fallback_error_code="plex_auth_failed",
+                logger=log,
+                log_context="Plex PIN claim failed",
+            ) from exc
+
+        if not token:
+            # Still waiting on the user to approve in the Plex tab.
+            raise HTTPException(status.HTTP_202_ACCEPTED, "Waiting for Plex approval")
+
+        try:
+            account = await plex_tv.get_account(token)
+        except IntegrationError as exc:
+            raise map_integration_error(
                 exc,
+                fallback_error_code="plex_auth_failed",
+                logger=log,
+                log_context="Plex account lookup failed",
+            ) from exc
+        if not account.get("plex_uuid"):
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Plex returned no account")
+
+        def _load_existing_user(session: Session) -> tuple[str | None, str]:
+            existing_user = session.exec(
+                select(User).where(User.plex_uuid == account["plex_uuid"])
+            ).first()
+            existing_pid = existing_user.pulsarr_user_id if existing_user else None
+            username = account["username"] or (
+                existing_user.username if existing_user else "Unknown"
             )
-        except Exception as exc:  # noqa: BLE001 - non-fatal mapping
-            log.warning("Could not map %s onto a Pulsarr user: %s", lookup_username, exc)
+            return existing_pid, username
+
+        decision, (existing_pulsarr_user_id, lookup_username) = await asyncio.gather(
+            authorise(account, token),
+            run_db(_load_existing_user),
+        )
+        if decision.get("upstream_error"):
+            # upstream_error is built from IntegrationError.public_message only.
+            detail = f"Unable to verify server access right now: {decision['upstream_error']}"
+            log_context = f"Authorisation backends unavailable for {account.get('username')}"
+            primary_exc = decision.get("upstream_exception")
+            if isinstance(primary_exc, IntegrationError):
+                raise map_integration_error(
+                    primary_exc,
+                    fallback_error_code="plex_auth_failed",
+                    fallback_detail=detail,
+                    maintenance_detail=detail,
+                    breaker_detail=detail,
+                    logger=log,
+                    log_context=log_context,
+                ) from primary_exc
+            log.warning("%s: %s", log_context, decision["upstream_error"])
+            raise StructuredHTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                error_code="plex_auth_failed",
+                detail=detail,
+            )
+        if not decision["allowed"]:
+            log.info("Rejected login for %s: %s", account.get("username"), decision["reason"])
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN,
+                "This Plex account does not have access to the server. "
+                "Ask the owner for an invite first.",
+            )
+
+        resolved_pulsarr_user_id: str | None = existing_pulsarr_user_id
+        if pulsarr.configured and not resolved_pulsarr_user_id:
+            budget = remaining_deadline(default=2.5)
+            pulsarr_timeout = min(2.5, budget if budget is not None else 2.5)
+            if pulsarr_timeout >= 0.25:
+                try:
+                    record = await asyncio.wait_for(
+                        pulsarr.find_user(lookup_username, account["plex_uuid"]),
+                        timeout=pulsarr_timeout,
+                    )
+                    if record and record.get("id") is not None:
+                        resolved_pulsarr_user_id = str(record["id"])
+                except TimeoutError:
+                    log.info(
+                        "Deferred Pulsarr user mapping for %s (claim deadline budget %.2fs)",
+                        lookup_username,
+                        pulsarr_timeout,
+                    )
+                except ServiceMaintenanceError as exc:
+                    log.info(
+                        "Skipped Pulsarr user mapping for %s (maintenance mode): %s",
+                        lookup_username,
+                        exc,
+                    )
+                except CircuitBreakerOpenError as exc:
+                    log.info(
+                        "Skipped Pulsarr user mapping for %s (circuit breaker open): %s",
+                        lookup_username,
+                        exc,
+                    )
+                except Exception as exc:  # noqa: BLE001 - non-fatal mapping
+                    log.warning("Could not map %s onto a Pulsarr user: %s", lookup_username, exc)
 
     def _upsert_user(session: Session) -> tuple[int | None, str, PublicUser]:
         user = session.exec(
