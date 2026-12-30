@@ -196,3 +196,48 @@ def test_delete_conversation_returns_404_for_foreign_conversation(as_viewer, own
 
     db.expire_all()
     assert db.get(Conversation, owners_conv.id) is not None
+
+
+def test_delete_conversation_uses_bulk_sql_without_loading_message_blobs(as_viewer, viewer, db):
+    """Deleting a conversation must use bulk UPDATE/DELETE SQL without SELECTing Message/Escalation rows."""
+    from sqlalchemy import event
+
+    conv = Conversation(user_id=viewer.id, title="Large conversation")
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+    conv_id = conv.id
+
+    for idx in range(25):
+        db.add(
+            Message(
+                conversation_id=conv_id,
+                role=MessageRole.ASSISTANT if idx % 2 else MessageRole.USER,
+                content=f"Message blob {idx} " + ("x" * 1024),
+                widgets_json='[{"type":"status","data":"large"}]',
+            )
+        )
+    db.add(Escalation(user_id=viewer.id, conversation_id=conv_id, summary="Escalated"))
+    db.commit()
+
+    executed_sql: list[str] = []
+
+    def _capture_sql(_conn, _cursor, statement, _parameters, _context, _executemany):
+        executed_sql.append(statement)
+
+    event.listen(engine, "before_cursor_execute", _capture_sql)
+    try:
+        resp = as_viewer.delete(f"/api/chat/conversations/{conv_id}")
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture_sql)
+
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "deleted"}
+
+    upper_sql = [s.strip().upper() for s in executed_sql]
+    assert not any("SELECT" in s and "FROM MESSAGES" in s for s in upper_sql), executed_sql
+    assert not any("SELECT" in s and "FROM ESCALATIONS" in s for s in upper_sql), executed_sql
+    assert any(s.startswith("UPDATE ESCALATIONS") for s in upper_sql), executed_sql
+    assert any(s.startswith("DELETE FROM MESSAGES") for s in upper_sql), executed_sql
+    assert any(s.startswith("DELETE FROM CONVERSATIONS") for s in upper_sql), executed_sql
+

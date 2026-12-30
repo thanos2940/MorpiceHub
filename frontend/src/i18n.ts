@@ -135,6 +135,8 @@ export const en = {
       nextNotice: "+1 notice: {{title}}",
       showMore: "Show more",
       showLess: "Show less",
+      switchNoticeAria: "{{label}} — Switch notice",
+      switchedAnnouncement: "Showing notice: {{title}}. {{summary}}",
     },
     checkup: {
       badge: "Playback tip",
@@ -558,6 +560,7 @@ export const en = {
       assistant_unreachable: "I can't reach the assistant right now. Check your connection or try again in a moment.",
       assistant_not_configured: "The assistant isn't configured on this server yet. You can still browse the help guides.",
       assistant_rate_limited: "The assistant has hit its usage limit for now. The help guides still work.",
+      assistant_rate_limited_countdown: "The assistant has hit its usage limit for now. Try again in {{seconds}}s. The help guides still work.",
       assistant_unavailable: "The assistant is taking a short break after some errors. Try again in {{seconds}}s.",
       rate_limited: "You've sent a lot of messages. Please wait about {{minutes}} minutes.",
       rate_limited_countdown: "You've sent a lot of messages. Try again in {{time}}.",
@@ -1591,6 +1594,8 @@ export const el: typeof en = {
       nextNotice: "+1 ειδοποίηση: {{title}}",
       showMore: "Περισσότερα",
       showLess: "Λιγότερα",
+      switchNoticeAria: "{{label}} — Εναλλαγή ειδοποίησης",
+      switchedAnnouncement: "Εμφάνιση ειδοποίησης: {{title}}. {{summary}}",
     },
     checkup: {
       badge: "Συμβουλή ποιότητας",
@@ -2014,6 +2019,7 @@ export const el: typeof en = {
       assistant_unreachable: "Δεν μπορώ να φτάσω τον βοηθό αυτή τη στιγμή. Έλεγξε τη σύνδεσή σου ή δοκίμασε ξανά σε λίγο.",
       assistant_not_configured: "Ο βοηθός δεν έχει ρυθμιστεί ακόμα σε αυτόν τον server. Μπορείς να δεις τους οδηγούς βοήθειας.",
       assistant_rate_limited: "Ο βοηθός έφτασε το όριο χρήσης προς το παρόν. Οι οδηγοί δουλεύουν κανονικά.",
+      assistant_rate_limited_countdown: "Ο βοηθός έφτασε το όριο χρήσης προς το παρόν. Δοκίμασε ξανά σε {{seconds}}δ. Οι οδηγοί δουλεύουν κανονικά.",
       assistant_unavailable: "Ο βοηθός κάνει ένα μικρό διάλειμμα μετά από κάποια σφάλματα. Δοκίμασε σε {{seconds}}δ.",
       rate_limited: "Έστειλες πολλά μηνύματα. Περίμενε περίπου {{minutes}} λεπτά.",
       rate_limited_countdown: "Έστειλες πολλά μηνύματα. Δοκίμασε ξανά σε {{time}}.",

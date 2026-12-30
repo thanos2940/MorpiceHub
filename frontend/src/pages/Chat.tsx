@@ -17,9 +17,13 @@ import type { Location, NavigateFunction, NavigationType } from "react-router-do
 
 import { ChatActionButton, ChatBusyContext } from "../components/ChatBusyContext";
 import { ChatLink } from "../components/ChatNavigationContext";
+import {
+  OwnerReplyNoticeCard,
+  PlaybackCheckupNoticeCard,
+} from "../components/ChatNoticeCards";
 import { useLiveAnnouncer } from "../components/LiveAnnouncer";
 import { MobileChatNoticeSlot } from "../components/MobileChatNoticeSlot";
-import { triggerInPlaceSignIn } from "../components/SessionExpiredBanner";
+import { triggerInPlaceSignIn } from "../utils/inPlaceSignIn";
 import { useToast } from "../components/ToastProvider";
 import { SnapshotFreshnessNotice } from "../components/SnapshotFreshnessNotice";
 
@@ -78,15 +82,12 @@ import {
   ArrowDownIcon,
   ArrowUpIcon,
   CheckIcon,
-  ChevronRight,
   ComposeIcon,
   FilmIcon,
   HistoryIcon,
-  LightbulbIcon,
   PlayIcon,
   PulseDots,
   SendIcon,
-  SparklesIcon,
   Spinner,
   StopIcon,
   SubtitlesIcon,
@@ -126,6 +127,27 @@ const warmConfirmationCards = () =>
   void import("../components/ChatConfirmationCards").catch(() => undefined);
 const warmChatHistorySheet = () =>
   void import("../components/ChatHistorySheet").catch(() => undefined);
+
+function warmOverlayChunksForMessages(items: ReadonlyArray<{ widgets?: ChatWidget[]; confirmations?: Confirmation[] }>) {
+  let hasWidgets = false;
+  let hasAdminWidgets = false;
+  let hasConfirmations = false;
+  for (const item of items) {
+    if (item.widgets && item.widgets.length > 0) {
+      hasWidgets = true;
+      if (!hasAdminWidgets && item.widgets.some((w) => w.kind.startsWith("admin_"))) {
+        hasAdminWidgets = true;
+      }
+    }
+    if (item.confirmations && item.confirmations.length > 0) {
+      hasConfirmations = true;
+    }
+    if (hasWidgets && hasAdminWidgets && hasConfirmations) break;
+  }
+  if (hasWidgets) warmChatWidgets();
+  if (hasAdminWidgets) warmAdminChatWidgets();
+  if (hasConfirmations) warmConfirmationCards();
+}
 import {
   ChunkErrorBoundary,
   retryableLazy,
@@ -1101,6 +1123,18 @@ const ChatPage = memo(function ChatPage({
   const [checkup, setCheckup] = useState<PlaybackCheckupIssue | null>(null);
   const [ownerReply, setOwnerReply] = useState<UserEscalation | null>(null);
 
+  const handleDismissOwnerReply = useCallback(() => {
+    if (!ownerReply) return;
+    dismissReplyStorage(ownerReply);
+    setOwnerReply(null);
+  }, [ownerReply]);
+
+  const handleDismissCheckup = useCallback(() => {
+    if (!checkup) return;
+    dismissCheckupStorage(checkup);
+    setCheckup(null);
+  }, [checkup]);
+
   // Attached Stream & Ephemeral Image UX State
   const [attachedStream, setAttachedStream] = useState<PlaybackSession | null>(null);
   const [pendingImage, setPendingImage] = useState<PendingImage | null>(null);
@@ -1492,6 +1526,9 @@ const ChatPage = memo(function ChatPage({
       cancelScheduledTextFlush();
       cancelPendingScrollUi();
       smoothScrollingRef.current = false;
+      pendingHistoryDragRef.current = null;
+      setShowHistory(false);
+      setHistoryPeeking(false);
       return;
     }
     if (!returned) return;
@@ -1886,6 +1923,8 @@ const ChatPage = memo(function ChatPage({
           break;
 
         case "widget":
+          warmChatWidgets();
+          if (event.widget.kind.startsWith("admin_")) warmAdminChatWidgets();
           flushPendingText(assistantMessageId);
           targetPatch((m) => {
             const existing = m.widgets ?? [];
@@ -1904,6 +1943,7 @@ const ChatPage = memo(function ChatPage({
           break;
 
         case "confirmation":
+          warmConfirmationCards();
           flushPendingText(assistantMessageId);
           targetPatch((m) => {
             const existing = m.confirmations ?? [];
@@ -2083,9 +2123,6 @@ const ChatPage = memo(function ChatPage({
       setShowHistory(false);
       scrollFollowRef.current = requestFollowState(scrollFollowRef.current);
       warmMarkdown();
-      warmChatWidgets();
-      if (isAdminRef.current) warmAdminChatWidgets();
-      warmConfirmationCards();
       void loadMediaHelpers().catch(() => undefined);
 
       const assistantId = extra?.retryMessageId ?? nextId();
@@ -2413,9 +2450,6 @@ const ChatPage = memo(function ChatPage({
     scrollFollowRef.current = openConversationScrollState();
     syncChatUrl(id);
     warmMarkdown();
-    warmChatWidgets();
-    if (isAdminRef.current) warmAdminChatWidgets();
-    warmConfirmationCards();
     void loadMediaHelpers().catch(() => undefined);
 
     const historyNotices: HydrateConfirmationNotices = {
@@ -2434,6 +2468,7 @@ const ChatPage = memo(function ChatPage({
       const hydratedMessages = conversation.messages.map((m) =>
         mapHistoryMessage(m, historyNotices),
       );
+      warmOverlayChunksForMessages(hydratedMessages);
       messagesRef.current = hydratedMessages;
       setMessages(hydratedMessages);
       return hydratedMessages;
@@ -2558,6 +2593,7 @@ const ChatPage = memo(function ChatPage({
       setHasMoreMessages(nextHasMore);
       setNextBeforeId(page.next_before_id ?? null);
       if (earlierMessages.length > 0) {
+        warmOverlayChunksForMessages(earlierMessages);
         messagesRef.current = [...earlierMessages, ...messagesRef.current];
         setMessages((prev) => [...earlierMessages, ...prev]);
         for (const { messageId, token } of collectReconcilingConfirmations(earlierMessages)) {
@@ -3566,11 +3602,11 @@ const ChatPage = memo(function ChatPage({
           very first right swipe tracks the finger at 60fps; the closed shell
           renders null and adds zero DOM nodes, while the inner list chunk
           loads lazily inside. */}
-      {!isDesktop && (
+      {active && !isDesktop && (
         <ChatHistoryDrawer
           attachHistoryDrawer={attachHistoryDrawer}
-          showHistory={showHistory}
-          historyPeeking={historyPeeking}
+          showHistory={active && showHistory}
+          historyPeeking={active && historyPeeking}
           hasOpenedHistory={hasOpenedHistory}
           closeHistory={closeHistory}
           history={history}
@@ -3690,104 +3726,26 @@ const ChatPage = memo(function ChatPage({
                         ownerReply={ownerReply}
                         checkup={checkup}
                         ownerName={ownerName}
-                        onDismissReply={() => {
-                          if (!ownerReply) return;
-                          dismissReplyStorage(ownerReply);
-                          setOwnerReply(null);
-                        }}
-                        onDismissCheckup={() => {
-                          if (!checkup) return;
-                          dismissCheckupStorage(checkup);
-                          setCheckup(null);
-                        }}
+                        onDismissReply={handleDismissOwnerReply}
+                        onDismissCheckup={handleDismissCheckup}
                       />
 
                       <div className="hidden sm:flex sm:flex-col sm:gap-3">
                         {ownerReply && (
-                          <div className="rounded-card bg-surface p-3.5 sm:p-4">
-                            <div className="flex items-start justify-between gap-3">
-                              <div className="flex min-w-0 items-start gap-3">
-                                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent/[0.15] text-accent-text">
-                                  <SparklesIcon className="h-[18px] w-[18px]" />
-                                </span>
-                                <div className="min-w-0">
-                                  <p className="text-subhead font-semibold text-label">
-                                    {t("home.ownerReplyTitle", { owner: ownerName })}
-                                  </p>
-                                  {ownerReply.summary && (
-                                    <p className="mt-0.5 line-clamp-1 text-footnote text-label-3">
-                                      {ownerReply.summary}
-                                    </p>
-                                  )}
-                                  <p className="mt-1.5 text-subhead text-label-2">
-                                    {ownerReply.admin_reply}
-                                  </p>
-                                </div>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  dismissReplyStorage(ownerReply);
-                                  setOwnerReply(null);
-                                }}
-                                aria-label={t("home.dismiss")}
-                                className="-mr-2 -mt-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-[transform,background-color,color] hover:bg-fill-2 hover:text-label active:scale-90"
-                              >
-                                <XIcon className="h-4 w-4" />
-                              </button>
-                            </div>
-                          </div>
+                          <OwnerReplyNoticeCard
+                            ownerReply={ownerReply}
+                            ownerName={ownerName}
+                            onDismiss={handleDismissOwnerReply}
+                            variant="desktop"
+                          />
                         )}
 
                         {checkup && (
-                          <div className="rounded-card bg-surface p-3.5 sm:p-4">
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex min-w-0 items-center gap-2.5">
-                                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-warning/[0.15] text-warning">
-                                  <LightbulbIcon className="h-[18px] w-[18px]" />
-                                </span>
-                                <span className="tag tag-amber">{t("home.checkup.badge")}</span>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  dismissCheckupStorage(checkup);
-                                  setCheckup(null);
-                                }}
-                                aria-label={t("home.dismiss")}
-                                className="-mr-2 -mt-1 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-[transform,background-color,color] hover:bg-fill-2 hover:text-label active:scale-90"
-                              >
-                                <XIcon className="h-4 w-4" />
-                              </button>
-                            </div>
-                            <div className="mt-2 min-w-0 sm:mt-2.5">
-                              <p className="text-subhead font-semibold leading-snug text-label">
-                                {t(`home.checkup.${checkup.kind}Title`, {
-                                  device: checkup.device,
-                                  count: checkup.count,
-                                  from_res: checkup.from_res ?? "",
-                                  to_res: checkup.to_res ?? "",
-                                  codec: checkup.codec ?? "DTS",
-                                })}
-                              </p>
-                              <p className="mt-1 text-footnote leading-[1.42] text-label-2">
-                                {t(`home.checkup.${checkup.kind}Blurb`, {
-                                  device: checkup.device,
-                                  count: checkup.count,
-                                  from_res: checkup.from_res ?? "",
-                                  to_res: checkup.to_res ?? "",
-                                  codec: checkup.codec ?? "DTS",
-                                })}
-                              </p>
-                              <ChatLink
-                                to={`/guides/${checkup.guide_id}`}
-                                className="btn btn-tinted mt-2.5 flex min-h-[44px] w-full items-center justify-center gap-1 px-4 py-2 text-footnote sm:mt-3 sm:inline-flex sm:w-auto sm:text-subhead"
-                              >
-                                <span className="min-w-0">{t("home.checkup.openGuide")}</span>
-                                <ChevronRight className="h-3.5 w-3.5 shrink-0" />
-                              </ChatLink>
-                            </div>
-                          </div>
+                          <PlaybackCheckupNoticeCard
+                            checkup={checkup}
+                            onDismiss={handleDismissCheckup}
+                            variant="desktop"
+                          />
                         )}
                       </div>
                     </>
@@ -3796,7 +3754,7 @@ const ChatPage = memo(function ChatPage({
                   {showPWABanner && (
                     <ChunkErrorBoundary variant="silent" onRetry={PWAInstallBanner.reset}>
                       <Suspense fallback={null}>
-                        <PWAInstallBanner />
+                        <PWAInstallBanner active={active} />
                       </Suspense>
                     </ChunkErrorBoundary>
                   )}
@@ -5686,6 +5644,11 @@ export function ErrorNotice({
     text =
       remainingSeconds > 0
         ? t("chat.errors.assistant_unavailable", { seconds: remainingSeconds })
+        : t("chat.errors.cooldown_ready");
+  } else if (base === "assistant_rate_limited" && isCooldown) {
+    text =
+      remainingSeconds > 0
+        ? t("chat.errors.assistant_rate_limited_countdown", { seconds: remainingSeconds })
         : t("chat.errors.cooldown_ready");
   } else if (base === "unauthorized") {
     text = sessionExpired
