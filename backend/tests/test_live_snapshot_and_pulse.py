@@ -12,7 +12,7 @@ from sqlmodel import Session
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import IntegrationError
 from app.integrations.qbittorrent import qbittorrent
-from app.models import Escalation, RequestAudit, Role, SubtitleRequest, User
+from app.models import RequestAudit, SubtitleRequest, User
 from app.services.live_snapshot import (
     LiveStateCollector,
     LiveStateSnapshot,
