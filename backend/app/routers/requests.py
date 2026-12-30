@@ -2174,6 +2174,53 @@ async def create_request(
     }
 
 
+def _filter_arr_queue_by_title(
+    queue: Sequence[dict[str, Any]],
+    *,
+    entity_key: str,
+    user_tags: set[int],
+    is_admin: bool,
+    title: str,
+) -> list[dict[str, Any]]:
+    """Return user-authorized Arr queue records whose entity or record title matches ``title``."""
+    matches: list[dict[str, Any]] = []
+    for record in queue:
+        entity = record.get(entity_key) or {}
+        tags = set(entity.get("tags") or [])
+        if is_admin or bool(user_tags & tags):
+            candidate_title = entity.get("title") or record.get("title") or ""
+            if _matches_title(title, candidate_title):
+                matches.append(record)
+    return matches
+
+
+def _match_arr_queue_records_by_hash(
+    lookup: tuple[set[int], list[dict[str, Any]]] | None,
+    *,
+    entity_key: str,
+    dl_hash: str,
+    is_admin: bool,
+) -> list[dict[str, Any]]:
+    """Return Arr queue records matching ``dl_hash``, raising 403 if owned by another user."""
+    if lookup is None:
+        return []
+    user_tags, queue = lookup
+    matched: list[dict[str, Any]] = []
+    for record in queue:
+        if str(record.get("downloadId", "")).strip().lower() == dl_hash:
+            entity = record.get(entity_key) or {}
+            tags = set(entity.get("tags") or [])
+            if not is_admin and not (user_tags & tags):
+                raise StructuredHTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    error_code="cancel_forbidden",
+                    detail="You cannot cancel another user's download.",
+                )
+            if record.get("id") is not None:
+                matched.append(record)
+    return matched
+
+
 async def _delete_arr_queue_item(client: Any, queue_id: int, record: dict) -> bool:
     is_stuck = bool(diagnose_arr_record(record))
     if is_stuck:
@@ -3250,38 +3297,18 @@ async def cancel_request(
         )
 
         # Enforce authorization across all matched records BEFORE any delete executes
-        matched_radarr_records: list[dict[str, Any]] = []
-        matched_sonarr_records: list[dict[str, Any]] = []
-
-        if radarr_lookup is not None:
-            r_user_tags, r_queue = radarr_lookup
-            for r in r_queue:
-                if str(r.get("downloadId", "")).strip().lower() == dl_hash:
-                    movie = r.get("movie") or {}
-                    tags = set(movie.get("tags") or [])
-                    if not is_admin and not (r_user_tags & tags):
-                        raise StructuredHTTPException(
-                            status_code=status.HTTP_403_FORBIDDEN,
-                            error_code="cancel_forbidden",
-                            detail="You cannot cancel another user's download.",
-                        )
-                    if r.get("id") is not None:
-                        matched_radarr_records.append(r)
-
-        if sonarr_lookup is not None:
-            s_user_tags, s_queue = sonarr_lookup
-            for s in s_queue:
-                if str(s.get("downloadId", "")).strip().lower() == dl_hash:
-                    series = s.get("series") or {}
-                    tags = set(series.get("tags") or [])
-                    if not is_admin and not (s_user_tags & tags):
-                        raise StructuredHTTPException(
-                            status_code=status.HTTP_403_FORBIDDEN,
-                            error_code="cancel_forbidden",
-                            detail="You cannot cancel another user's download.",
-                        )
-                    if s.get("id") is not None:
-                        matched_sonarr_records.append(s)
+        matched_radarr_records = _match_arr_queue_records_by_hash(
+            radarr_lookup,
+            entity_key="movie",
+            dl_hash=dl_hash,
+            is_admin=is_admin,
+        )
+        matched_sonarr_records = _match_arr_queue_records_by_hash(
+            sonarr_lookup,
+            entity_key="series",
+            dl_hash=dl_hash,
+            is_admin=is_admin,
+        )
 
         if matched_radarr_records or matched_sonarr_records:
             hash_delete_tasks: list[tuple[str, Any]] = []
@@ -3713,22 +3740,19 @@ async def _find_user_arr_queue_matches(
                     continue
                 raise result
             user_tags, queue = result
-            if service_name == "radarr":
-                for r in queue:
-                    movie = r.get("movie") or {}
-                    tags = set(movie.get("tags") or [])
-                    if is_admin or bool(user_tags & tags):
-                        candidate_title = movie.get("title") or r.get("title") or ""
-                        if _matches_title(cleaned_title, candidate_title):
-                            matching_radarr_queue.append(r)
-            else:
-                for s in queue:
-                    series = s.get("series") or {}
-                    tags = set(series.get("tags") or [])
-                    if is_admin or bool(user_tags & tags):
-                        candidate_title = series.get("title") or s.get("title") or ""
-                        if _matches_title(cleaned_title, candidate_title):
-                            matching_sonarr_queue.append(s)
+            entity_key = "movie" if service_name == "radarr" else "series"
+            target_queue = (
+                matching_radarr_queue if service_name == "radarr" else matching_sonarr_queue
+            )
+            target_queue.extend(
+                _filter_arr_queue_by_title(
+                    queue,
+                    entity_key=entity_key,
+                    user_tags=user_tags,
+                    is_admin=is_admin,
+                    title=cleaned_title,
+                )
+            )
 
     return (
         matching_radarr_queue,

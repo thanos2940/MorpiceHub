@@ -10,7 +10,7 @@ import {
 import { useOptionalAuth } from "../auth";
 import { classifyChatActionError, type ChatActionErrorCode } from "../utils/chatErrors";
 import { AlertIcon, SendIcon, Spinner, XIcon, ZapIcon } from "./Icons";
-import { triggerInPlaceSignIn } from "./SessionExpiredBanner";
+import { triggerInPlaceSignIn } from "../utils/inPlaceSignIn";
 import { Sheet } from "./Sheet";
 
 const REPORT_ERROR_STATUS_KEYS: Readonly<Record<number, string>> = {
