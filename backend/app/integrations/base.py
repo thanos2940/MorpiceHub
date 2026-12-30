@@ -207,23 +207,20 @@ def ensure_maintenance_state_loaded(session: Session | None = None) -> None:
 
 
 def is_service_in_maintenance(service: str) -> bool:
-    """Return True if the named integration is currently paused in maintenance mode."""
-    global _maintenance_loaded
-    if not _maintenance_loaded:
-        with _maintenance_lock:
-            if not _maintenance_loaded:
-                from app.db import engine
-                from app.models import IntegrationStateEntry
+    """Return True if the named integration is currently paused in maintenance mode.
 
-                try:
-                    with Session(engine) as db_session:
-                        rows = db_session.exec(select(IntegrationStateEntry)).all()
-                    _maintenance_flags.clear()
-                    for row in rows:
-                        _maintenance_flags[row.service.strip().lower()] = bool(row.maintenance)
-                    _maintenance_loaded = True
-                except Exception as exc:  # noqa: BLE001
-                    log.debug("Could not load integration maintenance state: %s", exc)
+    Maintenance flags are preloaded during app lifespan startup via
+    `load_maintenance_state()`. Avoids synchronous SQLite fallback on the
+    running asyncio event loop once initialized.
+    """
+    if not _maintenance_loaded:
+        try:
+            asyncio.get_running_loop()
+            in_loop = True
+        except RuntimeError:
+            in_loop = False
+        if not in_loop:
+            load_maintenance_state()
     return bool(_maintenance_flags.get((service or "").strip().lower(), False))
 
 
