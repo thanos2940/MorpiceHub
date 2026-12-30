@@ -37,7 +37,7 @@ def _configure_sqlite(dbapi_connection, _connection_record) -> None:
     - WAL (Write-Ahead Logging) allows concurrent readers and writers without blocking.
     - busy_timeout=30000 ensures threads wait up to 30s rather than throwing 'database locked'.
     - synchronous=NORMAL provides high durability in WAL mode while avoiding slow fsync calls.
-    - cache_size=-16000 reserves 16MB memory cache per connection (sized for a 12GB host).
+    - cache_size=-4000 reserves 4MB memory cache per connection (bounded across pooled connections).
     - temp_store=MEMORY ensures sorting and temp tables are kept in RAM.
     - mmap_size=67108864 enables memory-mapped I/O up to 64MB.
     - foreign_keys=ON enforces relational integrity.
@@ -46,7 +46,7 @@ def _configure_sqlite(dbapi_connection, _connection_record) -> None:
     cursor.execute("PRAGMA journal_mode=WAL")
     cursor.execute("PRAGMA synchronous=NORMAL")
     cursor.execute("PRAGMA busy_timeout=30000")
-    cursor.execute("PRAGMA cache_size=-16000")
+    cursor.execute("PRAGMA cache_size=-4000")
     cursor.execute("PRAGMA temp_store=MEMORY")
     cursor.execute("PRAGMA mmap_size=67108864")
     cursor.execute("PRAGMA foreign_keys=ON")
@@ -191,6 +191,42 @@ async def run_with_session(
     if session is not None:
         return fn(session)
     return await run_db(fn, session_factory=session_factory)
+
+
+def begin_immediate(session: Session) -> None:
+    """Acquire a SQLite RESERVED write lock immediately before check-then-write paths.
+
+    Prevents concurrent read-then-write transactions from both passing a quota
+    check or hitting an immediate SQLITE_BUSY on read->write lock upgrade.
+    """
+    conn = session.connection()
+    if conn.dialect.name != "sqlite":
+        return
+    if conn.in_transaction():
+        # Commit any idle implicit transaction only if no dirty/new/deleted state exists,
+        # otherwise issue BEGIN IMMEDIATE on a fresh driver transaction.
+        if not (session.new or session.dirty or session.deleted):
+            session.rollback()
+            conn = session.connection()
+        else:
+            return
+    conn.exec_driver_sql("BEGIN IMMEDIATE")
+
+
+async def run_db_immediate(
+    fn: Callable[[Session], T],
+    *,
+    session_factory: Callable[[], AbstractContextManager[Session]] | None = None,
+) -> T:
+    """Run a check-then-write SQLModel callable on a worker thread under BEGIN IMMEDIATE."""
+    factory = session_factory or open_session
+
+    def _runner() -> T:
+        with factory() as session:
+            begin_immediate(session)
+            return fn(session)
+
+    return await asyncio.to_thread(_runner)
 
 
 def get_session() -> Iterator[Session]:

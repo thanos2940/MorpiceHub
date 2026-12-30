@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import shutil
+import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -20,6 +21,7 @@ from sqlmodel import Session, col, desc, select
 from app import push
 from app.config import settings
 from app.db import engine, prune_old_rate_limit_events, run_db
+from app.supervisor import run_forever, task_health
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
     CircuitBreakerOpenError,
@@ -81,7 +83,9 @@ _LOCAL_HTTP_SERVICES: tuple[tuple[str, str], ...] = (
 
 
 def parse_disk_thresholds(raw: str | None) -> tuple[tuple[str, float, float], ...]:
-    """Parse `path:warn_gb:recover_gb,...` (supports Windows drive letters like `C:\\:10:12`)."""
+    """Parse `path:warn_gb:recover_gb,...` (supports Windows drive letters like `C:\\:10:12`
+    as well as plain paths like `/mnt/media` which default to 10/12 GB thresholds).
+    """
     if not raw or not raw.strip():
         return _DISK_THRESHOLDS_GB
     parsed: list[tuple[str, float, float]] = []
@@ -90,23 +94,55 @@ def parse_disk_thresholds(raw: str | None) -> tuple[tuple[str, float, float], ..
         if not item:
             continue
         parts = item.rsplit(":", 2)
-        if len(parts) != 3:
-            continue
-        path, warn_raw, recover_raw = parts
-        path = path.strip()
-        if not path:
-            continue
-        try:
-            warn_gb = float(warn_raw)
-            recover_gb = float(recover_raw)
-        except ValueError:
-            continue
-        parsed.append((path, warn_gb, recover_gb))
+        if len(parts) == 3:
+            path, warn_raw, recover_raw = parts
+            path = path.strip()
+            if not path:
+                continue
+            try:
+                warn_gb = float(warn_raw)
+                recover_gb = float(recover_raw)
+            except ValueError:
+                continue
+            parsed.append((path, warn_gb, recover_gb))
+        else:
+            parsed.append((item, 10.0, 12.0))
     return tuple(parsed) if parsed else _DISK_THRESHOLDS_GB
 
 
 def get_disk_thresholds() -> tuple[tuple[str, float, float], ...]:
+    override = getattr(settings, "watchdog_disk_paths", None)
+    if override and str(override).strip():
+        return parse_disk_thresholds(str(override))
     return parse_disk_thresholds(getattr(settings, "watchdog_disk_thresholds", None))
+
+
+def get_local_http_services() -> tuple[tuple[str, str], ...]:
+    """Return optional extra local HTTP services to probe.
+
+    On Windows, defaults to `_LOCAL_HTTP_SERVICES` unless overridden via
+    `WATCHDOG_LOCAL_SERVICES` (`name=url,...`, or empty string to disable).
+    On non-Windows / Docker hosts, defaults to empty unless explicitly configured
+    so `127.0.0.1` container probes never emit false outages.
+    """
+    raw = getattr(settings, "watchdog_local_services", None)
+    if raw is not None:
+        if not raw.strip():
+            return ()
+        parsed: list[tuple[str, str]] = []
+        for entry in raw.split(","):
+            item = entry.strip()
+            if not item or "=" not in item:
+                continue
+            name, url = item.split("=", 1)
+            name = name.strip().lower()
+            url = url.strip()
+            if name and url:
+                parsed.append((name, url))
+        return tuple(parsed)
+    if sys.platform == "win32":
+        return _LOCAL_HTTP_SERVICES
+    return ()
 
 
 @dataclass
@@ -320,7 +356,7 @@ async def _probe_services() -> dict[str, bool]:
         for name, client in clients.items()
         if client.configured and not is_service_in_maintenance(name)
     }
-    for name, url in _LOCAL_HTTP_SERVICES:
+    for name, url in get_local_http_services():
         if not is_service_in_maintenance(name):
             probes[name] = _ping_http(url)
 
@@ -333,10 +369,14 @@ async def _probe_services() -> dict[str, bool]:
 
 
 def _default_disk_usage(path: str) -> tuple[int, int, int] | None:
-    if not Path(path).exists():
+    try:
+        if not Path(path).exists():
+            return None
+        usage = shutil.disk_usage(path)
+        return (usage.total, usage.used, usage.free)
+    except OSError as exc:
+        log.warning("Disk probe failed for %s: %s", path, exc)
         return None
-    usage = shutil.disk_usage(path)
-    return (usage.total, usage.used, usage.free)
 
 
 def _norm_title(title: str | None) -> str:
@@ -909,8 +949,15 @@ async def watchdog_check_once(
     low_disks: list[tuple[str, float, float]] = []
     recovered_disks: list[tuple[str, float]] = []
 
-    for drive, warn_gb, recover_gb in get_disk_thresholds():
-        usage = await asyncio.to_thread(disk_reader, drive)
+    thresholds = get_disk_thresholds()
+    disk_results = await asyncio.gather(
+        *(asyncio.to_thread(disk_reader, drive) for drive, _, _ in thresholds),
+        return_exceptions=True,
+    )
+    for (drive, warn_gb, recover_gb), usage in zip(thresholds, disk_results, strict=True):
+        if isinstance(usage, Exception):
+            log.warning("Disk probe failed for %s: %s", drive, usage)
+            continue
         if usage is None:
             continue
         _total, _used, free_bytes = usage
@@ -925,74 +972,99 @@ async def watchdog_check_once(
             del state.disk_alerted_at[drive]
             recovered_disks.append((drive, free_gb))
 
+    alert_coros: list[Any] = []
     if newly_down:
-        await _send_discord_watchdog_alert(
-            state,
-            "Watchdog down alert",
-            title=f"Service(s) unreachable: {', '.join(newly_down)}",
-            description=(
-                "Failed 2 consecutive health checks (every 5 minutes)."
-            ),
-            fields=[
-                {"name": s.capitalize(), "value": "Unreachable", "inline": True}
-                for s in newly_down
-            ],
-            severity="problem",
+        alert_coros.append(
+            _send_discord_watchdog_alert(
+                state,
+                "Watchdog down alert",
+                title=f"Service(s) unreachable: {', '.join(newly_down)}",
+                description=(
+                    "Failed 2 consecutive health checks (every 5 minutes)."
+                ),
+                fields=[
+                    {"name": s.capitalize(), "value": "Unreachable", "inline": True}
+                    for s in newly_down
+                ],
+                severity="problem",
+            )
         )
 
     if recovered:
-        await _send_discord_watchdog_alert(
-            state,
-            "Watchdog recovery alert",
-            title=f"Service(s) recovered: {', '.join(recovered)}",
-            description="Responding normally again.",
-            fields=[
-                {"name": s.capitalize(), "value": "Online", "inline": True}
-                for s in recovered
-            ],
-            severity="ok",
+        alert_coros.append(
+            _send_discord_watchdog_alert(
+                state,
+                "Watchdog recovery alert",
+                title=f"Service(s) recovered: {', '.join(recovered)}",
+                description="Responding normally again.",
+                fields=[
+                    {"name": s.capitalize(), "value": "Online", "inline": True}
+                    for s in recovered
+                ],
+                severity="ok",
+            )
         )
 
     if low_disks:
-        await _send_discord_watchdog_alert(
-            state,
-            "Watchdog disk alert",
-            title="Low disk space warning",
-            description="Free space dropped below watchdog threshold.",
-            fields=[
-                {
-                    "name": f"Drive {drv}",
-                    "value": f"**{fgb:.2f} GB** free (threshold {wgb:.0f} GB)",
-                    "inline": True,
-                }
-                for drv, fgb, wgb in low_disks
-            ],
-            severity="degraded",
+        alert_coros.append(
+            _send_discord_watchdog_alert(
+                state,
+                "Watchdog disk alert",
+                title="Low disk space warning",
+                description="Free space dropped below watchdog threshold.",
+                fields=[
+                    {
+                        "name": f"Drive {drv}",
+                        "value": f"**{fgb:.2f} GB** free (threshold {wgb:.0f} GB)",
+                        "inline": True,
+                    }
+                    for drv, fgb, wgb in low_disks
+                ],
+                severity="degraded",
+            )
         )
 
     if recovered_disks:
-        await _send_discord_watchdog_alert(
-            state,
-            "Watchdog disk recovery alert",
-            title="Disk space recovered",
-            description="Free space is back above threshold.",
-            fields=[
-                {"name": f"Drive {drv}", "value": f"{fgb:.2f} GB free", "inline": True}
-                for drv, fgb in recovered_disks
-            ],
-            severity="ok",
+        alert_coros.append(
+            _send_discord_watchdog_alert(
+                state,
+                "Watchdog disk recovery alert",
+                title="Disk space recovered",
+                description="Free space is back above threshold.",
+                fields=[
+                    {"name": f"Drive {drv}", "value": f"{fgb:.2f} GB free", "inline": True}
+                    for drv, fgb in recovered_disks
+                ],
+                severity="ok",
+            )
         )
 
-    stuck_sent = await _check_stuck_downloads_notifications(state)
-    approvals_sent = await _check_pending_approvals_notifications(state)
-    leaving_sent = await _check_leaving_soon_notifications(state)
+    if alert_coros:
+        await asyncio.gather(*alert_coros, return_exceptions=True)
+
+    proactive_results = await asyncio.gather(
+        _check_stuck_downloads_notifications(state),
+        _check_pending_approvals_notifications(state),
+        _check_leaving_soon_notifications(state),
+        return_exceptions=True,
+    )
+    proactive_total = 0
+    for label, res in zip(
+        ("stuck_downloads", "pending_approvals", "leaving_soon"),
+        proactive_results,
+        strict=True,
+    ):
+        if isinstance(res, Exception):
+            log.warning("Watchdog %s sweep failed: %s", label, res)
+        else:
+            proactive_total += int(res)
 
     return {
         "newly_down": newly_down,
         "recovered": recovered,
         "low_disks": low_disks,
         "recovered_disks": recovered_disks,
-        "proactive_pushes": stuck_sent + approvals_sent + leaving_sent,
+        "proactive_pushes": proactive_total,
     }
 
 
@@ -1409,27 +1481,41 @@ async def ensure_arr_searchable_tags_once(state: WatchdogState | None = None) ->
 async def throttle_loop() -> None:
     """Dedicated 60s background loop for Plex-aware qBit throttling and VPN LUID rebinding."""
     state = WatchdogState()
-    if THROTTLE_INITIAL_DELAY_SECONDS > 0:
-        await asyncio.sleep(THROTTLE_INITIAL_DELAY_SECONDS)
-    while True:
-        try:
-            await sync_plex_qbit_throttle(state)
-            await sync_qbit_vpn_interface(state)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            log.warning("Throttle/VPN loop iteration failed: %s", exc)
-        await asyncio.sleep(THROTTLE_POLL_SECONDS)
+
+    async def _tick() -> None:
+        results = await asyncio.gather(
+            sync_plex_qbit_throttle(state),
+            sync_qbit_vpn_interface(state),
+            return_exceptions=True,
+        )
+        for label, res in zip(("throttle", "vpn"), results, strict=True):
+            if isinstance(res, Exception):
+                log.warning("Throttle/VPN %s step failed: %s", label, res)
+
+    await run_forever(
+        "watchdog_throttle",
+        _tick,
+        interval=THROTTLE_POLL_SECONDS,
+        timeout=max(30.0, float(THROTTLE_POLL_SECONDS) * 2.0),
+        health=task_health,
+        initial_delay=THROTTLE_INITIAL_DELAY_SECONDS,
+    )
 
 
 async def housekeeping_loop() -> None:
     """Background housekeeping loop: 5m health/disk/backup alerts, 1h Arr tag sync & pruning, 24h quality coach."""
     state = WatchdogState()
     await asyncio.to_thread(load_persisted_state, state)
+    task_health.register(
+        "watchdog_housekeeping",
+        interval_s=WATCHDOG_INTERVAL_SECONDS,
+        timeout_s=max(60.0, float(WATCHDOG_INTERVAL_SECONDS)),
+    )
     boot = time.monotonic()
     next_health_at = boot + HEALTH_INITIAL_DELAY_SECONDS
     next_tag_sync_at = boot + ARR_TAG_SYNC_INITIAL_DELAY_SECONDS
     next_coach_at = boot + QUALITY_COACH_INITIAL_DELAY_SECONDS
+    failures = 0
 
     while True:
         next_due = min(next_health_at, next_tag_sync_at, next_coach_at)
@@ -1440,12 +1526,17 @@ async def housekeeping_loop() -> None:
         now = time.monotonic()
         if now >= next_health_at:
             try:
-                await watchdog_check_once(state)
-                await check_backup_freshness(state)
-                await asyncio.to_thread(save_persisted_state, state)
+                async with asyncio.timeout(max(60.0, float(WATCHDOG_INTERVAL_SECONDS))):
+                    await watchdog_check_once(state)
+                    await check_backup_freshness(state)
+                    await asyncio.to_thread(save_persisted_state, state)
+                failures = 0
+                task_health.ok("watchdog_housekeeping")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
+                failures += 1
+                task_health.failed("watchdog_housekeeping", failures, str(exc))
                 log.warning("Watchdog health/backup pass failed: %s", exc)
             next_health_at = time.monotonic() + WATCHDOG_INTERVAL_SECONDS
 

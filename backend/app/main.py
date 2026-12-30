@@ -37,7 +37,8 @@ from app.integrations.base import (
     load_maintenance_state,
 )
 from app.push import ready_poll_loop
-from app.routers import admin, auth, chat, guides, health, push, requests, status, subtitles
+from app.routers import admin, auth, chat, guides, health, pulse, push, requests, status, subtitles
+from app.services.live_snapshot import live_state_loop
 from app.subtitles import poll_loop as subtitle_poll_loop
 from app.updater import auto_update_loop
 from app.watchdog import housekeeping_loop, throttle_loop
@@ -101,6 +102,7 @@ async def lifespan(_app: FastAPI):
     throttle_task = asyncio.create_task(throttle_loop())
     housekeeping_task = asyncio.create_task(housekeeping_loop())
     updater_task = asyncio.create_task(auto_update_loop())
+    live_state_task = asyncio.create_task(live_state_loop())
 
     try:
         yield
@@ -110,12 +112,14 @@ async def lifespan(_app: FastAPI):
         throttle_task.cancel()
         housekeeping_task.cancel()
         updater_task.cancel()
+        live_state_task.cancel()
         await asyncio.gather(
             subtitle_poller,
             ready_poller,
             throttle_task,
             housekeeping_task,
             updater_task,
+            live_state_task,
             return_exceptions=True,
         )
         try:
@@ -444,6 +448,7 @@ async def no_store_api_responses(request: Request, call_next):
 
 
 app.include_router(health.router, prefix="/api")
+app.include_router(pulse.router, prefix="/api")
 app.include_router(auth.router, prefix="/api/auth")
 app.include_router(status.router, prefix="/api/status")
 app.include_router(requests.router, prefix="/api")

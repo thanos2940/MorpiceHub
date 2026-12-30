@@ -1,11 +1,11 @@
-import { Fragment, memo, useMemo, type ReactNode } from "react";
+import { Fragment, Suspense, lazy, memo, useMemo, type ReactNode } from "react";
+import { useTranslation } from "react-i18next";
 import type { NavigateFunction, To } from "react-router-dom";
 import {
   resolveChatHref,
   shouldInterceptLinkClick,
   useChatNavigation,
 } from "./ChatNavigationContext";
-import { MarkdownTableScroll } from "./MarkdownTableScroll";
 import {
   lexMarkdown,
   type BlockToken,
@@ -28,6 +28,18 @@ import {
 } from "../utils/markdownLexer";
 import { balanceStreamingInlineMarkdown } from "../utils/balanceInlineMarkdown";
 import { splitStreamingMarkdownBlocks } from "../utils/markdownBlocks";
+
+const MarkdownTableScroll = lazy(() => import("./MarkdownTableScroll"));
+
+function renderTableFade(side: "left" | "right") {
+  return (
+    <div
+      aria-hidden="true"
+      data-scroll-fade={side}
+      className={`pointer-events-none absolute inset-y-0 ${side}-0 w-10 bg-gradient-to-${side === "left" ? "r" : "l"} from-canvas via-canvas/80 to-transparent transition-opacity duration-200 opacity-0`}
+    />
+  );
+}
 
 const NAMED_ENTITIES: Record<string, string> = {
   amp: "&",
@@ -315,6 +327,7 @@ function renderBlockTokens(
   navigate: NavigateFunction | null,
   resolveHref: ResolveHref,
   animate = false,
+  tableLabel = "Scrollable table",
 ): ReactNode[] {
   const out: ReactNode[] = [];
 
@@ -382,39 +395,56 @@ function renderBlockTokens(
       }
       case "table": {
         const tableToken = token as TableToken;
+        const tableEl = (
+          <table>
+            <thead>
+              <tr>
+                {tableToken.header.map((cell, cIdx) => {
+                  const align = tableToken.align[cIdx];
+                  return (
+                    <th key={cIdx} style={align ? { textAlign: align } : undefined}>
+                      {renderInlineTokens(cell.tokens, navigate, resolveHref, animate)}
+                    </th>
+                  );
+                })}
+              </tr>
+            </thead>
+            {tableToken.rows.length > 0 && (
+              <tbody>
+                {tableToken.rows.map((row, rIdx) => (
+                  <tr key={rIdx}>
+                    {row.map((cell, cIdx) => {
+                      const align = tableToken.align[cIdx];
+                      return (
+                        <td key={cIdx} style={align ? { textAlign: align } : undefined}>
+                          {renderInlineTokens(cell.tokens, navigate, resolveHref, animate)}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            )}
+          </table>
+        );
+        const tableFallback = (
+          <div className="prose-table-wrap relative max-w-full">
+            <div
+              tabIndex={0}
+              role="region"
+              aria-label={tableLabel}
+              className="prose-table-scroll overflow-x-auto overscroll-x-contain scrollbar-none rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring focus-visible:ring-offset-2 focus-visible:ring-offset-canvas"
+            >
+              {tableEl}
+            </div>
+            {renderTableFade("left")}
+            {renderTableFade("right")}
+          </div>
+        );
         out.push(
-          <MarkdownTableScroll key={i}>
-            <table>
-              <thead>
-                <tr>
-                  {tableToken.header.map((cell, cIdx) => {
-                    const align = tableToken.align[cIdx];
-                    return (
-                      <th key={cIdx} style={align ? { textAlign: align } : undefined}>
-                        {renderInlineTokens(cell.tokens, navigate, resolveHref, animate)}
-                      </th>
-                    );
-                  })}
-                </tr>
-              </thead>
-              {tableToken.rows.length > 0 && (
-                <tbody>
-                  {tableToken.rows.map((row, rIdx) => (
-                    <tr key={rIdx}>
-                      {row.map((cell, cIdx) => {
-                        const align = tableToken.align[cIdx];
-                        return (
-                          <td key={cIdx} style={align ? { textAlign: align } : undefined}>
-                            {renderInlineTokens(cell.tokens, navigate, resolveHref, animate)}
-                          </td>
-                        );
-                      })}
-                    </tr>
-                  ))}
-                </tbody>
-              )}
-            </table>
-          </MarkdownTableScroll>,
+          <Suspense key={i} fallback={tableFallback}>
+            <MarkdownTableScroll>{tableEl}</MarkdownTableScroll>
+          </Suspense>,
         );
         break;
       }
@@ -472,14 +502,16 @@ const MarkdownBlock = memo(function MarkdownBlock({
   navigate,
   resolveHref,
   animate = false,
+  tableLabel,
 }: {
   content: string;
   navigate: NavigateFunction | null;
   resolveHref: ResolveHref;
   animate?: boolean;
+  tableLabel: string;
 }) {
   const tokens = useMemo(() => lexMarkdown(content), [content]);
-  return <>{renderBlockTokens(tokens, navigate, resolveHref, animate)}</>;
+  return <>{renderBlockTokens(tokens, navigate, resolveHref, animate, tableLabel)}</>;
 });
 
 function Markdown({
@@ -493,6 +525,8 @@ function Markdown({
   streaming?: boolean;
   animate?: boolean;
 }) {
+  const { t } = useTranslation();
+  const tableLabel = t("chat.scrollableTable", "Scrollable table");
   const chatNav = useChatNavigation();
   const navigate = chatNav?.navigate ?? null;
   const resolveHref = chatNav?.resolveHref ?? defaultResolveHref;
@@ -514,6 +548,7 @@ function Markdown({
             navigate={navigate}
             resolveHref={resolveHref}
             animate={animate}
+            tableLabel={tableLabel}
           />
         ))}
         {balancedTail && (
@@ -523,6 +558,7 @@ function Markdown({
             navigate={navigate}
             resolveHref={resolveHref}
             animate={animate}
+            tableLabel={tableLabel}
           />
         )}
       </div>
@@ -531,7 +567,12 @@ function Markdown({
 
   return (
     <div className={`prose-hub${compact ? " prose-chat" : ""}`}>
-      <MarkdownBlock content={children} navigate={navigate} resolveHref={resolveHref} />
+      <MarkdownBlock
+        content={children}
+        navigate={navigate}
+        resolveHref={resolveHref}
+        tableLabel={tableLabel}
+      />
     </div>
   );
 }

@@ -96,6 +96,11 @@ class Settings(BaseSettings):
     gemini_thinking_level: str = "low"
     gemini_enable_google_search: bool = True
     gemini_google_search_incompat_ttl: int = 3600
+    gemini_rpm_limit: int = 12  # global token bucket per model (0 disables pacing)
+    gemini_rate_limit_max_wait: float = 20.0  # max seconds to queue for a token
+    gemini_rate_limit_cooldown: float = 15.0  # short cooldown (s) on 429 without Retry-After
+    gemini_rate_limit_backoff_base: float = 1.0  # base delay (s) for 429 backoff with jitter
+    gemini_rate_limit_backoff_max: float = 8.0  # cap (s) for 429 backoff delay
 
     # --- Email / Onboarding & Watchdog -------------------------------------
     smtp_host: str | None = None
@@ -107,6 +112,8 @@ class Settings(BaseSettings):
     smtp_use_tls: bool = True
     welcome_template_path: Path | None = None
     watchdog_disk_thresholds: str = r"C:\:10:12,F:\:50:60"
+    watchdog_disk_paths: str = ""
+    watchdog_local_services: str | None = None
 
     # --- Guardrails ---------------------------------------------------------
     rate_limit_messages_per_hour: int = 0  # 0 disables user message rate limiting
