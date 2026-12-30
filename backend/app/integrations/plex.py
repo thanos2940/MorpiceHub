@@ -28,6 +28,7 @@ from app.integrations.base import (
     format_transport_error,
     is_service_in_maintenance,
     log_integration_failure,
+    scoped_deadline,
 )
 from app.resilience import run_bounded_batch
 
@@ -421,21 +422,30 @@ class PlexClient(ServiceClient):
 
         async def _fetch_chunk(chunk: list[str]) -> dict[str, dict[str, Any]]:
             try:
-                payload = await self.get(f"/library/metadata/{','.join(chunk)}")
+                with scoped_deadline(12.0):
+                    payload = await self.get(f"/library/metadata/{','.join(chunk)}")
             except (CircuitBreakerOpenError, ServiceMaintenanceError):
                 raise
             except Exception as chunk_err:  # noqa: BLE001
+                is_client_error = (
+                    isinstance(chunk_err, IntegrationError)
+                    and chunk_err.status_code is not None
+                    and 400 <= chunk_err.status_code < 500
+                )
                 if len(chunk) == 1:
                     if isinstance(chunk_err, IntegrationError) and chunk_err.status_code == 404:
                         return {}
                     raise
+                if not is_client_error:
+                    raise
 
-                fallback_outcome = await run_bounded_batch(
-                    chunk,
-                    self.get_metadata,
-                    concurrency=4,
-                    abort_event=abort_event,
-                )
+                with scoped_deadline(12.0):
+                    fallback_outcome = await run_bounded_batch(
+                        chunk,
+                        self.get_metadata,
+                        concurrency=4,
+                        abort_event=abort_event,
+                    )
                 if fallback_outcome.aborted and fallback_outcome.aborted_by is not None:
                     raise fallback_outcome.aborted_by
 
