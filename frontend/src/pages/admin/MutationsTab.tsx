@@ -97,7 +97,7 @@ export default function MutationsTab({
                   </p>
                 </div>
                 <span
-                  className={`tag shrink-0 ${
+                  className={`tag tag-wrap shrink-0 ${
                     item.reverted_at
                       ? "tag-gray"
                       : isTiming
