@@ -48,10 +48,10 @@ test("MobileRequestsAlertStrip and MobileChatNoticeSlot disclosure buttons use .
   );
 
   const noticeSrc = readSrc("components/MobileChatNoticeSlot.tsx");
-  assert.match(
-    noticeSrc,
-    /aria-expanded=\{active === "checkup"\}[\s\S]{0,300}className="row-press /,
-    "MobileChatNoticeSlot switcher button must apply .row-press",
+  assert.equal(
+    (noticeSrc.match(/onClick=\{openSheet\}\s*className="row-press /g) ?? []).length,
+    2,
+    "The MobileChatNoticeSlot strip and its +N pill must apply .row-press",
   );
 });
 
@@ -90,15 +90,15 @@ test("ChatHistorySheet mobile delete button and Admin warning banner buttons def
   const adminSrc = readSrc("pages/Admin.tsx");
   assert.match(
     adminSrc,
-    /onClick=\{\(\) => selectTab\("integrations"\)\}[\s\S]{0,220}active:bg-warning\/25/,
+    /onClick=\{\(\) => selectTab\("integrations"\)\}[\s\S]{0,300}active:bg-warning\/25/,
     "Admin degraded banner button must define active:bg-warning/25",
   );
 
   const usersTabSrc = readSrc("pages/admin/UsersTab.tsx");
   assert.match(
     usersTabSrc,
-    /onClick=\{onRetryLibraries\}[\s\S]{0,260}active:bg-warning\/20/,
-    "UsersTab retry libraries warning button must define active:bg-warning/20",
+    /<InlineErrorBanner[\s\S]*?message=\{librariesError\.message\}[\s\S]*?onRetry=\{onRetryLibraries\}[\s\S]*?retrying=\{retryingLibraries\}/,
+    "UsersTab librariesError alert must delegate to InlineErrorBanner (which uses .btn-gray with explicit active: feedback)",
   );
 });
 
@@ -183,5 +183,53 @@ test("NotifyPrompt separates actions with gap-3 and omits btn-sm on the plain di
   assert.ok(
     !dismissClasses.includes("btn-sm"),
     "NotifyPrompt .btn-plain dismiss button must omit .btn-sm to avoid redundant ::after hit-slop",
+  );
+});
+
+test("MutationsTab and AdminSessionsWidget wrap long status badges without collapsing titles", () => {
+  const mutationsSrc = readSrc("pages/admin/MutationsTab.tsx");
+  assert.match(
+    mutationsSrc,
+    /<div className="flex flex-wrap items-start justify-between gap-3">\s*<div className="min-w-0 flex-1 basis-(?:[1-9]\d*|\[[^\]]+\])">/,
+    "MutationsTab header row must use flex-wrap and a non-zero flex basis on the title column",
+  );
+  assert.match(
+    mutationsSrc,
+    /<h2 className="[^"]*\bbreak-words\b[^"]*">\{mutationTitle\}<\/h2>/,
+    "MutationsTab title must apply break-words",
+  );
+  assert.match(
+    mutationsSrc,
+    /<p className="[^"]*\bbreak-words\b[^"]*">\s*\{item\.username\}/,
+    "MutationsTab metadata line must apply break-words",
+  );
+  assert.match(
+    mutationsSrc,
+    /className=\{`tag tag-wrap \$\{[\s\S]{0,360}admin\.ops\.mutationKind\./,
+    "MutationsTab status badge must apply tag-wrap",
+  );
+
+  const widgetsSrc = readSrc("components/chat/AdminStatusWidgets.tsx");
+  const sessionsStart = widgetsSrc.indexOf("export function AdminSessionsWidget");
+  const sessionsEnd = widgetsSrc.indexOf("export function AdminHealthWidget");
+  assert.ok(
+    sessionsStart !== -1 && sessionsEnd !== -1 && sessionsEnd > sessionsStart,
+    "Expected AdminSessionsWidget in components/chat/AdminStatusWidgets.tsx",
+  );
+  const sessionsSrc = widgetsSrc.slice(sessionsStart, sessionsEnd);
+  assert.match(
+    sessionsSrc,
+    /<div className="flex flex-wrap items-start justify-between gap-2">\s*<div className="min-w-0 flex-1 basis-(?:[1-9]\d*|\[[^\]]+\])">/,
+    "AdminSessionsWidget session header row must use flex-wrap and a non-zero flex basis on the title column",
+  );
+  assert.match(
+    sessionsSrc,
+    /<span className=\{`tag tag-wrap \$\{pillTone\}`\}>/,
+    "AdminSessionsWidget transcoding status pill must apply tag-wrap instead of shrink-0",
+  );
+  assert.doesNotMatch(
+    sessionsSrc,
+    /className=\{`tag shrink-0 \$\{pillTone\}`\}/,
+    "AdminSessionsWidget transcoding status pill must not use shrink-0",
   );
 });

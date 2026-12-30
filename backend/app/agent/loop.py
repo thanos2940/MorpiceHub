@@ -86,11 +86,16 @@ _RETRY_IMAGE_OMITTED_NOTICE = (
     "it was already inspected in round 0.]"
 )
 
+# Cap concurrent read-only tool calls per round so multi-tool turns run fast
+# without stampeding upstream LAN integrations.
+MAX_PARALLEL_READ_TOOLS = 4
+
 # Read-only tools that may access ctx.session when a caller provides an
 # explicit SQLModel Session (e.g. unit tests) must be serialized when
 # ctx.session is active so one Session is never shared across concurrent
 # coroutines. When ctx.session is None (normal streaming turns), each tool
-# opens its own short-lived session as needed and can run concurrently.
+# opens its own short-lived session via ctx.run_db(...) as needed and can
+# run concurrently.
 SHARED_SESSION_READ_TOOLS = frozenset(
     {
         "check_media",
@@ -1070,24 +1075,30 @@ async def run_turn(
                     }
                 else:
                     seen_calls.add(call_key)
-                    if call.name in WRITE_TOOLS or (
+                    needs_serial = call.name in WRITE_TOOLS or (
                         ctx.session is not None
                         and call.name in SHARED_SESSION_READ_TOOLS
-                    ):
+                    )
+                    if needs_serial:
                         serial_indices.append(idx)
                     else:
                         parallel_indices.append(idx)
 
-            # Read-only tools run concurrently via asyncio.gather when
-            # ctx.session is None (or when they never touch ctx.session);
+            # Read-only tools run concurrently (bounded by MAX_PARALLEL_READ_TOOLS)
+            # when ctx.session is None (or when they never touch ctx.session);
             # shared-session reads with an active ctx.session and all
             # WRITE_TOOLS run serially afterwards.
             if len(parallel_indices) > 1:
+                sem = asyncio.Semaphore(MAX_PARALLEL_READ_TOOLS)
+
+                async def _bounded_dispatch(call_idx: int) -> dict:
+                    async with sem:
+                        return await _dispatch(
+                            ctx, calls[call_idx].name, calls[call_idx].arguments
+                        )
+
                 gathered = await asyncio.gather(
-                    *(
-                        _dispatch(ctx, calls[idx].name, calls[idx].arguments)
-                        for idx in parallel_indices
-                    )
+                    *(_bounded_dispatch(idx) for idx in parallel_indices)
                 )
                 for idx, res in zip(parallel_indices, gathered, strict=True):
                     call_outputs[idx] = res

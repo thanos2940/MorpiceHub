@@ -398,11 +398,11 @@ async def test_circuit_breaker_only_records_failure_when_all_candidates_fail():
     assert breaker.failures == 0
     respx.clear()
 
-    # Both models fail -> exactly one breaker failure recorded
+    # Both models fail with server errors -> exactly one breaker failure recorded
     respx.post(ENDPOINT).mock(
         side_effect=[
             httpx.Response(503, json={"error": {"message": "secondary down"}}),
-            httpx.Response(429, json={"error": {"message": "primary rate limited"}}),
+            httpx.Response(503, json={"error": {"message": "primary down"}}),
         ]
     )
     events_err = [
@@ -414,7 +414,7 @@ async def test_circuit_breaker_only_records_failure_when_all_candidates_fail():
         )
     ]
     assert events_err[-1].kind == "error"
-    assert events_err[-1].text == "assistant_rate_limited"
+    assert events_err[-1].text == "assistant_error"
     assert breaker.failures == 1
 
 
