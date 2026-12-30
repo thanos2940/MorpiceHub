@@ -48,10 +48,10 @@ test("MobileRequestsAlertStrip and MobileChatNoticeSlot disclosure buttons use .
   );
 
   const noticeSrc = readSrc("components/MobileChatNoticeSlot.tsx");
-  assert.match(
-    noticeSrc,
-    /aria-controls=\{panelId\}[\s\S]{0,360}className="row-press /,
-    "MobileChatNoticeSlot switcher button must apply .row-press",
+  assert.equal(
+    (noticeSrc.match(/onClick=\{openSheet\}\s*className="row-press /g) ?? []).length,
+    2,
+    "The MobileChatNoticeSlot strip and its +N pill must apply .row-press",
   );
 });
 

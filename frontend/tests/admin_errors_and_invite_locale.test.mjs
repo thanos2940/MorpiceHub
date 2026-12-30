@@ -208,7 +208,7 @@ test("StreamsTab always renders localized status.arrHealthErrorFallback ahead of
               },
             },
           },
-          sessionsData: null,
+          sessionsData: { available: true, sessions: [], server_load: null },
           hasStreamsError: false,
           retrying: false,
           onRetry: () => {},

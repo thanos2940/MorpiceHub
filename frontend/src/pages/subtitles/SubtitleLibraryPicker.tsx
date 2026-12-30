@@ -72,7 +72,7 @@ const SeasonRow = memo(function SeasonRow({
       <button
         type="button"
         onClick={() => onOpen(season.season)}
-        className={`row row-press flex-1 ${selectable ? "pl-1" : ""}`}
+        className={`row row-press min-w-0 flex-1 ${selectable ? "pl-1" : ""}`}
       >
         <span className="row-wrap items-center">
           <span className="row-wrap-body block">
@@ -151,7 +151,7 @@ const EpisodeRow = memo(function EpisodeRow({
               {label}
             </span>
           )}
-          <span className={`block truncate text-body ${deemphasized ? "text-label-2" : "text-label"}`}>
+          <span className={`line-clamp-2 text-body [overflow-wrap:anywhere] ${deemphasized ? "text-label-2" : "text-label"}`}>
             {episode.title}
           </span>
           {note && (
@@ -308,7 +308,10 @@ export default function SubtitleLibraryPicker({
         <section className="animate-fade-in">
           {candidates.length > 0 ? (
             <div className="space-y-3">
-              {searchBanner && (
+              {searchError && !searching && (
+                <InlineErrorBanner message={searchError} onRetry={onRetrySearch} />
+              )}
+              {!searchError && searchBanner && (
                 <ServiceStatusNotice
                   kind={searchBanner.kind}
                   variant="banner"
@@ -330,9 +333,9 @@ export default function SubtitleLibraryPicker({
                       onClick={() => onChooseCandidate(c)}
                       className="row row-press gap-3.5 py-3"
                     >
-                      <Poster src={c.poster} className="h-[72px] w-12 rounded-lg" />
+                      <Poster src={c.poster} className="h-[72px] w-12 shrink-0 rounded-lg" />
                       <span className="min-w-0 flex-1">
-                        <span className="line-clamp-2 text-body font-medium text-label">
+                        <span className="line-clamp-2 text-body font-medium text-label [overflow-wrap:anywhere]">
                           {c.title}
                         </span>
                         <span className="block text-subhead text-label-2">

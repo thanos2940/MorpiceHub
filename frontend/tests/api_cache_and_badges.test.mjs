@@ -2916,7 +2916,7 @@ describe("Mobile Profile tab badge decoupling and CountBadge rendering", () => {
     "utf8",
   );
 
-  it("renders Profile tab CountBadge outside .tab-icon with optically aligned 20px Avatar", () => {
+  it("keeps the 20px Profile Avatar optically aligned and mobile tab badges outside .tab-icon", () => {
     const profileTabMatch = layoutSource.match(
       /<NavLink\s+to="\/account"[\s\S]*?aria-current=\{accountActive \? "page" : undefined\}\s*>([\s\S]*?)<\/NavLink>/,
     );
@@ -2944,13 +2944,15 @@ describe("Mobile Profile tab badge decoupling and CountBadge rendering", () => {
       "Profile Avatar inside .tab-icon must use size={20} and ring-[1.5px] !ring-accent-text when active",
     );
 
-    const afterTabIcon = iconSlotMarkup.slice(
-      iconSlotMarkup.indexOf(tabIconMatch[0]) + tabIconMatch[0].length,
+    assert.doesNotMatch(
+      iconSlotMarkup,
+      /Badge\b/,
+      "The owner's count belongs to the Admin tab, not to Profile as well",
     );
     assert.match(
-      afterTabIcon,
-      /<CountBadge[\s\S]*?count=\{adminAttentionCount\}[\s\S]*?label=\{t\("admin\.tabBadge", \{ count: adminAttentionCount \}\)\}[\s\S]*?compact[\s\S]*?className="absolute -right-2 -top-1"/,
-      "Profile CountBadge must sit as a compact sibling outside .tab-icon at -right-2 -top-1 with localized admin.tabBadge label",
+      layoutSource,
+      /<Icon className=\{`tab-icon [^>]*\/>\s*<TabBadge\s+count=\{badges\[to\]\}\s+label=\{badgeLabel\}\s+to=\{to\}\s+compact\s+className="absolute -right-2 -top-1"/,
+      "Mobile tab badges must sit as compact siblings outside .tab-icon at -right-2 -top-1",
     );
   });
 
