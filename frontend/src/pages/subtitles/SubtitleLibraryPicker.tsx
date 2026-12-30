@@ -29,6 +29,12 @@ import {
 
 type Scope = number | "all";
 
+/**
+ * Narrowest a row title may get before its status badge wraps underneath.
+ * Without it the badge squeezes the title to a sliver on 360px phones.
+ */
+const TITLE_FLOOR = "min-w-[min(100%,calc(9rem*var(--dt,1)))] flex-1";
+
 const SeasonRow = memo(function SeasonRow({
   season,
   selectable = false,
@@ -71,10 +77,10 @@ const SeasonRow = memo(function SeasonRow({
       <button
         type="button"
         onClick={() => onOpen(season.season)}
-        className={`row row-press flex-1 ${selectable ? "pl-1" : ""}`}
+        className={`row row-press min-w-0 flex-1 ${selectable ? "pl-1" : ""}`}
       >
         <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1.5 sm:flex-nowrap">
-          <span className="block min-w-0 flex-1">
+          <span className={`block ${TITLE_FLOOR}`}>
             <span className="block text-body text-label">
               {t("subtitles.season", { season: season.season })}
             </span>
@@ -144,13 +150,13 @@ const EpisodeRow = memo(function EpisodeRow({
         </span>
       )}
       <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1.5 sm:flex-nowrap">
-        <span className="block min-w-0 flex-1">
+        <span className={`block ${TITLE_FLOOR}`}>
           {label && (
             <span className={`block font-mono text-footnote ${deemphasized ? "text-label-3" : "text-label-2"}`}>
               {label}
             </span>
           )}
-          <span className={`block truncate text-body ${deemphasized ? "text-label-2" : "text-label"}`}>
+          <span className={`line-clamp-2 text-body [overflow-wrap:anywhere] ${deemphasized ? "text-label-2" : "text-label"}`}>
             {episode.title}
           </span>
           {note && (
@@ -307,7 +313,10 @@ export default function SubtitleLibraryPicker({
         <section className="animate-fade-in">
           {candidates.length > 0 ? (
             <div className="space-y-3">
-              {searchBanner && (
+              {searchError && !searching && (
+                <InlineErrorBanner message={searchError} onRetry={onRetrySearch} />
+              )}
+              {!searchError && searchBanner && (
                 <ServiceStatusNotice
                   kind={searchBanner.kind}
                   variant="banner"
@@ -329,9 +338,9 @@ export default function SubtitleLibraryPicker({
                       onClick={() => onChooseCandidate(c)}
                       className="row row-press gap-3.5 py-3"
                     >
-                      <Poster src={c.poster} className="h-[72px] w-12 rounded-lg" />
+                      <Poster src={c.poster} className="h-[72px] w-12 shrink-0 rounded-lg" />
                       <span className="min-w-0 flex-1">
-                        <span className="line-clamp-2 text-body font-medium text-label">
+                        <span className="line-clamp-2 text-body font-medium text-label [overflow-wrap:anywhere]">
                           {c.title}
                         </span>
                         <span className="block text-subhead text-label-2">

@@ -4,6 +4,7 @@ from fastapi import APIRouter
 
 from app import __version__
 from app.config import settings
+from app.supervisor import task_health
 
 router = APIRouter(tags=["health"])
 
@@ -12,13 +13,17 @@ router = APIRouter(tags=["health"])
 def health() -> dict:
     """Cheap liveness probe — no upstream calls, safe for Docker healthchecks.
 
-    Reports which integrations have credentials configured, not whether they
-    currently respond; use /api/status/integrations for reachability.
+    Reports which integrations have credentials configured and whether
+    supervised background tasks are fresh, not whether upstreams currently
+    respond; use /api/status/integrations for reachability.
     """
+    tasks = task_health.snapshot()
     return {
         "status": "ok",
         "version": __version__,
         "integrations": settings.integration_status(),
+        "tasks": tasks,
+        "tasks_healthy": all(entry["healthy"] for entry in tasks.values()),
     }
 
 

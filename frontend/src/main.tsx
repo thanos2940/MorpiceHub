@@ -159,7 +159,7 @@ if ("serviceWorker" in navigator) {
       if (typeof window.requestIdleCallback === "function") {
         window.requestIdleCallback(registerServiceWorker, { timeout: 1500 });
       } else {
-        registerServiceWorker();
+        window.setTimeout(registerServiceWorker, 1500);
       }
     };
 
