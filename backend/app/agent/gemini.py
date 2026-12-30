@@ -32,6 +32,11 @@ from app.config import settings
 
 log = logging.getLogger(__name__)
 
+# Bounded same-model retry for transient transport errors (e.g. ConnectError,
+# RemoteProtocolError, APIConnectionError) before failing over to a secondary model.
+TRANSPORT_SAME_MODEL_RETRIES = 1
+TRANSPORT_RETRY_BACKOFF_S = 0.2
+
 _THOUGHT_KINDS = frozenset(
     {"thought", "thinking", "thought_summary", "thought_signature"}
 )
@@ -67,8 +72,6 @@ HEALTHY_INTERACTION_STATUSES = frozenset({"completed", "requires_action"})
 FAILURE_INTERACTION_STATUSES = frozenset(
     {"failed", "cancelled", "incomplete", "budget_exceeded"}
 )
-TRANSPORT_RETRY_MAX_RETRIES = 1
-TRANSPORT_RETRY_BACKOFF_SECONDS = 0.2
 _FALLBACK_REASONS = frozenset(
     {
         "assistant_rate_limited",
@@ -820,7 +823,7 @@ class GeminiClient:
                         fallback_input = built_fallback
                     active_input = fallback_input
 
-                for attempt in range(TRANSPORT_RETRY_MAX_RETRIES + 1):
+                for attempt in range(TRANSPORT_SAME_MODEL_RETRIES + 1):
                     emitted = False
                     should_retry_same_model = False
 
@@ -864,15 +867,15 @@ class GeminiClient:
                                 if (
                                     not emitted
                                     and err_base == "assistant_retryable_transport"
-                                    and attempt < TRANSPORT_RETRY_MAX_RETRIES
+                                    and attempt < TRANSPORT_SAME_MODEL_RETRIES
                                 ):
                                     should_retry_same_model = True
                                     log.warning(
                                         "Gemini model %s hit transport error before text; retrying same model after %.2fs (retry %d/%d)",
                                         model,
-                                        TRANSPORT_RETRY_BACKOFF_SECONDS,
+                                        TRANSPORT_RETRY_BACKOFF_S,
                                         attempt + 1,
-                                        TRANSPORT_RETRY_MAX_RETRIES,
+                                        TRANSPORT_SAME_MODEL_RETRIES,
                                     )
                                     break
                                 if not emitted and position + 1 < len(candidate_models):
@@ -914,7 +917,8 @@ class GeminiClient:
                             return
 
                     if should_retry_same_model:
-                        await asyncio.sleep(TRANSPORT_RETRY_BACKOFF_SECONDS)
+                        if TRANSPORT_RETRY_BACKOFF_S > 0:
+                            await asyncio.sleep(TRANSPORT_RETRY_BACKOFF_S)
                         continue
                     break
 
@@ -1311,7 +1315,7 @@ class GeminiClient:
                 interactions_errors.APIConnectionError,
                 httpx.TransportError,
             ) as exc:
-                log.error("Gemini unreachable (%s): %s", model, exc)
+                log.error("Gemini transport error (%s): %s", model, exc)
                 yield Event(kind="error", text="assistant_retryable_transport")
                 return
 
