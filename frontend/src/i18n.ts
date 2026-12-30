@@ -135,6 +135,8 @@ export const en = {
       nextNotice: "+1 notice: {{title}}",
       showMore: "Show more",
       showLess: "Show less",
+      switchNoticeAria: "{{label}} — Switch notice",
+      switchedAnnouncement: "Showing notice: {{title}}. {{summary}}",
     },
     checkup: {
       badge: "Playback tip",
@@ -1587,6 +1589,8 @@ export const el: typeof en = {
       nextNotice: "+1 ειδοποίηση: {{title}}",
       showMore: "Περισσότερα",
       showLess: "Λιγότερα",
+      switchNoticeAria: "{{label}} — Εναλλαγή ειδοποίησης",
+      switchedAnnouncement: "Εμφάνιση ειδοποίησης: {{title}}. {{summary}}",
     },
     checkup: {
       badge: "Συμβουλή ποιότητας",
