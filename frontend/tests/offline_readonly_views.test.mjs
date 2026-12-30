@@ -189,8 +189,8 @@ describe("RequestCard offline read-only rendering", () => {
     );
     assert.match(
       htmlQueued,
-      /<button type="button" aria-label="Ask Assistant — Severance"/,
-      "Ask Assistant stays available offline: Chat keeps the question as a draft",
+      /<button type="button" disabled="" aria-disabled="true"[^>]*aria-label="Ask Assistant — Severance"/,
+      "Ask Assistant must be disabled offline",
     );
 
     const stuckItem = {
@@ -422,10 +422,14 @@ describe("usePolling offline pause and reconnect wiring", () => {
 
     const requestsSrc = readSrc("pages/Requests.tsx");
     assert.match(requestsSrc, /tab\.live && !offline/, "Downloading pill must suppress animate-ping offline");
-    assert.match(requestsSrc, /disabled=\{loadingMore \|\| offline\}/, "Load older buttons must disable offline");
     assert.match(
       requestsSrc,
-      /disabled=\{activeSheetRemovingWatchlist \|\| offline\}/,
+      /loadOlderOfflineGuard\.getActionProps\(loadingMore\)/,
+      "Load older buttons must disable offline",
+    );
+    assert.match(
+      requestsSrc,
+      /sheetOfflineGuard\.getActionProps\(activeSheetRemovingWatchlist\)/,
       "Overflow Remove from Watchlist must disable offline",
     );
 

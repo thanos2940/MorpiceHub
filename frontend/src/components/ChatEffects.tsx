@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, type ReactNode } from "react";
+import { memo, useEffect, useId, useRef, type ReactNode } from "react";
 import type { ChatStagePhase } from "../hooks/useChatStagePhase";
 import { DOT_LEVELS, drawChatDots, parseColor, tintTowardWhite, type Rgb } from "../utils/chatDots";
 import { prefersReducedMotion } from "../utils/scroll";
@@ -361,7 +361,13 @@ export function createChatStageDotsController(
  * field grows with the glow while thinking, dims while answering and fades
  * with the stage. Under reduced motion it is drawn once per phase, still.
  */
-export function ChatStageDots({ phase, active = true }: { phase: ChatStagePhase; active?: boolean }) {
+export const ChatStageDots = memo(function ChatStageDots({
+  phase,
+  active = true,
+}: {
+  phase: ChatStagePhase;
+  active?: boolean;
+}) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const controllerRef = useRef<ChatStageDotsController | null>(null);
   const initialRef = useRef({ phase, active });
@@ -383,7 +389,7 @@ export function ChatStageDots({ phase, active = true }: { phase: ChatStagePhase;
   }, [phase, active]);
 
   return <canvas ref={canvasRef} className="chat-stage-dots" aria-hidden="true" />;
-}
+});
 
 /**
  * Immersive, page-level light behind the Assistant thread, modelled on
@@ -400,7 +406,7 @@ export function ChatStageDots({ phase, active = true }: { phase: ChatStagePhase;
  * The parent must establish a stacking context (`isolate`) so the stage's
  * `z-index: -1` paints above the parent background but below its content.
  */
-export function ChatStage({
+export const ChatStage = memo(function ChatStage({
   phase,
   invokeKey,
   active = true,
@@ -427,4 +433,4 @@ export function ChatStage({
       <ChatStageDots phase={phase} active={active} />
     </div>
   );
-}
+});

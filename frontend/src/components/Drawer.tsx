@@ -1,5 +1,6 @@
 import {
   forwardRef,
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -42,19 +43,20 @@ export interface DrawerHandle {
  * it may re-anchor a fixed panel. With Reduce Motion it appears and goes
  * without sliding.
  */
-export const Drawer = forwardRef<
-  DrawerHandle,
-  {
-    open: boolean;
-    peeking?: boolean;
-    onClose: () => void;
-    title: ReactNode;
-    closeLabel?: string;
-    children: ReactNode;
-    /** Pinned under the scrolling list. */
-    footer?: ReactNode;
-  }
->(function Drawer({ open, peeking = false, onClose, title, closeLabel, children, footer }, ref) {
+export const Drawer = memo(
+  forwardRef<
+    DrawerHandle,
+    {
+      open: boolean;
+      peeking?: boolean;
+      onClose: () => void;
+      title: ReactNode;
+      closeLabel?: string;
+      children: ReactNode;
+      /** Pinned under the scrolling list. */
+      footer?: ReactNode;
+    }
+  >(function Drawer({ open, peeking = false, onClose, title, closeLabel, children, footer }, ref) {
   const { t } = useTranslation();
   const titleId = useId();
   const present = open || peeking;
@@ -346,4 +348,5 @@ export const Drawer = forwardRef<
     </div>,
     document.body,
   );
-});
+  }),
+);

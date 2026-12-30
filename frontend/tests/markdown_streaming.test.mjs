@@ -641,7 +641,9 @@ test("Markdown renders Setext headings, indented code blocks, task list checkbox
 
   // Safe image rendered, unsafe image dropped
   assert.ok(
-    html.includes('<img src="/hub/poster.png" alt="Poster" title="Cover"/>'),
+    html.includes(
+      '<img src="/hub/poster.png" alt="Poster" title="Cover" loading="lazy" decoding="async" fetchpriority="low" class="max-w-full h-auto rounded-xl"/>',
+    ),
     `Missing safe image in: ${html}`,
   );
   assert.ok(!html.includes("Blocked"), "Unsafe image must be dropped");
@@ -727,12 +729,15 @@ test("Markdown wraps tables in a horizontal scroll container with edge fades and
     assert.ok(html.includes('<td style="text-align:right">Direct Play</td>'));
   }
 
-  // Verify MarkdownTableScroll.tsx attaches ResizeObserver, MutationObserver, and rAF cleanup.
+  // Verify MarkdownTableScroll delegates to useScrollFade + ScrollFadeOverlays, and useScrollFade attaches observers and rAF cleanup.
   const tableScrollSrc = fs.readFileSync(path.join(srcDir, "components/MarkdownTableScroll.tsx"), "utf8");
-  assert.match(tableScrollSrc, /new ResizeObserver\(/, "Table wrapper must observe ResizeObserver");
-  assert.match(tableScrollSrc, /new MutationObserver\(/, "Table wrapper must observe MutationObserver");
-  assert.match(tableScrollSrc, /\brequestAnimationFrame\(/, "Table wrapper must coalesce reads with rAF");
-  assert.match(tableScrollSrc, /\bcancelAnimationFrame\(/, "Table wrapper must cancel pending rAF on unmount");
+  const scrollFadeHookSrc = fs.readFileSync(path.join(srcDir, "hooks/useScrollFade.ts"), "utf8");
+  assert.match(tableScrollSrc, /\buseScrollFade\(/, "Table wrapper must delegate observer lifecycle to useScrollFade");
+  assert.match(tableScrollSrc, /<ScrollFadeOverlays\b/, "Table wrapper must render shared ScrollFadeOverlays");
+  assert.match(scrollFadeHookSrc, /new ResizeObserver\(/, "useScrollFade must observe ResizeObserver");
+  assert.match(scrollFadeHookSrc, /new MutationObserver\(/, "useScrollFade must observe MutationObserver");
+  assert.match(scrollFadeHookSrc, /\brequestAnimationFrame\(/, "useScrollFade must coalesce reads with rAF");
+  assert.match(scrollFadeHookSrc, /\bcancelAnimationFrame\(/, "useScrollFade must cancel pending rAF on unmount");
 });
 
 test("index.css keeps overflow-wrap: anywhere on .prose-hub while resetting table layout and cell wrapping", () => {

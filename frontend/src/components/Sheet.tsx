@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 
 import { useModalDialog } from "../hooks/useModalDialog";
 import { usePresence } from "../hooks/usePresence";
+import { createDragFrameScheduler, type DragFrameScheduler } from "../utils/dragFrame";
 import { haptic } from "../utils/haptics";
 import { AlertIcon, Spinner, XIcon } from "./Icons";
 
@@ -72,6 +73,15 @@ export function Sheet(props: {
     null,
   );
   const snapBackCleanupRef = useRef<(() => void) | null>(null);
+  const isWideRef = useRef(false);
+  const dragFrameRef = useRef<DragFrameScheduler<number> | null>(null);
+  if (!dragFrameRef.current) {
+    dragFrameRef.current = createDragFrameScheduler<number>((offset) => {
+      const panel = panelRef.current;
+      if (!panel) return;
+      panel.style.transform = `translateY(${offset}px)`;
+    });
+  }
 
   const liveSurface: SheetSurfaceSnapshot = {
     title: props.title,
@@ -91,7 +101,26 @@ export function Sheet(props: {
   }
 
   useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mql = window.matchMedia("(min-width: 640px)");
+    isWideRef.current = mql.matches;
+    const onChange = (event?: MediaQueryListEvent) => {
+      isWideRef.current = typeof event?.matches === "boolean" ? event.matches : mql.matches;
+    };
+    if (typeof mql.addEventListener === "function") {
+      mql.addEventListener("change", onChange);
+      return () => mql.removeEventListener("change", onChange);
+    }
+    if (typeof mql.addListener === "function") {
+      mql.addListener(onChange);
+      return () => mql.removeListener(onChange);
+    }
+    return undefined;
+  }, []);
+
+  useEffect(() => {
     return () => {
+      dragFrameRef.current?.cancel();
       snapBackCleanupRef.current?.();
       snapBackCleanupRef.current = null;
     };
@@ -105,6 +134,8 @@ export function Sheet(props: {
       panelRef.current?.style.removeProperty("--sheet-drag");
       return;
     }
+    dragFrameRef.current?.cancel();
+    drag.current = null;
     if (!mounted) {
       snapshotRef.current = null;
     }
@@ -127,16 +158,19 @@ export function Sheet(props: {
     ariaDescribedBy,
   } = open ? liveSurface : (snapshotRef.current ?? liveSurface);
 
-  const isWide = () => window.matchMedia("(min-width: 640px)").matches;
-
   const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
-    if (closing || isWide() || event.button !== 0) return;
+    if (closing || isWideRef.current || event.button !== 0) return;
     if ((event.target as HTMLElement).closest("button, a, input")) return;
     const panel = panelRef.current;
     if (!panel) return;
+    dragFrameRef.current?.cancel();
     snapBackCleanupRef.current?.();
     snapBackCleanupRef.current = null;
-    event.currentTarget.setPointerCapture(event.pointerId);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Capture may fail if the pointer is no longer active; drag still works.
+    }
     drag.current = {
       startY: event.clientY,
       lastY: event.clientY,
@@ -157,28 +191,11 @@ export function Sheet(props: {
     state.lastT = now;
     // Pulling up past the resting point meets increasing resistance.
     const offset = dy > 0 ? dy : -Math.sqrt(-dy) * 2;
-    panel.style.transform = `translateY(${offset}px)`;
+    dragFrameRef.current?.schedule(offset);
   };
 
-  const onPointerUp = (event: PointerEvent<HTMLDivElement>) => {
-    const state = drag.current;
-    const panel = panelRef.current;
-    drag.current = null;
-    if (!state || !panel) return;
-    snapBackCleanupRef.current?.();
-    snapBackCleanupRef.current = null;
-    const dy = event.clientY - state.startY;
-    if (dy > DISMISS_DISTANCE || (dy > 20 && state.velocity > DISMISS_VELOCITY)) {
-      // Hand the current offset to the exit animation so it continues from
-      // under the finger instead of jumping back first.
-      panel.style.setProperty("--sheet-drag", `${Math.max(0, dy)}px`);
-      panel.style.transition = "";
-      panel.style.transform = "";
-      haptic();
-      onClose();
-      return;
-    }
-    if (dy === 0 || !panel.style.transform) {
+  const snapBackPanel = (panel: HTMLDivElement) => {
+    if (!panel.style.transform) {
       panel.style.transition = "";
       panel.style.transform = "";
       return;
@@ -205,6 +222,44 @@ export function Sheet(props: {
     panel.addEventListener("transitionend", onTransitionEnd);
     panel.style.transition = "transform 0.45s cubic-bezier(0.32, 0.72, 0, 1)";
     panel.style.transform = "translateY(0)";
+  };
+
+  const onPointerUp = (event: PointerEvent<HTMLDivElement>) => {
+    const state = drag.current;
+    const panel = panelRef.current;
+    drag.current = null;
+    dragFrameRef.current?.cancel();
+    if (!state || !panel) return;
+    snapBackCleanupRef.current?.();
+    snapBackCleanupRef.current = null;
+    const dy = event.clientY - state.startY;
+    if (dy > DISMISS_DISTANCE || (dy > 20 && state.velocity > DISMISS_VELOCITY)) {
+      // Hand the current offset to the exit animation so it continues from
+      // under the finger instead of jumping back first.
+      panel.style.setProperty("--sheet-drag", `${Math.max(0, dy)}px`);
+      panel.style.transition = "";
+      panel.style.transform = "";
+      haptic();
+      onClose();
+      return;
+    }
+    if (dy === 0 || !panel.style.transform) {
+      panel.style.transition = "";
+      panel.style.transform = "";
+      return;
+    }
+    snapBackPanel(panel);
+  };
+
+  const onPointerCancel = () => {
+    const state = drag.current;
+    const panel = panelRef.current;
+    drag.current = null;
+    dragFrameRef.current?.cancel();
+    if (!state || !panel) return;
+    snapBackCleanupRef.current?.();
+    snapBackCleanupRef.current = null;
+    snapBackPanel(panel);
   };
 
   const resolvedLabelledBy = ariaLabelledBy ?? (title ? titleId : undefined);
@@ -238,7 +293,7 @@ export function Sheet(props: {
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}
-          onPointerCancel={onPointerUp}
+          onPointerCancel={onPointerCancel}
           className="shrink-0 touch-none select-none"
         >
           {hasHeader ? (

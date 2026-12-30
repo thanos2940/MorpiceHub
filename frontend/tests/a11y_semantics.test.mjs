@@ -190,11 +190,11 @@ test("Zero raw behavior: smooth literals remain in frontend/src and scroll helpe
   assert.match(readSrc("components/DebouncedSearchInput.tsx"), /scrollElementIntoView\(/);
 });
 
-test("ChatHistorySidebar and ChatHistorySheet expose aria-current and touch-safe delete control", () => {
+test("ChatHistorySidebar and ChatHistoryContent expose aria-current and touch-safe delete control", () => {
   const chat = readSrc("pages/Chat.tsx");
   const sheet = readSrc("components/ChatHistorySheet.tsx");
   const sidebarStart = chat.indexOf("export const ChatHistorySidebar");
-  const sheetStart = sheet.indexOf("export const ChatHistorySheet");
+  const sheetStart = sheet.indexOf("export const ChatHistoryContent");
   assert.ok(sidebarStart !== -1 && sheetStart !== -1);
 
   const sidebarSrc = chat.slice(sidebarStart, sidebarStart + 6000);
@@ -213,7 +213,7 @@ test("ChatHistorySidebar and ChatHistorySheet expose aria-current and touch-safe
   assert.match(
     sheetSrc,
     /aria-current=\{current \? "(?:true|page)" : undefined\}/,
-    "ChatHistorySheet active conversation button must set aria-current",
+    "ChatHistoryContent active conversation button must set aria-current",
   );
 });
 

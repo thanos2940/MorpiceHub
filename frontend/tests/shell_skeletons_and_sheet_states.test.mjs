@@ -288,11 +288,11 @@ test("Chat.tsx statically imports ChatThreadSkeleton and uses framed Suspense fa
   );
 });
 
-test("ChatHistorySheet distinguishes loading, error with retry (EN & EL), and empty states", async () => {
+test("ChatHistoryContent distinguishes loading, error with retry (EN & EL), and empty states", async () => {
   const { createRoot } = await import("react-dom/client");
   const { act } = React;
   const { default: i18n } = await server.ssrLoadModule("/src/i18n.ts");
-  const { ChatHistorySheet } = await server.ssrLoadModule("/src/components/ChatHistorySheet.tsx");
+  const { ChatHistoryContent } = await server.ssrLoadModule("/src/components/ChatHistorySheet.tsx");
 
   const prevDoc = globalThis.document;
   const prevWin = globalThis.window;
@@ -323,6 +323,7 @@ test("ChatHistorySheet distinguishes loading, error with retry (EN & EL), and em
   globalThis.requestAnimationFrame = (cb) => setTimeout(cb, 0);
 
   const container = dom.stubDocument.createElement("div");
+  dom.stubDocument.body.appendChild(container);
   const root = createRoot(container);
   let retryCalls = 0;
 
@@ -332,8 +333,7 @@ test("ChatHistorySheet distinguishes loading, error with retry (EN & EL), and em
     // 1. Loading state: shows RowsSkeleton, not "No previous conversations"
     await act(async () => {
       root.render(
-        React.createElement(ChatHistorySheet, {
-          open: true,
+        React.createElement(ChatHistoryContent, {
           onClose: () => {},
           history: [],
           loading: true,
@@ -360,8 +360,7 @@ test("ChatHistorySheet distinguishes loading, error with retry (EN & EL), and em
     // 2. Error state (EN): shows localized error card and working Try again button
     await act(async () => {
       root.render(
-        React.createElement(ChatHistorySheet, {
-          open: true,
+        React.createElement(ChatHistoryContent, {
           onClose: () => {},
           history: [],
           loading: false,
@@ -402,8 +401,7 @@ test("ChatHistorySheet distinguishes loading, error with retry (EN & EL), and em
     await i18n.changeLanguage("el");
     await act(async () => {
       root.render(
-        React.createElement(ChatHistorySheet, {
-          open: true,
+        React.createElement(ChatHistoryContent, {
           onClose: () => {},
           history: [],
           loading: false,
@@ -427,8 +425,7 @@ test("ChatHistorySheet distinguishes loading, error with retry (EN & EL), and em
     await i18n.changeLanguage("en");
     await act(async () => {
       root.render(
-        React.createElement(ChatHistorySheet, {
-          open: true,
+        React.createElement(ChatHistoryContent, {
           onClose: () => {},
           history: [],
           loading: false,

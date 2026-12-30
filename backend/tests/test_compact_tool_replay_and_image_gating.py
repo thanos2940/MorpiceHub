@@ -318,6 +318,7 @@ async def test_run_turn_oversized_image_attached_on_round_0_and_omitted_on_round
     assert img_parts_0[0]["data"] == oversized_b64
     assert any(e.get("type") == "text" and "large screenshot" in e.get("text", "") for e in events0)
     respx.clear()
+    loop_module.gemini.clear_rate_limit_cooldowns()
 
     # 2. Round 1 failover: oversized image MUST be omitted with a text notice
     async def fake_check_media(ctx, **kwargs):

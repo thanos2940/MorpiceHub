@@ -13,17 +13,17 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
-import {
-  Link,
-  type Location,
-  type NavigateFunction,
-  type NavigationType,
-} from "react-router-dom";
+import type { Location, NavigateFunction, NavigationType } from "react-router-dom";
 
 import { ChatActionButton, ChatBusyContext } from "../components/ChatBusyContext";
+import { ChatLink } from "../components/ChatNavigationContext";
+import {
+  OwnerReplyNoticeCard,
+  PlaybackCheckupNoticeCard,
+} from "../components/ChatNoticeCards";
 import { useLiveAnnouncer } from "../components/LiveAnnouncer";
 import { MobileChatNoticeSlot } from "../components/MobileChatNoticeSlot";
-import { triggerInPlaceSignIn } from "../components/SessionExpiredBanner";
+import { triggerInPlaceSignIn } from "../utils/inPlaceSignIn";
 import { useToast } from "../components/ToastProvider";
 import { SnapshotFreshnessNotice } from "../components/SnapshotFreshnessNotice";
 
@@ -82,16 +82,15 @@ import {
   ArrowDownIcon,
   ArrowUpIcon,
   CheckIcon,
-  ChevronRight,
   ComposeIcon,
   FilmIcon,
   HistoryIcon,
-  LightbulbIcon,
   PlayIcon,
+  PulseDots,
   SendIcon,
-  SparklesIcon,
   Spinner,
   StopIcon,
+  SubtitlesIcon,
   TrashIcon,
   WrenchIcon,
   XIcon,
@@ -128,6 +127,27 @@ const warmConfirmationCards = () =>
   void import("../components/ChatConfirmationCards").catch(() => undefined);
 const warmChatHistorySheet = () =>
   void import("../components/ChatHistorySheet").catch(() => undefined);
+
+function warmOverlayChunksForMessages(items: ReadonlyArray<{ widgets?: ChatWidget[]; confirmations?: Confirmation[] }>) {
+  let hasWidgets = false;
+  let hasAdminWidgets = false;
+  let hasConfirmations = false;
+  for (const item of items) {
+    if (item.widgets && item.widgets.length > 0) {
+      hasWidgets = true;
+      if (!hasAdminWidgets && item.widgets.some((w) => w.kind.startsWith("admin_"))) {
+        hasAdminWidgets = true;
+      }
+    }
+    if (item.confirmations && item.confirmations.length > 0) {
+      hasConfirmations = true;
+    }
+    if (hasWidgets && hasAdminWidgets && hasConfirmations) break;
+  }
+  if (hasWidgets) warmChatWidgets();
+  if (hasAdminWidgets) warmAdminChatWidgets();
+  if (hasConfirmations) warmConfirmationCards();
+}
 import {
   ChunkErrorBoundary,
   retryableLazy,
@@ -169,8 +189,10 @@ import {
   parseCooldownSeconds,
   resolveConfirmationApiErrorMessage,
 } from "../utils/chatErrors";
+import { stripStreamingOptionSuffix } from "../utils/chatOptions";
 import {
   appendUniqueWidget,
+  buildResolvedApprovalIdsSet,
   buildResolvedEscalationsMap,
   type ResolvedEscalationState,
 } from "../utils/chatEscalations";
@@ -263,6 +285,8 @@ interface PendingImage {
   mimeType: "image/jpeg" | "image/png" | "image/webp";
   previewUrl: string;
   name: string;
+  width?: number;
+  height?: number;
 }
 
 interface RetryPayload {
@@ -270,6 +294,8 @@ interface RetryPayload {
   stream?: PlaybackSession | null;
   options?: StreamChatOptions;
   imagePreviewUrl?: string;
+  imageWidth?: number;
+  imageHeight?: number;
 }
 
 export type ThreadLoadErrorKind = "not_found" | "load_failed";
@@ -301,6 +327,8 @@ interface ChatMessage {
   errorText?: string;
   attachedStream?: PlaybackSession;
   imagePreviewUrl?: string;
+  imageWidth?: number;
+  imageHeight?: number;
   retryPayload?: RetryPayload;
 }
 
@@ -362,7 +390,7 @@ function loadImageElement(src: string): Promise<HTMLImageElement> {
   });
 }
 
-async function compressImageFile(file: File): Promise<PendingImage> {
+export async function compressImageFile(file: File): Promise<PendingImage> {
   if (!ALLOWED_IMAGE_MIMES.has(file.type)) {
     throw new Error("unsupported_type");
   }
@@ -383,6 +411,8 @@ async function compressImageFile(file: File): Promise<PendingImage> {
           mimeType: file.type as "image/png" | "image/webp",
           previewUrl: dataUrl,
           name: file.name || "screenshot",
+          width,
+          height,
         };
       }
     }
@@ -413,6 +443,8 @@ async function compressImageFile(file: File): Promise<PendingImage> {
       mimeType: "image/jpeg",
       previewUrl: dataUrl,
       name: file.name || "screenshot.jpg",
+      width: canvas.width,
+      height: canvas.height,
     };
   } finally {
     URL.revokeObjectURL(objectUrl);
@@ -1028,6 +1060,10 @@ const ChatPage = memo(function ChatPage({
   const historyLoadingRef = useRef(false);
   const [historyError, setHistoryError] = useState(false);
   const historyEpochRef = useRef(0);
+  // Dedicated thread epoch that increments only on thread switches/resets (not
+  // on follow-up messages), so an in-flight confirmation in the same thread
+  // settles cleanly even if the user sends a follow-up message.
+  const threadEpochRef = useRef(0);
   const isConversationHiddenRef = useRef<(id: number) => boolean>(() => false);
   const hasPendingConversationDeleteRef = useRef<() => boolean>(() => false);
   const [showHistory, setShowHistory] = useState(false);
@@ -1090,6 +1126,18 @@ const ChatPage = memo(function ChatPage({
   // Live Stream Telemetry & Active Downloads State
   const [checkup, setCheckup] = useState<PlaybackCheckupIssue | null>(null);
   const [ownerReply, setOwnerReply] = useState<UserEscalation | null>(null);
+
+  const handleDismissOwnerReply = useCallback(() => {
+    if (!ownerReply) return;
+    dismissReplyStorage(ownerReply);
+    setOwnerReply(null);
+  }, [ownerReply]);
+
+  const handleDismissCheckup = useCallback(() => {
+    if (!checkup) return;
+    dismissCheckupStorage(checkup);
+    setCheckup(null);
+  }, [checkup]);
 
   // Attached Stream & Ephemeral Image UX State
   const [attachedStream, setAttachedStream] = useState<PlaybackSession | null>(null);
@@ -1482,6 +1530,9 @@ const ChatPage = memo(function ChatPage({
       cancelScheduledTextFlush();
       cancelPendingScrollUi();
       smoothScrollingRef.current = false;
+      pendingHistoryDragRef.current = null;
+      setShowHistory(false);
+      setHistoryPeeking(false);
       return;
     }
     if (!returned) return;
@@ -1723,6 +1774,7 @@ const ChatPage = memo(function ChatPage({
   }, []);
 
   const resetChatLocal = useCallback(() => {
+    threadEpochRef.current += 1;
     abortRequest();
     cancelScheduledTextFlush();
     cancelPendingScrollUi();
@@ -1876,6 +1928,8 @@ const ChatPage = memo(function ChatPage({
           break;
 
         case "widget":
+          warmChatWidgets();
+          if (event.widget.kind.startsWith("admin_")) warmAdminChatWidgets();
           flushPendingText(assistantMessageId);
           targetPatch((m) => {
             const existing = m.widgets ?? [];
@@ -1894,6 +1948,7 @@ const ChatPage = memo(function ChatPage({
           break;
 
         case "confirmation":
+          warmConfirmationCards();
           flushPendingText(assistantMessageId);
           targetPatch((m) => {
             const existing = m.confirmations ?? [];
@@ -1977,6 +2032,8 @@ const ChatPage = memo(function ChatPage({
         forceNewConversation?: boolean;
         retryMessageId?: string;
         imagePreviewUrl?: string;
+        imageWidth?: number;
+        imageHeight?: number;
       },
     ) => {
       const trimmed = text.trim();
@@ -1989,12 +2046,23 @@ const ChatPage = memo(function ChatPage({
                 mimeType: chatOptions.imageMimeType as PendingImage["mimeType"],
                 previewUrl: extra?.imagePreviewUrl ?? "",
                 name: "screenshot",
+                width: extra?.imageWidth,
+                height: extra?.imageHeight,
               }
             : pendingImageRef.current;
 
       const hasImage = Boolean(
         imageToUse?.base64 || (chatOptions?.imageBase64 && chatOptions?.imageMimeType),
       );
+      if (offlineRef.current && trimmed) {
+        if (landingComposerRef.current) {
+          landingComposerRef.current.setDraft(trimmed);
+        } else if (threadComposerRef.current) {
+          threadComposerRef.current.setDraft(trimmed);
+        } else {
+          pendingDraftRef.current = trimmed;
+        }
+      }
       if (offlineRef.current) {
         notifyOfflineAction();
         return;
@@ -2038,12 +2106,16 @@ const ChatPage = memo(function ChatPage({
         imageMimeType: chatOptions?.imageMimeType ?? imageToUse?.mimeType ?? null,
       };
       const previewUrl = extra?.imagePreviewUrl ?? imageToUse?.previewUrl;
+      const imageWidth = extra?.imageWidth ?? imageToUse?.width;
+      const imageHeight = extra?.imageHeight ?? imageToUse?.height;
 
       const retryPayload: RetryPayload = {
         text: trimmed,
         stream: streamToAttach ?? null,
         options: effectiveOptions,
         imagePreviewUrl: previewUrl,
+        imageWidth,
+        imageHeight,
       };
 
       syncChatUrl(forceNew || conversationIdRef.current == null ? "new" : conversationIdRef.current);
@@ -2056,9 +2128,6 @@ const ChatPage = memo(function ChatPage({
       setShowHistory(false);
       scrollFollowRef.current = requestFollowState(scrollFollowRef.current);
       warmMarkdown();
-      warmChatWidgets();
-      if (isAdminRef.current) warmAdminChatWidgets();
-      warmConfirmationCards();
       void loadMediaHelpers().catch(() => undefined);
 
       const assistantId = extra?.retryMessageId ?? nextId();
@@ -2085,6 +2154,8 @@ const ChatPage = memo(function ChatPage({
           tools: [],
           attachedStream: streamToAttach ? { ...streamToAttach } : undefined,
           imagePreviewUrl: previewUrl,
+          imageWidth,
+          imageHeight,
         };
         const assistantMsg: ChatMessage = {
           id: assistantId,
@@ -2361,6 +2432,7 @@ const ChatPage = memo(function ChatPage({
   }, [reconcileConfirmation]);
 
   const openConversation = useCallback(async (id: number) => {
+    threadEpochRef.current += 1;
     clearReconcilingConfirmations();
     pendingSubtitleContextRef.current = null;
     pendingDraftRef.current = null;
@@ -2384,9 +2456,6 @@ const ChatPage = memo(function ChatPage({
     scrollFollowRef.current = openConversationScrollState();
     syncChatUrl(id);
     warmMarkdown();
-    warmChatWidgets();
-    if (isAdminRef.current) warmAdminChatWidgets();
-    warmConfirmationCards();
     void loadMediaHelpers().catch(() => undefined);
 
     const historyNotices: HydrateConfirmationNotices = {
@@ -2405,6 +2474,7 @@ const ChatPage = memo(function ChatPage({
       const hydratedMessages = conversation.messages.map((m) =>
         mapHistoryMessage(m, historyNotices),
       );
+      warmOverlayChunksForMessages(hydratedMessages);
       messagesRef.current = hydratedMessages;
       setMessages(hydratedMessages);
       return hydratedMessages;
@@ -2529,6 +2599,7 @@ const ChatPage = memo(function ChatPage({
       setHasMoreMessages(nextHasMore);
       setNextBeforeId(page.next_before_id ?? null);
       if (earlierMessages.length > 0) {
+        warmOverlayChunksForMessages(earlierMessages);
         messagesRef.current = [...earlierMessages, ...messagesRef.current];
         setMessages((prev) => [...earlierMessages, ...prev]);
         for (const { messageId, token } of collectReconcilingConfirmations(earlierMessages)) {
@@ -2874,13 +2945,13 @@ const ChatPage = memo(function ChatPage({
       if (!targetConfirm) return;
 
       const snapshotConversationId = conversationIdRef.current;
-      const snapshotEpoch = getRequestEpoch();
+      const snapshotThreadEpoch = threadEpochRef.current;
       const isStaleContext = () =>
         isConfirmationContextStale({
           mounted: mountedRef.current,
           snapshotConversationId,
           currentConversationId: conversationIdRef.current,
-          isEpochCurrent: isCurrentRequest(snapshotEpoch),
+          isEpochCurrent: threadEpochRef.current === snapshotThreadEpoch,
         });
 
       setMessages((current) =>
@@ -3055,7 +3126,7 @@ const ChatPage = memo(function ChatPage({
         );
       }
     },
-    [getRequestEpoch, isBusy, isCurrentRequest, notifyOfflineAction, reconcileConfirmation, stopReconcilingToken, t],
+    [isBusy, notifyOfflineAction, reconcileConfirmation, stopReconcilingToken, t],
   );
 
   const checkConfirmationStatus = useCallback(
@@ -3363,6 +3434,8 @@ const ChatPage = memo(function ChatPage({
         void send(rp.text, rp.stream, rp.options, {
           retryMessageId: message.id,
           imagePreviewUrl: rp.imagePreviewUrl,
+          imageWidth: rp.imageWidth,
+          imageHeight: rp.imageHeight,
         });
       }
     },
@@ -3473,46 +3546,31 @@ const ChatPage = memo(function ChatPage({
   );
   const stageActive = stagePhase === "thinking" || stagePhase === "answering";
 
+  const prevResolvedApprovalIdsRef = useRef<Set<string>>(new Set());
   const resolvedApprovalIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const msg of messages) {
-      for (const conf of msg.confirmations ?? []) {
-        if (
-          conf.kind === "admin_review_pulsarr_approval" &&
-          conf.state === "resolved" &&
-          conf.approval?.request_id
-        ) {
-          ids.add(String(conf.approval.request_id));
-        }
-      }
-    }
-    return ids;
+    const next = buildResolvedApprovalIdsSet(messages, prevResolvedApprovalIdsRef.current);
+    prevResolvedApprovalIdsRef.current = next;
+    return next;
   }, [messages]);
 
-  const resolvedEscalations = useMemo(
-    () => buildResolvedEscalationsMap(messages),
-    [messages],
-  );
+  const prevResolvedEscalationsRef = useRef<Map<string, ResolvedEscalationState>>(new Map());
+  const resolvedEscalations = useMemo(() => {
+    const next = buildResolvedEscalationsMap(messages, prevResolvedEscalationsRef.current);
+    prevResolvedEscalationsRef.current = next;
+    return next;
+  }, [messages]);
 
   // Three quick starts under the question. Everything else the person says
   // in their own words: the old four-row menu asked them to read and choose
   // before they had said anything.
-  const quickAsks = [
-    { key: "stuck", label: t("home.chipStuck"), prompt: t("triage.bufferingPrompt"), stream: true },
-    { key: "subs", label: t("home.chipSubs"), prompt: t("triage.subtitlesPrompt"), stream: true },
-    { key: "request", label: t("home.chipRequest"), prompt: t("triage.requestPrompt"), stream: false },
-    {
-      key: "owner",
-      label: t("home.chipMessageOwner", { owner: ownerName }),
-      prompt: t("triage.messageOwnerPrompt", { owner: ownerName }),
-      stream: false,
-    },
-  ];
-  const canStartNewChat = messages.length > 0 || loadingConversation || threadLoadError !== null;
-
-  const hour = new Date().getHours();
-  const greeting = t(hour < 12 ? "home.morning" : hour < 18 ? "home.afternoon" : "home.evening", {
-    name: user?.username || "",
+  const isHomeVisible = !loadingConversation && threadLoadError === null && messages.length === 0;
+  const canStartNewChat = !isHomeVisible;
+  const { quickAsks, greeting } = useChatHomePrompts({
+    isHomeVisible,
+    lang,
+    ownerName,
+    username: user?.username || "",
+    t,
   });
 
   return (
@@ -3522,29 +3580,11 @@ const ChatPage = memo(function ChatPage({
           composer gets the full horizontal width (especially while a Plex stream
           is attached or the soft keyboard is open). On desktop (`lg`+), the
           sidebar hosts both actions and these BarButtons stay hidden. */}
-      <NavBar
-        title={t("chat.title")}
-        scrolled={!atTop}
-        leading={
-          <BarButton
-            label={t("chat.history")}
-            onClick={openHistory}
-            className="lg:hidden"
-          >
-            <HistoryIcon className="h-[22px] w-[22px]" />
-          </BarButton>
-        }
-        trailing={
-          canStartNewChat ? (
-            <BarButton
-              label={t("chat.newChat")}
-              onClick={startNewChat}
-              className="lg:hidden"
-            >
-              <ComposeIcon className="h-[21px] w-[21px]" />
-            </BarButton>
-          ) : undefined
-        }
+      <ChatNavBar
+        atTop={atTop}
+        canStartNewChat={canStartNewChat}
+        openHistory={openHistory}
+        startNewChat={startNewChat}
       />
 
       {/* Conversation history lives in the desktop sidebar rather than behind
@@ -3568,46 +3608,24 @@ const ChatPage = memo(function ChatPage({
           very first right swipe tracks the finger at 60fps; the closed shell
           renders null and adds zero DOM nodes, while the inner list chunk
           loads lazily inside. */}
-      {!isDesktop && (
-        <Drawer
-          ref={attachHistoryDrawer}
-          open={showHistory}
-          peeking={historyPeeking}
-          onClose={closeHistory}
-          title={t("chat.history")}
-          footer={
-            <p className="pb-1 text-center text-footnote text-label-3 [@media(hover:hover)]:hidden">
-              {t("chat.historySwipeClose")}
-            </p>
-          }
-        >
-          {hasOpenedHistory && (
-            <ChunkErrorBoundary
-              variant="card"
-              active={showHistory || historyPeeking}
-              resetKey={showHistory || historyPeeking ? "open" : "closed"}
-              title={t("chat.errors.chunk_history_failed")}
-              onRetry={ChatHistoryContent.reset}
-              onDismiss={closeHistory}
-            >
-              <Suspense fallback={<ChatHistoryBodySkeleton />}>
-                <ChatHistoryContent
-                  onClose={closeHistory}
-                  history={history}
-                  loading={historyLoading}
-                  error={historyError}
-                  offline={offline}
-                  onRetry={retryHistory}
-                  conversationId={conversationId}
-                  lang={lang}
-                  onNewChat={startNewChat}
-                  onOpenConversation={openConversation}
-                  onRemoveConversation={removeConversation}
-                />
-              </Suspense>
-            </ChunkErrorBoundary>
-          )}
-        </Drawer>
+      {active && !isDesktop && (
+        <ChatHistoryDrawer
+          attachHistoryDrawer={attachHistoryDrawer}
+          showHistory={active && showHistory}
+          historyPeeking={active && historyPeeking}
+          hasOpenedHistory={hasOpenedHistory}
+          closeHistory={closeHistory}
+          history={history}
+          historyLoading={historyLoading}
+          historyError={historyError}
+          offline={offline}
+          retryHistory={retryHistory}
+          conversationId={conversationId}
+          lang={lang}
+          startNewChat={startNewChat}
+          openConversation={openConversation}
+          removeConversation={removeConversation}
+        />
       )}
 
       <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
@@ -3665,7 +3683,7 @@ const ChatPage = memo(function ChatPage({
                 <div className="mx-auto flex w-full max-w-3xl flex-col gap-3.5 px-4 pb-11 pt-1.5 sm:gap-7 sm:px-0 sm:pb-0 sm:pt-0">
                   <div className="min-w-0 px-0.5">
                     <p className="break-words [overflow-wrap:anywhere] text-subhead text-label-2 sm:text-body">{greeting}</p>
-                    <h2 className="headline-gradient mt-1 text-[calc(31px*var(--dt,1))] font-bold leading-[1.15] tracking-[-0.026em] sm:mt-1.5 sm:text-large md:text-[calc(44px*var(--dt,1))]">
+                    <h2 className="headline-gradient mt-1 break-words [overflow-wrap:anywhere] text-[calc(31px*var(--dt,1))] font-bold leading-[1.15] tracking-[-0.026em] sm:mt-1.5 sm:text-large md:text-[calc(44px*var(--dt,1))]">
                       {t("home.question")}
                     </h2>
                   </div>
@@ -3714,104 +3732,26 @@ const ChatPage = memo(function ChatPage({
                         ownerReply={ownerReply}
                         checkup={checkup}
                         ownerName={ownerName}
-                        onDismissReply={() => {
-                          if (!ownerReply) return;
-                          dismissReplyStorage(ownerReply);
-                          setOwnerReply(null);
-                        }}
-                        onDismissCheckup={() => {
-                          if (!checkup) return;
-                          dismissCheckupStorage(checkup);
-                          setCheckup(null);
-                        }}
+                        onDismissReply={handleDismissOwnerReply}
+                        onDismissCheckup={handleDismissCheckup}
                       />
 
                       <div className="hidden sm:flex sm:flex-col sm:gap-3">
                         {ownerReply && (
-                          <div className="rounded-card bg-surface p-3.5 sm:p-4">
-                            <div className="flex items-start justify-between gap-3">
-                              <div className="flex min-w-0 items-start gap-3">
-                                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent/[0.15] text-accent-text">
-                                  <SparklesIcon className="h-[18px] w-[18px]" />
-                                </span>
-                                <div className="min-w-0">
-                                  <p className="text-subhead font-semibold text-label">
-                                    {t("home.ownerReplyTitle", { owner: ownerName })}
-                                  </p>
-                                  {ownerReply.summary && (
-                                    <p className="mt-0.5 line-clamp-1 text-footnote text-label-3">
-                                      {ownerReply.summary}
-                                    </p>
-                                  )}
-                                  <p className="mt-1.5 text-subhead text-label-2">
-                                    {ownerReply.admin_reply}
-                                  </p>
-                                </div>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  dismissReplyStorage(ownerReply);
-                                  setOwnerReply(null);
-                                }}
-                                aria-label={t("home.dismiss")}
-                                className="-mr-2 -mt-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-[transform,background-color,color] hover:bg-fill-2 hover:text-label active:scale-90"
-                              >
-                                <XIcon className="h-4 w-4" />
-                              </button>
-                            </div>
-                          </div>
+                          <OwnerReplyNoticeCard
+                            ownerReply={ownerReply}
+                            ownerName={ownerName}
+                            onDismiss={handleDismissOwnerReply}
+                            variant="desktop"
+                          />
                         )}
 
                         {checkup && (
-                          <div className="rounded-card bg-surface p-3.5 sm:p-4">
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex min-w-0 items-center gap-2.5">
-                                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-warning/[0.15] text-warning">
-                                  <LightbulbIcon className="h-[18px] w-[18px]" />
-                                </span>
-                                <span className="tag tag-amber">{t("home.checkup.badge")}</span>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  dismissCheckupStorage(checkup);
-                                  setCheckup(null);
-                                }}
-                                aria-label={t("home.dismiss")}
-                                className="-mr-2 -mt-1 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-label-3 transition-[transform,background-color,color] hover:bg-fill-2 hover:text-label active:scale-90"
-                              >
-                                <XIcon className="h-4 w-4" />
-                              </button>
-                            </div>
-                            <div className="mt-2 min-w-0 sm:mt-2.5">
-                              <p className="text-subhead font-semibold leading-snug text-label">
-                                {t(`home.checkup.${checkup.kind}Title`, {
-                                  device: checkup.device,
-                                  count: checkup.count,
-                                  from_res: checkup.from_res ?? "",
-                                  to_res: checkup.to_res ?? "",
-                                  codec: checkup.codec ?? "DTS",
-                                })}
-                              </p>
-                              <p className="mt-1 text-footnote leading-[1.42] text-label-2">
-                                {t(`home.checkup.${checkup.kind}Blurb`, {
-                                  device: checkup.device,
-                                  count: checkup.count,
-                                  from_res: checkup.from_res ?? "",
-                                  to_res: checkup.to_res ?? "",
-                                  codec: checkup.codec ?? "DTS",
-                                })}
-                              </p>
-                              <Link
-                                to={`/guides/${checkup.guide_id}`}
-                                className="btn btn-tinted mt-2.5 flex min-h-[44px] w-full items-center justify-center gap-1 px-4 py-2 text-footnote sm:mt-3 sm:inline-flex sm:w-auto sm:text-subhead"
-                              >
-                                <span className="min-w-0">{t("home.checkup.openGuide")}</span>
-                                <ChevronRight className="h-3.5 w-3.5 shrink-0" />
-                              </Link>
-                            </div>
-                          </div>
+                          <PlaybackCheckupNoticeCard
+                            checkup={checkup}
+                            onDismiss={handleDismissCheckup}
+                            variant="desktop"
+                          />
                         )}
                       </div>
                     </>
@@ -3820,7 +3760,7 @@ const ChatPage = memo(function ChatPage({
                   {showPWABanner && (
                     <ChunkErrorBoundary variant="silent" onRetry={PWAInstallBanner.reset}>
                       <Suspense fallback={null}>
-                        <PWAInstallBanner />
+                        <PWAInstallBanner active={active} />
                       </Suspense>
                     </ChunkErrorBoundary>
                   )}
@@ -3870,7 +3810,7 @@ const ChatPage = memo(function ChatPage({
                   </div>
 
                   {(!offline || isSmUp) && (
-                    <div className="flex flex-wrap items-center justify-center gap-2 sm:justify-start sm:gap-2.5">
+                    <div className="chat-landing-chips flex flex-wrap items-center justify-center gap-2 sm:justify-start sm:gap-2.5">
                       {quickAsks.map(({ key, label, prompt, stream }) => (
                         <button
                           key={key}
@@ -3887,14 +3827,23 @@ const ChatPage = memo(function ChatPage({
                             }
                             void send(prompt, streamOverride);
                           }}
-                          className={`inline-flex min-h-[44px] min-w-[44px] items-center gap-1.5 whitespace-nowrap rounded-full px-3.5 py-2 text-footnote font-medium transition-[transform,background-color,opacity] duration-500 ease-spring active:scale-95 disabled:opacity-45 sm:px-4 sm:py-2.5 sm:text-subhead ${
+                          className={`inline-flex min-h-[44px] min-w-[44px] max-w-full items-center gap-1.5 whitespace-nowrap rounded-full px-3.5 py-2 text-footnote font-medium transition-[transform,background-color,opacity] duration-500 ease-spring active:scale-95 disabled:opacity-45 sm:px-4 sm:py-2.5 sm:text-subhead ${
                             key === "owner"
                               ? "bg-accent/[0.14] text-accent-text shadow-[inset_0_0_0_1px_rgb(235_166_118/0.28)] hover:bg-accent/[0.2]"
                               : "bg-surface-2 text-label shadow-[inset_0_0.5px_0_rgb(255_255_255/0.12),inset_0_0_0_1px_rgb(255_255_255/0.08)] hover:bg-surface-3 disabled:hover:bg-surface-2"
                           }`}
                         >
+                          {key === "stuck" && (
+                            <WrenchIcon className="h-4 w-4 shrink-0 text-accent-text/90" />
+                          )}
+                          {key === "subs" && (
+                            <SubtitlesIcon className="h-4 w-4 shrink-0 text-accent-text/90" />
+                          )}
+                          {key === "request" && (
+                            <FilmIcon className="h-4 w-4 shrink-0 text-accent-text/90" />
+                          )}
                           {key === "owner" && <SendIcon className="h-4 w-4 shrink-0" />}
-                          {label}
+                          <span className="truncate">{label}</span>
                         </button>
                       ))}
                     </div>
@@ -4643,6 +4592,9 @@ function ImageAttachmentPreview({
               defaultValue:
                 lang === "el" ? "Προεπισκόπηση συνημμένης εικόνας" : "Attached screenshot preview",
             })}
+            width={44}
+            height={44}
+            decoding="async"
             className="h-11 w-11 shrink-0 rounded-[10px] object-cover ring-1 ring-white/10"
           />
           <span className="min-w-0 max-w-[180px] truncate text-footnote font-medium text-label-2">
@@ -4950,6 +4902,174 @@ export function StatusCard({
   );
 }
 
+export interface ChatQuickAsk {
+  key: string;
+  label: string;
+  prompt: string;
+  stream: boolean;
+}
+
+export function useChatHomePrompts({
+  isHomeVisible,
+  lang,
+  ownerName,
+  username,
+  t,
+}: {
+  isHomeVisible: boolean;
+  lang: "el" | "en";
+  ownerName: string;
+  username: string;
+  t: TFunction;
+}): { quickAsks: ChatQuickAsk[]; greeting: string } {
+  const quickAsks = useMemo<ChatQuickAsk[]>(
+    () =>
+      isHomeVisible
+        ? [
+            { key: "stuck", label: t("home.chipStuck"), prompt: t("triage.bufferingPrompt"), stream: true },
+            { key: "subs", label: t("home.chipSubs"), prompt: t("triage.subtitlesPrompt"), stream: true },
+            { key: "request", label: t("home.chipRequest"), prompt: t("triage.requestPrompt"), stream: false },
+            {
+              key: "owner",
+              label: t("home.chipMessageOwner", { owner: ownerName }),
+              prompt: t("triage.messageOwnerPrompt", { owner: ownerName }),
+              stream: false,
+            },
+          ]
+        : [],
+    [isHomeVisible, lang, ownerName, t],
+  );
+
+  const greeting = useMemo(() => {
+    if (!isHomeVisible) return "";
+    const hour = new Date().getHours();
+    return t(hour < 12 ? "home.morning" : hour < 18 ? "home.afternoon" : "home.evening", {
+      name: username,
+    });
+  }, [isHomeVisible, lang, t, username]);
+
+  return { quickAsks, greeting };
+}
+
+export const ChatNavBar = memo(function ChatNavBar({
+  atTop,
+  canStartNewChat,
+  openHistory,
+  startNewChat,
+}: {
+  atTop: boolean;
+  canStartNewChat: boolean;
+  openHistory: () => void;
+  startNewChat: () => void;
+}) {
+  const { t } = useTranslation();
+
+  return (
+    <NavBar
+      title={t("chat.title")}
+      scrolled={!atTop}
+      leading={
+        <BarButton
+          label={t("chat.history")}
+          onClick={openHistory}
+          className="lg:hidden"
+        >
+          <HistoryIcon className="h-[22px] w-[22px]" />
+        </BarButton>
+      }
+      trailing={
+        canStartNewChat ? (
+          <BarButton
+            label={t("chat.newChat")}
+            onClick={startNewChat}
+            className="lg:hidden"
+          >
+            <ComposeIcon className="h-[21px] w-[21px]" />
+          </BarButton>
+        ) : undefined
+      }
+    />
+  );
+});
+
+export const ChatHistoryDrawer = memo(function ChatHistoryDrawer({
+  attachHistoryDrawer,
+  showHistory,
+  historyPeeking,
+  hasOpenedHistory,
+  closeHistory,
+  history,
+  historyLoading,
+  historyError,
+  offline,
+  retryHistory,
+  conversationId,
+  lang,
+  startNewChat,
+  openConversation,
+  removeConversation,
+}: {
+  attachHistoryDrawer: (handle: DrawerHandle | null) => void;
+  showHistory: boolean;
+  historyPeeking: boolean;
+  hasOpenedHistory: boolean;
+  closeHistory: () => void;
+  history: ChatHistoryItem[];
+  historyLoading: boolean;
+  historyError: boolean;
+  offline: boolean;
+  retryHistory: () => void;
+  conversationId: number | null;
+  lang: "el" | "en";
+  startNewChat: () => void;
+  openConversation: (id: number) => void;
+  removeConversation: (id: number) => void;
+}) {
+  const { t } = useTranslation();
+
+  return (
+    <Drawer
+      ref={attachHistoryDrawer}
+      open={showHistory}
+      peeking={historyPeeking}
+      onClose={closeHistory}
+      title={t("chat.history")}
+      footer={
+        <p className="pb-1 text-center text-footnote text-label-3 [@media(hover:hover)]:hidden">
+          {t("chat.historySwipeClose")}
+        </p>
+      }
+    >
+      {hasOpenedHistory && (
+        <ChunkErrorBoundary
+          variant="card"
+          active={showHistory || historyPeeking}
+          resetKey={showHistory || historyPeeking ? "open" : "closed"}
+          title={t("chat.errors.chunk_history_failed")}
+          onRetry={ChatHistoryContent.reset}
+          onDismiss={closeHistory}
+        >
+          <Suspense fallback={<ChatHistoryBodySkeleton />}>
+            <ChatHistoryContent
+              onClose={closeHistory}
+              history={history}
+              loading={historyLoading}
+              error={historyError}
+              offline={offline}
+              onRetry={retryHistory}
+              conversationId={conversationId}
+              lang={lang}
+              onNewChat={startNewChat}
+              onOpenConversation={openConversation}
+              onRemoveConversation={removeConversation}
+            />
+          </Suspense>
+        </ChunkErrorBoundary>
+      )}
+    </Drawer>
+  );
+});
+
 /**
  * Memoised: a streaming answer re-renders this list on every token, and
  * without a bail-out each token re-parsed the Markdown and re-ran the option
@@ -5030,15 +5150,21 @@ export const MessageBubble = memo(function MessageBubble({
       ? statusMappers.localizeStreamTitle(title, t)
       : title?.trim() || t("chat.attachedStream.defaultTitle");
 
-  const { cleanContent, options: parsedOptions } = useMemo(
-    () =>
-      message.role === "assistant"
-        ? mediaHelpers
-          ? mediaHelpers.parseOptions(message.content)
-          : { cleanContent: message.content, options: [] }
-        : { cleanContent: "", options: [] },
-    [message.role, message.content, mediaHelpers],
-  );
+  const isStreaming = Boolean(isLatestAssistant && isBusy);
+  const { cleanContent, options: parsedOptions } = useMemo(() => {
+    if (message.role !== "assistant") {
+      return { cleanContent: "", options: [] };
+    }
+    const parsed = mediaHelpers
+      ? mediaHelpers.parseOptions(message.content)
+      : { cleanContent: message.content, options: [] };
+    return isStreaming
+      ? {
+          cleanContent: stripStreamingOptionSuffix(parsed.cleanContent),
+          options: parsed.options,
+        }
+      : parsed;
+  }, [message.role, message.content, mediaHelpers, isStreaming]);
 
   const handleRetry = useCallback(() => {
     onRetry?.(message);
@@ -5046,7 +5172,6 @@ export const MessageBubble = memo(function MessageBubble({
 
   // Streamed text flows in at a steady pace, word by word, rather than in
   // network-sized bursts. History and reduced-motion users get it at once.
-  const isStreaming = Boolean(isLatestAssistant && isBusy);
   const { shown: shownContent, revealing } = useSmoothReveal(cleanContent, isStreaming, {
     stopped: Boolean(message.stopped),
     resetKey: message.revealGeneration,
@@ -5084,7 +5209,11 @@ export const MessageBubble = memo(function MessageBubble({
           <img
             src={message.imagePreviewUrl}
             alt={t("chat.attachedImageAlt", { defaultValue: "Attached screenshot" })}
-            className="max-h-56 max-w-[75%] rounded-[18px] object-contain ring-1 ring-white/10 shadow-[0_4px_16px_-6px_rgb(0_0_0/0.4)]"
+            loading="lazy"
+            decoding="async"
+            width={message.imageWidth}
+            height={message.imageHeight}
+            className="h-auto w-auto max-h-56 max-w-[75%] rounded-[18px] object-contain ring-1 ring-white/10 shadow-[0_4px_16px_-6px_rgb(0_0_0/0.4)]"
           />
         )}
         {message.content && (
@@ -5122,16 +5251,20 @@ export const MessageBubble = memo(function MessageBubble({
           {message.tools.map((tool) => (
             <span
               key={tool.id}
-              className={`inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-2xl bg-fill px-3 py-1 text-footnote leading-snug text-label-2 ${
-                tool.status === "running" ? "animate-pulse-soft" : ""
+              className={`inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-2xl border px-3 py-1 text-footnote leading-snug transition-colors duration-200 ${
+                tool.status === "running"
+                  ? "border-accent/25 bg-accent/[0.08] text-label"
+                  : "border-transparent bg-fill text-label-2"
               }`}
             >
               {tool.status === "running" ? (
-                <Spinner className="h-3.5 w-3.5 shrink-0 text-accent-text" />
+                <PulseDots className="shrink-0 text-accent-text" />
               ) : (
-                <CheckIcon className="h-3.5 w-3.5 shrink-0 text-positive [stroke-width:2.4]" />
+                <CheckIcon className="h-3.5 w-3.5 shrink-0 text-positive [stroke-width:2.4] animate-pop-in" />
               )}
-              {t(`chat.tools.${tool.name}`, { defaultValue: t("chat.tools.generic") })}
+              <span className={tool.status === "running" ? "chat-thinking-label" : undefined}>
+                {t(`chat.tools.${tool.name}`, { defaultValue: t("chat.tools.generic") })}
+              </span>
             </span>
           ))}
         </div>
@@ -5373,11 +5506,12 @@ function CopyMessageButton({ text }: { text: string }) {
       <button
         type="button"
         onClick={() => void handleCopy()}
+        data-copied={status === "copied" ? "true" : undefined}
         aria-label={t("chat.copyMessage", { defaultValue: "Copy reply" })}
-        className="btn btn-sm gap-1.5 bg-fill px-3 text-footnote font-medium text-label-2 hover:bg-fill-2 hover:text-label active:bg-fill-3 active:text-label"
+        className="btn btn-sm gap-1.5 bg-fill px-3 text-footnote font-medium text-label-2 hover:bg-fill-2 hover:text-label data-[copied=true]:bg-positive/[0.12] data-[copied=true]:text-positive active:bg-fill-3 active:text-label"
       >
         {status === "copied" ? (
-          <CheckIcon className="h-3.5 w-3.5 text-positive [stroke-width:2.5]" />
+          <CheckIcon className="h-3.5 w-3.5 text-positive [stroke-width:2.5] animate-pop-in" />
         ) : (
           <CopyIcon className="h-3.5 w-3.5" />
         )}
@@ -5516,11 +5650,24 @@ export function ErrorNotice({
     text =
       remainingSeconds > 0
         ? t("chat.errors.rate_limited_countdown", { time: countdownLabel })
-        : t("chat.errors.cooldown_ready");
+        : initialSeconds > 0
+          ? t("chat.errors.cooldown_ready")
+          : t("chat.errors.rate_limited_generic", {
+              defaultValue: t("chat.errors.assistant_rate_limited"),
+            });
   } else if (base === "assistant_unavailable") {
     text =
       remainingSeconds > 0
         ? t("chat.errors.assistant_unavailable", { seconds: remainingSeconds })
+        : initialSeconds > 0
+          ? t("chat.errors.cooldown_ready")
+          : t("chat.errors.assistant_unavailable_generic", {
+              defaultValue: t("chat.errors.assistant_unreachable"),
+            });
+  } else if (base === "assistant_rate_limited" && isCooldown) {
+    text =
+      remainingSeconds > 0
+        ? t("chat.errors.assistant_rate_limited_countdown", { seconds: remainingSeconds })
         : t("chat.errors.cooldown_ready");
   } else if (base === "unauthorized") {
     text = sessionExpired
@@ -5570,12 +5717,12 @@ export function ErrorNotice({
       {(showHelp || showRetry || showSignIn) && (
         <div className="flex flex-wrap items-center justify-end gap-2.5">
           {showHelp && (
-            <Link
+            <ChatLink
               to="/guides"
               className={`btn btn-sm shrink-0 ${showRetry ? "btn-gray" : "btn-tinted"}`}
             >
               {t("chat.errors.openHelp")}
-            </Link>
+            </ChatLink>
           )}
           {showRetry && (
             <ChatActionButton

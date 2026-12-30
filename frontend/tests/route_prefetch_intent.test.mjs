@@ -27,6 +27,7 @@ globalThis.window.matchMedia = () => ({
 const apiMod = await server.ssrLoadModule("./src/api.ts");
 const appConfigMod = await server.ssrLoadModule("./src/appConfig.ts");
 const prefetchMod = await server.ssrLoadModule("./src/prefetch.ts");
+const prefetchAdminMod = await server.ssrLoadModule("./src/prefetchAdmin.ts");
 
 test.after(() => server.close());
 
@@ -53,6 +54,18 @@ function mockPayloadForPath(url) {
   if (url.endsWith("/api/subtitles/me")) return { configured: true, language: "el", requests: [] };
   if (url.endsWith("/api/subtitles/recent")) return { items: [], degraded: {}, maintenance: [] };
   if (url.endsWith("/api/admin/summary")) return { open_escalations: 1, pending_approvals: 2, active_streams: 1 };
+  if (url.endsWith("/api/admin/overview")) {
+    return {
+      open_escalations: 1,
+      unresolved_escalations: 1,
+      pending_approvals: 2,
+      stuck_downloads: 0,
+      active_streams: 1,
+      services: { plex: { configured: true, reachable: true, maintenance: false } },
+      disks: [],
+      arr_health: { radarr: [], sonarr: [] },
+    };
+  }
   if (url.endsWith("/api/admin/escalations")) return { escalations: [] };
   if (url.endsWith("/api/admin/approvals")) return { configured: true, approvals: [] };
   if (url.endsWith("/api/admin/downloads")) return { available: true, downloads: [] };
@@ -84,21 +97,21 @@ function withCleanEnv(fn) {
 }
 
 test("resolveAdminTab parses valid ?tab= params, defaults to escalations, and maps /status to streams", () => {
-  assert.equal(prefetchMod.resolveAdminTab("/admin", ""), "escalations");
-  assert.equal(prefetchMod.resolveAdminTab("/admin", "?tab=invalid"), "escalations");
-  assert.equal(prefetchMod.resolveAdminTab("/admin", "?foo=bar"), "escalations");
-  assert.equal(prefetchMod.resolveAdminTab("/admin", "?tab=approvals"), "approvals");
-  assert.equal(prefetchMod.resolveAdminTab("/admin", "?tab=downloads"), "downloads");
-  assert.equal(prefetchMod.resolveAdminTab("/admin", "?tab=streams"), "streams");
-  assert.equal(prefetchMod.resolveAdminTab("/admin", "?tab=quotas"), "quotas");
-  assert.equal(prefetchMod.resolveAdminTab("/admin", "?tab=users"), "users");
-  assert.equal(prefetchMod.resolveAdminTab("/admin", "?tab=mutations"), "mutations");
-  assert.equal(prefetchMod.resolveAdminTab("/admin", "?tab=requests"), "requests");
-  assert.equal(prefetchMod.resolveAdminTab("/admin", "?tab=integrations"), "integrations");
-  assert.equal(prefetchMod.resolveAdminTab("/admin?tab=approvals"), "approvals");
-  assert.equal(prefetchMod.resolveAdminTab("/status", ""), "streams");
-  assert.equal(prefetchMod.resolveAdminTab("/status", "?tab=approvals"), "streams");
-  assert.equal(prefetchMod.resolveAdminTab("/requests", "?tab=approvals"), null);
+  assert.equal(prefetchAdminMod.resolveAdminTab("/admin", ""), "escalations");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/admin", "?tab=invalid"), "escalations");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/admin", "?foo=bar"), "escalations");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/admin", "?tab=approvals"), "approvals");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/admin", "?tab=downloads"), "downloads");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/admin", "?tab=streams"), "streams");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/admin", "?tab=quotas"), "quotas");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/admin", "?tab=users"), "users");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/admin", "?tab=mutations"), "mutations");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/admin", "?tab=requests"), "requests");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/admin", "?tab=integrations"), "integrations");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/admin?tab=approvals"), "approvals");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/status", ""), "streams");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/status", "?tab=approvals"), "streams");
+  assert.equal(prefetchAdminMod.resolveAdminTab("/requests", "?tab=approvals"), null);
 });
 
 test(
@@ -173,13 +186,25 @@ test(
         expectedTabChunks: ["integrations"],
       },
       {
+        pathname: "/admin",
+        search: "?tab=streams",
+        expectedUrls: [
+          "/api/auth/me",
+          "/api/config",
+          "/api/subtitles/unseen",
+          "/api/admin/overview",
+          "/api/admin/sessions",
+        ],
+        expectedTabChunks: ["streams"],
+      },
+      {
         pathname: "/status",
         search: "",
         expectedUrls: [
           "/api/auth/me",
           "/api/config",
           "/api/subtitles/unseen",
-          "/api/admin/summary",
+          "/api/admin/overview",
           "/api/admin/sessions",
         ],
         expectedTabChunks: ["streams"],
@@ -345,7 +370,7 @@ test(
     });
     assert.deepEqual(chunks, ["admin"]);
     assert.deepEqual(tabChunks, ["streams"]);
-    assert.deepEqual(new Set(fetches), new Set(["/api/admin/summary", "/api/admin/sessions"]));
+    assert.deepEqual(new Set(fetches), new Set(["/api/admin/overview", "/api/admin/sessions"]));
   }),
 );
 

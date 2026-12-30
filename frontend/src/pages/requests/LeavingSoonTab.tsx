@@ -11,9 +11,8 @@ import {
   Spinner,
 } from "../../components/Icons";
 import { EmptyState } from "../../components/EmptyState";
-import { InlineErrorBanner } from "../../components/InlineErrorBanner";
 import { Poster } from "../../components/Poster";
-import { ServiceStatusNotice } from "../../components/ServiceStatusNotice";
+import { ServiceStatusNotice, resolveStatusBanner } from "../../components/ServiceStatusNotice";
 import { LeavingSoonCardSkeleton } from "../../components/MediaSkeletons";
 import { SnapshotFreshnessNotice } from "../../components/SnapshotFreshnessNotice";
 
@@ -23,7 +22,10 @@ export interface LeavingSoonTabProps {
   loadFailed: boolean;
   /** Localized names of the services in maintenance, or null when none are. */
   maintenanceServices: string | null;
+  /** Localized names of degraded services (excluding maintenance), or null when none are. */
+  degradedServices?: string | null;
   hasDegraded: boolean;
+  retrying?: boolean;
   rescuingIds: Record<string, boolean>;
   offline?: boolean;
   snapshotSavedAt?: number | null;
@@ -122,7 +124,9 @@ export default function LeavingSoonTab({
   items,
   loadFailed,
   maintenanceServices,
+  degradedServices = null,
   hasDegraded,
+  retrying = false,
   rescuingIds,
   offline = false,
   snapshotSavedAt = null,
@@ -137,23 +141,46 @@ export default function LeavingSoonTab({
   }
 
   if (items.length > 0) {
+    const leavingBanner = !offline
+      ? resolveStatusBanner({
+          hasError: loadFailed,
+          errorMessage: t("requests.leavingLoadFailed"),
+          hasMaintenance: maintenanceServices !== null,
+          hasDegraded,
+          maintenanceServices,
+          degradedServices,
+          maintenanceMessage:
+            maintenanceServices !== null
+              ? t("requests.statusBanner.maintenance", { services: maintenanceServices })
+              : null,
+          maintenanceSubmessage: t("requests.statusBanner.showingAvailable"),
+          degradedMessage: degradedServices
+            ? t("requests.statusBanner.degraded", { services: degradedServices })
+            : t("requests.statusBanner.leavingDegraded"),
+          degradedSubmessage: t("requests.statusBanner.showingAvailable"),
+          mixedMessage:
+            maintenanceServices !== null
+              ? degradedServices
+                ? t("requests.statusBanner.mixed", {
+                    maintenance: maintenanceServices,
+                    degraded: degradedServices,
+                  })
+                : t("requests.statusBanner.leavingMixed", { maintenance: maintenanceServices })
+              : null,
+          mixedSubmessage: t("requests.statusBanner.showingAvailable"),
+        })
+      : null;
+
     return (
       <div className="space-y-4">
         {offline && <SnapshotFreshnessNotice savedAt={snapshotSavedAt} />}
-        {!offline && !loadFailed && maintenanceServices !== null && (
+        {leavingBanner && (
           <ServiceStatusNotice
-            kind="maintenance"
+            kind={leavingBanner.kind}
             variant="banner"
-            message={t("requests.leavingMaintenanceWarning", { services: maintenanceServices })}
-            onRetry={onRetry}
-          />
-        )}
-        {loadFailed && (
-          <InlineErrorBanner message={t("requests.leavingLoadFailed")} onRetry={onRetry} />
-        )}
-        {!loadFailed && hasDegraded && (
-          <InlineErrorBanner
-            message={t("requests.leavingDegradedWarning")}
+            message={leavingBanner.message}
+            submessage={leavingBanner.submessage}
+            retrying={retrying}
             onRetry={onRetry}
           />
         )}

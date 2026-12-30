@@ -44,8 +44,8 @@ test("Admin.tsx exempts streams from the generic initial-load error card and add
   );
   assert.match(
     admin,
-    /const handleRetryStreams = useCallback\(\(\) => \{\s*void Promise\.all\(\[loadTab\("streams", true\), loadSummary\(true\), loadOverview\(true\)\]\);\s*\}, \[loadTab, loadSummary, loadOverview\]\);/,
-    "Admin.tsx must wire handleRetryStreams to loadTab('streams', true) and loadOverview(true)",
+    /const handleRetryStreams = useCallback\(\(\) => \{\s*void Promise\.all\(\[loadTab\("streams", true\), loadOverview\(true\)\]\);\s*\}, \[loadTab, loadOverview\]\);/,
+    "Admin.tsx must wire handleRetryStreams to loadTab('streams', true) and loadOverview(true) without loadSummary(true)",
   );
   assert.match(
     streamsTab,

@@ -17,60 +17,18 @@ import { EmptyState } from "../../components/EmptyState";
 import { InlineErrorBanner } from "../../components/InlineErrorBanner";
 import { Poster } from "../../components/Poster";
 import { ScrollFadeStrip } from "../../components/ScrollFadeStrip";
-import { ServiceStatusNotice } from "../../components/ServiceStatusNotice";
+import { ServiceStatusNotice, resolveStatusBanner } from "../../components/ServiceStatusNotice";
 import { SearchRowsSkeleton } from "../../components/MediaSkeletons";
 import { RowsSkeleton } from "../../components/RowsSkeleton";
+import { haptic } from "../../utils/haptics";
+import {
+  StateBadge,
+  WAITING_TONE,
+  episodeLabel,
+  redoable,
+} from "./subtitleBadges";
 
 type Scope = number | "all";
-
-const DONE_TONE = "tag-green";
-const WORKING_TONE = "tag-orange";
-const WAITING_TONE = "tag-amber";
-const BAD_TONE = "tag-red";
-const QUIET_TONE = "tag-gray";
-
-const TONE: Record<string, string> = {
-  available: DONE_TONE,
-  completed: DONE_TONE,
-  complete: DONE_TONE,
-  requestable: WAITING_TONE,
-  in_progress: WORKING_TONE,
-  queued: WORKING_TONE,
-  extracting: WORKING_TONE,
-  translating: WORKING_TONE,
-  paused: WAITING_TONE,
-  partial: WAITING_TONE,
-  unavailable: BAD_TONE,
-  failed: BAD_TONE,
-  errored: BAD_TONE,
-  cancelled: QUIET_TONE,
-  not_downloaded: QUIET_TONE,
-};
-
-function episodeLabel(e: { season: number | null; episode: number | null }): string | null {
-  if (e.season == null || e.episode == null) return null;
-  return `S${String(e.season).padStart(2, "0")}E${String(e.episode).padStart(2, "0")}`;
-}
-
-function redoable(e: SubtitleEpisode): boolean {
-  return e.state === "available" && e.retranslatable !== false;
-}
-
-function StateBadge({ state, group = "state" }: { state: string; group?: "state" | "status" }) {
-  const { t } = useTranslation();
-  const isLive = state === "translating" || state === "extracting" || state === "in_progress";
-  return (
-    <span className={`tag ${TONE[state] ?? QUIET_TONE}`}>
-      {isLive && (
-        <span
-          aria-hidden="true"
-          className="dot-live h-1.5 w-1.5 rounded-full bg-current"
-        />
-      )}
-      {t(`subtitles.${group}.${state}`, { defaultValue: state })}
-    </span>
-  );
-}
 
 const SeasonRow = memo(function SeasonRow({
   season,
@@ -95,7 +53,10 @@ const SeasonRow = memo(function SeasonRow({
           role="checkbox"
           aria-checked={checked}
           aria-label={t("subtitles.season", { season: season.season })}
-          onClick={() => onToggle(season.season)}
+          onClick={() => {
+            haptic();
+            onToggle(season.season);
+          }}
           className="flex h-12 w-12 shrink-0 items-center justify-center pl-2"
         >
           <span
@@ -104,7 +65,7 @@ const SeasonRow = memo(function SeasonRow({
               checked ? "bg-accent text-accent-on" : "ring-[1.5px] ring-inset ring-label-3",
             ].join(" ")}
           >
-            {checked && <CheckIcon className="h-3.5 w-3.5 [stroke-width:3]" />}
+            {checked && <CheckIcon className="h-3.5 w-3.5 [stroke-width:3] animate-pop-in" />}
           </span>
         </button>
       )}
@@ -113,19 +74,21 @@ const SeasonRow = memo(function SeasonRow({
         onClick={() => onOpen(season.season)}
         className={`row row-press flex-1 ${selectable ? "pl-1" : ""}`}
       >
-        <span className="block min-w-0 flex-1">
-          <span className="block text-body text-label">
-            {t("subtitles.season", { season: season.season })}
+        <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1.5 sm:flex-nowrap">
+          <span className="block min-w-0 flex-1">
+            <span className="block text-body text-label">
+              {t("subtitles.season", { season: season.season })}
+            </span>
+            <span className="mt-0.5 block text-footnote text-label-2">
+              {t("subtitles.seasonHave", { have: season.with_subtitle, downloaded: season.downloaded })}
+            </span>
           </span>
-          <span className="mt-0.5 block text-footnote text-label-2">
-            {t("subtitles.seasonHave", { have: season.with_subtitle, downloaded: season.downloaded })}
-          </span>
+          {missing > 0 ? (
+            <span className={`tag shrink-0 ${WAITING_TONE}`}>{t("subtitles.seasonMissing", { count: missing })}</span>
+          ) : (
+            <StateBadge state="available" />
+          )}
         </span>
-        {missing > 0 ? (
-          <span className={`tag ${WAITING_TONE}`}>{t("subtitles.seasonMissing", { count: missing })}</span>
-        ) : (
-          <StateBadge state="available" />
-        )}
         <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
       </button>
     </li>
@@ -178,25 +141,27 @@ const EpisodeRow = memo(function EpisodeRow({
             checked ? "bg-accent text-accent-on" : "ring-[1.5px] ring-inset ring-label-3",
           ].join(" ")}
         >
-          {checked && <CheckIcon className="h-3.5 w-3.5 [stroke-width:3]" />}
+          {checked && <CheckIcon className="h-3.5 w-3.5 [stroke-width:3] animate-pop-in" />}
         </span>
       )}
-      <span className="block min-w-0 flex-1">
-        {label && (
-          <span className={`block font-mono text-footnote ${deemphasized ? "text-label-3" : "text-label-2"}`}>
-            {label}
+      <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1.5 sm:flex-nowrap">
+        <span className="block min-w-0 flex-1">
+          {label && (
+            <span className={`block font-mono text-footnote ${deemphasized ? "text-label-3" : "text-label-2"}`}>
+              {label}
+            </span>
+          )}
+          <span className={`block truncate text-body ${deemphasized ? "text-label-2" : "text-label"}`}>
+            {episode.title}
           </span>
-        )}
-        <span className={`block truncate text-body ${deemphasized ? "text-label-2" : "text-label"}`}>
-          {episode.title}
+          {note && (
+            <span className={`mt-0.5 block text-footnote ${deemphasized ? "text-label-3" : "text-label-2"}`}>
+              {note}
+            </span>
+          )}
         </span>
-        {note && (
-          <span className={`mt-0.5 block text-footnote ${deemphasized ? "text-label-3" : "text-label-2"}`}>
-            {note}
-          </span>
-        )}
+        <StateBadge state={episode.state} />
       </span>
-      <StateBadge state={episode.state} />
     </>
   );
 
@@ -208,7 +173,10 @@ const EpisodeRow = memo(function EpisodeRow({
           role="checkbox"
           aria-checked={checked}
           onClick={() => {
-            if (episode.episode != null) onToggle(episode.episode);
+            if (episode.episode != null) {
+              haptic();
+              onToggle(episode.episode);
+            }
           }}
           className="row row-press"
         >
@@ -308,6 +276,30 @@ export default function SubtitleLibraryPicker({
   canOfferRedo,
 }: SubtitleLibraryPickerProps) {
   const { t } = useTranslation();
+  const searchBanner = resolveStatusBanner({
+    hasMaintenance: maintenanceServices !== null,
+    hasDegraded: degradedServices !== null,
+    maintenanceServices,
+    degradedServices,
+    maintenanceMessage:
+      maintenanceServices !== null
+        ? t("requests.statusBanner.maintenance", { services: maintenanceServices })
+        : null,
+    maintenanceSubmessage: t("requests.statusBanner.resultsIncomplete"),
+    degradedMessage:
+      degradedServices !== null
+        ? t("requests.statusBanner.degraded", { services: degradedServices })
+        : null,
+    degradedSubmessage: t("requests.statusBanner.resultsIncomplete"),
+    mixedMessage:
+      maintenanceServices !== null && degradedServices !== null
+        ? t("requests.statusBanner.mixed", {
+            maintenance: maintenanceServices,
+            degraded: degradedServices,
+          })
+        : null,
+    mixedSubmessage: t("requests.statusBanner.resultsIncomplete"),
+  });
 
   return (
     <>
@@ -316,19 +308,13 @@ export default function SubtitleLibraryPicker({
         <section className="animate-fade-in">
           {candidates.length > 0 ? (
             <div className="space-y-3">
-              {maintenanceServices !== null && (
+              {searchBanner && (
                 <ServiceStatusNotice
-                  kind="maintenance"
+                  kind={searchBanner.kind}
                   variant="banner"
-                  message={t("subtitles.searchMaintenanceBanner", { services: maintenanceServices })}
-                  onRetry={onRetrySearch}
-                />
-              )}
-              {degradedServices !== null && (
-                <ServiceStatusNotice
-                  kind="degraded"
-                  variant="banner"
-                  message={t("subtitles.searchDegradedBanner", { services: degradedServices })}
+                  message={searchBanner.message}
+                  submessage={searchBanner.submessage}
+                  retrying={searching}
                   onRetry={onRetrySearch}
                 />
               )}
@@ -472,7 +458,7 @@ export default function SubtitleLibraryPicker({
             </ScrollFadeStrip>
           )}
 
-          <div className="mt-2">
+          <div key={String(scope)} className="mt-2 animate-tab-content-in">
             {lookupLoading ? (
               <RowsSkeleton count={4} />
             ) : lookup ? (

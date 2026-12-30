@@ -471,4 +471,411 @@ describe("api.ts offline fallback integration", () => {
       unsubscribe();
     }
   });
+
+  it("skips chat offline writes on fresh hits, SWR hits, unchanged revalidations, and epoch changes, and coalesces changed writes onto idle flush", async () => {
+    const origWindow = globalThis.window;
+    const origDocument = globalThis.document;
+    const origDateNow = Date.now;
+    const origJsonStringify = JSON.stringify;
+
+    let now = 1_700_000_000_000;
+    Date.now = () => now;
+
+    const idleQueue = [];
+    let nextIdleId = 1;
+    const windowListeners = new Map();
+    const documentListeners = new Map();
+    const mockWindow = {
+      requestIdleCallback(cb) {
+        const id = nextIdleId++;
+        idleQueue.push({ id, cb });
+        return id;
+      },
+      cancelIdleCallback(id) {
+        const idx = idleQueue.findIndex((item) => item.id === id);
+        if (idx !== -1) idleQueue.splice(idx, 1);
+      },
+      addEventListener(type, fn) {
+        if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+        windowListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        windowListeners.get(type)?.delete(fn);
+      },
+      dispatchEvent(ev) {
+        for (const fn of windowListeners.get(ev.type) ?? []) fn(ev);
+      },
+    };
+    const mockDocument = {
+      visibilityState: "visible",
+      addEventListener(type, fn) {
+        if (!documentListeners.has(type)) documentListeners.set(type, new Set());
+        documentListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        documentListeners.get(type)?.delete(fn);
+      },
+      dispatchEvent(ev) {
+        for (const fn of documentListeners.get(ev.type) ?? []) fn(ev);
+      },
+    };
+
+    let setItemCalls = 0;
+    const setItemKeys = [];
+    const trackedStorage = {
+      get length() {
+        return storage.length;
+      },
+      key(i) {
+        return storage.key(i);
+      },
+      getItem(k) {
+        return storage.getItem(k);
+      },
+      setItem(k, v) {
+        setItemCalls += 1;
+        setItemKeys.push(k);
+        return storage.setItem(k, v);
+      },
+      removeItem(k) {
+        return storage.removeItem(k);
+      },
+      clear() {
+        return storage.clear();
+      },
+    };
+
+    const rawTextResponse = (text, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      statusText: status === 200 ? "OK" : "Error",
+      async text() {
+        return text;
+      },
+      async json() {
+        return JSON.parse(text);
+      },
+    });
+
+    globalThis.window = mockWindow;
+    globalThis.document = mockDocument;
+    globalThis.localStorage = trackedStorage;
+
+    let stringifyCalls = 0;
+    const resetCounters = () => {
+      setItemCalls = 0;
+      setItemKeys.length = 0;
+      stringifyCalls = 0;
+    };
+
+    try {
+      storeMod.saveOfflineUser(alice);
+      JSON.stringify = (...args) => {
+        stringifyCalls += 1;
+        return origJsonStringify(...args);
+      };
+
+      let listRaw = origJsonStringify({
+        conversations: [{ id: 11, title: "Thread 11", updated_at: "2026-01-01T00:00:00Z" }],
+      });
+      let convRaw = origJsonStringify({
+        id: 11,
+        title: "Thread 11",
+        has_more: false,
+        next_before_id: null,
+        messages: [{ id: 1, role: "assistant", content: "Hello", tools: [], created_at: "" }],
+      });
+
+      let fetchCount = 0;
+      globalThis.fetch = async (url) => {
+        fetchCount += 1;
+        if (url.endsWith("/chat/conversations")) return rawTextResponse(listRaw);
+        if (url.endsWith("/chat/conversations/11")) return rawTextResponse(convRaw);
+        return rawTextResponse(origJsonStringify({ ok: true }));
+      };
+
+      // 1. Cold fetches queue coalesced idle writes with ZERO synchronous localStorage.setItem calls.
+      resetCounters();
+      await apiMod.api.conversations();
+      await apiMod.api.conversation(11);
+      assert.equal(setItemCalls, 0, "changed chat reads must defer localStorage.setItem off the interaction frame");
+      assert.equal(stringifyCalls, 0, "changed chat reads must defer JSON.stringify until idle flush");
+      assert.equal(idleQueue.length, 1, "multiple chat writes must coalesce into a single idle callback");
+
+      // Running the idle callback flushes both snapshots and writes CONV_INDEX_KEY once.
+      const firstIdle = idleQueue.shift();
+      firstIdle.cb();
+      assert.deepEqual(setItemKeys, [
+        `${storeMod.OFFLINE_STORE_PREFIX}conversations`,
+        `${storeMod.OFFLINE_STORE_PREFIX}conv:11`,
+        `${storeMod.OFFLINE_STORE_PREFIX}conv_index`,
+      ]);
+
+      // 2. Fresh responseCache hits -> 0 network fetches, 0 idle writes, 0 storage writes.
+      resetCounters();
+      const fetchesBeforeFresh = fetchCount;
+      await apiMod.api.conversations();
+      await apiMod.api.conversation(11);
+      assert.equal(fetchCount, fetchesBeforeFresh);
+      assert.equal(idleQueue.length, 0, "fresh cache hits must not schedule offline writes");
+      assert.equal(setItemCalls, 0);
+      assert.equal(stringifyCalls, 0);
+
+      // 3. Stale-while-revalidate hits with unchanged payload -> 0 idle writes, 0 storage writes.
+      now += 45_000; // past SLOW ttlMs (30s), within staleMs (180s)
+      resetCounters();
+      await apiMod.api.conversations();
+      await apiMod.api.conversation(11);
+      // Let background revalidations settle.
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(idleQueue.length, 0, "SWR hits with unchanged payload must not schedule offline writes");
+      assert.equal(setItemCalls, 0);
+      assert.equal(stringifyCalls, 0);
+
+      // 4. Unchanged-fingerprint forced poll (confirmation reconciliation) -> 0 idle writes, 0 storage writes.
+      resetCounters();
+      await apiMod.api.conversation(11, { force: true });
+      await apiMod.api.conversations({ revalidate: "await", force: true });
+      assert.equal(idleQueue.length, 0, "unchanged forced polls must not schedule offline writes");
+      assert.equal(setItemCalls, 0);
+      assert.equal(stringifyCalls, 0);
+
+      // 5. Changed network response schedules one idle write and flushes cleanly on pagehide.
+      convRaw = origJsonStringify({
+        id: 11,
+        title: "Thread 11",
+        has_more: false,
+        next_before_id: null,
+        messages: [{ id: 2, role: "assistant", content: "Updated", tools: [], created_at: "" }],
+      });
+      resetCounters();
+      await apiMod.api.conversation(11, { force: true });
+      assert.equal(setItemCalls, 0, "changed fetch must defer write until flush");
+      assert.equal(idleQueue.length, 1);
+
+      mockWindow.dispatchEvent({ type: "pagehide" });
+      assert.equal(idleQueue.length, 0, "pagehide must cancel scheduled idle callback after flushing");
+      assert.equal(setItemKeys.includes(`${storeMod.OFFLINE_STORE_PREFIX}conv:11`), true);
+      assert.equal(storeMod.readOfflineConversation(11)?.messages?.[0]?.content, "Updated");
+
+      // 6. visibilitychange (hidden) flushes pending writes while visible does not.
+      listRaw = origJsonStringify({
+        conversations: [{ id: 11, title: "Renamed Thread 11", updated_at: "2026-01-02T00:00:00Z" }],
+      });
+      resetCounters();
+      await apiMod.api.conversations({ force: true });
+      assert.equal(setItemCalls, 0);
+      assert.equal(idleQueue.length, 1);
+
+      mockDocument.visibilityState = "visible";
+      mockDocument.dispatchEvent({ type: "visibilitychange" });
+      assert.equal(setItemCalls, 0, "visibilitychange while visible must not flush");
+
+      mockDocument.visibilityState = "hidden";
+      mockDocument.dispatchEvent({ type: "visibilitychange" });
+      assert.equal(setItemKeys.includes(`${storeMod.OFFLINE_STORE_PREFIX}conversations`), true);
+      assert.equal(idleQueue.length, 0);
+
+      // 7. Epoch change while fetch is in flight skips persisting chat snapshot.
+      let releaseFetch;
+      globalThis.fetch = () =>
+        new Promise((resolve) => {
+          releaseFetch = () =>
+            resolve(
+              rawTextResponse(
+                origJsonStringify({
+                  conversations: [{ id: 99, title: "Stale Epoch", updated_at: "2026-01-03T00:00:00Z" }],
+                }),
+              ),
+            );
+        });
+      resetCounters();
+      const inFlightReq = apiMod.api.conversations({ force: true });
+      apiMod.clearApiCache();
+      releaseFetch();
+      await inFlightReq;
+      assert.equal(idleQueue.length, 0, "stale-epoch response must not schedule chat snapshot write");
+      assert.equal(setItemCalls, 0);
+      assert.equal(
+        storeMod.readOfflineConversations(),
+        null,
+        "stale-epoch response must not repopulate offline conversations after clearApiCache()",
+      );
+    } finally {
+      storeMod.clearOfflineStore();
+      JSON.stringify = origJsonStringify;
+      Date.now = origDateNow;
+      globalThis.window = origWindow;
+      globalThis.document = origDocument;
+    }
+  });
+});
+
+describe("offlineStore owner memoization, deferred LRU, and quota guardrails", () => {
+  it("memoizes currentOwnerId across repeated operations and invalidates on account switch, clearOfflineUser, clearOfflineStore, and storage events", () => {
+    const origWindow = globalThis.window;
+    const origJsonParse = JSON.parse;
+    const windowListeners = new Map();
+    const mockWindow = {
+      addEventListener(type, fn) {
+        if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+        windowListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        windowListeners.get(type)?.delete(fn);
+      },
+      dispatchEvent(ev) {
+        for (const fn of windowListeners.get(ev.type) ?? []) fn(ev);
+      },
+    };
+    globalThis.window = mockWindow;
+
+    let userParseCalls = 0;
+    JSON.parse = (text, ...rest) => {
+      if (typeof text === "string" && text.includes('"username"')) {
+        userParseCalls += 1;
+      }
+      return origJsonParse(text, ...rest);
+    };
+
+    try {
+      storeMod.saveOfflineUser(alice);
+      userParseCalls = 0;
+
+      // Repeated snapshot writes and reads with unchanged USER_KEY perform zero USER_KEY JSON.parse calls.
+      for (let i = 0; i < 5; i++) {
+        storeMod.saveOfflineApiResponse("/requests/me", { requests: [{ id: `r${i}` }] });
+        storeMod.readOfflineApiResponse("/requests/me");
+        storeMod.saveOfflineConversation(1, { id: 1, title: `t${i}`, messages: [] });
+        storeMod.readOfflineConversation(1);
+      }
+      assert.equal(userParseCalls, 0, "memoized currentOwnerId must avoid repeated USER_KEY JSON.parse calls");
+
+      // Switching accounts updates memoized owner immediately and cancels Alice's queued writes.
+      storeMod.saveOfflineUser(bob);
+      storeMod.flushPendingChatWrites();
+      assert.equal(storeMod.readOfflineConversation(1), null, "account switch must cancel previous user's queued writes");
+      assert.equal(storage.getItem(`${storeMod.OFFLINE_STORE_PREFIX}conv:1`), null);
+
+      // Bob's writes belong to Bob.
+      storeMod.saveOfflineConversation(2, { id: 2, title: "Bob chat", messages: [] });
+      storeMod.flushPendingChatWrites();
+      assert.equal(storeMod.readOfflineConversation(2)?.id, 2);
+
+      // clearOfflineUser invalidates memoized owner immediately.
+      storeMod.clearOfflineUser();
+      assert.equal(storeMod.readOfflineConversation(2), null);
+      assert.equal(storeMod.saveOfflineConversations({ conversations: [] }), false);
+
+      // Cross-tab storage event on USER_KEY invalidates memoized owner immediately.
+      storeMod.saveOfflineUser(alice);
+      storeMod.saveOfflineConversation(3, { id: 3, title: "Alice chat", messages: [] });
+      // Simulate another tab switching USER_KEY to Bob directly in storage.
+      storage.setItem(
+        `${storeMod.OFFLINE_STORE_PREFIX}user`,
+        JSON.stringify({ v: 1, savedAt: Date.now(), data: bob }),
+      );
+      mockWindow.dispatchEvent({ type: "storage", key: `${storeMod.OFFLINE_STORE_PREFIX}user` });
+      storeMod.flushPendingChatWrites();
+      assert.equal(storeMod.readOfflineConversation(3), null, "storage event switching user must drop previous user's queued writes");
+      assert.equal(storage.getItem(`${storeMod.OFFLINE_STORE_PREFIX}conv:3`), null);
+    } finally {
+      storeMod.clearOfflineStore();
+      JSON.parse = origJsonParse;
+      globalThis.window = origWindow;
+    }
+  });
+
+  it("defers read-side LRU touches, skips >256 KiB entries, and evicts oldest conversation on quota failure", () => {
+    const origWindow = globalThis.window;
+    const origDateNow = Date.now;
+    let now = 10_000;
+    Date.now = () => (now += 100);
+
+    const idleQueue = [];
+    let nextIdleId = 1;
+    globalThis.window = {
+      requestIdleCallback(cb) {
+        const id = nextIdleId++;
+        idleQueue.push({ id, cb });
+        return id;
+      },
+      cancelIdleCallback(id) {
+        const idx = idleQueue.findIndex((item) => item.id === id);
+        if (idx !== -1) idleQueue.splice(idx, 1);
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    };
+
+    try {
+      storeMod.saveOfflineUser(alice);
+
+      // Persist conversations 1 and 2, then flush.
+      storeMod.saveOfflineConversation(1, { id: 1, title: "Oldest", messages: [] });
+      storeMod.saveOfflineConversation(2, { id: 2, title: "Newer", messages: [] });
+      storeMod.flushPendingChatWrites();
+
+      const indexBeforeTouch = storage.getItem(`${storeMod.OFFLINE_STORE_PREFIX}conv_index`);
+      // Reading conversation 1 defers LRU touch instead of synchronously rewriting CONV_INDEX_KEY.
+      assert.equal(storeMod.readOfflineConversation(1)?.id, 1);
+      assert.equal(
+        storage.getItem(`${storeMod.OFFLINE_STORE_PREFIX}conv_index`),
+        indexBeforeTouch,
+        "readOfflineConversation must not synchronously rewrite CONV_INDEX_KEY",
+      );
+      assert.equal(idleQueue.length, 1);
+      idleQueue.shift().cb();
+      const indexAfterTouch = JSON.parse(storage.getItem(`${storeMod.OFFLINE_STORE_PREFIX}conv_index`));
+      assert.equal(indexAfterTouch[indexAfterTouch.length - 1].id, 1, "flushed touch must move conv 1 to most recent");
+
+      // Oversized (>256 KiB) conversation payload is skipped safely on flush.
+      const oversized = "x".repeat(storeMod.MAX_OFFLINE_ENTRY_BYTES + 1024);
+      storeMod.saveOfflineConversation(99, { id: 99, title: "Huge", blob: oversized });
+      storeMod.flushPendingChatWrites();
+      assert.equal(storage.getItem(`${storeMod.OFFLINE_STORE_PREFIX}conv:99`), null);
+      assert.equal(storeMod.readOfflineConversation(99), null);
+
+      // Quota recovery: throw once on conv:3 write, expect eviction of oldest (conv:2 since conv:1 was touched) and successful retry.
+      let failOnceForConv3 = true;
+      const quotaStorage = {
+        get length() {
+          return storage.length;
+        },
+        key(i) {
+          return storage.key(i);
+        },
+        getItem(k) {
+          return storage.getItem(k);
+        },
+        setItem(k, v) {
+          if (k === `${storeMod.OFFLINE_STORE_PREFIX}conv:3` && failOnceForConv3) {
+            failOnceForConv3 = false;
+            const err = new Error("QuotaExceededError");
+            err.name = "QuotaExceededError";
+            throw err;
+          }
+          return storage.setItem(k, v);
+        },
+        removeItem(k) {
+          return storage.removeItem(k);
+        },
+        clear() {
+          return storage.clear();
+        },
+      };
+      globalThis.localStorage = quotaStorage;
+
+      storeMod.saveOfflineConversation(3, { id: 3, title: "After quota recovery", messages: [] });
+      storeMod.flushPendingChatWrites();
+
+      assert.equal(storage.getItem(`${storeMod.OFFLINE_STORE_PREFIX}conv:2`), null, "quota recovery must evict oldest conversation");
+      assert.equal(storeMod.readOfflineConversation(1)?.id, 1);
+      assert.equal(storeMod.readOfflineConversation(3)?.id, 3);
+    } finally {
+      storeMod.clearOfflineStore();
+      Date.now = origDateNow;
+      globalThis.window = origWindow;
+    }
+  });
 });

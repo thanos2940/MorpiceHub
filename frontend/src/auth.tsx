@@ -75,35 +75,32 @@ interface AuthState {
   setLocale: (locale: string) => Promise<boolean>;
 }
 
+function isSameUser(a: User | null, b: User): boolean {
+  return (
+    a !== null &&
+    a.id === b.id &&
+    a.username === b.username &&
+    a.email === b.email &&
+    a.avatar_url === b.avatar_url &&
+    a.role === b.role &&
+    a.locale === b.locale &&
+    a.can_request === b.can_request
+  );
+}
+
 const AuthContext = createContext<AuthState | null>(null);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [offline, setOffline] = useState(
     () => typeof navigator !== "undefined" && navigator.onLine === false,
   );
-  const [user, setUser] = useState<User | null>(() => {
-    if (
-      typeof navigator !== "undefined" &&
-      navigator.onLine === false &&
-      hasSignedInHint()
-    ) {
-      return readOfflineUser();
-    }
-    return null;
-  });
-  const [loading, setLoading] = useState(() => {
-    // When cold-booting offline with a cached user snapshot, mount the shell
-    // immediately instead of blocking on the boot screen while refresh() runs.
-    if (
-      typeof navigator !== "undefined" &&
-      navigator.onLine === false &&
-      hasSignedInHint() &&
-      readOfflineUser() !== null
-    ) {
-      return false;
-    }
-    return true;
-  });
+  const [user, setUser] = useState<User | null>(() =>
+    hasSignedInHint() ? readOfflineUser() : null,
+  );
+  // When returning with a cached user snapshot (online or offline), mount the
+  // shell immediately instead of blocking on the boot screen while refresh()
+  // revalidates GET /api/auth/me in the background.
+  const [loading, setLoading] = useState(() => user === null);
   const [sessionExpired, setSessionExpired] = useState(false);
   const [pendingLocaleSync, setPendingLocaleSync] = useState<boolean>(() => {
     if (!user) return false;
@@ -200,7 +197,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setPendingLocaleSync(false);
       }
 
-      setUser(activeUser);
+      setUser((prev) => (isSameUser(prev, activeUser) ? prev : activeUser));
       if (!offlineRef.current) {
         if (recoveringFromOffline || recoveringFromSessionExpiry) {
           emitConnectivityRecovery();
@@ -434,7 +431,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   // Persist server-updated user snapshots (e.g. after setLocale) while online.
   useEffect(() => {
-    if (user && !offlineRef.current) {
+    if (user && !offlineRef.current && !sessionExpiredRef.current) {
       saveOfflineUser(user);
     }
   }, [user]);

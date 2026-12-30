@@ -40,6 +40,49 @@ export function appendUniqueWidget<T extends ChatWidget>(
   return [...existing, incoming];
 }
 
+export interface ApprovalConfirmationLike {
+  kind: string;
+  state: string;
+  approval?: {
+    request_id?: string | number | null;
+  } | null;
+}
+
+function stringSetsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const value of a) {
+    if (!b.has(value)) return false;
+  }
+  return true;
+}
+
+/**
+ * Collects resolved `admin_review_pulsarr_approval` request IDs across messages.
+ * Returns `previous` when the set of resolved IDs is unchanged so downstream
+ * `React.memo` consumers keep a stable prop reference during streaming flushes.
+ */
+export function buildResolvedApprovalIdsSet(
+  messages: ReadonlyArray<{ confirmations?: ReadonlyArray<ApprovalConfirmationLike> }>,
+  previous?: Set<string>,
+): Set<string> {
+  const ids = new Set<string>();
+  for (const msg of messages) {
+    for (const conf of msg.confirmations ?? []) {
+      if (
+        conf.kind === "admin_review_pulsarr_approval" &&
+        conf.state === "resolved" &&
+        conf.approval?.request_id
+      ) {
+        ids.add(String(conf.approval.request_id));
+      }
+    }
+  }
+  if (previous && stringSetsEqual(previous, ids)) {
+    return previous;
+  }
+  return ids;
+}
+
 export interface ResolvedEscalationState {
   status: string;
   reply?: string | null;
@@ -55,12 +98,30 @@ export interface EscalationConfirmationLike {
   } | null;
 }
 
+function resolvedEscalationsMapsEqual(
+  a: ReadonlyMap<string, ResolvedEscalationState>,
+  b: ReadonlyMap<string, ResolvedEscalationState>,
+): boolean {
+  if (a.size !== b.size) return false;
+  for (const [id, entry] of a) {
+    const other = b.get(id);
+    if (!other) return false;
+    if (entry.status !== other.status || (entry.reply ?? null) !== (other.reply ?? null)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Collects the latest resolved `admin_reply_escalation` confirmation state per
- * escalation ID in chronological message order.
+ * escalation ID in chronological message order. Returns `previous` when the
+ * resolved entries are unchanged so downstream `React.memo` consumers keep a
+ * stable prop reference during streaming flushes.
  */
 export function buildResolvedEscalationsMap(
   messages: ReadonlyArray<{ confirmations?: ReadonlyArray<EscalationConfirmationLike> }>,
+  previous?: Map<string, ResolvedEscalationState>,
 ): Map<string, ResolvedEscalationState> {
   const map = new Map<string, ResolvedEscalationState>();
   for (const msg of messages) {
@@ -79,6 +140,9 @@ export function buildResolvedEscalationsMap(
         });
       }
     }
+  }
+  if (previous && resolvedEscalationsMapsEqual(previous, map)) {
+    return previous;
   }
   return map;
 }

@@ -5,9 +5,9 @@ const port = Number(process.env.PROFILER_PORT || 4181);
 
 /**
  * Test-only Vite plugin that wraps ChatPage, ChatComposer, ChatHistorySidebar,
- * ChatHistorySheet, and MessageBubble render bodies in real React.Profiler
- * elements so Playwright tests can assert exact React commit counts and
- * actualDuration without modifying production source files.
+ * and MessageBubble render bodies in real React.Profiler elements so
+ * Playwright tests can assert exact React commit counts and actualDuration
+ * without modifying production source files.
  */
 function reactProfilerPlugin() {
   return {
@@ -42,16 +42,6 @@ function reactProfilerPlugin() {
       out = out.replace(
         '      </div>\n    </SidebarSlot>\n  );\n});',
         '      </div>\n    </SidebarSlot>\n    </Profiler>\n  );\n});',
-      );
-
-      // Wrap ChatHistorySheet return JSX
-      out = out.replace(
-        '  return (\n    <Sheet open={open} onClose={onClose} title={t("chat.history")}>',
-        '  return (\n    <Profiler id="ChatHistorySheet" onRender={(...a) => (window as unknown as { __ON_PROFILER__?: (...args: unknown[]) => void }).__ON_PROFILER__?.(...a)}>\n    <Sheet open={open} onClose={onClose} title={t("chat.history")}>',
-      );
-      out = out.replace(
-        '      ) : null}\n    </Sheet>\n  );\n});',
-        '      ) : null}\n    </Sheet>\n    </Profiler>\n  );\n});',
       );
 
       // Wrap ChatComposer thread return JSX

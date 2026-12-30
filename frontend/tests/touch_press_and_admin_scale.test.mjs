@@ -50,7 +50,7 @@ test("MobileRequestsAlertStrip and MobileChatNoticeSlot disclosure buttons use .
   const noticeSrc = readSrc("components/MobileChatNoticeSlot.tsx");
   assert.match(
     noticeSrc,
-    /aria-expanded=\{active === "checkup"\}[\s\S]{0,300}className="row-press /,
+    /aria-controls=\{panelId\}[\s\S]{0,360}className="row-press /,
     "MobileChatNoticeSlot switcher button must apply .row-press",
   );
 });
@@ -90,15 +90,15 @@ test("ChatHistorySheet mobile delete button and Admin warning banner buttons def
   const adminSrc = readSrc("pages/Admin.tsx");
   assert.match(
     adminSrc,
-    /onClick=\{\(\) => selectTab\("integrations"\)\}[\s\S]{0,220}active:bg-warning\/25/,
+    /onClick=\{\(\) => selectTab\("integrations"\)\}[\s\S]{0,300}active:bg-warning\/25/,
     "Admin degraded banner button must define active:bg-warning/25",
   );
 
   const usersTabSrc = readSrc("pages/admin/UsersTab.tsx");
   assert.match(
     usersTabSrc,
-    /onClick=\{onRetryLibraries\}[\s\S]{0,260}active:bg-warning\/20/,
-    "UsersTab retry libraries warning button must define active:bg-warning/20",
+    /<InlineErrorBanner[\s\S]*?message=\{librariesError\.message\}[\s\S]*?onRetry=\{onRetryLibraries\}[\s\S]*?retrying=\{retryingLibraries\}/,
+    "UsersTab librariesError alert must delegate to InlineErrorBanner (which uses .btn-gray with explicit active: feedback)",
   );
 });
 
@@ -209,12 +209,12 @@ test("MutationsTab and AdminSessionsWidget wrap long status badges without colla
     "MutationsTab status badge must apply tag-wrap",
   );
 
-  const widgetsSrc = readSrc("components/AdminChatWidgets.tsx");
+  const widgetsSrc = readSrc("components/chat/AdminStatusWidgets.tsx");
   const sessionsStart = widgetsSrc.indexOf("export function AdminSessionsWidget");
   const sessionsEnd = widgetsSrc.indexOf("export function AdminHealthWidget");
   assert.ok(
     sessionsStart !== -1 && sessionsEnd !== -1 && sessionsEnd > sessionsStart,
-    "Expected AdminSessionsWidget in AdminChatWidgets.tsx",
+    "Expected AdminSessionsWidget in components/chat/AdminStatusWidgets.tsx",
   );
   const sessionsSrc = widgetsSrc.slice(sessionsStart, sessionsEnd);
   assert.match(

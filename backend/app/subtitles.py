@@ -214,21 +214,6 @@ def _extract_normalized_titles(record: dict) -> tuple[str, tuple[str, ...]]:
     return primary, tuple(aliases)
 
 
-def _local_match_rank(record: dict, wanted: str) -> int | None:
-    """Return local match priority (0=exact title, 1=exact alias/original, 2=partial) or None."""
-    if not wanted:
-        return None
-    primary, aliases = _extract_normalized_titles(record)
-    if primary and primary == wanted:
-        return 0
-    if wanted in aliases:
-        return 1
-    all_names = (primary, *aliases) if primary else aliases
-    if any(wanted in name or name in wanted for name in all_names):
-        return 2
-    return None
-
-
 @dataclass(slots=True, frozen=True)
 class _IndexedLibraryEntry:
     idx: int
@@ -309,6 +294,15 @@ async def _fetch_local_library(client, id_field: str) -> list[dict]:
     return rows if isinstance(rows, list) else []
 
 
+async def _get_local_library_index_async(id_field: str, library_rows: list[dict]) -> _LocalLibraryIndex:
+    cached = _local_library_index_cache.get(id_field)
+    if cached is not None and cached[0] is library_rows:
+        return cached[1]
+    index = await asyncio.to_thread(_build_local_library_index, id_field, library_rows)
+    _local_library_index_cache[id_field] = (library_rows, index)
+    return index
+
+
 async def _local_library_search(
     client,
     id_field: str,
@@ -320,7 +314,7 @@ async def _local_library_search(
     """Search the cached local Arr library and index downloaded records by external ID."""
     wanted = _normalise(query)
     library_rows = await _fetch_local_library(client, id_field)
-    index = _get_local_library_index(id_field, library_rows)
+    index = await _get_local_library_index_async(id_field, library_rows)
 
     if not wanted or limit <= 0:
         return [], index.downloaded_by_id
@@ -1486,16 +1480,6 @@ async def _notify_many(
     await asyncio.gather(*(_send_one(item) for item in prepared))
 
 
-async def _notify(session: Session | None, row: SubtitleRequest) -> None:
-    """Tell the requester, once the request — or its whole batch — has finished."""
-    await _notify_many(session, [row], [])
-
-
-async def _maybe_progress_push(session: Session | None, row: SubtitleRequest) -> None:
-    """While the daily quota holds the rest back, say once a day how far it got."""
-    await _notify_many(session, [], [row])
-
-
 async def _refresh_plex_many(
     session: Session | None,
     pending: list[tuple[SubtitleRequest, list[dict]]],
@@ -1640,10 +1624,6 @@ async def _refresh_plex_many(
             row_ids,
             refresh_outcome.aborted_by,
         )
-
-
-async def _refresh_plex(session: Session | None, row: SubtitleRequest, episodes: list[dict]) -> None:
-    await _refresh_plex_many(session, [(row, episodes)])
 
 
 @dataclass(frozen=True)
@@ -1976,17 +1956,39 @@ def _finished_unseen(session: Session, user: User) -> list[SubtitleRequest]:
 
 
 def unseen_count(session: Session, user: User) -> int:
-    """Finished requests (a batch counts once) the user has not looked at yet."""
-    keys = {r.batch_id or f"row-{r.id}" for r in _finished_unseen(session, user)}
+    """Finished requests (a batch counts once) the user has not looked at yet.
+
+    Uses a lightweight scalar projection instead of loading full ORM rows
+    (including JSON metadata blobs).
+    """
+    rows = session.exec(
+        select(SubtitleRequest.id, SubtitleRequest.batch_id).where(
+            SubtitleRequest.user_id == user.id,
+            ~col(SubtitleRequest.status).in_(ACTIVE_REQUEST_STATUSES),
+            SubtitleRequest.status != "cancelled",
+            SubtitleRequest.seen_at == None,  # SQL IS NULL
+        )
+    ).all()
+    keys = {batch_id or f"row-{row_id}" for row_id, batch_id in rows}
     return len(keys)
 
 
 def mark_seen(session: Session, user: User) -> None:
+    from sqlalchemy import update as sa_update
+
     now = utcnow()
-    for row in _finished_unseen(session, user):
-        row.seen_at = now
-        session.add(row)
-    session.commit()
+    result = session.exec(
+        sa_update(SubtitleRequest)
+        .where(
+            SubtitleRequest.user_id == user.id,
+            ~col(SubtitleRequest.status).in_(ACTIVE_REQUEST_STATUSES),
+            SubtitleRequest.status != "cancelled",
+            SubtitleRequest.seen_at == None,  # SQL IS NULL
+        )
+        .values(seen_at=now)
+    )
+    if int(result.rowcount or 0) > 0:
+        session.commit()
 
 
 # --------------------------------------------------------------------------
@@ -2175,9 +2177,9 @@ def public_group(
         "unseen": unseen,
         "episodes": public_episodes,
         "created_at": ensure_utc(lead.created_at).isoformat(),
-        "updated_at": ensure_utc(max(r.updated_at for r in rows)).isoformat(),
+        "updated_at": max(ensure_utc(r.updated_at) for r in rows).isoformat(),
         "completed_at": (
-            ensure_utc(max(finished)).isoformat() if finished and not is_active else None
+            max(ensure_utc(dt) for dt in finished).isoformat() if finished and not is_active else None
         ),
     }
 

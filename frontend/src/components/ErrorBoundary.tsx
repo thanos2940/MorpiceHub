@@ -1,4 +1,4 @@
-import { Component, type ErrorInfo, type ReactNode } from "react";
+import { Component, createRef, type ErrorInfo, type ReactNode } from "react";
 
 import i18n from "i18next";
 
@@ -45,13 +45,21 @@ export default class ErrorBoundary extends Component<Props, State> {
   state: State = { error: null, ownerName: "Thanos" };
   private mounted = false;
   private unsubscribeTransport: (() => void) | null = null;
+  private headingRef = createRef<HTMLHeadingElement>();
 
   static getDerivedStateFromError(error: Error): Partial<State> {
     return { error };
   }
 
+  private focusFallback() {
+    this.headingRef.current?.focus?.({ preventScroll: true });
+  }
+
   componentDidMount() {
     this.mounted = true;
+    if (this.state.error) {
+      this.focusFallback();
+    }
     this.unsubscribeTransport = subscribeApiTransport((event) => {
       if (event.type === "reconnect" && this.state.error) {
         this.handleRetry();
@@ -83,6 +91,9 @@ export default class ErrorBoundary extends Component<Props, State> {
   }
 
   componentDidUpdate(prev: Props, prevState: State) {
+    if (!prevState.error && this.state.error) {
+      this.focusFallback();
+    }
     // Navigating away from a broken page should give the user a working app
     // again rather than a sticky error screen.
     if (prevState.error && this.state.error && prev.resetKey !== this.props.resetKey) {
@@ -116,17 +127,22 @@ export default class ErrorBoundary extends Component<Props, State> {
       : copy.reload;
 
     return (
-      <div
-        role="alert"
-        className="flex min-h-full flex-1 items-center justify-center overflow-y-auto px-6 pt-[calc(var(--safe-top)+24px)] pb-[calc(max(var(--tabbar-space),var(--safe-bottom))_+_24px)]"
-      >
+      <div className="flex min-h-full flex-1 items-center justify-center overflow-y-auto px-6 pt-[calc(var(--safe-top)+24px)] pb-[calc(max(var(--tabbar-space),var(--safe-bottom))_+_24px)]">
         <div className="flex w-full max-w-sm flex-col items-center text-center">
-          <span className="flex h-16 w-16 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
-            <AlertIcon className="h-8 w-8" />
-          </span>
+          <div role="alert" className="flex flex-col items-center">
+            <span className="flex h-16 w-16 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
+              <AlertIcon className="h-8 w-8" />
+            </span>
 
-          <h2 className="mt-5 text-title3 font-semibold text-label">{title}</h2>
-          <p className="mt-2 text-body text-label-2">{blurb}</p>
+            <h2
+              ref={this.headingRef}
+              tabIndex={-1}
+              className="mt-5 text-title3 font-semibold text-label outline-none"
+            >
+              {title}
+            </h2>
+            <p className="mt-2 text-body text-label-2">{blurb}</p>
+          </div>
 
           <div className="mt-8 flex w-full flex-col gap-2.5">
             <button

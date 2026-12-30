@@ -33,14 +33,24 @@ const server = await createServer({
 
 const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
 const i18n = i18nMod.default;
-const { formatServiceNames, formatDegradedServices } = await server.ssrLoadModule(
-  "./src/utils/statusMappers.ts",
-);
+const {
+  excludeMaintenanceFromDegraded,
+  formatServiceNames,
+  formatDegradedServices,
+} = await server.ssrLoadModule("./src/utils/statusMappers.ts");
 const { InlineErrorBanner } = await server.ssrLoadModule(
   "./src/components/InlineErrorBanner.tsx",
 );
-const { ServiceStatusNotice, resolveEmptyStatePrecedence } = await server.ssrLoadModule(
-  "./src/components/ServiceStatusNotice.tsx",
+const {
+  ServiceStatusNotice,
+  resolveEmptyStatePrecedence,
+  resolveStatusBanner,
+} = await server.ssrLoadModule("./src/components/ServiceStatusNotice.tsx");
+const { default: LeavingSoonTab } = await server.ssrLoadModule(
+  "./src/pages/requests/LeavingSoonTab.tsx",
+);
+const { default: SubtitleLibraryPicker } = await server.ssrLoadModule(
+  "./src/pages/subtitles/SubtitleLibraryPicker.tsx",
 );
 const { default: DiscoverSearchSection } = await server.ssrLoadModule(
   "./src/pages/requests/DiscoverSearchSection.tsx",
@@ -294,38 +304,252 @@ test("InlineErrorBanner and ServiceStatusNotice banners stack vertically on mobi
     assert.match(customRetryBanner, /btn btn-sm btn-gray shrink-0 w-full sm:w-auto/);
     assert.match(customRetryBanner, new RegExp(customLabel));
 
-    // ServiceStatusNotice (maintenance banner with retry) stacks identically
+    // ServiceStatusNotice (maintenance banner with retry) renders compact horizontal strip
     const maintWithRetry = await renderInLang(
       lang,
       React.createElement(ServiceStatusNotice, {
         kind: "maintenance",
         variant: "banner",
-        message: tFixed("requests.maintenanceWarning", { services: "Radarr" }),
+        message: tFixed("requests.statusBanner.maintenance", { services: "Radarr" }),
+        submessage: tFixed("requests.statusBanner.showingAvailable"),
         onRetry: () => {},
       }),
     );
     assert.match(maintWithRetry, /role="status"/);
-    assert.match(maintWithRetry, /flex-col items-stretch gap-3/);
-    assert.match(maintWithRetry, /sm:flex-row sm:items-center sm:justify-between/);
-    assert.match(maintWithRetry, /items-start gap-2\.5[^"]*sm:items-center/);
-    assert.match(maintWithRetry, /mt-0\.5[^"]*sm:mt-0/);
-    assert.match(maintWithRetry, /btn btn-sm btn-gray shrink-0 w-full sm:w-auto/);
+    assert.match(maintWithRetry, /class="status-banner bg-warning\/\[0\.08\] ring-warning\/20"/);
+    assert.match(maintWithRetry, /status-banner-icon/);
+    assert.match(maintWithRetry, /status-banner-retry/);
+    assert.doesNotMatch(maintWithRetry, /w-full/);
 
-    // ServiceStatusNotice (degraded banner without retry) stacks cleanly with no button
+    // ServiceStatusNotice (degraded banner without retry) renders compact strip with no button
     const degradedNoRetry = await renderInLang(
       lang,
       React.createElement(ServiceStatusNotice, {
         kind: "degraded",
         variant: "banner",
-        message: tFixed("requests.degradedWarning", { services: "Sonarr" }),
+        message: tFixed("requests.statusBanner.degraded", { services: "Sonarr" }),
       }),
     );
     assert.match(degradedNoRetry, /role="alert"/);
-    assert.match(degradedNoRetry, /flex-col items-stretch gap-3/);
-    assert.match(degradedNoRetry, /sm:flex-row sm:items-center sm:justify-between/);
-    assert.match(degradedNoRetry, /items-start gap-2\.5[^"]*sm:items-center/);
-    assert.match(degradedNoRetry, /mt-0\.5[^"]*sm:mt-0/);
+    assert.match(degradedNoRetry, /class="status-banner bg-warning\/\[0\.1\] ring-warning\/25"/);
     assert.doesNotMatch(degradedNoRetry, /<button/);
+  }
+});
+
+test("excludeMaintenanceFromDegraded removes paused services case-insensitively", () => {
+  assert.deepEqual(
+    excludeMaintenanceFromDegraded(
+      { radarr: "paused", Pulsarr: "paused", sonarr: "502", omnisub: "timeout" },
+      ["radarr", "pulsarr"],
+    ),
+    { sonarr: "502", omnisub: "timeout" },
+  );
+
+  // Full overlap returns empty map
+  assert.deepEqual(
+    excludeMaintenanceFromDegraded(
+      { radarr: "paused", pulsarr: "paused" },
+      ["Radarr", "Pulsarr"],
+    ),
+    {},
+  );
+
+  // Empty or null inputs
+  assert.deepEqual(excludeMaintenanceFromDegraded({ sonarr: "502" }, []), { sonarr: "502" });
+  assert.deepEqual(excludeMaintenanceFromDegraded({ sonarr: "502" }, null), { sonarr: "502" });
+  assert.deepEqual(excludeMaintenanceFromDegraded(null, ["radarr"]), {});
+  assert.deepEqual(excludeMaintenanceFromDegraded(undefined, ["radarr"]), {});
+});
+
+test("resolveStatusBanner enforces error > mixed > maintenance > degraded > null precedence", () => {
+  // Error beats maintenance and degraded
+  assert.deepEqual(
+    resolveStatusBanner({
+      hasError: true,
+      errorMessage: "Load failed",
+      maintenanceServices: "Radarr",
+      degradedServices: "Sonarr",
+      maintenanceMessage: "Paused: Radarr",
+      degradedMessage: "Unavailable: Sonarr",
+      mixedMessage: "Paused: Radarr · Unavailable: Sonarr",
+    }),
+    {
+      kind: "error",
+      role: "alert",
+      message: "Load failed",
+      submessage: undefined,
+    },
+  );
+
+  // Simultaneous maintenance + degraded consolidates into mixed banner with role="alert"
+  assert.deepEqual(
+    resolveStatusBanner({
+      hasError: false,
+      maintenanceServices: "Radarr, Pulsarr",
+      degradedServices: "Sonarr, OmniSub",
+      maintenanceMessage: "Paused: Radarr, Pulsarr",
+      degradedMessage: "Unavailable: Sonarr, OmniSub",
+      mixedMessage: "Paused: Radarr, Pulsarr · Unavailable: Sonarr, OmniSub",
+      mixedSubmessage: "Showing available data.",
+    }),
+    {
+      kind: "mixed",
+      role: "alert",
+      message: "Paused: Radarr, Pulsarr · Unavailable: Sonarr, OmniSub",
+      submessage: "Showing available data.",
+    },
+  );
+
+  // Maintenance only uses role="status"
+  assert.deepEqual(
+    resolveStatusBanner({
+      maintenanceServices: "Radarr",
+      degradedServices: "",
+      maintenanceMessage: "Paused: Radarr",
+      maintenanceSubmessage: "Showing available data.",
+    }),
+    {
+      kind: "maintenance",
+      role: "status",
+      message: "Paused: Radarr",
+      submessage: "Showing available data.",
+    },
+  );
+
+  // Degraded only uses role="alert"
+  assert.deepEqual(
+    resolveStatusBanner({
+      maintenanceServices: "",
+      degradedServices: "Sonarr",
+      degradedMessage: "Unavailable: Sonarr",
+      degradedSubmessage: "Showing available data.",
+    }),
+    {
+      kind: "degraded",
+      role: "alert",
+      message: "Unavailable: Sonarr",
+      submessage: "Showing available data.",
+    },
+  );
+
+  // Clear state returns null
+  assert.equal(resolveStatusBanner({}), null);
+});
+
+test("Consolidated status banners render once with one Retry button and deduplicated services in EN and EL", async () => {
+  for (const lang of ["en", "el"]) {
+    const tFixed = i18n.getFixedT(lang);
+
+    // Mixed banner with retrying=true disables the single Retry button
+    const mixedHtml = await renderInLang(
+      lang,
+      React.createElement(ServiceStatusNotice, {
+        kind: "mixed",
+        variant: "banner",
+        message: tFixed("requests.statusBanner.mixed", {
+          maintenance: "Radarr, Pulsarr",
+          degraded: "Sonarr, OmniSub",
+        }),
+        submessage: tFixed("requests.statusBanner.showingAvailable"),
+        retrying: true,
+        onRetry: () => {},
+      }),
+    );
+    assert.match(mixedHtml, /role="alert"/);
+    assert.doesNotMatch(mixedHtml, /role="status"/);
+    assert.match(mixedHtml, /disabled=""/);
+    assert.equal((mixedHtml.match(/<button/g) || []).length, 1);
+
+    // Populated LeavingSoonTab with overlapping maintenance + degraded renders exactly one banner & Retry
+    const leavingHtml = await renderInLang(
+      lang,
+      React.createElement(LeavingSoonTab, {
+        loading: false,
+        items: [
+          {
+            collection_id: "c1",
+            media_server_id: "m1",
+            title: "Dune: Part Two",
+            media_type: "movie",
+            year: 2024,
+            days_left: 5,
+            poster: null,
+            plex_url: null,
+          },
+        ],
+        loadFailed: false,
+        maintenanceServices: "Radarr",
+        degradedServices: "Maintainerr",
+        hasDegraded: true,
+        retrying: false,
+        rescuingIds: {},
+        onRetry: () => {},
+        onRescue: () => {},
+        onShowAll: () => {},
+      }),
+    );
+    assert.equal((leavingHtml.match(/class="status-banner /g) || []).length, 1);
+    assert.equal((leavingHtml.match(/class="status-banner-retry"/g) || []).length, 1);
+    assert.match(leavingHtml, /role="alert"/);
+
+    // Populated SubtitleLibraryPicker with overlapping maintenance + degraded renders exactly one banner & Retry
+    const pickerHtml = await renderInLang(
+      lang,
+      React.createElement(SubtitleLibraryPicker, {
+        configured: true,
+        hasQuery: true,
+        selected: null,
+        candidates: [
+          {
+            key: "k1",
+            title: "Dune: Part Two",
+            media_type: "movie",
+            year: 2024,
+            poster: null,
+          },
+        ],
+        candidateButtonRefs: { current: new Map() },
+        hasSearched: true,
+        searching: true,
+        searchError: null,
+        maintenanceServices: "Radarr",
+        degradedServices: "OmniSub",
+        committedQuery: "Dune",
+        onChooseCandidate: () => {},
+        onRetrySearch: () => {},
+        onClearSearch: () => {},
+        isShow: false,
+        downloadedSeasons: [],
+        scope: null,
+        onPickScope: () => {},
+        lookupLoading: false,
+        lookupError: null,
+        onRetryLookup: () => {},
+        lookup: null,
+        redo: false,
+        redoHint: "",
+        onSetRedo: () => {},
+        isWhole: true,
+        workSeasons: [],
+        seasons: [],
+        pickedSeasons: new Set(),
+        onSelectAllSeasons: () => {},
+        onClearSeasons: () => {},
+        onToggleSeason: () => {},
+        pickable: [],
+        episodes: [],
+        picked: new Set(),
+        onSelectAllEpisodes: () => {},
+        onClearEpisodes: () => {},
+        onTogglePick: () => {},
+        hasWork: false,
+        canOfferRedo: false,
+      }),
+    );
+    assert.equal((pickerHtml.match(/class="status-banner /g) || []).length, 1);
+    assert.equal((pickerHtml.match(/class="status-banner-retry"/g) || []).length, 1);
+    assert.match(pickerHtml, /role="alert"/);
+    assert.match(pickerHtml, /disabled=""/);
   }
 });
 

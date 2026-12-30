@@ -14,20 +14,6 @@ export type RouteChunkKey =
 
 export type { AdminTab, LazyTab };
 
-export const VALID_ADMIN_TABS: readonly AdminTab[] = [
-  "escalations",
-  "approvals",
-  "downloads",
-  "streams",
-  "quotas",
-  "users",
-  "mutations",
-  "requests",
-  "integrations",
-];
-
-const VALID_ADMIN_TAB_SET = new Set<string>(VALID_ADMIN_TABS);
-
 export const ROUTE_PREFETCHERS: Record<RouteChunkKey, () => Promise<unknown>> = {
   chat: () => import("./pages/Chat"),
   login: () => import("./pages/Login"),
@@ -36,17 +22,6 @@ export const ROUTE_PREFETCHERS: Record<RouteChunkKey, () => Promise<unknown>> = 
   account: () => import("./pages/Account"),
   admin: () => import("./pages/Admin"),
   guides: () => import("./pages/Guides"),
-};
-
-export const ADMIN_TAB_CHUNK_PREFETCHERS: Record<LazyTab, () => Promise<unknown>> = {
-  approvals: () => import("./pages/admin/ApprovalsTab"),
-  downloads: () => import("./pages/admin/DownloadsTab"),
-  streams: () => import("./pages/admin/StreamsTab"),
-  quotas: () => import("./pages/admin/QuotasTab"),
-  users: () => import("./pages/admin/UsersTab"),
-  mutations: () => import("./pages/admin/MutationsTab"),
-  requests: () => import("./pages/admin/RequestsTab"),
-  integrations: () => import("./pages/admin/IntegrationsTab"),
 };
 
 const PUBLIC_ROUTE_CHUNK_KEYS = new Set<RouteChunkKey>(["login", "guides"]);
@@ -122,22 +97,6 @@ export function resolveRouteChunkKey(pathname: string): RouteChunkKey | null {
   return null;
 }
 
-/**
- * Resolve the active admin tab for `/admin` (from `?tab=`, defaulting to
- * `"escalations"` when absent or invalid) and `/status` (mapped to `"streams"`).
- */
-export function resolveAdminTab(pathname: string, search = ""): AdminTab | null {
-  const parsed = splitPathAndSearch(pathname, search);
-  if (parsed.pathname === "/status") return "streams";
-  if (parsed.pathname !== "/admin") return null;
-
-  const raw = new URLSearchParams(parsed.search).get("tab");
-  if (raw && VALID_ADMIN_TAB_SET.has(raw)) {
-    return raw as AdminTab;
-  }
-  return "escalations";
-}
-
 export function isSameRouteTarget(
   target: string,
   currentPathname: string,
@@ -173,46 +132,9 @@ export function prefetchRouteChunk(
   return loader().catch(() => undefined);
 }
 
-export function prefetchAdminTabChunk(
-  tab: AdminTab,
-  tabChunkPrefetchers: Partial<Record<LazyTab, () => Promise<unknown>>> = ADMIN_TAB_CHUNK_PREFETCHERS,
-): Promise<unknown> | null {
-  if (tab === "escalations") return null;
-  const loader = tabChunkPrefetchers[tab];
-  if (!loader) return null;
-  return loader().catch(() => undefined);
-}
-
-function enqueueAdminTabDataTasks(tasks: Promise<unknown>[], tab: AdminTab): void {
-  tasks.push(api.adminSummary().catch(() => undefined));
-  if (tab === "escalations") {
-    tasks.push(api.escalations().catch(() => undefined));
-  } else if (tab === "approvals") {
-    tasks.push(api.adminApprovals().catch(() => undefined));
-  } else if (tab === "downloads") {
-    tasks.push(api.adminDownloads().catch(() => undefined));
-  } else if (tab === "streams") {
-    tasks.push(api.adminSessions().catch(() => undefined));
-  } else if (tab === "quotas") {
-    tasks.push(api.adminQuotas().catch(() => undefined));
-  } else if (tab === "mutations") {
-    tasks.push(api.adminSharedMutations().catch(() => undefined));
-  } else if (tab === "requests") {
-    tasks.push(api.requestAudit().catch(() => undefined));
-  } else if (tab === "users") {
-    tasks.push(
-      api.adminUsers().catch(() => undefined),
-      api.plexLibraries().catch(() => undefined),
-    );
-  } else if (tab === "integrations") {
-    tasks.push(api.integrations().catch(() => undefined));
-  }
-}
-
 function enqueueRouteDataTasks(
   tasks: Promise<unknown>[],
   key: RouteChunkKey,
-  adminTab: AdminTab | null,
   desktop: boolean,
 ): void {
   if (key === "chat") {
@@ -236,8 +158,6 @@ function enqueueRouteDataTasks(
       api.mySubtitles().catch(() => undefined),
       api.recentSubtitles().catch(() => undefined),
     );
-  } else if (key === "admin") {
-    enqueueAdminTabDataTasks(tasks, adminTab ?? "escalations");
   }
 }
 
@@ -278,12 +198,27 @@ export function prefetchBootData(
       if (key !== "subtitles") {
         tasks.push(api.unseenSubtitles().catch(() => undefined));
       }
-      const adminTab = key === "admin" ? resolveAdminTab(parsed.pathname, parsed.search) : null;
-      const desktop = options.isDesktop ?? isDesktopViewport();
-      enqueueRouteDataTasks(tasks, key, adminTab, desktop);
-      if (adminTab) {
-        const tabChunkTask = prefetchAdminTabChunk(adminTab, options.tabChunkPrefetchers);
-        if (tabChunkTask) tasks.push(tabChunkTask);
+      if (key === "admin") {
+        tasks.push(
+          import("./prefetchAdmin")
+            .then((mod) => {
+              const adminTab = mod.resolveAdminTab(parsed.pathname, parsed.search);
+              const adminTasks: Promise<unknown>[] = [];
+              mod.enqueueAdminTabDataTasks(adminTasks, adminTab ?? "escalations");
+              if (adminTab) {
+                const tabChunkTask = mod.prefetchAdminTabChunk(
+                  adminTab,
+                  options.tabChunkPrefetchers,
+                );
+                if (tabChunkTask) adminTasks.push(tabChunkTask);
+              }
+              return Promise.all(adminTasks);
+            })
+            .catch(() => undefined),
+        );
+      } else {
+        const desktop = options.isDesktop ?? isDesktopViewport();
+        enqueueRouteDataTasks(tasks, key, desktop);
       }
     }
   }
@@ -310,13 +245,6 @@ const lastIntentDataPrefetchAt = new Map<string, number>();
 
 export function resetPrefetchCooldowns(): void {
   lastIntentDataPrefetchAt.clear();
-}
-
-function getCooldownKey(key: RouteChunkKey, adminTab: AdminTab | null): string {
-  if (key === "admin") {
-    return `admin:${adminTab ?? "escalations"}`;
-  }
-  return key;
 }
 
 /**
@@ -366,20 +294,38 @@ export function prefetchRouteIntent(
   );
   if (chunkTask) tasks.push(chunkTask);
 
-  const adminTab = key === "admin" ? resolveAdminTab(parsed.pathname, parsed.search) : null;
-  if (adminTab) {
-    const tabChunkTask = prefetchAdminTabChunk(adminTab, options.tabChunkPrefetchers);
-    if (tabChunkTask) tasks.push(tabChunkTask);
-  }
-
   const cooldownMs = options.cooldownMs ?? PREFETCH_COOLDOWN_MS;
   const now = (options.now ?? Date.now)();
-  const cooldownKey = getCooldownKey(key, adminTab);
-  const lastAt = lastIntentDataPrefetchAt.get(cooldownKey);
-  if (lastAt === undefined || now - lastAt >= cooldownMs) {
-    lastIntentDataPrefetchAt.set(cooldownKey, now);
-    const desktop = options.isDesktop ?? isDesktopViewport();
-    enqueueRouteDataTasks(tasks, key, adminTab, desktop);
+  if (key === "admin") {
+    tasks.push(
+      import("./prefetchAdmin")
+        .then((mod) => {
+          const adminTab = mod.resolveAdminTab(parsed.pathname, parsed.search);
+          const adminTasks: Promise<unknown>[] = [];
+          if (adminTab) {
+            const tabChunkTask = mod.prefetchAdminTabChunk(
+              adminTab,
+              options.tabChunkPrefetchers,
+            );
+            if (tabChunkTask) adminTasks.push(tabChunkTask);
+          }
+          const cooldownKey = `admin:${adminTab ?? "escalations"}`;
+          const lastAt = lastIntentDataPrefetchAt.get(cooldownKey);
+          if (lastAt === undefined || now - lastAt >= cooldownMs) {
+            lastIntentDataPrefetchAt.set(cooldownKey, now);
+            mod.enqueueAdminTabDataTasks(adminTasks, adminTab ?? "escalations");
+          }
+          return Promise.all(adminTasks);
+        })
+        .catch(() => undefined),
+    );
+  } else {
+    const lastAt = lastIntentDataPrefetchAt.get(key);
+    if (lastAt === undefined || now - lastAt >= cooldownMs) {
+      lastIntentDataPrefetchAt.set(key, now);
+      const desktop = options.isDesktop ?? isDesktopViewport();
+      enqueueRouteDataTasks(tasks, key, desktop);
+    }
   }
 
   if (tasks.length === 0) return null;

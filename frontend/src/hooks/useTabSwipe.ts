@@ -5,6 +5,7 @@ import {
   type RefObject,
 } from "react";
 
+import { createDragFrameScheduler } from "../utils/dragFrame";
 import {
   SWIPE_BACK_EDGE_PX,
   claimGestureLock,
@@ -48,25 +49,11 @@ const SETTLE_MS = 380;
 const COMMIT_HOLD_MS = 300;
 
 /**
- * Text fields, sliders, an open swipe row and anything that scrolls sideways
- * keep their drags. A closed swipe row shares: left is its own (it reveals
- * the row's action), right still goes to the previous tab.
+ * Text fields, sliders, explicit opt-outs and anything that scrolls sideways
+ * keep their drags.
  */
 const IGNORE_SELECTOR =
-  'input, textarea, select, [contenteditable="true"], [role="slider"], [data-swipe-row="open"], [data-no-tab-swipe]';
-const SWIPE_ROW_SELECTOR = "[data-swipe-row]";
-
-function scrollsSideways(target: Element | null, boundary: Element): boolean {
-  let el: Element | null = target;
-  while (el && el !== boundary) {
-    if (el instanceof HTMLElement && el.scrollWidth > el.clientWidth + 1) {
-      const overflowX = window.getComputedStyle(el).overflowX;
-      if (overflowX === "auto" || overflowX === "scroll") return true;
-    }
-    el = el.parentElement;
-  }
-  return false;
-}
+  'input, textarea, select, [contenteditable="true"], [role="slider"], [data-no-tab-swipe], [data-horizontal-scroll], .overflow-x-auto, pre';
 
 export function shouldIgnoreTabSwipeStart(target: EventTarget | null, boundary: Element): boolean {
   if (!(target instanceof Element) || !boundary.contains(target)) return true;
@@ -112,13 +99,12 @@ export function attachTabSwipe({
 
   type Mode = "pending" | "pager" | "leading" | "done";
   let g: {
+    pointerId: number;
     x: number;
     y: number;
     t: number;
     target: Element;
     mode: Mode;
-    /** Began on a swipe row, which owns swipes to the left. */
-    onRow: boolean;
     dx: number;
     width: number;
     pillTransform: string;
@@ -149,6 +135,23 @@ export function attachTabSwipe({
     if (!el) return;
     el.style.transition = "none";
     el.style.transform = `translate3d(${position * 100}%, 0, 0)`;
+  };
+
+  const dragFrame = createDragFrameScheduler<{ offset: number; position: number }>(
+    ({ offset, position }) => {
+      main.style.transform = `translate3d(${offset}px, 0, 0)`;
+      pillAt(position);
+    },
+  );
+
+  const releaseCapture = (pointerId: number) => {
+    try {
+      if (typeof main.hasPointerCapture === "function" && main.hasPointerCapture(pointerId)) {
+        main.releasePointerCapture(pointerId);
+      }
+    } catch {
+      // Capture may already have been released by the browser.
+    }
   };
 
   const releasePill = (restore: string | null) => {
@@ -188,10 +191,13 @@ export function attachTabSwipe({
     }
   };
 
-  const onCancel = () => {
+  const onCancel = (event?: PointerEvent) => {
+    if (event && g && event.pointerId !== g.pointerId) return;
+    dragFrame.cancel();
     releaseGestureLock("horizontal");
     const gesture = g;
     g = null;
+    if (gesture) releaseCapture(gesture.pointerId);
     if (!gesture || gesture.mode === "pending" || gesture.mode === "done") return;
     if (gesture.mode === "leading") {
       leading.current?.end(false);
@@ -201,17 +207,17 @@ export function attachTabSwipe({
     settleMain(main.style.transform ? parseOffset(main.style.transform) : null);
   };
 
-  const onStart = (event: TouchEvent) => {
-    if (event.touches.length !== 1) {
+  const onStart = (event: PointerEvent) => {
+    if (event.pointerType === "mouse") return;
+    if (event.isPrimary === false || (g && g.pointerId !== event.pointerId)) {
       resetGestureLock();
       if (g) onCancel();
       return;
     }
     resetGestureLock();
-    const touch = event.touches[0];
     if (
-      touch.clientX < TAB_SWIPE_EDGE_PX ||
-      touch.clientX > window.innerWidth - TAB_SWIPE_EDGE_PX
+      event.clientX < TAB_SWIPE_EDGE_PX ||
+      event.clientX > window.innerWidth - TAB_SWIPE_EDGE_PX
     ) {
       return;
     }
@@ -219,43 +225,46 @@ export function attachTabSwipe({
     clearPendingSettle();
     const target = event.target as Element;
     g = {
-      x: touch.clientX,
-      y: touch.clientY,
+      pointerId: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
       t: performance.now(),
       target,
       mode: "pending",
-      onRow: Boolean(target.closest(SWIPE_ROW_SELECTOR)),
       dx: 0,
       width: 0,
       pillTransform: "",
     };
   };
 
-  const onMove = (event: TouchEvent) => {
-    if (!g || g.mode === "done") return;
+  const onMove = (event: PointerEvent) => {
+    if (!g || g.mode === "done" || event.pointerId !== g.pointerId) return;
     if (getGestureLock() === "vertical") {
       if (g.mode === "pending") g = null;
       return;
     }
-    const touch = event.touches[0];
-    if (!touch) return;
-    const dx = touch.clientX - g.x;
-    const dy = touch.clientY - g.y;
+    const dx = event.clientX - g.x;
+    const dy = event.clientY - g.y;
     const { routes: tabs, index: at, prefetch: warm } = getState();
 
     if (g.mode === "pending") {
       if (Math.abs(dx) < TAB_SWIPE_LOCK_PX && Math.abs(dy) < TAB_SWIPE_LOCK_PX) return;
-      if (Math.abs(dy) >= Math.abs(dx) || (g.onRow && dx < 0)) {
-        g = null; // a scroll, or a swipe row revealing its action
+      if (Math.abs(dy) >= Math.abs(dx)) {
+        g = null; // a vertical scroll
         return;
       }
-      if (isModalOpen() || hasActiveTextSelection() || scrollsSideways(g.target, main)) {
+      if (isModalOpen() || hasActiveTextSelection()) {
         g = null;
         return;
       }
       if (!claimGestureLock("horizontal")) {
         g = null;
         return;
+      }
+      try {
+        main.setPointerCapture?.(g.pointerId);
+      } catch {
+        // The pointer may already be gone; the drag still works without it.
       }
       g.width = cachedWidth > 0 ? cachedWidth : main.clientWidth || window.innerWidth || 1;
       if (at === 0 && dx > 0 && leading.current) {
@@ -271,9 +280,6 @@ export function attachTabSwipe({
       }
     }
 
-    // The swipe owns this touch now: without this, Android hands it to native
-    // scrolling (which throttles touchmove) and iOS lets the list drift under it.
-    if (event.cancelable) event.preventDefault();
     g.dx = dx;
 
     if (g.mode === "leading") {
@@ -284,15 +290,17 @@ export function attachTabSwipe({
     const atStart = at === 0 && dx > 0;
     const atEnd = at === tabs.length - 1 && dx < 0;
     const offset = atStart || atEnd ? dx * RUBBER_BAND : dx;
-    main.style.transform = `translate3d(${offset}px, 0, 0)`;
     const position = Math.max(0, Math.min(tabs.length - 1, at - offset / g.width));
-    pillAt(position);
+    dragFrame.schedule({ offset, position });
   };
 
-  const onEnd = () => {
+  const onEnd = (event: PointerEvent) => {
+    if (g && event.pointerId !== g.pointerId) return;
+    dragFrame.cancel();
     releaseGestureLock("horizontal");
     const gesture = g;
     g = null;
+    if (gesture) releaseCapture(gesture.pointerId);
     if (!gesture || gesture.mode === "pending" || gesture.mode === "done") return;
     const { routes: tabs, index: at, navigate: go } = getState();
     const elapsed = performance.now() - gesture.t;
@@ -348,25 +356,27 @@ export function attachTabSwipe({
       });
       resizeObserver.observe(main);
     }
-    main.addEventListener("touchstart", onStart, { passive: true });
-    main.addEventListener("touchmove", onMove, { passive: false });
-    main.addEventListener("touchend", onEnd, { passive: true });
-    main.addEventListener("touchcancel", onCancel, { passive: true });
+    main.addEventListener("pointerdown", onStart);
+    main.addEventListener("pointermove", onMove);
+    main.addEventListener("pointerup", onEnd);
+    main.addEventListener("pointercancel", onCancel);
   };
 
   const detachListeners = () => {
     if (!listenersAttached) return;
     listenersAttached = false;
+    dragFrame.cancel();
+    if (g) releaseCapture(g.pointerId);
     g = null;
     cachedWidth = 0;
     resizeObserver?.disconnect();
     resizeObserver = null;
     clearPendingSettle();
     releaseGestureLock("horizontal");
-    main.removeEventListener("touchstart", onStart);
-    main.removeEventListener("touchmove", onMove);
-    main.removeEventListener("touchend", onEnd);
-    main.removeEventListener("touchcancel", onCancel);
+    main.removeEventListener("pointerdown", onStart);
+    main.removeEventListener("pointermove", onMove);
+    main.removeEventListener("pointerup", onEnd);
+    main.removeEventListener("pointercancel", onCancel);
     main.style.transition = "";
     main.style.transform = "";
   };

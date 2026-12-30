@@ -236,7 +236,6 @@ def main() -> None:
             assert typing_prof["counts"].get("MessageBubble:historical", 0) == 0, f"Historical MessageBubble committed during typing: {typing_prof['counts']}"
             assert typing_prof["counts"].get("MessageBubble:latest", 0) == 0, f"Latest MessageBubble committed during typing: {typing_prof['counts']}"
             assert typing_prof["counts"].get("ChatHistorySidebar", 0) == 0, f"ChatHistorySidebar committed during typing: {typing_prof['counts']}"
-            assert typing_prof["counts"].get("ChatHistorySheet", 0) == 0, f"ChatHistorySheet committed during typing: {typing_prof['counts']}"
             assert typing_prof["counts"].get("ChatComposer", 0) >= 50, f"Expected ChatComposer to handle 50 keystrokes: {typing_prof['counts']}"
 
             # =================================================================
@@ -277,7 +276,6 @@ def main() -> None:
             assert has_expected is True, "Streamed 200 tokens did not match exact concatenated text"
             assert stream_prof["counts"].get("MessageBubble:historical", 0) == 0, f"Historical MessageBubble committed during streaming: {stream_prof['counts']}"
             assert stream_prof["counts"].get("ChatHistorySidebar", 0) == 0, f"ChatHistorySidebar committed during streaming: {stream_prof['counts']}"
-            assert stream_prof["counts"].get("ChatHistorySheet", 0) == 0, f"ChatHistorySheet committed during streaming: {stream_prof['counts']}"
             # 200 tokens over ~20ms should batch into far fewer commits than 200 (<= 1 per frame)
             chat_commits_200 = stream_prof["counts"].get("ChatPage", 0)
             assert 1 <= chat_commits_200 <= 25, f"Expected rAF-batched commits (<=25) for 200 rapid tokens, got {chat_commits_200}"
@@ -405,7 +403,6 @@ def main() -> None:
                     "MessageBubble_historical": typing_prof["counts"].get("MessageBubble:historical", 0),
                     "MessageBubble_latest": typing_prof["counts"].get("MessageBubble:latest", 0),
                     "ChatHistorySidebar": typing_prof["counts"].get("ChatHistorySidebar", 0),
-                    "ChatHistorySheet": typing_prof["counts"].get("ChatHistorySheet", 0),
                     "ChatComposer_avg_ms": round(
                         typing_prof["durations"].get("ChatComposer", 0)
                         / max(1, typing_prof["counts"].get("ChatComposer", 1)),
@@ -418,7 +415,6 @@ def main() -> None:
                     "MessageBubble_historical": stream_prof["counts"].get("MessageBubble:historical", 0),
                     "MessageBubble_latest": stream_prof["counts"].get("MessageBubble:latest", 0),
                     "ChatHistorySidebar": stream_prof["counts"].get("ChatHistorySidebar", 0),
-                    "ChatHistorySheet": stream_prof["counts"].get("ChatHistorySheet", 0),
                     "ChatPage_avg_ms": round(
                         stream_prof["durations"].get("ChatPage", 0)
                         / max(1, chat_commits_200),

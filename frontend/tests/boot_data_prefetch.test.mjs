@@ -264,10 +264,11 @@ test(
       },
       {
         pathname: "/status",
-        expected: ["/api/config", "/api/subtitles/unseen", "/api/admin/summary", "/api/admin/sessions"],
+        expected: ["/api/config", "/api/subtitles/unseen", "/api/admin/overview", "/api/admin/sessions"],
         mountConsumers: async () => {
           await appConfigMod.prefetchAppConfig();
           await apiMod.api.unseenSubtitles({ revalidate: "await" });
+          await apiMod.api.adminOverview({ revalidate: "await" });
           await apiMod.api.adminSummary({ revalidate: "await" });
           await apiMod.api.adminSessions();
         },
@@ -291,11 +292,13 @@ test(
         `Unexpected prefetch set for ${tc.pathname}`,
       );
 
-      assert.equal(
-        fetches.includes("/api/admin/overview"),
-        false,
-        `${tc.pathname} must never prefetch /api/admin/overview`,
-      );
+      if (tc.pathname !== "/status") {
+        assert.equal(
+          fetches.includes("/api/admin/overview"),
+          false,
+          `${tc.pathname} must never prefetch /api/admin/overview`,
+        );
+      }
 
       const countBeforeMount = fetches.length;
       await tc.mountConsumers();
@@ -462,8 +465,8 @@ test("round-trip measurement: boot prefetch reduces cold-start serial API rounds
 
   assert.match(
     appSrc,
-    /useEffect\(\(\)\s*=>\s*\{\s*if\s*\(!loading\)\s*return;\s*void\s+prefetchBootData\(location\.pathname,\s*location\.search\);\s*\},\s*\[loading,\s*location\.pathname,\s*location\.search\]\)/,
-    "App.tsx must invoke prefetchBootData(location.pathname, location.search) while auth is loading",
+    /const\s+hasPrefetchedBootDataRef\s*=\s*useRef\(false\);\s*useEffect\(\(\)\s*=>\s*\{\s*if\s*\(!loading\s*&&\s*hasPrefetchedBootDataRef\.current\)\s*return;\s*hasPrefetchedBootDataRef\.current\s*=\s*true;\s*void\s+prefetchBootData\(location\.pathname,\s*location\.search\);\s*\},\s*\[loading,\s*location\.pathname,\s*location\.search\]\)/,
+    "App.tsx must invoke prefetchBootData(location.pathname, location.search) on boot whether loading starts true or false",
   );
   assert.match(
     appConfigSrc,

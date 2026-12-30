@@ -168,4 +168,121 @@ describe("recovering from an unreachable hub", () => {
     offlineStore.touchOfflineApiResponse("/requests/me", data);
     assert.equal(savedAt(), clock);
   });
+
+  it("reloads Requests supplementary fetches on reconnect, aborts superseded controllers, and skips when sessionExpired", async () => {
+    const fetchCalls = [];
+    const active = new Set();
+    const realFetch = globalThis.fetch;
+
+    globalThis.fetch = (url, init = {}) => {
+      const signal = init.signal;
+      let resolveFetch;
+      const entry = {
+        url: String(url),
+        signal,
+        settled: false,
+        resolve(body) {
+          if (entry.settled) return;
+          entry.settled = true;
+          active.delete(entry);
+          resolveFetch({
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            async json() {
+              return body;
+            },
+          });
+        },
+      };
+      fetchCalls.push(entry);
+      active.add(entry);
+      return new Promise((resolve, reject) => {
+        resolveFetch = resolve;
+        const onAbort = () => {
+          if (entry.settled) return;
+          entry.settled = true;
+          active.delete(entry);
+          const err = new Error("The operation was aborted.");
+          err.name = "AbortError";
+          reject(err);
+        };
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    };
+
+    try {
+      api.clearApiCache();
+      let errors = 0;
+
+      const mountSupplementary = (sessionExpired) =>
+        mount(() => {
+          React.useEffect(() => {
+            if (sessionExpired) return;
+            let controller = new AbortController();
+            const loadSupplementary = (signal) => {
+              void api.api.mySubtitles({ readOnly: true, signal }).catch((err) => {
+                if (!api.isAbortError(err)) errors += 1;
+              });
+              void api.api.leavingSoon({ signal }).catch((err) => {
+                if (!api.isAbortError(err)) errors += 1;
+              });
+            };
+            loadSupplementary(controller.signal);
+
+            const unsubscribeTransport = api.subscribeApiTransport((event) => {
+              if (event.type !== "reconnect") return;
+              controller?.abort();
+              controller = new AbortController();
+              loadSupplementary(controller.signal);
+            });
+
+            return () => {
+              unsubscribeTransport();
+              controller?.abort();
+              controller = null;
+            };
+          }, [sessionExpired]);
+        });
+
+      // 1. When sessionExpired is true, neither mount nor reconnect fires requests
+      const unmountExpired = mountSupplementary(true);
+      api.emitConnectivityRecovery();
+      await flush();
+      assert.equal(fetchCalls.length, 0, "sessionExpired must suppress mount and reconnect supplementary fetches");
+      unmountExpired();
+
+      // 2. When authenticated, mount starts both fetches; reconnect aborts prior controller and reruns both
+      const unmountActive = mountSupplementary(false);
+      await flush();
+      assert.equal(fetchCalls.length, 2, "mount must fire /subtitles/me?read_only=true and /requests/leaving-soon");
+      assert.equal(active.size, 2);
+
+      api.emitConnectivityRecovery();
+      await flush();
+      assert.equal(fetchCalls[0].signal.aborted, true, "reconnect must abort prior mySubtitles fetch");
+      assert.equal(fetchCalls[1].signal.aborted, true, "reconnect must abort prior leavingSoon fetch");
+      assert.equal(fetchCalls.length, 4, "reconnect must rerun both supplementary fetches");
+      assert.equal(active.size, 2);
+
+      // 3. Unmount aborts active reconnect fetches and unsubscribes from future reconnect events
+      unmountActive();
+      await flush();
+      assert.equal(fetchCalls[2].signal.aborted, true, "unmount must abort mySubtitles fetch");
+      assert.equal(fetchCalls[3].signal.aborted, true, "unmount must abort leavingSoon fetch");
+      assert.equal(active.size, 0, "unmount must leave zero active supplementary fetches");
+
+      api.emitConnectivityRecovery();
+      await flush();
+      assert.equal(fetchCalls.length, 4, "unmounted Requests view must not react to later reconnect events");
+      assert.equal(errors, 0, "aborted supplementary fetches must never count as errors");
+    } finally {
+      globalThis.fetch = realFetch;
+      api.clearApiCache();
+    }
+  });
 });

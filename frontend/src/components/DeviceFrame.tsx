@@ -26,6 +26,8 @@ interface DeviceFrameProps {
   scene?: PlexSceneId;
   schematicType?: SchematicType;
   screenshotSrc?: string;
+  screenshotWidth?: number;
+  screenshotHeight?: number;
   altText?: string;
   highlightLabel?: string;
   remoteTip?: string;
@@ -38,6 +40,8 @@ export default function DeviceFrame({
   scene,
   schematicType = "tv-quality",
   screenshotSrc,
+  screenshotWidth,
+  screenshotHeight,
   altText,
   highlightLabel,
   remoteTip,
@@ -74,6 +78,10 @@ export default function DeviceFrame({
       <img
         src={screenshotSrc}
         alt={resolvedAltText}
+        loading={expanded ? undefined : "lazy"}
+        decoding="async"
+        width={screenshotWidth}
+        height={screenshotHeight}
         onError={() => setImageFailed(true)}
         className={
           expanded
@@ -106,7 +114,9 @@ export default function DeviceFrame({
             />
 
             {/* Screen Viewport */}
-            <div className="relative w-full overflow-hidden rounded-xl sm:rounded-2xl border border-white/[0.08] bg-[#181A1C]">
+            <div
+              className={`relative w-full overflow-hidden rounded-xl sm:rounded-2xl border border-white/[0.08] bg-[#181A1C]${hasScreenshot ? " aspect-video" : ""}`}
+            >
               {renderScreenContent()}
             </div>
 
@@ -161,7 +171,9 @@ export default function DeviceFrame({
             </div>
 
             {/* Screen Viewport — fluid height so Greek text never clips */}
-            <div className="relative w-full overflow-hidden rounded-[28px] border border-white/[0.08] bg-[#181A1C] pt-4">
+            <div
+              className={`relative w-full overflow-hidden rounded-[28px] border border-white/[0.08] bg-[#181A1C] pt-4${hasScreenshot ? " aspect-[9/16]" : ""}`}
+            >
               {renderScreenContent()}
             </div>
 
@@ -210,7 +222,9 @@ export default function DeviceFrame({
             </div>
 
             {/* Viewport */}
-            <div className="relative w-full overflow-hidden rounded-b-2xl sm:rounded-b-3xl bg-[#181A1C]">
+            <div
+              className={`relative w-full overflow-hidden rounded-b-2xl sm:rounded-b-3xl bg-[#181A1C]${hasScreenshot ? " aspect-video" : ""}`}
+            >
               {renderScreenContent()}
             </div>
           </div>
@@ -223,7 +237,7 @@ export default function DeviceFrame({
       {zoomed &&
         typeof document !== "undefined" &&
         createPortal(
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 animate-fade-in">
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 pt-[max(16px,var(--safe-top))] pb-[max(16px,var(--safe-bottom))] animate-fade-in">
             <div
               aria-hidden="true"
               onClick={() => setZoomed(false)}
@@ -236,25 +250,25 @@ export default function DeviceFrame({
               aria-labelledby={trimmedHighlightLabel ? lightboxTitleId : undefined}
               aria-label={lightboxAriaLabel}
               tabIndex={-1}
-              className="relative z-10 w-full max-w-2xl outline-none"
+              className="relative z-10 flex max-h-[calc(100dvh-var(--safe-top)-var(--safe-bottom)-32px)] w-full max-w-2xl flex-col outline-none"
             >
               <button
                 type="button"
                 onClick={() => setZoomed(false)}
-                className="absolute -top-4 -right-2 z-20 flex h-11 w-11 items-center justify-center rounded-full active:scale-90"
+                className="absolute right-2 top-2 z-20 flex h-11 w-11 items-center justify-center rounded-full active:scale-90"
                 aria-label={lang === "el" ? "Κλείσιμο" : "Close"}
               >
                 <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[#232629] text-white border border-white/20 shadow-2xl hover:bg-[#E5A00D] hover:text-[#181A1C] transition-colors">
                   <XIcon className="h-4 w-4" />
                 </span>
               </button>
-              <div className="overflow-hidden rounded-2xl border border-white/15 bg-[#181A1C] shadow-2xl">
+              <div className="min-h-0 overflow-y-auto overscroll-contain rounded-2xl border border-white/15 bg-[#181A1C] shadow-2xl">
                 {renderScreenContent(true)}
               </div>
               {trimmedHighlightLabel && (
                 <p
                   id={lightboxTitleId}
-                  className="mt-3 text-center text-xs font-semibold text-[#E5A00D]"
+                  className="mt-3 shrink-0 text-center text-xs font-semibold text-[#E5A00D]"
                 >
                   {trimmedHighlightLabel}
                 </p>
