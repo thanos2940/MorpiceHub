@@ -189,6 +189,7 @@ import {
   parseCooldownSeconds,
   resolveConfirmationApiErrorMessage,
 } from "../utils/chatErrors";
+import { stripStreamingOptionSuffix } from "../utils/chatOptions";
 import {
   appendUniqueWidget,
   buildResolvedApprovalIdsSet,
@@ -1059,6 +1060,10 @@ const ChatPage = memo(function ChatPage({
   const historyLoadingRef = useRef(false);
   const [historyError, setHistoryError] = useState(false);
   const historyEpochRef = useRef(0);
+  // Dedicated thread epoch that increments only on thread switches/resets (not
+  // on follow-up messages), so an in-flight confirmation in the same thread
+  // settles cleanly even if the user sends a follow-up message.
+  const threadEpochRef = useRef(0);
   const isConversationHiddenRef = useRef<(id: number) => boolean>(() => false);
   const hasPendingConversationDeleteRef = useRef<() => boolean>(() => false);
   const [showHistory, setShowHistory] = useState(false);
@@ -1769,6 +1774,7 @@ const ChatPage = memo(function ChatPage({
   }, []);
 
   const resetChatLocal = useCallback(() => {
+    threadEpochRef.current += 1;
     abortRequest();
     cancelScheduledTextFlush();
     cancelPendingScrollUi();
@@ -2426,6 +2432,7 @@ const ChatPage = memo(function ChatPage({
   }, [reconcileConfirmation]);
 
   const openConversation = useCallback(async (id: number) => {
+    threadEpochRef.current += 1;
     clearReconcilingConfirmations();
     pendingSubtitleContextRef.current = null;
     pendingDraftRef.current = null;
@@ -2938,13 +2945,13 @@ const ChatPage = memo(function ChatPage({
       if (!targetConfirm) return;
 
       const snapshotConversationId = conversationIdRef.current;
-      const snapshotEpoch = getRequestEpoch();
+      const snapshotThreadEpoch = threadEpochRef.current;
       const isStaleContext = () =>
         isConfirmationContextStale({
           mounted: mountedRef.current,
           snapshotConversationId,
           currentConversationId: conversationIdRef.current,
-          isEpochCurrent: isCurrentRequest(snapshotEpoch),
+          isEpochCurrent: threadEpochRef.current === snapshotThreadEpoch,
         });
 
       setMessages((current) =>
@@ -3119,7 +3126,7 @@ const ChatPage = memo(function ChatPage({
         );
       }
     },
-    [getRequestEpoch, isBusy, isCurrentRequest, notifyOfflineAction, reconcileConfirmation, stopReconcilingToken, t],
+    [isBusy, notifyOfflineAction, reconcileConfirmation, stopReconcilingToken, t],
   );
 
   const checkConfirmationStatus = useCallback(
@@ -5143,15 +5150,21 @@ export const MessageBubble = memo(function MessageBubble({
       ? statusMappers.localizeStreamTitle(title, t)
       : title?.trim() || t("chat.attachedStream.defaultTitle");
 
-  const { cleanContent, options: parsedOptions } = useMemo(
-    () =>
-      message.role === "assistant"
-        ? mediaHelpers
-          ? mediaHelpers.parseOptions(message.content)
-          : { cleanContent: message.content, options: [] }
-        : { cleanContent: "", options: [] },
-    [message.role, message.content, mediaHelpers],
-  );
+  const isStreaming = Boolean(isLatestAssistant && isBusy);
+  const { cleanContent, options: parsedOptions } = useMemo(() => {
+    if (message.role !== "assistant") {
+      return { cleanContent: "", options: [] };
+    }
+    const parsed = mediaHelpers
+      ? mediaHelpers.parseOptions(message.content)
+      : { cleanContent: message.content, options: [] };
+    return isStreaming
+      ? {
+          cleanContent: stripStreamingOptionSuffix(parsed.cleanContent),
+          options: parsed.options,
+        }
+      : parsed;
+  }, [message.role, message.content, mediaHelpers, isStreaming]);
 
   const handleRetry = useCallback(() => {
     onRetry?.(message);
@@ -5159,7 +5172,6 @@ export const MessageBubble = memo(function MessageBubble({
 
   // Streamed text flows in at a steady pace, word by word, rather than in
   // network-sized bursts. History and reduced-motion users get it at once.
-  const isStreaming = Boolean(isLatestAssistant && isBusy);
   const { shown: shownContent, revealing } = useSmoothReveal(cleanContent, isStreaming, {
     stopped: Boolean(message.stopped),
     resetKey: message.revealGeneration,
@@ -5638,12 +5650,20 @@ export function ErrorNotice({
     text =
       remainingSeconds > 0
         ? t("chat.errors.rate_limited_countdown", { time: countdownLabel })
-        : t("chat.errors.cooldown_ready");
+        : initialSeconds > 0
+          ? t("chat.errors.cooldown_ready")
+          : t("chat.errors.rate_limited_generic", {
+              defaultValue: t("chat.errors.assistant_rate_limited"),
+            });
   } else if (base === "assistant_unavailable") {
     text =
       remainingSeconds > 0
         ? t("chat.errors.assistant_unavailable", { seconds: remainingSeconds })
-        : t("chat.errors.cooldown_ready");
+        : initialSeconds > 0
+          ? t("chat.errors.cooldown_ready")
+          : t("chat.errors.assistant_unavailable_generic", {
+              defaultValue: t("chat.errors.assistant_unreachable"),
+            });
   } else if (base === "assistant_rate_limited" && isCooldown) {
     text =
       remainingSeconds > 0
