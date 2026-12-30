@@ -95,6 +95,7 @@ from app.models import (
 from app.redaction import redact_secrets
 from app.resilience import run_bounded_batch
 from app.security import decrypt_token
+from app.services.request_state import enrich_request_item_state
 
 log = logging.getLogger(__name__)
 
@@ -2007,6 +2008,9 @@ async def get_my_requests(
     else:
         for it in items:
             it["plex_url"] = None
+
+    for it in items:
+        enrich_request_item_state(it)
 
     if is_live_scope:
         return {
