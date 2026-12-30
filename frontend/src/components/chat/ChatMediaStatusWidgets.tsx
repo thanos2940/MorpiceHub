@@ -102,7 +102,7 @@ export function MediaStatusWidget({
         <Poster src={widget.poster} alt={widget.title} iconClassName="h-5 w-5" />
 
         <div className="min-w-0 flex-1">
-          <h2 className="line-clamp-2 text-body font-semibold text-label" title={widget.title}>
+          <h2 className="line-clamp-2 break-words text-body font-semibold text-label" title={widget.title}>
             {widget.title}
           </h2>
           <p className="mt-0.5 text-subhead text-label-2">
@@ -273,11 +273,11 @@ export function DownloadsWidget({
   return (
     <section className="rounded-card bg-surface p-4 animate-fade-up">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5">
+        <div className="flex min-w-0 items-center gap-2.5">
           <span className="icon-tile tile-orange">
             <DownloadIcon className="h-[18px] w-[18px]" />
           </span>
-          <h2 className="text-body font-semibold text-label">{t("chat.widgets.downloadsTitle")}</h2>
+          <h2 className="min-w-0 break-words text-body font-semibold text-label">{t("chat.widgets.downloadsTitle")}</h2>
         </div>
         {totalSpeed && (
           <span className="tag tag-gray tabular-nums">
@@ -321,11 +321,11 @@ export function DownloadsWidget({
               key={`${item.title}-${idx}`}
               className="rounded-[14px] bg-surface-2 p-3"
             >
-              <div className="flex items-start justify-between gap-2">
-                <p className="min-w-0 flex-1 truncate text-subhead font-semibold text-label" title={item.title}>
+              <div className="flex flex-col items-start gap-1.5 sm:flex-row sm:justify-between sm:gap-2">
+                <p className="min-w-0 max-w-full sm:flex-1 line-clamp-2 break-words text-subhead font-semibold text-label" title={item.title}>
                   {item.title}
                 </p>
-                <span className={`tag shrink-0 ${badgeClass}`}>
+                <span className={`tag tag-wrap sm:shrink-0 ${badgeClass}`}>
                   {badgeLabel}
                 </span>
               </div>

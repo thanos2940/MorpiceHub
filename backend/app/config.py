@@ -112,6 +112,8 @@ class Settings(BaseSettings):
     smtp_use_tls: bool = True
     welcome_template_path: Path | None = None
     watchdog_disk_thresholds: str = r"C:\:10:12,F:\:50:60"
+    watchdog_disk_paths: str = ""
+    watchdog_local_services: str | None = None
 
     # --- Guardrails ---------------------------------------------------------
     rate_limit_messages_per_hour: int = 0  # 0 disables user message rate limiting

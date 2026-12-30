@@ -43,7 +43,7 @@ export function SubtitlesStatusWidget({
         <Poster src={widget.poster} alt={widget.title} iconClassName="h-5 w-5" />
 
         <div className="min-w-0 flex-1">
-          <h2 className="line-clamp-2 text-body font-semibold text-label" title={widget.title}>
+          <h2 className="line-clamp-2 break-words text-body font-semibold text-label" title={widget.title}>
             {widget.title}
           </h2>
           <p className="mt-0.5 text-subhead text-label-2">
@@ -171,7 +171,7 @@ export function MediaTracksWidget({
           </span>
         )}
         <div className="min-w-0 flex-1">
-          <h2 className="line-clamp-2 text-body font-semibold text-label" title={widget.title}>
+          <h2 className="line-clamp-2 break-words text-body font-semibold text-label" title={widget.title}>
             {widget.title}
           </h2>
           <p className="mt-0.5 text-subhead text-label-2">

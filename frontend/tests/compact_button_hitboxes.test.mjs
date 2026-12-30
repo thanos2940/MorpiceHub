@@ -54,7 +54,7 @@ function parseVerticalGapPx(classList) {
   return gapY ?? gapAll;
 }
 
-test("index.css keeps .btn-sm::after vertical bleed for 34px buttons and zeros it on .btn-wrap and .btn-plain", () => {
+test("index.css tops up .btn-sm::after to 44px without vertical bleed on tall variants and enforces safe wrap row-gap", () => {
   const css = readSrc("index.css");
 
   // Guardrail: .hit-44::after stays intact for the separate mobile banner utility.
@@ -64,25 +64,32 @@ test("index.css keeps .btn-sm::after vertical bleed for 34px buttons and zeros i
     ".hit-44::after must remain untouched",
   );
 
-  // Requirement 2: standalone 34px .btn-sm keeps -5px vertical and -2px horizontal hit expansion.
+  // Standalone 34px .btn-sm expands to 44px via max(100%, 44px), which adds 0px vertical bleed on >=44px buttons (.btn-plain, etc.).
+  const btnSmAfter = css.match(/\.btn-sm::after\s*\{([^}]*)\}/);
+  assert.ok(btnSmAfter, "index.css must define .btn-sm::after");
   assert.match(
-    css,
-    /\.btn-sm::after\s*\{[\s\S]*?inset:\s*-5px\s+-2px;/,
-    ".btn-sm::after must preserve inset: -5px -2px for standalone 34px compact buttons",
+    btnSmAfter[1],
+    /width:\s*max\(100%,\s*44px\);/,
+    ".btn-sm::after must expand width to max(100%, 44px)",
+  );
+  assert.match(
+    btnSmAfter[1],
+    /height:\s*max\(100%,\s*44px\);/,
+    ".btn-sm::after must expand height to max(100%, 44px) so tall pills never bleed vertically",
   );
 
-  // Requirement 1: tall 44px compact variants (.btn-wrap, .btn-plain) zero out vertical inset while preserving -2px horizontal inset.
-  const overrideMatch = css.match(
-    /\.btn-sm\.btn-wrap::after\s*,\s*\.btn-sm\.btn-plain::after\s*\{([^}]*)\}/,
-  );
-  assert.ok(
-    overrideMatch,
-    "index.css must define .btn-sm.btn-wrap::after, .btn-sm.btn-plain::after override",
-  );
+  // Tall .btn-wrap buttons disable ::after expansion altogether.
   assert.match(
-    overrideMatch[1],
-    /inset:\s*0(?:px)?\s+-2px;/,
-    `Expected .btn-sm.btn-wrap::after and .btn-sm.btn-plain::after to set 'inset: 0 -2px;', got: ${overrideMatch[1].trim()}`,
+    css,
+    /\.btn-wrap::after\s*\{[\s\S]*?content:\s*none;/,
+    ".btn-wrap::after must disable pseudo-element expansion with content: none",
+  );
+
+  // CSS safety net: wrapping containers with plain .btn-sm enforce at least 12px row-gap.
+  assert.match(
+    css,
+    /\.flex-wrap:has\(>\s*\.btn-sm:not\(\.btn-wrap\)\)\s*\{[\s\S]*?row-gap:\s*12px;/,
+    "index.css must enforce row-gap: 12px for wrapping plain .btn-sm containers",
   );
 });
 
@@ -145,12 +152,12 @@ test("all six wrapping plain .btn-sm containers enforce gap-x-2 gap-y-3 (12px ve
   }
 });
 
-test("tall .btn-sm.btn-wrap containers in Requests.tsx and ChatQuotaWidget.tsx preserve compact gap-2", () => {
-  const requestsSrc = readSrc("pages/Requests.tsx");
+test("tall .btn-sm.btn-wrap containers in RequestRow.tsx and ChatQuotaWidget.tsx preserve compact gap-2", () => {
+  const requestRowSrc = readSrc("components/RequestRow.tsx");
   assert.match(
-    requestsSrc,
-    /<div className="flex flex-wrap items-center justify-between gap-2">\s*<div className="flex flex-wrap items-center gap-2">/,
-    "Requests.tsx .btn-sm.btn-wrap action rows should keep compact gap-2 spacing",
+    requestRowSrc,
+    /<div className="flex flex-wrap items-center gap-2 pt-1">[\s\S]{0,900}btn btn-sm btn-gray btn-wrap/,
+    "RequestRow.tsx .btn-sm.btn-wrap secondary action row should keep compact gap-2 spacing",
   );
 
   const chatQuotaSrc = readSrc("components/chat/ChatQuotaWidget.tsx");

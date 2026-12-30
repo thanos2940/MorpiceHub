@@ -225,8 +225,8 @@ def test_get_my_subtitles_refreshes_stale_rows_concurrently(as_viewer, viewer, d
     assert res.status_code == 200
     assert peak_in_flight >= 2
     assert peak_in_flight <= subtitles._OMNISUB_READ_CONCURRENCY
-    # 1 commit for refresh_many + 1 commit for mark_seen (vs 5 if per-row commit).
-    assert commits[0] == 2
+    # 1 commit for refresh_many; conditional mark_seen skips committing when 0 rows are unseen.
+    assert commits[0] == 1
     assert elapsed < 4 * delay * 0.85
 
 

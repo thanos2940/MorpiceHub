@@ -311,6 +311,22 @@ test("useSmoothReveal resets reveal state on in-place retry via resetKey or text
     assert.equal(hook.current.shown, "");
     assert.equal(hook.current.revealing, true);
 
+    // Suffix strip (e.g. stripping "[Options: A | B]" off the end of streamed text)
+    // clamps shown to the shorter prefix instead of wiping the reply back to "".
+    const withOptions = "Here is the answer! [Options: A | B]";
+    hook.rerender({ text: withOptions, streaming: true, options: { stopped: false, resetKey: 3 } });
+    for (let t = 50; t <= 500; t += 50) {
+      env.stepFrame(t);
+      hook.rerender({ text: withOptions, streaming: true, options: { stopped: false, resetKey: 3 } });
+    }
+    assert.equal(hook.current.shown, withOptions);
+    hook.rerender({
+      text: "Here is the answer!",
+      streaming: true,
+      options: { stopped: false, resetKey: 3 },
+    });
+    assert.equal(hook.current.shown, "Here is the answer!");
+
     hook.unmount();
   } finally {
     env.restore();

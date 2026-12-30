@@ -503,7 +503,14 @@ def diagnose(
     arr_verdict = diagnose_arr_record(arr_record)
     torrent_verdict = diagnose_torrent(torrent)
 
-    if arr_verdict is not None:
+    if arr_verdict is not None and torrent_verdict is not None:
+        if reason_severity(torrent_verdict[0]) < reason_severity(arr_verdict[0]):
+            verdict = torrent_verdict
+            source = _SOURCE_TORRENT
+        else:
+            verdict = arr_verdict
+            source = _SOURCE_ARR
+    elif arr_verdict is not None:
         verdict = arr_verdict
         source = _SOURCE_ARR
     elif torrent_verdict is not None:
