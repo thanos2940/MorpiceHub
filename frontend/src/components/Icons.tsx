@@ -244,6 +244,15 @@ export const Spinner = ({ className }: Props) => (
   </svg>
 );
 
+/** Compact three-dot breathing wave indicator echoing the warm dot aesthetic. */
+export const PulseDots = ({ className }: Props) => (
+  <span className={`pulse-dots ${className ?? ""}`.trim()} aria-hidden="true">
+    <span />
+    <span />
+    <span />
+  </span>
+);
+
 export const DownloadIcon = (p: Props) => (
   <Svg {...p}>
     <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />

@@ -15,7 +15,8 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
-from sqlmodel import Session, col, desc, select
+from sqlalchemy import update
+from sqlmodel import Session, col, delete, desc, select
 
 from app import subtitles
 from app.agent.gemini import breaker, gemini
@@ -832,22 +833,26 @@ def delete_conversation(
     user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
 ) -> dict:
-    conversation = session.get(Conversation, conversation_id)
-    if conversation is None or conversation.user_id != user.id:
+    exists = session.exec(
+        select(col(Conversation.id)).where(
+            col(Conversation.id) == conversation_id,
+            col(Conversation.user_id) == user.id,
+        )
+    ).first()
+    if exists is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
 
-    for escalation in session.exec(
-        select(Escalation).where(Escalation.conversation_id == conversation_id)
-    ).all():
-        escalation.conversation_id = None
-        session.add(escalation)
-
-    for message in session.exec(
-        select(Message).where(Message.conversation_id == conversation_id)
-    ).all():
-        session.delete(message)
-    session.flush()
-    session.delete(conversation)
+    session.exec(
+        update(Escalation)
+        .where(col(Escalation.conversation_id) == conversation_id)
+        .values(conversation_id=None)
+    )
+    session.exec(
+        delete(Message).where(col(Message.conversation_id) == conversation_id)
+    )
+    session.exec(
+        delete(Conversation).where(col(Conversation.id) == conversation_id)
+    )
     session.commit()
     pending.revoke_conversation(conversation_id)
     return {"status": "deleted"}

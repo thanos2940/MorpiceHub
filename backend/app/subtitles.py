@@ -214,21 +214,6 @@ def _extract_normalized_titles(record: dict) -> tuple[str, tuple[str, ...]]:
     return primary, tuple(aliases)
 
 
-def _local_match_rank(record: dict, wanted: str) -> int | None:
-    """Return local match priority (0=exact title, 1=exact alias/original, 2=partial) or None."""
-    if not wanted:
-        return None
-    primary, aliases = _extract_normalized_titles(record)
-    if primary and primary == wanted:
-        return 0
-    if wanted in aliases:
-        return 1
-    all_names = (primary, *aliases) if primary else aliases
-    if any(wanted in name or name in wanted for name in all_names):
-        return 2
-    return None
-
-
 @dataclass(slots=True, frozen=True)
 class _IndexedLibraryEntry:
     idx: int
@@ -1486,16 +1471,6 @@ async def _notify_many(
     await asyncio.gather(*(_send_one(item) for item in prepared))
 
 
-async def _notify(session: Session | None, row: SubtitleRequest) -> None:
-    """Tell the requester, once the request — or its whole batch — has finished."""
-    await _notify_many(session, [row], [])
-
-
-async def _maybe_progress_push(session: Session | None, row: SubtitleRequest) -> None:
-    """While the daily quota holds the rest back, say once a day how far it got."""
-    await _notify_many(session, [], [row])
-
-
 async def _refresh_plex_many(
     session: Session | None,
     pending: list[tuple[SubtitleRequest, list[dict]]],
@@ -1640,10 +1615,6 @@ async def _refresh_plex_many(
             row_ids,
             refresh_outcome.aborted_by,
         )
-
-
-async def _refresh_plex(session: Session | None, row: SubtitleRequest, episodes: list[dict]) -> None:
-    await _refresh_plex_many(session, [(row, episodes)])
 
 
 @dataclass(frozen=True)
@@ -2175,9 +2146,9 @@ def public_group(
         "unseen": unseen,
         "episodes": public_episodes,
         "created_at": ensure_utc(lead.created_at).isoformat(),
-        "updated_at": ensure_utc(max(r.updated_at for r in rows)).isoformat(),
+        "updated_at": max(ensure_utc(r.updated_at) for r in rows).isoformat(),
         "completed_at": (
-            ensure_utc(max(finished)).isoformat() if finished and not is_active else None
+            max(ensure_utc(dt) for dt in finished).isoformat() if finished and not is_active else None
         ),
     }
 

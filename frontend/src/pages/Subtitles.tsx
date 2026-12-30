@@ -34,7 +34,6 @@ import {
   AlertIcon,
   ChatIcon,
   CheckIcon,
-  ChevronRight,
   ClockIcon,
   MoreHorizontalIcon,
   RefreshIcon,
@@ -76,6 +75,7 @@ import {
 import { PullToRefresh } from "../components/PullToRefresh";
 import { useLiveAnnouncer } from "../components/LiveAnnouncer";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
+import { haptic } from "../utils/haptics";
 import type { ToastDiagnostic } from "../components/Toast";
 import { useToast } from "../components/ToastProvider";
 
@@ -1371,48 +1371,46 @@ export default function SubtitlesPage() {
                       onRetry={() => void fetchRecent(true)}
                     />
                   )}
-                  <ul className="group-list">
+                  <ScrollFadeStrip
+                    data-no-tab-swipe=""
+                    scrollClassName="snap-x snap-mandatory gap-2.5 pb-1.5"
+                  >
                     {recentItems.map((item) => (
-                      <li key={item.key}>
-                        <button
-                          ref={(el) => {
-                            if (el) candidateButtonRefs.current.set(item.key, el);
-                            else candidateButtonRefs.current.delete(item.key);
-                          }}
-                          type="button"
-                          {...recentOfflineGuard.getActionProps()}
-                          onMouseEnter={offline ? undefined : prefetchSubtitlePicker}
-                          onFocus={offline ? undefined : prefetchSubtitlePicker}
-                          onClick={() => chooseFromUi(item)}
-                          className={
-                            offline
-                              ? "row cursor-not-allowed gap-3.5 py-2.5 opacity-50"
-                              : "row row-press gap-3.5 py-2.5"
-                          }
-                        >
-                          <Poster src={item.poster} className="h-14 w-9 rounded-md" />
-                          <span className="min-w-0 flex-1">
-                            <span className="line-clamp-1 text-body font-medium text-label">
-                              {item.title}
-                            </span>
-                            <span className="block text-footnote text-label-2">
-                              {[
-                                item.year,
-                                item.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show"),
-                              ]
-                                .filter(Boolean)
-                                .join(" · ")}
-                            </span>
-                          </span>
-                          <ChevronRight
-                            className={`h-5 w-5 shrink-0 text-label-3 ${
-                              offline ? "opacity-40" : ""
-                            }`}
+                      <button
+                        key={item.key}
+                        ref={(el) => {
+                          if (el) candidateButtonRefs.current.set(item.key, el);
+                          else candidateButtonRefs.current.delete(item.key);
+                        }}
+                        type="button"
+                        {...recentOfflineGuard.getActionProps()}
+                        onMouseEnter={offline ? undefined : prefetchSubtitlePicker}
+                        onFocus={offline ? undefined : prefetchSubtitlePicker}
+                        onClick={() => chooseFromUi(item)}
+                        className={`card-interactive group w-[118px] shrink-0 snap-start rounded-[14px] bg-surface p-2 text-left sm:w-[132px] ${
+                          offline ? "cursor-not-allowed opacity-50" : "active:scale-[0.97]"
+                        }`}
+                      >
+                        <div className="overflow-hidden rounded-[9px]">
+                          <Poster
+                            src={item.poster}
+                            className="aspect-[2/3] w-full rounded-[9px] transition-transform duration-300 ease-smooth group-hover:scale-[1.03]"
                           />
-                        </button>
-                      </li>
+                        </div>
+                        <span className="mt-2 line-clamp-1 block text-footnote font-medium text-label">
+                          {item.title}
+                        </span>
+                        <span className="mt-0.5 block truncate text-caption text-label-2">
+                          {[
+                            item.year,
+                            item.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show"),
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </span>
+                      </button>
                     ))}
-                  </ul>
+                  </ScrollFadeStrip>
                 </div>
               ) : hasRecentMaintenance ? (
                 <ServiceStatusNotice
@@ -1622,7 +1620,10 @@ export default function SubtitlesPage() {
               }
             />
           ) : (
-            <div className="grid grid-cols-1 gap-3.5 sm:gap-4 md:grid-cols-2">
+            <div
+              key={requestFilter}
+              className="grid grid-cols-1 gap-3.5 sm:gap-4 md:grid-cols-2 animate-tab-content-in"
+            >
               {filteredRequests.map((r, index) => (
                 <StaggerItem key={r.batch_id ?? r.id} index={index}>
                   <RequestCard
@@ -1940,9 +1941,16 @@ export const RequestCard = memo(function RequestCard({
   const isHardFailure = isFailure && request.status !== "partial";
 
   return (
-    <article className="flex h-full flex-col rounded-card bg-surface p-4 transition-colors duration-200 hover:bg-surface-2 sm:p-5">
+    <article
+      className={`card-interactive group flex h-full flex-col rounded-card bg-surface p-4 sm:p-5 ${
+        working && !offline ? "ring-1 ring-inset ring-accent/25" : ""
+      }`}
+    >
       <div className="flex gap-3.5">
-        <Poster src={request.poster} className="h-24 w-16 rounded-[10px]" />
+        <Poster
+          src={request.poster}
+          className="h-24 w-16 rounded-[10px] transition-transform duration-300 ease-smooth group-hover:scale-[1.03]"
+        />
         <div className="min-w-0 flex-1">
           <h3 className="line-clamp-2 text-body font-semibold text-label" title={request.title}>
             {request.title}
@@ -2023,73 +2031,89 @@ export const RequestCard = memo(function RequestCard({
         request.media_type === "show" &&
         request.episodes.length > 0 && (() => {
           const shouldCollapse = request.episodes.length > 6;
-          const visibleEpisodes =
-            shouldCollapse && !episodesExpanded
-              ? request.episodes.slice(0, 6)
-              : request.episodes;
+          const primaryEpisodes = shouldCollapse
+            ? request.episodes.slice(0, 6)
+            : request.episodes;
+          const overflowEpisodes = shouldCollapse ? request.episodes.slice(6) : [];
+          const renderEpisodeTag = (e: SubtitleRequestItem["episodes"][number], i: number) => {
+            const epProgress =
+              e.progress != null && e.progress > 0 && e.progress < 100
+                ? ` ${Math.round(e.progress)}%`
+                : "";
+            const stateSummary = [
+              t(`subtitles.state.${e.state}`, { defaultValue: e.state }),
+              e.queue_position ? t("subtitles.queuePosition", { n: e.queue_position }) : "",
+              e.error ?? (e.detail ? t(`subtitles.reason.${e.detail}`, { defaultValue: e.detail }) : ""),
+            ]
+              .filter(Boolean)
+              .join(" · ");
+            const state = e.state as string;
+            const isDoneState =
+              state === "available" || state === "completed" || state === "complete";
+            const isWorkingState =
+              state === "in_progress" ||
+              state === "extracting" ||
+              state === "translating";
+            const isWaitingState =
+              state === "queued" ||
+              state === "requestable" ||
+              state === "paused" ||
+              state === "partial";
+            const isFailedState =
+              state === "unavailable" || state === "failed" || state === "errored";
+            return (
+              <span
+                key={`${e.season}-${e.episode}-${i}`}
+                title={stateSummary}
+                className={`tag font-mono ${TONE[e.state] ?? QUIET_TONE}`}
+              >
+                {isDoneState ? (
+                  <CheckIcon className="h-3 w-3 shrink-0 [stroke-width:2.6]" />
+                ) : isWorkingState ? (
+                  <Spinner className="h-3 w-3 shrink-0" />
+                ) : isWaitingState ? (
+                  <ClockIcon className="h-3 w-3 shrink-0 [stroke-width:2.2]" />
+                ) : isFailedState ? (
+                  <AlertIcon className="h-3 w-3 shrink-0 [stroke-width:2.2]" />
+                ) : (
+                  <XIcon className="h-3 w-3 shrink-0 opacity-75 [stroke-width:2.2]" />
+                )}
+                <span>{(episodeLabel(e) ?? "—") + epProgress}</span>
+                <span className="sr-only"> — {stateSummary}</span>
+              </span>
+            );
+          };
           return (
             <div className="mt-3 border-t border-sep pt-3">
               <div className="flex flex-wrap gap-1.5">
-                {visibleEpisodes.map((e, i) => {
-                  const epProgress =
-                    e.progress != null && e.progress > 0 && e.progress < 100
-                      ? ` ${Math.round(e.progress)}%`
-                      : "";
-                  const stateSummary = [
-                    t(`subtitles.state.${e.state}`, { defaultValue: e.state }),
-                    e.queue_position ? t("subtitles.queuePosition", { n: e.queue_position }) : "",
-                    e.error ?? (e.detail ? t(`subtitles.reason.${e.detail}`, { defaultValue: e.detail }) : ""),
-                  ]
-                    .filter(Boolean)
-                    .join(" · ");
-                  const state = e.state as string;
-                  const isDoneState =
-                    state === "available" || state === "completed" || state === "complete";
-                  const isWorkingState =
-                    state === "in_progress" ||
-                    state === "extracting" ||
-                    state === "translating";
-                  const isWaitingState =
-                    state === "queued" ||
-                    state === "requestable" ||
-                    state === "paused" ||
-                    state === "partial";
-                  const isFailedState =
-                    state === "unavailable" || state === "failed" || state === "errored";
-                  return (
-                    <span
-                      key={`${e.season}-${e.episode}-${i}`}
-                      title={stateSummary}
-                      className={`tag font-mono ${TONE[e.state] ?? QUIET_TONE}`}
-                    >
-                      {isDoneState ? (
-                        <CheckIcon className="h-3 w-3 shrink-0 [stroke-width:2.6]" />
-                      ) : isWorkingState ? (
-                        <Spinner className="h-3 w-3 shrink-0" />
-                      ) : isWaitingState ? (
-                        <ClockIcon className="h-3 w-3 shrink-0 [stroke-width:2.2]" />
-                      ) : isFailedState ? (
-                        <AlertIcon className="h-3 w-3 shrink-0 [stroke-width:2.2]" />
-                      ) : (
-                        <XIcon className="h-3 w-3 shrink-0 opacity-75 [stroke-width:2.2]" />
-                      )}
-                      <span>{(episodeLabel(e) ?? "—") + epProgress}</span>
-                      <span className="sr-only"> — {stateSummary}</span>
-                    </span>
-                  );
-                })}
+                {primaryEpisodes.map((e, i) => renderEpisodeTag(e, i))}
               </div>
               {shouldCollapse && (
-                <button
-                  type="button"
-                  aria-expanded={episodesExpanded}
-                  onClick={() => setEpisodesExpanded((prev) => !prev)}
-                  className="btn btn-sm btn-gray btn-wrap mt-2.5 px-3.5 text-footnote"
-                >
-                  {episodesExpanded
-                    ? t("subtitles.showLessEpisodes")
-                    : t("subtitles.showAllEpisodes", { count: request.episodes.length })}
-                </button>
+                <>
+                  <div
+                    className="disclosure-panel"
+                    data-open={episodesExpanded ? "true" : "false"}
+                  >
+                    <div>
+                      <div className="flex flex-wrap gap-1.5 pt-1.5">
+                        {overflowEpisodes.map((e, i) => renderEpisodeTag(e, i + 6))}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    aria-expanded={episodesExpanded}
+                    onClick={() => {
+                      haptic();
+                      setEpisodesExpanded((prev) => !prev);
+                    }}
+                    className="btn btn-sm btn-gray btn-wrap mt-2.5 px-3.5 text-footnote"
+                  >
+                    {episodesExpanded
+                      ? t("subtitles.showLessEpisodes")
+                      : t("subtitles.showAllEpisodes", { count: request.episodes.length })}
+                  </button>
+                </>
               )}
             </div>
           );

@@ -20,6 +20,7 @@ import { ScrollFadeStrip } from "../../components/ScrollFadeStrip";
 import { ServiceStatusNotice, resolveStatusBanner } from "../../components/ServiceStatusNotice";
 import { SearchRowsSkeleton } from "../../components/MediaSkeletons";
 import { RowsSkeleton } from "../../components/RowsSkeleton";
+import { haptic } from "../../utils/haptics";
 import {
   StateBadge,
   WAITING_TONE,
@@ -52,7 +53,10 @@ const SeasonRow = memo(function SeasonRow({
           role="checkbox"
           aria-checked={checked}
           aria-label={t("subtitles.season", { season: season.season })}
-          onClick={() => onToggle(season.season)}
+          onClick={() => {
+            haptic();
+            onToggle(season.season);
+          }}
           className="flex h-12 w-12 shrink-0 items-center justify-center pl-2"
         >
           <span
@@ -61,7 +65,7 @@ const SeasonRow = memo(function SeasonRow({
               checked ? "bg-accent text-accent-on" : "ring-[1.5px] ring-inset ring-label-3",
             ].join(" ")}
           >
-            {checked && <CheckIcon className="h-3.5 w-3.5 [stroke-width:3]" />}
+            {checked && <CheckIcon className="h-3.5 w-3.5 [stroke-width:3] animate-pop-in" />}
           </span>
         </button>
       )}
@@ -70,19 +74,21 @@ const SeasonRow = memo(function SeasonRow({
         onClick={() => onOpen(season.season)}
         className={`row row-press flex-1 ${selectable ? "pl-1" : ""}`}
       >
-        <span className="block min-w-0 flex-1">
-          <span className="block text-body text-label">
-            {t("subtitles.season", { season: season.season })}
+        <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1.5 sm:flex-nowrap">
+          <span className="block min-w-0 flex-1">
+            <span className="block text-body text-label">
+              {t("subtitles.season", { season: season.season })}
+            </span>
+            <span className="mt-0.5 block text-footnote text-label-2">
+              {t("subtitles.seasonHave", { have: season.with_subtitle, downloaded: season.downloaded })}
+            </span>
           </span>
-          <span className="mt-0.5 block text-footnote text-label-2">
-            {t("subtitles.seasonHave", { have: season.with_subtitle, downloaded: season.downloaded })}
-          </span>
+          {missing > 0 ? (
+            <span className={`tag shrink-0 ${WAITING_TONE}`}>{t("subtitles.seasonMissing", { count: missing })}</span>
+          ) : (
+            <StateBadge state="available" />
+          )}
         </span>
-        {missing > 0 ? (
-          <span className={`tag ${WAITING_TONE}`}>{t("subtitles.seasonMissing", { count: missing })}</span>
-        ) : (
-          <StateBadge state="available" />
-        )}
         <ChevronRight className="h-5 w-5 shrink-0 text-label-3" />
       </button>
     </li>
@@ -135,25 +141,27 @@ const EpisodeRow = memo(function EpisodeRow({
             checked ? "bg-accent text-accent-on" : "ring-[1.5px] ring-inset ring-label-3",
           ].join(" ")}
         >
-          {checked && <CheckIcon className="h-3.5 w-3.5 [stroke-width:3]" />}
+          {checked && <CheckIcon className="h-3.5 w-3.5 [stroke-width:3] animate-pop-in" />}
         </span>
       )}
-      <span className="block min-w-0 flex-1">
-        {label && (
-          <span className={`block font-mono text-footnote ${deemphasized ? "text-label-3" : "text-label-2"}`}>
-            {label}
+      <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1.5 sm:flex-nowrap">
+        <span className="block min-w-0 flex-1">
+          {label && (
+            <span className={`block font-mono text-footnote ${deemphasized ? "text-label-3" : "text-label-2"}`}>
+              {label}
+            </span>
+          )}
+          <span className={`block truncate text-body ${deemphasized ? "text-label-2" : "text-label"}`}>
+            {episode.title}
           </span>
-        )}
-        <span className={`block truncate text-body ${deemphasized ? "text-label-2" : "text-label"}`}>
-          {episode.title}
+          {note && (
+            <span className={`mt-0.5 block text-footnote ${deemphasized ? "text-label-3" : "text-label-2"}`}>
+              {note}
+            </span>
+          )}
         </span>
-        {note && (
-          <span className={`mt-0.5 block text-footnote ${deemphasized ? "text-label-3" : "text-label-2"}`}>
-            {note}
-          </span>
-        )}
+        <StateBadge state={episode.state} />
       </span>
-      <StateBadge state={episode.state} />
     </>
   );
 
@@ -165,7 +173,10 @@ const EpisodeRow = memo(function EpisodeRow({
           role="checkbox"
           aria-checked={checked}
           onClick={() => {
-            if (episode.episode != null) onToggle(episode.episode);
+            if (episode.episode != null) {
+              haptic();
+              onToggle(episode.episode);
+            }
           }}
           className="row row-press"
         >
@@ -447,7 +458,7 @@ export default function SubtitleLibraryPicker({
             </ScrollFadeStrip>
           )}
 
-          <div className="mt-2">
+          <div key={String(scope)} className="mt-2 animate-tab-content-in">
             {lookupLoading ? (
               <RowsSkeleton count={4} />
             ) : lookup ? (
