@@ -225,8 +225,8 @@ def test_get_my_subtitles_refreshes_stale_rows_concurrently(as_viewer, viewer, d
     assert res.status_code == 200
     assert peak_in_flight >= 2
     assert peak_in_flight <= subtitles._OMNISUB_READ_CONCURRENCY
-    # 1 commit for refresh_many + 1 commit for mark_seen (vs 5 if per-row commit).
-    assert commits[0] == 2
+    # 1 commit for refresh_many; conditional mark_seen skips committing when 0 rows are unseen.
+    assert commits[0] == 1
     assert elapsed < 4 * delay * 0.85
 
 
@@ -365,7 +365,7 @@ async def test_plex_episode_keys_caches_all_leaves_and_refreshes_concurrently(
     ]
 
     t0 = time.monotonic()
-    await subtitles._refresh_plex(db, row, episodes)
+    await subtitles._refresh_plex_many(db, [(row, episodes)])
     elapsed = time.monotonic() - t0
 
     assert all_leaves_calls == 1, f"Expected 1 allLeaves fetch, got {all_leaves_calls}"

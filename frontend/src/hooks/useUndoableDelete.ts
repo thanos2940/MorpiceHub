@@ -1,11 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 
-import {
-  UndoCoordinator,
-  useUndoCoordinator,
-  type UndoScopeHandlers,
-} from "../components/ToastProvider";
+import { useUndoCoordinatorBridge } from "../components/ToastProvider";
 import { UNDO_DELETE_DURATION_MS } from "../utils/undo";
+import { UndoCoordinator, type UndoScopeHandlers } from "../utils/undoCoordinator";
 
 export interface PendingUndoableDelete<TKey extends string | number, TPayload> {
   key: TKey;
@@ -75,15 +72,21 @@ export function useUndoableDelete<TKey extends string | number, TPayload>({
   onCommitError,
   onFlush,
 }: UseUndoableDeleteOptions<TPayload>): UseUndoableDeleteResult<TKey, TPayload> {
-  const rootCoordinator = useUndoCoordinator();
-  const isRootScoped = Boolean(rootCoordinator && scope);
+  const undoBridge = useUndoCoordinatorBridge();
+  const isRootScoped = Boolean(undoBridge && scope);
 
   const localCoordinatorRef = useRef<UndoCoordinator | null>(null);
-  if (!isRootScoped && !localCoordinatorRef.current) {
-    localCoordinatorRef.current = new UndoCoordinator();
+  let coordinator: UndoCoordinator;
+  if (isRootScoped) {
+    coordinator =
+      undoBridge!.get<UndoCoordinator>() ??
+      undoBridge!.register(new UndoCoordinator());
+  } else {
+    if (!localCoordinatorRef.current) {
+      localCoordinatorRef.current = new UndoCoordinator();
+    }
+    coordinator = localCoordinatorRef.current;
   }
-
-  const coordinator = (isRootScoped ? rootCoordinator : localCoordinatorRef.current)!;
   const resolvedScope = isRootScoped ? scope! : LOCAL_SCOPE;
 
   const durationMsRef = useRef(durationMs);
