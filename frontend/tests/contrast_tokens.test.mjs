@@ -646,12 +646,12 @@ test("Requests.tsx Remove from Watchlist button hover:text-danger-text meets WCA
     `expected Remove from Watchlist hover:text-danger-text on hovered card >= 4.96, got ${contrastHoveredCard.toFixed(2)}`,
   );
 
-  const requestsSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Requests.tsx"), "utf8");
+  const requestsSrc = fs.readFileSync(path.join(frontendDir, "src/components/RequestRow.tsx"), "utf8");
   const removeBtnMatch =
     /aria-label=\{\`\$\{t\("requests\.removeFromWatchlist"\)\} — \$\{item\.title\}\`\}\s+className="([^"]+)"/.exec(
       requestsSrc,
     );
-  assert.ok(removeBtnMatch, "Expected Remove from Watchlist button in Requests.tsx");
+  assert.ok(removeBtnMatch, "Expected Remove from Watchlist button in RequestRow.tsx");
   assert.match(removeBtnMatch[1], /\bbtn-gray\b/);
   assert.match(removeBtnMatch[1], /\bhover:text-danger-text\b/);
   assert.doesNotMatch(
