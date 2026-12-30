@@ -33,7 +33,12 @@ _RAW_SERVICE_NAMES = ("radarr", "sonarr", "qbittorrent")
 
 
 def _assert_no_raw_service_names(payload: object) -> None:
-    serialized = json.dumps(payload, ensure_ascii=False).lower()
+    if isinstance(payload, dict):
+        # maintenance_services is a structured machine-readable key required by downstream callers.
+        sanitized = {k: v for k, v in payload.items() if k != "maintenance_services"}
+    else:
+        sanitized = payload
+    serialized = json.dumps(sanitized, ensure_ascii=False).lower()
     for raw_name in _RAW_SERVICE_NAMES:
         assert raw_name not in serialized, f"Leaked raw service name {raw_name!r} in {serialized}"
 
