@@ -1795,11 +1795,21 @@ async def get_my_requests(
             # Also include user-filtered Radarr/Sonarr queue records not already
             # matched by an audit or qBittorrent download (e.g. watchlist-only
             # items currently importing or stuck in *arr queues).
+            # Rank records by severity before deduplicating so a stuck episode
+            # of a season pack is never hidden behind a healthy sibling record.
+            from app.integrations.download_health import reason_severity as _reason_severity
+
             for q_media_type, q_records in (
                 ("movie", user_radarr_queue),
                 ("show", user_sonarr_queue),
             ):
-                for q_rec in q_records:
+                ranked_records = sorted(
+                    q_records,
+                    key=lambda rec: _reason_severity(
+                        (diagnose_arr_record(rec) or (None, None))[0]
+                    ),
+                )
+                for q_rec in ranked_records:
                     if q_media_type == "movie":
                         q_meta = q_rec.get("movie") or {}
                         q_title = q_meta.get("title") or q_rec.get("title") or ""
@@ -3247,6 +3257,79 @@ async def cancel_request(
             error_code="request_not_found",
             detail="Download not found.",
         )
+
+    # If the request was a direct Arr queue item (radarr-q-<id> / sonarr-q-<id>)
+    if request_id.startswith(("radarr-q-", "sonarr-q-")):
+        is_radarr_q = request_id.startswith("radarr-q-")
+        service_name = "radarr" if is_radarr_q else "sonarr"
+        client = radarr if is_radarr_q else sonarr
+        raw_qid = request_id.removeprefix("radarr-q-" if is_radarr_q else "sonarr-q-").strip()
+        if not raw_qid.isdigit():
+            raise StructuredHTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                error_code="invalid_request_id",
+                detail="Invalid queue item ID.",
+            )
+        queue_id = int(raw_qid)
+        if not client.configured:
+            raise StructuredHTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                error_code="service_not_configured",
+                detail=f"{service_name.capitalize()} is not configured.",
+            )
+        try:
+            queue_records = await client.get_queue()
+            target_rec = next(
+                (r for r in queue_records if isinstance(r, dict) and r.get("id") == queue_id),
+                None,
+            )
+            if target_rec is None:
+                return {
+                    "ok": True,
+                    "status": "cancelled",
+                    "message_key": "requests.alreadyCancelled",
+                    "message": "Already cancelled",
+                }
+            if not is_admin:
+                meta_obj = (
+                    (target_rec.get("movie") or {})
+                    if is_radarr_q
+                    else (target_rec.get("series") or {})
+                )
+                item_tags = set(meta_obj.get("tags") or [])
+                user_tags = await client.get_user_tag_ids(username)
+                if not (user_tags & item_tags):
+                    raise StructuredHTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        error_code="cancel_forbidden",
+                        detail="You cannot cancel another user's request.",
+                    )
+            deleted = await client.delete_queue_item(
+                queue_id, remove_from_client=True, blocklist=False
+            )
+        except StructuredHTTPException:
+            raise
+        except IntegrationError as exc:
+            raise map_integration_error(
+                exc,
+                fallback_error_code="cancel_failed",
+                fallback_detail=f"Could not cancel {service_name.capitalize()} queue item.",
+                logger=log,
+                log_context=f"Cancel {service_name} queue item {queue_id}",
+            ) from exc
+
+        if not deleted:
+            raise StructuredHTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                error_code="cancel_failed",
+                detail=f"Could not remove item from {service_name.capitalize()} queue.",
+            )
+        return {
+            "ok": True,
+            "status": "cancelled",
+            "message_key": "requests.cancelled",
+            "message": "Cancelled",
+        }
 
     # If the request was a direct download item (dl-<hash>)
     if request_id.startswith("dl-"):

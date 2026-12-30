@@ -141,6 +141,37 @@ class _CookielessJar(http.cookiejar.CookieJar):
 _client: httpx.AsyncClient | None = None
 _client_lock = asyncio.Lock()
 
+# Ambient request deadline propagated across ServiceClient and qBittorrent calls.
+_request_deadline_var: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "_request_deadline_var", default=None
+)
+
+
+def get_active_deadline() -> float | None:
+    """Return the active monotonic request deadline, if one is scoped."""
+    return _request_deadline_var.get()
+
+
+def remaining_deadline(default: float | None = None) -> float | None:
+    """Return remaining seconds until the active deadline, or `default` if unset."""
+    deadline = _request_deadline_var.get()
+    if deadline is None:
+        return default
+    return max(0.0, deadline - time.monotonic())
+
+
+@contextmanager
+def scoped_deadline(seconds: float) -> Iterator[float]:
+    """Scope a shared monotonic deadline, tightening (never extending) any outer deadline."""
+    proposed = time.monotonic() + max(0.01, float(seconds))
+    existing = _request_deadline_var.get()
+    effective = min(existing, proposed) if existing is not None else proposed
+    token = _request_deadline_var.set(effective)
+    try:
+        yield effective
+    finally:
+        _request_deadline_var.reset(token)
+
 # In-memory cache of persisted per-integration maintenance flags.
 _maintenance_flags: dict[str, bool] = {}
 _maintenance_loaded: bool = False
@@ -944,6 +975,11 @@ class ServiceClient:
         record_read_timeout_failure: bool = True,
         **kwargs,
     ) -> httpx.Response:
+        ambient_deadline = _request_deadline_var.get()
+        if ambient_deadline is not None:
+            deadline = (
+                ambient_deadline if deadline is None else min(deadline, ambient_deadline)
+            )
         if deadline is not None and deadline - time.monotonic() <= 0:
             raise httpx.TimeoutException("request deadline exceeded")
 
