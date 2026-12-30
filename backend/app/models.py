@@ -46,6 +46,9 @@ class EscalationStatus(StrEnum):
 
 class User(SQLModel, table=True):
     __tablename__ = "users"
+    __table_args__ = (
+        Index("ix_users_role", "role"),
+    )
 
     id: int | None = Field(default=None, primary_key=True)
 
@@ -75,6 +78,9 @@ class User(SQLModel, table=True):
 
 class Conversation(SQLModel, table=True):
     __tablename__ = "conversations"
+    __table_args__ = (
+        Index("ix_conversations_user_id_updated_at", "user_id", "updated_at"),
+    )
 
     id: int | None = Field(default=None, primary_key=True)
     user_id: int = Field(foreign_key="users.id", index=True)
@@ -118,6 +124,12 @@ class Message(SQLModel, table=True):
 
 class Escalation(SQLModel, table=True):
     __tablename__ = "escalations"
+    __table_args__ = (
+        Index("ix_escalations_conversation_id", "conversation_id"),
+        Index("ix_escalations_user_id_created_at", "user_id", "created_at"),
+        Index("ix_escalations_status_created_at", "status", "created_at"),
+        Index("ix_escalations_created_at", "created_at"),
+    )
 
     id: int | None = Field(default=None, primary_key=True)
     user_id: int = Field(foreign_key="users.id", index=True)
@@ -181,6 +193,9 @@ class RequestAudit(SQLModel, table=True):
 
 class RateLimitEvent(SQLModel, table=True):
     __tablename__ = "rate_limit_events"
+    __table_args__ = (
+        Index("ix_rate_limit_events_user_id_created_at", "user_id", "created_at"),
+    )
 
     id: int | None = Field(default=None, primary_key=True)
     user_id: int = Field(foreign_key="users.id", index=True)
@@ -234,6 +249,20 @@ class SubtitleRequest(SQLModel, table=True):
     """
 
     __tablename__ = "subtitle_requests"
+    __table_args__ = (
+        Index(
+            "ix_subtitle_requests_user_id_created_at_id",
+            "user_id",
+            "created_at",
+            "id",
+        ),
+        Index(
+            "ix_subtitle_requests_user_id_status_seen_at",
+            "user_id",
+            "status",
+            "seen_at",
+        ),
+    )
 
     id: int | None = Field(default=None, primary_key=True)
     user_id: int = Field(foreign_key="users.id", index=True)

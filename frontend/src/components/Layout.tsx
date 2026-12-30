@@ -27,9 +27,12 @@ import {
 import { useAppConfig } from "../appConfig";
 import { useAuth } from "../auth";
 import { usePolling } from "../hooks/usePolling";
+import { PulseProvider, usePulseBadges, usePulseStore } from "../hooks/usePulse";
 import { announceTabReselect } from "../hooks/useTabReselect";
 import {
   TabSwipeLeadingContext,
+  tabsForRole,
+  type TabRoute,
   type TabSwipeLeadingHandler,
 } from "../hooks/tabSwipeShared";
 import { setOwnerNameVariable } from "../i18n";
@@ -45,6 +48,7 @@ import { retryableLazy as lazy } from "../utils/retryableLazy";
 import { scrollElementTo } from "../utils/scroll";
 import { Ambient } from "./Ambient";
 import { Avatar } from "./Avatar";
+import { DetailSlotProvider } from "./DetailSurface";
 import { QuietChunkBoundary } from "./QuietChunkBoundary";
 import { BookIcon, BookmarkIcon, ChatIcon, ShieldIcon, SubtitlesIcon } from "./Icons";
 import type { ReportIssueContext, ReportIssueResult } from "./ReportIssueSheet";
@@ -79,21 +83,40 @@ export function useReportIssue(): ReportIssueController {
   return useContext(ReportIssueContextValue);
 }
 
+export { tabsForRole };
+
 type Tab = {
-  to: string;
-  label: string;
+  to: Exclude<TabRoute, "/account">;
+  labelKey: "nav.chat" | "nav.requests" | "nav.subtitles" | "nav.guides" | "nav.admin";
   end: boolean;
   icon: (props: { className?: string }) => JSX.Element;
 };
 
-export default function Layout({
-  children,
-  prefetchRoute,
-}: {
+/** Every tab but Profile, which draws the user's avatar instead of an icon. */
+const TABS: readonly Tab[] = [
+  { to: "/", icon: ChatIcon, labelKey: "nav.chat", end: true },
+  { to: "/requests", icon: BookmarkIcon, labelKey: "nav.requests", end: false },
+  { to: "/subtitles", icon: SubtitlesIcon, labelKey: "nav.subtitles", end: false },
+  { to: "/guides", icon: BookIcon, labelKey: "nav.guides", end: false },
+  { to: "/admin", icon: ShieldIcon, labelKey: "nav.admin", end: false },
+];
+
+interface LayoutProps {
   children: ReactNode;
   /** Warms a tab's code and primary data on navigation intent or swipe. */
   prefetchRoute?: (path: string, options?: RouteIntentPrefetchOptions) => void;
-}) {
+}
+
+export default function Layout(props: LayoutProps) {
+  const { user, sessionExpired } = useAuth();
+  return (
+    <PulseProvider userId={user?.id} paused={sessionExpired}>
+      <LayoutShell {...props} />
+    </PulseProvider>
+  );
+}
+
+function LayoutShell({ children, prefetchRoute }: LayoutProps) {
   const { t } = useTranslation();
   const { user, sessionExpired } = useAuth();
   const hasStatusBanner = useActiveStatusBanner() !== null;
@@ -165,6 +188,7 @@ export default function Layout({
   // actually exists.
   const [slotNode, setSlotNode] = useState<HTMLElement | null>(null);
   const slotRef = useCallback((node: HTMLDivElement | null) => setSlotNode(node), []);
+  const [detailSlotNode, setDetailSlotNode] = useState<HTMLElement | null>(null);
 
   // Every screen shares one scroller except Chat, which owns its own pinned
   // header, scrolling thread, and pinned composer. Locking `<main>` to
@@ -173,8 +197,10 @@ export default function Layout({
   const section = location.pathname.split("/")[1] ?? "";
   const isChatPane = location.pathname === "/";
   useEffect(() => {
+    // Every pathname, not just every section: a guide opened from the bottom of
+    // the Help list must not start scrolled halfway down.
     mainRef.current?.scrollTo({ top: 0 });
-  }, [section, isChatPane]);
+  }, [location.pathname]);
 
   // Mobile browsers can still nudge window scroll when focusing an input even
   // with overflow hidden on html/body; snap it straight back so the shell stays
@@ -190,16 +216,12 @@ export default function Layout({
   }, []);
 
   const isAdmin = user?.role === "admin";
-  const unseenSubtitles = useUnseenSubtitles(Boolean(user?.id), section, sessionExpired);
-  const adminAttentionCount = useAdminAttentionCount(
-    Boolean(user?.id) && isAdmin,
-    section,
-    sessionExpired,
-  );
-  const badges: Record<string, number> = {
-    "/subtitles": section === "subtitles" ? 0 : unseenSubtitles,
-    "/admin": isAdmin ? adminAttentionCount : 0,
+  const badges: Partial<Record<TabRoute, number>> = {
+    "/subtitles": useSubtitlesBadge(section),
+    "/admin": useAdminBadge(isAdmin, section),
   };
+  const badgeLabel = (to: TabRoute, count: number) =>
+    to === "/admin" ? t("admin.tabBadge", { count }) : t("subtitles.tabBadge", { count });
 
   // Keep this device's notification subscription filed under whoever is
   // signed in on it now, and self-heal after SW updates or app resumes.
@@ -264,22 +286,17 @@ export default function Layout({
     return () => navigator.serviceWorker.removeEventListener("message", onMessage);
   }, [navigate]);
 
-  // Five tabs at most, as on iOS. Server and Admin are owner-only and rare,
-  // so on phones they live one level down, under Profile.
-  const tabs: Tab[] = [
-    { to: "/", icon: ChatIcon, label: t("nav.chat"), end: true },
-    { to: "/requests", icon: BookmarkIcon, label: t("nav.requests"), end: false },
-    { to: "/subtitles", icon: SubtitlesIcon, label: t("nav.subtitles"), end: false },
-    { to: "/guides", icon: BookIcon, label: t("nav.guides"), end: false },
-  ];
-  const sidebarLinks: Tab[] = [
-    ...tabs,
-    ...(isAdmin ? [{ to: "/admin", icon: ShieldIcon, label: t("nav.admin"), end: false }] : []),
-  ];
+  // Five tabs at most, as on iOS, Profile always last. The role comes from the
+  // cached user on the first paint, so the bar does not change under a thumb.
+  const tabRoutes = tabsForRole(user?.role);
+  const tabs = TABS.filter((tab) => tabRoutes.includes(tab.to));
+  // The sidebar has room to keep Help for the owner as well.
+  const sidebarLinks = isAdmin ? [...tabs, ...TABS.filter((tab) => tab.to === "/guides")] : tabs;
 
-  const matches = (tab: { to: string; end: boolean }) =>
+  const matches = (tab: Tab) =>
     tab.end ? location.pathname === tab.to : location.pathname.startsWith(tab.to);
-  const accountActive = ["/account", "/status", "/admin"].some((p) =>
+  // Help sits under Profile for the owner, who has no Help tab.
+  const accountActive = (isAdmin ? ["/account", "/guides"] : ["/account"]).some((p) =>
     location.pathname.startsWith(p),
   );
   const activeIndex = accountActive ? tabs.length : tabs.findIndex(matches);
@@ -294,15 +311,10 @@ export default function Layout({
   }
   const mobileTabCount = tabs.length + 1;
 
-  // Swiping between tabs follows the tab bar's order, Profile last. Only on a
-  // tab's own first screen: deeper screens (a guide, Admin) keep their drags.
+  // Swiping between tabs follows the tab bar's order. Only on a tab's own
+  // first screen: deeper screens (a guide) keep their drags.
   const mobilePillRef = useRef<HTMLSpanElement>(null);
   const swipeLeadingRef = useRef<TabSwipeLeadingHandler | null>(null);
-  const swipeRoutes = useMemo(
-    () => [...tabs.map((tab) => tab.to), "/account"],
-    // The routes are fixed; only their labels follow the language.
-    [],
-  );
   const hoverPrefetchRef = useRef<HoverPrefetchController | null>(null);
   useEffect(() => () => hoverPrefetchRef.current?.cancel(), []);
 
@@ -337,19 +349,20 @@ export default function Layout({
     },
   });
 
+  const swipeIndex = tabRoutes.findIndex((to) => to === location.pathname);
   const swipeStateRef = useRef({
-    routes: swipeRoutes,
-    index: swipeRoutes.indexOf(location.pathname),
+    routes: tabRoutes,
+    index: swipeIndex,
     navigate,
     prefetch: triggerPrefetch,
   });
   swipeStateRef.current = {
-    routes: swipeRoutes,
-    index: swipeRoutes.indexOf(location.pathname),
+    routes: tabRoutes,
+    index: swipeIndex,
     navigate,
     prefetch: triggerPrefetch,
   };
-  const swipeEnabled = swipeStateRef.current.index >= 0;
+  const swipeEnabled = swipeIndex >= 0;
   const tabSwipeTouchAction = swipeEnabled && isTouchDevice() ? "touch-pan-y lg:touch-auto" : "";
 
   useEffect(() => {
@@ -461,7 +474,7 @@ export default function Layout({
               }}
             />
             <ul className="relative z-10 space-y-0.5">
-              {sidebarLinks.map(({ to, icon: Icon, label, end }) => (
+              {sidebarLinks.map(({ to, icon: Icon, labelKey, end }) => (
                 <li key={to}>
                   <NavLink
                     to={to}
@@ -482,17 +495,8 @@ export default function Layout({
                             isActive ? "scale-105 text-accent-text [stroke-width:2.1]" : ""
                           }`}
                         />
-                        <span className="flex-1">{label}</span>
-                        {(badges[to] ?? 0) > 0 && (
-                          <CountBadge
-                            count={badges[to]}
-                            label={
-                              to === "/admin"
-                                ? t("admin.tabBadge", { count: badges[to] })
-                                : t("subtitles.tabBadge", { count: badges[to] })
-                            }
-                          />
-                        )}
+                        <span className="flex-1">{t(labelKey)}</span>
+                        <TabBadge count={badges[to]} label={badgeLabel} to={to} />
                       </>
                     )}
                   </NavLink>
@@ -548,7 +552,9 @@ export default function Layout({
         >
           <ReportIssueContextValue.Provider value={reportIssueController}>
             <TabSwipeLeadingContext.Provider value={swipeLeadingRef}>
-              <SidebarSlotProvider value={slotNode}>{children}</SidebarSlotProvider>
+              <SidebarSlotProvider value={slotNode}>
+                <DetailSlotProvider value={detailSlotNode}>{children}</DetailSlotProvider>
+              </SidebarSlotProvider>
             </TabSwipeLeadingContext.Provider>
           </ReportIssueContextValue.Provider>
         </main>
@@ -580,7 +586,7 @@ export default function Layout({
                 }}
               />
             </span>
-            {tabs.map(({ to, icon: Icon, label, end }, index) => {
+            {tabs.map(({ to, icon: Icon, labelKey, end }, index) => {
               const active = index === activeIndex;
               return (
                 <NavLink
@@ -595,16 +601,15 @@ export default function Layout({
                 >
                   <span className="relative">
                     <Icon className={`tab-icon transition-transform duration-200 ${active ? "scale-105" : ""}`} />
-                    {(badges[to] ?? 0) > 0 && (
-                      <CountBadge
-                        count={badges[to]}
-                        label={t("subtitles.tabBadge", { count: badges[to] })}
-                        compact
-                        className="absolute -right-2 -top-1"
-                      />
-                    )}
+                    <TabBadge
+                      count={badges[to]}
+                      label={badgeLabel}
+                      to={to}
+                      compact
+                      className="absolute -right-2 -top-1"
+                    />
                   </span>
-                  <span className="tab-label">{label}</span>
+                  <span className="tab-label">{t(labelKey)}</span>
                 </NavLink>
               );
             })}
@@ -625,20 +630,16 @@ export default function Layout({
                     className={accountActive ? "ring-[1.5px] !ring-accent-text" : ""}
                   />
                 </span>
-                {isAdmin && adminAttentionCount > 0 && (
-                  <CountBadge
-                    count={adminAttentionCount}
-                    label={t("admin.tabBadge", { count: adminAttentionCount })}
-                    compact
-                    className="absolute -right-2 -top-1"
-                  />
-                )}
               </span>
               <span className="tab-label">{t("nav.account")}</span>
             </NavLink>
           </div>
         </nav>
       </div>
+
+      {/* Third column from `xl` up: a page's <DetailSurface> opens in it. It
+          has no width of its own, so it takes none while empty. */}
+      <div ref={setDetailSlotNode} className="relative z-[1] hidden shrink-0 xl:flex" />
 
       {hasOpenedReport && (
         <QuietChunkBoundary
@@ -660,6 +661,25 @@ export default function Layout({
         </QuietChunkBoundary>
       )}
     </div>
+  );
+}
+
+function TabBadge({
+  count = 0,
+  label,
+  to,
+  compact,
+  className,
+}: {
+  count?: number;
+  label: (to: TabRoute, count: number) => string;
+  to: TabRoute;
+  compact?: boolean;
+  className?: string;
+}) {
+  if (count <= 0) return null;
+  return (
+    <CountBadge count={count} label={label(to, count)} compact={compact} className={className} />
   );
 }
 
@@ -694,6 +714,73 @@ export function CountBadge({
   );
 }
 
+/**
+ * Finished subtitle requests not looked at yet, from the pulse. Opening
+ * Subtitles is looking, so the count is cleared there at once rather than
+ * reappearing on the way out until the next pulse.
+ */
+function useSubtitlesBadge(section: string): number {
+  const store = usePulseStore();
+  const { subtitles_unseen: unseen } = usePulseBadges();
+  const onSubtitles = section === "subtitles";
+  useEffect(() => {
+    if (onSubtitles && unseen > 0) store.clearSubtitlesUnseen();
+  }, [onSubtitles, unseen, store]);
+  return onSubtitles ? 0 : unseen;
+}
+
+/** Longest the approvals count goes unchecked while the owner is elsewhere. */
+const ATTENTION_REFRESH_MS = 180_000;
+
+/**
+ * Everything waiting for the owner. The pulse counts open escalations and
+ * stuck downloads; pending approvals are only in `/admin/attention`. That is
+ * refreshed on the back of a pulse, when the pulse says attention changed or
+ * the last check is old, and also feeds the breakdown in Account. On `/admin`
+ * the page keeps it fresh itself.
+ */
+function useAdminBadge(isAdmin: boolean, section: string): number {
+  const store = usePulseStore();
+  const { attention } = usePulseBadges();
+  const { openEscalations, pendingApprovals } = useAdminAttentionCounts(isAdmin);
+  const checkedRef = useRef<{ rev: string; at: number } | null>(null);
+
+  useEffect(() => {
+    if (!isAdmin || section === "admin") return;
+    const controller = new AbortController();
+    const onPulse = () => {
+      const { data } = store.getSnapshot();
+      if (!data) return;
+      const rev = data.rev.attention;
+      const last = checkedRef.current;
+      if (last && last.rev === rev && Date.now() - last.at < ATTENTION_REFRESH_MS) return;
+      checkedRef.current = { rev, at: Date.now() };
+      api.adminAttention({ force: true, signal: controller.signal }).catch(() => {
+        // Try again on the next pulse.
+        checkedRef.current = last;
+      });
+    };
+    onPulse();
+    const unsubscribe = store.subscribe(onPulse);
+    return () => {
+      unsubscribe();
+      controller.abort();
+    };
+  }, [isAdmin, section, store]);
+
+  // Resolving an escalation in Admin updates its count first; don't leave the
+  // badge behind until the next tick.
+  const escalationsRef = useRef(openEscalations);
+  useEffect(() => {
+    if (escalationsRef.current === openEscalations) return;
+    escalationsRef.current = openEscalations;
+    store.refresh();
+  }, [openEscalations, store]);
+
+  if (!isAdmin) return 0;
+  return (store.getSnapshot().data ? attention : openEscalations) + pendingApprovals;
+}
+
 const BADGE_INITIAL_DELAY_MS = 1_500;
 const BADGE_POLL_MS = 60_000;
 const BADGE_IDLE_POLL_MS = 180_000;
@@ -704,6 +791,8 @@ const BADGE_IDLE_POLL_MS = 180_000;
  * while signed in and away from `/subtitles`, pauses on `/subtitles` while
  * clearing the cached count to zero, and stays synchronized via cache
  * subscription without restarting on tab switches.
+ *
+ * `Layout` now reads the pulse instead; nothing mounts this any more.
  */
 export function useUnseenSubtitles(signedIn: boolean, section: string, paused = false): number {
   const onSubtitles = section === "subtitles";
@@ -827,6 +916,8 @@ export function useAdminAttentionCounts(enabled: boolean): AdminAttentionCounts 
  * down when idle), pauses on `/admin` where `AdminPage` owns the 60s overview
  * timer, and stays synchronized via cache subscription whenever
  * `api.adminAttention()` or `api.adminOverview()` updates from any page.
+ *
+ * `Layout` now reads the pulse instead; nothing mounts this any more.
  */
 export function useAdminAttentionCount(enabled: boolean, section = "", paused = false): number {
   const [count, setCount] = useState(() => {

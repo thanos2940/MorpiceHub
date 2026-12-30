@@ -118,12 +118,16 @@ async def test_arguments_accumulate_across_partial_deltas(gemini_client):
 
 
 @respx.mock
-async def test_rate_limit_is_reported_distinctly(gemini_client):
+async def test_rate_limit_is_reported_distinctly(gemini_client, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "gemini_rate_limit_backoff_base", 0.0)
     respx.post(ENDPOINT).mock(return_value=httpx.Response(429, json={"error": "quota"}))
 
     events = await collect(gemini_client, user_input="hi")
     assert events[-1].kind == "error"
-    assert events[-1].text == "assistant_rate_limited"
+    assert events[-1].text.startswith("assistant_rate_limited:")
+    assert int(events[-1].text.split(":")[1]) >= 1
 
 
 @respx.mock
@@ -227,14 +231,17 @@ async def test_thinking_chunks_filtered_from_stream(gemini_client):
 
 
 @respx.mock
-async def test_rate_limit_exhaustion_records_failure_and_trips_breaker(
+async def test_rate_limit_exhaustion_uses_cooldown_without_tripping_breaker(
     gemini_client, monkeypatch
 ):
-    """When every configured model returns HTTP 429, breaker.record_failure() is called and trips at threshold."""
+    """When every configured model returns HTTP 429, a short per-model cooldown applies without tripping breaker."""
     from app.agent.gemini import breaker
+    from app.config import settings
 
     monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
-    monkeypatch.setattr(breaker, "threshold", 2)
+    monkeypatch.setattr(settings, "gemini_rate_limit_backoff_base", 0.0)
+    monkeypatch.setattr(settings, "gemini_rate_limit_cooldown", 12.0)
+    monkeypatch.setattr(breaker, "threshold", 1)
     monkeypatch.setattr(breaker, "cooldown", 120)
     breaker.reset()
 
@@ -244,25 +251,21 @@ async def test_rate_limit_exhaustion_records_failure_and_trips_breaker(
 
     events1 = await collect(gemini_client, user_input="hi")
     assert events1[-1].kind == "error"
-    assert events1[-1].text == "assistant_rate_limited"
-    assert route.call_count == 2  # tried both models before recording failure
-    assert breaker.failures == 1
+    assert events1[-1].text == "assistant_rate_limited:12"
+    assert route.call_count == 2  # tried both models
+    assert breaker.failures == 0
     assert breaker.state == "closed"
+    assert breaker.is_open is False
+    assert gemini_client.rate_limit_retry_after("gemini-primary") > 0
+    assert gemini_client.rate_limit_retry_after("gemini-fallback") > 0
 
-    events2 = await collect(gemini_client, user_input="hi again")
+    # While models are in 429 cooldown, subsequent calls fail fast with remaining seconds without hitting Gemini.
+    events2 = await collect(gemini_client, user_input="blocked by cooldown")
     assert events2[-1].kind == "error"
-    assert events2[-1].text == "assistant_rate_limited"
-    assert route.call_count == 4
-    assert breaker.failures == 2
-    assert breaker.state == "open"
-    assert breaker.is_open is True
-    assert breaker.retry_after() > 0
-
-    # Once open, subsequent calls fail fast without hitting Gemini.
-    events3 = await collect(gemini_client, user_input="blocked")
-    assert events3[-1].kind == "error"
-    assert events3[-1].text.startswith("assistant_unavailable:")
-    assert route.call_count == 4
+    assert events2[-1].text.startswith("assistant_rate_limited:")
+    assert route.call_count == 2
+    assert breaker.failures == 0
+    assert breaker.is_open is False
 
 
 @respx.mock
@@ -300,15 +303,18 @@ async def test_rate_limit_single_model_fallback_succeeds_without_breaker_failure
 
 
 @respx.mock
-async def test_half_open_probe_429_exhaustion_reopens_breaker_with_fresh_cooldown(
+async def test_half_open_probe_429_exhaustion_uses_cooldown_without_reopening_breaker(
     gemini_client, monkeypatch
 ):
-    """A half-open probe that exhausts all models with HTTP 429 immediately re-opens breaker with a fresh cooldown."""
+    """A half-open probe that hits HTTP 429 sets per-model cooldown and does not reopen the global breaker."""
     import time
 
     from app.agent.gemini import breaker
+    from app.config import settings
 
     monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    monkeypatch.setattr(settings, "gemini_rate_limit_backoff_base", 0.0)
+    monkeypatch.setattr(settings, "gemini_rate_limit_cooldown", 10.0)
     monkeypatch.setattr(breaker, "threshold", 1)
     monkeypatch.setattr(breaker, "cooldown", 120)
     breaker.reset()
@@ -327,20 +333,18 @@ async def test_half_open_probe_429_exhaustion_reopens_breaker_with_fresh_cooldow
     events = await collect(gemini_client, user_input="probe")
     assert route.call_count == 2
     assert events[-1].kind == "error"
-    assert events[-1].text == "assistant_rate_limited"
+    assert events[-1].text == "assistant_rate_limited:10"
+    assert gemini_client.rate_limit_retry_after("gemini-primary") > 0
+    assert gemini_client.rate_limit_retry_after("gemini-fallback") > 0
 
-    # Must be re-opened with a refreshed opened_at (not released via cancel_probe with stale timestamp).
-    assert breaker.state == "open"
-    assert breaker.opened_at is not None
-    assert breaker.opened_at > stale_opened_at + 100.0
-    assert breaker.is_open is True
-    assert breaker.retry_after() > 0
+    # Probe is released cleanly without refreshing/reopening the global breaker.
+    assert breaker.opened_at == stale_opened_at
 
-    # Immediate follow-up must fail fast without hitting Gemini.
+    # Immediate follow-up fails fast on 429 cooldown without hitting Gemini.
     follow_up = await collect(gemini_client, user_input="after probe")
     assert route.call_count == 2
     assert follow_up[-1].kind == "error"
-    assert follow_up[-1].text.startswith("assistant_unavailable:")
+    assert follow_up[-1].text.startswith("assistant_rate_limited:")
 
 
 @respx.mock
@@ -1358,8 +1362,12 @@ async def test_sse_error_after_text_streamed_does_not_fallback(
     assert route.call_count == 1
     assert [e.text for e in events if e.kind == "text"] == ["Partial reply"]
     assert events[-1].kind == "error"
-    assert events[-1].text == expected_error
-    assert breaker.failures == 1
+    if expected_error == "assistant_rate_limited":
+        assert events[-1].text.startswith("assistant_rate_limited:")
+        assert breaker.failures == 0
+    else:
+        assert events[-1].text == expected_error
+        assert breaker.failures == 1
 
 
 @respx.mock
@@ -1400,8 +1408,117 @@ async def test_sse_error_all_models_exhausted_records_single_breaker_failure(
     events = await collect(gemini_client, user_input="hello")
     assert route.call_count == 2
     assert events[-1].kind == "error"
-    assert events[-1].text == expected_error
-    assert breaker.failures == 1
+    if expected_error == "assistant_rate_limited":
+        assert events[-1].text.startswith("assistant_rate_limited:")
+        assert breaker.failures == 0
+    else:
+        assert events[-1].text == expected_error
+        assert breaker.failures == 1
+
+
+@respx.mock
+async def test_google_search_429_retries_without_search_and_caches(
+    gemini_client, monkeypatch
+):
+    """HTTP 429 when google_search grounding is attached retries without google_search and caches it."""
+    import json
+
+    from app.agent.gemini import breaker
+    from app.config import settings
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary"])
+    monkeypatch.setattr(settings, "gemini_enable_google_search", True)
+    monkeypatch.setattr(settings, "gemini_rate_limit_backoff_base", 0.0)
+    gemini_client.clear_google_search_capability_cache()
+    breaker.reset()
+
+    route = respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(
+                429,
+                json={
+                    "error": {
+                        "code": "too_many_requests",
+                        "message": "Search grounding quota exceeded",
+                    }
+                },
+            ),
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_no_search"}',
+                    '{"event_type":"step.delta","index":0,"delta":{"text":"Worked!"}}',
+                    '{"event_type":"interaction.completed","interaction":'
+                    '{"id":"int_no_search","status":"completed","steps":[]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    tools = [{"type": "function", "name": "check_media", "parameters": {"type": "object"}}]
+    events = await collect(gemini_client, user_input="hi", tools=tools)
+
+    assert route.call_count == 2
+    first_body = json.loads(route.calls[0].request.content)
+    second_body = json.loads(route.calls[1].request.content)
+    assert any(t.get("type") == "google_search" for t in first_body.get("tools", []))
+    assert not any(t.get("type") == "google_search" for t in second_body.get("tools", []))
+    assert events[-1].kind == "complete"
+    assert events[-1].result.text == "Worked!"
+    assert gemini_client.is_google_search_enabled("gemini-primary") is False
+    assert breaker.failures == 0
+
+
+async def test_gemini_rate_limiter_queues_and_respects_max_wait(monkeypatch):
+    """ModelRateLimiter paces requests beyond burst and rejects when wait exceeds max_wait."""
+    from app.agent.gemini import ModelRateLimiter
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "gemini_rpm_limit", 60)  # 1 req/sec
+    limiter = ModelRateLimiter(max_burst=1.0)
+
+    # First token is immediate.
+    ok1, wait1 = await limiter.acquire("m1", max_wait=0.5)
+    assert ok1 is True
+    assert wait1 == 0.0
+
+    # Second token needs ~1.0s, which exceeds max_wait=0.2s -> rejected without sleeping.
+    ok2, wait2 = await limiter.acquire("m1", max_wait=0.2)
+    assert ok2 is False
+    assert wait2 > 0.5
+
+    # Separate model has its own independent bucket.
+    ok3, wait3 = await limiter.acquire("m2", max_wait=0.2)
+    assert ok3 is True
+    assert wait3 == 0.0
+
+
+@respx.mock
+async def test_rate_limit_respects_retry_after_header(gemini_client, monkeypatch):
+    """HTTP 429 Retry-After header sets the per-model cooldown and retry seconds."""
+    from app.agent.gemini import breaker
+    from app.config import settings
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary"])
+    monkeypatch.setattr(settings, "gemini_rate_limit_backoff_base", 0.0)
+    monkeypatch.setattr(settings, "gemini_rate_limit_cooldown", 15.0)
+    breaker.reset()
+
+    route = respx.post(ENDPOINT).mock(
+        return_value=httpx.Response(
+            429,
+            headers={"Retry-After": "7"},
+            json={"error": "quota"},
+        )
+    )
+
+    events = await collect(gemini_client, user_input="hi")
+    assert route.call_count == 1
+    assert events[-1].kind == "error"
+    assert events[-1].text == "assistant_rate_limited:7"
+    assert breaker.failures == 0
+    assert 5.0 < gemini_client.rate_limit_retry_after("gemini-primary") <= 7.0
 
 
 async def test_gemini_aclose_closes_pool_and_resets_state(gemini_client):
@@ -1496,5 +1613,192 @@ async def test_gemini_aclose_suppresses_close_exception_and_resets_state(gemini_
     assert gemini_client._sdk_client is None
     assert gemini_client._sdk_key is None
     assert gemini_client._loop is None
+
+
+@pytest.mark.parametrize("error_kind", ["httpx_connect", "api_connection"])
+async def test_transport_error_retries_same_model_before_failover(
+    gemini_client, monkeypatch, error_kind
+):
+    """A transient transport error retries the same model once (preserving previous_interaction_id) without tripping breaker."""
+    from google.genai import _interactions_errors as interactions_errors
+
+    from app.agent import gemini as gemini_mod
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_mod, "TRANSPORT_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    monkeypatch.setattr(breaker, "threshold", 5)
+    breaker.reset()
+
+    seen_calls: list[tuple[str, str | None]] = []
+
+    async def _ok_stream():
+        yield {"event_type": "step.delta", "index": 0, "delta": {"text": "Recovered same model"}}
+        yield {
+            "event_type": "interaction.completed",
+            "interaction": {"id": "int_ok_2", "status": "completed"},
+        }
+
+    class _FakeInteractions:
+        async def create(self, **kwargs):
+            seen_calls.append((kwargs["model"], kwargs.get("previous_interaction_id")))
+            if len(seen_calls) == 1:
+                req = httpx.Request("POST", ENDPOINT)
+                if error_kind == "httpx_connect":
+                    raise httpx.ConnectError("transient reset", request=req)
+                raise interactions_errors.APIConnectionError(request=req)
+            return _ok_stream()
+
+    class _FakeSDK:
+        class aio:
+            interactions = _FakeInteractions()
+
+    async def _get_fake_sdk():
+        return _FakeSDK()
+
+    monkeypatch.setattr(gemini_client, "_get_sdk_client", _get_fake_sdk)
+
+    events = await collect(
+        gemini_client,
+        user_input="hello",
+        previous_interaction_id="int_prev_1",
+        previous_interaction_model="gemini-primary",
+    )
+    assert seen_calls == [
+        ("gemini-primary", "int_prev_1"),
+        ("gemini-primary", "int_prev_1"),
+    ]
+    assert events[-1].kind == "complete"
+    assert events[-1].result.text == "Recovered same model"
+    assert breaker.failures == 0
+
+
+async def test_transport_error_falls_over_to_secondary_after_same_model_retry_exhausted(
+    gemini_client, monkeypatch
+):
+    """After bounded same-model retry fails, transport error fails over to secondary model without tripping breaker."""
+    from app.agent import gemini as gemini_mod
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_mod, "TRANSPORT_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    monkeypatch.setattr(breaker, "threshold", 5)
+    breaker.reset()
+
+    seen_models: list[str] = []
+
+    async def _ok_stream():
+        yield {"event_type": "step.delta", "index": 0, "delta": {"text": "Fallback ok"}}
+        yield {
+            "event_type": "interaction.completed",
+            "interaction": {"id": "int_fb", "status": "completed"},
+        }
+
+    class _FakeInteractions:
+        async def create(self, **kwargs):
+            seen_models.append(kwargs["model"])
+            if kwargs["model"] == "gemini-primary":
+                raise httpx.RemoteProtocolError(
+                    "peer closed connection", request=httpx.Request("POST", ENDPOINT)
+                )
+            return _ok_stream()
+
+    class _FakeSDK:
+        class aio:
+            interactions = _FakeInteractions()
+
+    async def _get_fake_sdk():
+        return _FakeSDK()
+
+    monkeypatch.setattr(gemini_client, "_get_sdk_client", _get_fake_sdk)
+
+    events = await collect(gemini_client, user_input="hello")
+    # 1 initial + 1 same-model retry on primary, then failover to secondary
+    assert seen_models == ["gemini-primary", "gemini-primary", "gemini-fallback"]
+    assert events[-1].kind == "complete"
+    assert events[-1].result.text == "Fallback ok"
+    assert breaker.failures == 0
+
+
+async def test_transport_error_exhaustion_records_single_breaker_failure(
+    gemini_client, monkeypatch
+):
+    """When all candidate models exhaust transport retries, yields assistant_unreachable and records 1 breaker failure."""
+    from app.agent import gemini as gemini_mod
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_mod, "TRANSPORT_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    monkeypatch.setattr(breaker, "threshold", 5)
+    breaker.reset()
+
+    seen_models: list[str] = []
+
+    class _FakeInteractions:
+        async def create(self, **kwargs):
+            seen_models.append(kwargs["model"])
+            raise httpx.ConnectError("down", request=httpx.Request("POST", ENDPOINT))
+
+    class _FakeSDK:
+        class aio:
+            interactions = _FakeInteractions()
+
+    async def _get_fake_sdk():
+        return _FakeSDK()
+
+    monkeypatch.setattr(gemini_client, "_get_sdk_client", _get_fake_sdk)
+
+    events = await collect(gemini_client, user_input="hello")
+    assert seen_models == [
+        "gemini-primary",
+        "gemini-primary",
+        "gemini-fallback",
+        "gemini-fallback",
+    ]
+    assert events[-1].kind == "error"
+    assert events[-1].text == "assistant_unreachable"
+    assert breaker.failures == 1
+
+
+async def test_transport_error_after_text_emitted_does_not_retry_or_failover(
+    gemini_client, monkeypatch
+):
+    """Mid-stream transport error after text has streamed must not retry or failover."""
+    from app.agent import gemini as gemini_mod
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_mod, "TRANSPORT_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    monkeypatch.setattr(breaker, "threshold", 5)
+    breaker.reset()
+
+    seen_models: list[str] = []
+
+    async def _mid_drop_stream():
+        yield {"event_type": "step.delta", "index": 0, "delta": {"text": "Partial"}}
+        raise httpx.RemoteProtocolError(
+            "dropped mid-stream", request=httpx.Request("POST", ENDPOINT)
+        )
+
+    class _FakeInteractions:
+        async def create(self, **kwargs):
+            seen_models.append(kwargs["model"])
+            return _mid_drop_stream()
+
+    class _FakeSDK:
+        class aio:
+            interactions = _FakeInteractions()
+
+    async def _get_fake_sdk():
+        return _FakeSDK()
+
+    monkeypatch.setattr(gemini_client, "_get_sdk_client", _get_fake_sdk)
+
+    events = await collect(gemini_client, user_input="hello")
+    assert seen_models == ["gemini-primary"]
+    assert events[-1].kind == "error"
+    assert events[-1].text == "assistant_unreachable"
+    assert breaker.failures == 1
+
 
 
