@@ -366,7 +366,11 @@ describe("mutation timeout budgets, RequestTimeoutError, and confirmation reconc
     assert.equal(recoveredIdle.messages[0].confirmations[0].state, "pending");
     assert.equal(recoveredIdle.messages[0].confirmations[0].outcome, undefined);
     assert.equal(recoveredIdle.messages[0].confirmations[0].reconcileExhausted, false);
-    assert.equal(recoveredIdle.messages[0].errorText, tEn("chat.confirm.reconcilingIdle"));
+    assert.equal(recoveredIdle.messages[0].errorText, undefined);
+    assert.equal(
+      recoveredIdle.messages[0].confirmations[0].errorText,
+      tEn("chat.confirm.reconcilingIdle"),
+    );
 
     // When backend reports live_status === "expired", close the card as cancelled with expiry notice.
     const closedExpired = chatConfirmMod.reconcileConfirmationMessages(

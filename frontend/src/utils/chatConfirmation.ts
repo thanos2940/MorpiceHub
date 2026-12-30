@@ -235,7 +235,7 @@ export function reconcileConfirmationMessages<
         return {
           ...m,
           error: undefined,
-          errorText: notices?.idleNotice ?? m.errorText,
+          errorText: undefined,
           confirmations: m.confirmations.map((c) =>
             c.token === token
               ? {
@@ -244,7 +244,7 @@ export function reconcileConfirmationMessages<
                   outcome: undefined,
                   reconcileExhausted: false,
                   errorCode: undefined,
-                  errorText: undefined,
+                  errorText: notices?.idleNotice ?? c.errorText,
                 }
               : c,
           ),
