@@ -262,6 +262,24 @@ export default {
           from: { transform: "scaleX(1)" },
           to: { transform: "scaleX(0)" },
         },
+        "pop-in": {
+          "0%": { opacity: "0", transform: "scale(0.68)" },
+          "65%": { opacity: "1", transform: "scale(1.1)" },
+          "100%": { opacity: "1", transform: "none" },
+        },
+        "tab-content-in": {
+          from: { opacity: "0", transform: "translateY(5px)" },
+          to: { opacity: "1", transform: "none" },
+        },
+        "ring-bloom": {
+          "0%": { opacity: "0", transform: "scale(0.68)" },
+          "55%": { opacity: "1", transform: "scale(1.16)" },
+          "100%": { opacity: "1", transform: "none" },
+        },
+        "dot-wave": {
+          "0%, 80%, 100%": { opacity: "0.32", transform: "scale(0.75) translateY(0)" },
+          "40%": { opacity: "1", transform: "scale(1.08) translateY(-1.5px)" },
+        },
       },
       animation: {
         "fade-up": "fade-up 0.45s cubic-bezier(0.16, 1, 0.3, 1) backwards",
@@ -287,6 +305,10 @@ export default {
         "toast-in": "toast-in 0.32s cubic-bezier(0.16, 1, 0.3, 1) backwards",
         "toast-out": "toast-out 0.24s cubic-bezier(0.32, 0.72, 0, 1) both",
         "toast-progress": "toast-progress 5s linear forwards",
+        "pop-in": "pop-in 0.34s cubic-bezier(0.22, 1, 0.36, 1) backwards",
+        "tab-content-in": "tab-content-in 0.24s cubic-bezier(0.22, 1, 0.36, 1) backwards",
+        "ring-bloom": "ring-bloom 0.65s cubic-bezier(0.16, 1, 0.3, 1) backwards",
+        "dot-wave": "dot-wave 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite",
       },
     },
   },

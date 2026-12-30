@@ -1,5 +1,7 @@
 import { useRef, type KeyboardEvent, type ReactNode } from "react";
 
+import { haptic } from "../utils/haptics";
+
 /**
  * iOS segmented control with CSS-translated sliding thumb.
  */
@@ -21,10 +23,16 @@ export function Segmented<T extends string>({
   const selectedIndex = options.findIndex((o) => o.value === value);
   const activeIndex = Math.max(0, selectedIndex);
 
+  const selectValue = (nextValue: T) => {
+    if (nextValue === value) return;
+    haptic();
+    onChange(nextValue);
+  };
+
   const moveFocusAndSelect = (targetIndex: number) => {
     const nextOption = options[targetIndex];
     if (!nextOption) return;
-    onChange(nextOption.value);
+    selectValue(nextOption.value);
     buttonRefs.current[targetIndex]?.focus();
   };
 
@@ -75,9 +83,9 @@ export function Segmented<T extends string>({
             role="radio"
             aria-checked={selected}
             tabIndex={index === activeIndex ? 0 : -1}
-            onClick={() => onChange(option.value)}
+            onClick={() => selectValue(option.value)}
             onKeyDown={handleKeyDown(index)}
-            className={`relative z-10 flex min-h-[44px] min-w-0 items-center justify-center truncate rounded-full px-3 py-1.5 text-subhead transition-[color,transform] duration-200 active:scale-[0.97] ${
+            className={`relative z-10 flex min-h-[44px] min-w-0 items-center justify-center truncate rounded-full px-2.5 py-1.5 text-subhead transition-[color,transform] duration-200 active:scale-[0.97] ${
               selected ? "font-semibold text-label" : "font-medium text-label-2 hover:text-label"
             }`}
           >

@@ -345,7 +345,7 @@ export default function SubtitlesScenes({ scene, lang }: SceneRendererProps) {
 
           {/* Floating Subtitle Popover anchored above [CC] */}
           <div className="my-2 flex justify-end">
-            <div className="w-[215px] sm:w-[240px] rounded-xl border border-white/[0.12] bg-[#232629] p-2 shadow-2xl space-y-1">
+            <div className="w-[215px] max-w-full sm:w-[240px] rounded-xl border border-white/[0.12] bg-[#232629] p-2 shadow-2xl space-y-1">
               <div className="flex items-center justify-between border-b border-white/[0.08] px-1.5 pb-1 text-[10px] font-bold text-[#9EA4AE]">
                 <span>Subtitles</span>
                 <span>Greek</span>

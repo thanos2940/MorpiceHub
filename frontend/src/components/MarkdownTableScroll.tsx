@@ -29,3 +29,5 @@ export function MarkdownTableScroll({ children }: { children: ReactNode }) {
     </div>
   );
 }
+
+export default MarkdownTableScroll;

@@ -13,7 +13,7 @@ import {
 } from "../utils/gestureLock";
 import { haptic } from "../utils/haptics";
 import { isModalOpen, isTouchDevice } from "../utils/platform";
-import { ArrowDownIcon, Spinner } from "./Icons";
+import { ArrowDownIcon, PulseDots } from "./Icons";
 
 export { PULL_AXIS_LOCK_PX, resolvePullAxis, type PullAxis };
 
@@ -247,16 +247,17 @@ export function PullToRefresh({ onRefresh }: { onRefresh: () => Promise<unknown>
             <div
               ref={indicatorRef}
               aria-hidden="true"
-              className="glass flex h-10 w-10 items-center justify-center rounded-full text-label-2"
+              data-armed={phase === "armed" || refreshing ? "true" : undefined}
+              className="glass ptr-pill"
               style={{
                 opacity: 0,
                 transform: "translateY(-16px) scale(0.7)",
               }}
             >
               {refreshing ? (
-                <Spinner className="h-5 w-5 text-accent-text" />
+                <PulseDots className="text-accent-text" />
               ) : (
-                <span ref={arrowRef} className="transition-transform duration-300">
+                <span ref={arrowRef} className="transition-transform duration-300 ease-spring">
                   <ArrowDownIcon className="h-5 w-5 [stroke-width:2.2]" />
                 </span>
               )}
