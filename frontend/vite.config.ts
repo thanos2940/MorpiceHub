@@ -40,6 +40,9 @@ const UI_PRIMITIVES_MODULES = new Set([
   "src/components/InlineErrorBanner.tsx",
   "src/components/ServiceStatusNotice.tsx",
   "src/components/ScrollFadeStrip.tsx",
+  "src/components/ScrollFadeOverlays.tsx",
+  "src/hooks/useScrollFade.ts",
+  "src/hooks/useOfflineActionGuard.ts",
   "src/components/FilterStripSkeleton.tsx",
   "src/components/PullToRefresh.tsx",
   "src/components/Motion.tsx",
@@ -64,6 +67,7 @@ const MEDIA_REQUESTS_MODULES = new Set([
 const LAZY_FOCUS_MODULES = new Set([
   "src/hooks/useTransitionFocus.ts",
   "src/utils/focusable.ts",
+  "src/utils/haptics.ts",
 ]);
 
 // Modal dialog focus-trap and presence hooks shared by Chat, ui-sheet, and DeviceFrame.
@@ -85,8 +89,9 @@ const LAZY_SHARED_MODULES = new Set([
   "src/components/ChunkErrorBoundary.tsx",
   "src/components/ChatBusyContext.tsx",
   "src/hooks/useSwipeBack.ts",
+  "src/utils/dragFrame.ts",
   "src/utils/gestureLock.ts",
-  "src/utils/haptics.ts",
+  "src/utils/dateFormat.ts",
   "src/components/LayoutReportHost.tsx",
   "src/utils/maintenanceDegraded.ts",
   "src/utils/chatWidgets.ts",
