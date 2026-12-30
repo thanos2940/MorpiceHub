@@ -581,8 +581,8 @@ async def test_probe_services_skips_local_http_services_in_maintenance(
 
     monkeypatch.setattr(
         watchdog,
-        "_LOCAL_HTTP_SERVICES",
-        (
+        "get_local_http_services",
+        lambda: (
             ("bazarr", "http://127.0.0.1:6767/bazarr/"),
             ("prowlarr", "http://127.0.0.1:9696/ping"),
         ),
