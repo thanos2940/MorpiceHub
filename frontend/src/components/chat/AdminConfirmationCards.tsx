@@ -87,7 +87,7 @@ export function AdminConfirmationCards({
         }
       >
         <div className="mt-4 space-y-1 rounded-[16px] bg-surface-2 p-3.5">
-          <p className="truncate text-body font-medium text-label">
+          <p className="line-clamp-2 break-words text-body font-medium text-label">
             {app.title || app.request_id}
           </p>
           <p className="text-subhead text-label-2">
@@ -160,7 +160,7 @@ export function AdminConfirmationCards({
         blurb={actionText}
       >
         <div className="mt-4 space-y-1 rounded-[16px] bg-surface-2 p-3.5">
-          <p className="truncate text-body font-medium text-label">{rem.title}</p>
+          <p className="line-clamp-2 break-words text-body font-medium text-label">{rem.title}</p>
           <p className="text-subhead text-label-2">
             {[
               rem.media_type === "show"
@@ -244,8 +244,8 @@ export function AdminConfirmationCards({
         title={t("chat.confirm.adminInviteTitle", { defaultValue: "Invite user to Plex?" })}
       >
         <div className="mt-4 space-y-2 rounded-[16px] bg-surface-2 p-3.5">
-          <p className="truncate text-body font-medium text-label">{inv.identifier}</p>
-          {inv.email && <p className="truncate text-subhead text-label-2">{inv.email}</p>}
+          <p className="line-clamp-2 break-words text-body font-medium text-label">{inv.identifier}</p>
+          {inv.email && <p className="break-words text-subhead text-label-2 [overflow-wrap:anywhere]">{inv.email}</p>}
           <div className="flex flex-wrap gap-1.5 pt-1">
             {inv.send_plex_invite && (
               <span className="tag tag-blue">
@@ -300,7 +300,7 @@ export function AdminConfirmationCards({
         })}
       >
         <div className="mt-4 space-y-1 rounded-[16px] bg-surface-2 p-3.5">
-          <p className="truncate text-body font-medium text-label">
+          <p className="line-clamp-2 break-words text-body font-medium text-label">
             {rev.title || `#${rev.audit_id}`}
           </p>
           {rev.season != null && rev.episode != null && (

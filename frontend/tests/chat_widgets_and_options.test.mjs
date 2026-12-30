@@ -1159,7 +1159,7 @@ test("DownloadsWidget and MediaStatusWidget render unified idle copy and 0% bar 
   for (const lang of ["en", "el"]) {
     const t = i18n.getFixedT(lang);
     const downloadsHtml = await renderWidgets(lang, [downloadsWidget]);
-    assert.match(downloadsHtml, /tag shrink-0 tag-gray/);
+    assert.match(downloadsHtml, /tag tag-wrap sm:shrink-0 tag-gray/);
     assert.ok(downloadsHtml.includes(t("requests.waitingToStart")));
     assert.ok(downloadsHtml.includes(t("requests.waitingForDownload")));
     assert.ok(!downloadsHtml.includes(`>${t("status.stateDownloading")}<`));

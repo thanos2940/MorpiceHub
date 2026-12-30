@@ -371,12 +371,8 @@ describe("Session-expired recovery & badge polling pause", () => {
     assert.match(layoutSrc, /<StatusBannerSlot\s*\/>\s*<main\b/);
     assert.match(appSrc, /<StatusBannerSlot\s*\/>/);
 
-    // Layout passes sessionExpired into badge hooks
-    assert.match(layoutSrc, /useUnseenSubtitles\(Boolean\(user\?\.id\),\s*section,\s*sessionExpired\)/);
-    assert.match(
-      layoutSrc,
-      /useAdminAttentionCount\(\s*Boolean\(user\?\.id\)\s*&&\s*isAdmin,\s*section,\s*sessionExpired,?\s*\)/,
-    );
+    // Layout pauses the shared pulse, which feeds its badges, while the session is expired
+    assert.match(layoutSrc, /<PulseProvider userId=\{user\?\.id\} paused=\{sessionExpired\}>/);
 
     // LoginPage renders session-expired alert banner when sessionExpired is true
     assert.match(loginSrc, /sessionExpired\s*&&\s*phase\s*===\s*"idle"/);
