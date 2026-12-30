@@ -1,6 +1,6 @@
 import { useTranslation } from "react-i18next";
 
-import { AlertIcon } from "./Icons";
+import { AlertIcon, Spinner } from "./Icons";
 
 export interface InlineErrorBannerProps {
   message: string;
@@ -33,9 +33,11 @@ export function InlineErrorBanner({
       <button
         type="button"
         disabled={retrying}
+        aria-busy={retrying || undefined}
         onClick={onRetry}
-        className="btn btn-sm btn-gray shrink-0 w-full sm:w-auto"
+        className="btn btn-sm btn-gray shrink-0 w-full sm:w-auto min-h-[44px] sm:min-h-[34px]"
       >
+        {retrying && <Spinner className="h-3.5 w-3.5 shrink-0" />}
         {retryLabel ?? t("common.retry")}
       </button>
     </div>

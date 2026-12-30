@@ -16,11 +16,29 @@ export type ChatActionErrorCode =
   | "request_timeout"
   | "offline"
   | "conversation_not_found"
+  | "empty_message"
+  | "invalid_image_payload"
+  | "unsupported_image_type"
+  | "image_too_large"
+  | "subtitle_request_not_found"
+  | "subtitle_request_forbidden"
+  | "turn_not_found"
   | "rate_limited"
   | "assistant_unavailable"
   | "escalation_failed"
   | "assistant_error"
   | (string & {});
+
+const STRUCTURED_CHAT_HTTP_ERROR_CODES = new Set<string>([
+  "empty_message",
+  "invalid_image_payload",
+  "unsupported_image_type",
+  "image_too_large",
+  "subtitle_request_not_found",
+  "subtitle_request_forbidden",
+  "conversation_not_found",
+  "turn_not_found",
+]);
 
 export interface ClassifyChatActionErrorOptions {
   /** Fallback error code when the thrown error does not match a specific HTTP/transport case. */
@@ -65,6 +83,10 @@ export function classifyChatActionError(
       err.retryAfterSeconds > 0
     ) {
       return `assistant_unavailable:${Math.ceil(err.retryAfterSeconds)}`;
+    }
+    const structuredCode = err.errorCode?.trim();
+    if (structuredCode && STRUCTURED_CHAT_HTTP_ERROR_CODES.has(structuredCode)) {
+      return structuredCode;
     }
   }
   return fallbackCode;
@@ -134,12 +156,19 @@ export function parseCooldownSeconds(code?: string): number {
 
 export function isCooldownErrorCode(code?: string): boolean {
   if (!code) return false;
-  const base = code.split(":")[0];
-  return (
-    base === "rate_limited" ||
-    base === "assistant_rate_limited" ||
-    base === "assistant_unavailable"
-  );
+  const [base, argument] = code.split(":");
+  if (
+    base !== "rate_limited" &&
+    base !== "assistant_unavailable" &&
+    base !== "assistant_rate_limited"
+  ) {
+    return false;
+  }
+  if (argument != null && argument !== "") {
+    const parsed = Number(argument);
+    return Number.isFinite(parsed) && parsed > 0;
+  }
+  return parseCooldownSeconds(code) > 0;
 }
 
 export function formatCooldownDuration(seconds: number, language: string): string {

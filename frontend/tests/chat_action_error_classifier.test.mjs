@@ -829,10 +829,13 @@ describe("chat action error classifier and localized recovery", () => {
   it("parseCooldownSeconds and isCooldownErrorCode support assistant_rate_limited:<seconds>", () => {
     const { parseCooldownSeconds, isCooldownErrorCode } = chatErrorsMod;
 
-    assert.equal(isCooldownErrorCode("assistant_rate_limited"), true);
+    assert.equal(isCooldownErrorCode("assistant_rate_limited"), false);
+    assert.equal(isCooldownErrorCode("assistant_rate_limited:0"), false);
     assert.equal(isCooldownErrorCode("assistant_rate_limited:30"), true);
-    assert.equal(isCooldownErrorCode("rate_limited"), true);
-    assert.equal(isCooldownErrorCode("assistant_unavailable:0"), true);
+    assert.equal(isCooldownErrorCode("rate_limited"), false);
+    assert.equal(isCooldownErrorCode("rate_limited:15"), true);
+    assert.equal(isCooldownErrorCode("assistant_unavailable:0"), false);
+    assert.equal(isCooldownErrorCode("assistant_unavailable"), true);
     assert.equal(isCooldownErrorCode("assistant_error"), false);
 
     assert.equal(parseCooldownSeconds("assistant_rate_limited"), 0);
