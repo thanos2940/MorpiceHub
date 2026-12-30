@@ -14,6 +14,7 @@ import math
 import re
 import time
 from collections.abc import Iterable
+from contextlib import AbstractContextManager
 from typing import Any
 
 from app.config import settings
@@ -42,10 +43,13 @@ ACTIVE_DOWNLOAD_STATES = {
     "stalledDL",
     "queuedDL",
     "checkingDL",
+    "checkingUP",
+    "checkingResumeData",
     "forcedDL",
     "metaDL",
     "forcedMetaDL",
     "allocating",
+    "moving",
 }
 
 TORRENT_HASH_CHUNK_SIZE = 50
@@ -65,6 +69,13 @@ QB_REQUEST_DEADLINE_SECONDS = 12.0
 _qb_login_max_attempts_var: contextvars.ContextVar[int | None] = contextvars.ContextVar(
     "_qb_login_max_attempts_var", default=None
 )
+
+
+def _scoped_qb_deadline(
+    seconds: float = QB_REQUEST_DEADLINE_SECONDS,
+) -> AbstractContextManager[float]:
+    """Scope a shared monotonic deadline in `_request_deadline_var`, honoring any outer deadline."""
+    return scoped_request_deadline(seconds)
 
 
 def _normalize_hashes(hashes: Iterable[str] | None) -> tuple[str, ...] | None:
@@ -686,8 +697,14 @@ class QBittorrentClient(ServiceClient):
 
         size = _safe_int(torrent.get("total_size") or torrent.get("size"))
         downloaded = _safe_int(torrent.get("downloaded") or torrent.get("completed"))
-        seeds = _safe_int(torrent.get("num_seeds") or torrent.get("num_complete"))
-        peers = _safe_int(torrent.get("num_leechs") or torrent.get("num_incomplete"))
+        raw_seeds = torrent.get("num_seeds")
+        if raw_seeds is None:
+            raw_seeds = torrent.get("num_complete")
+        seeds = _safe_int(raw_seeds)
+        raw_peers = torrent.get("num_leechs")
+        if raw_peers is None:
+            raw_peers = torrent.get("num_incomplete")
+        peers = _safe_int(raw_peers)
 
         return {
             "hash": str(torrent.get("hash") or ""),

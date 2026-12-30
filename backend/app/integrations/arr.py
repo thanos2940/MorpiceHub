@@ -1450,22 +1450,31 @@ class SonarrClient(ArrClient):
             )
             result["available"] = bool(stats.get("episodeFileCount"))
 
+            parent_monitored = bool(library.get("monitored"))
             seasons = []
             for entry in library.get("seasons") or []:
                 season_stats = entry.get("statistics") or {}
+                season_monitored = parent_monitored and bool(entry.get("monitored"))
                 seasons.append(
                     {
                         "season": entry.get("seasonNumber"),
-                        "monitored": entry.get("monitored"),
+                        "monitored": season_monitored,
+                        "season_monitored": bool(entry.get("monitored")),
+                        "parent_monitored": parent_monitored,
                         "episode_file_count": season_stats.get("episodeFileCount"),
                         "episode_count": season_stats.get("totalEpisodeCount"),
                         "percent_complete": season_stats.get("percentOfEpisodes"),
                     }
                 )
-            result["seasons"] = (
-                [s for s in seasons if s["season"] == season] if season is not None
-                else seasons
-            )
+            if season is not None:
+                matched_seasons = [s for s in seasons if s["season"] == season]
+                result["seasons"] = matched_seasons
+                if matched_seasons:
+                    result["monitored"] = bool(matched_seasons[0]["monitored"])
+                else:
+                    result["monitored"] = False
+            else:
+                result["seasons"] = seasons
 
             if isinstance(queue_res, BaseException):
                 raise queue_res

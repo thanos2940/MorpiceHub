@@ -69,24 +69,32 @@ export function useSmoothReveal(
   const [lingering, setLingering] = useState(false);
   const [prevResetKey, setPrevResetKey] = useState(resetKey);
   const textRef = useRef(text);
+  const prevText = textRef.current;
   textRef.current = text;
   const shownRef = useRef(shownLen);
   const wasActiveRef = useRef(streaming && !reduced && !stopped);
 
   // Reset reveal progress whenever an in-place retry increments resetKey or
-  // text shrinks below the previously revealed offset.
+  // text is replaced with shorter unrelated content. When a trailing suffix is
+  // stripped during streaming (e.g. an "[Options: ...]" block trimmed off the
+  // end), clamp to the shorter prefix instead of wiping the visible reply.
   const resetKeyChanged = resetKey !== prevResetKey;
   const textShrank = text.length < shownLen;
+  const isSuffixStrip =
+    textShrank && text.length > 0 && prevText.startsWith(text);
   let currentShownLen = shownLen;
   let currentLingering = lingering;
 
-  if (resetKeyChanged || textShrank) {
+  if (resetKeyChanged || (textShrank && !isSuffixStrip)) {
     currentShownLen = streaming && !reduced && !stopped ? 0 : text.length;
     currentLingering = false;
     wasActiveRef.current = streaming && !reduced && !stopped;
     if (resetKeyChanged) setPrevResetKey(resetKey);
     if (shownLen !== currentShownLen) setShownLen(currentShownLen);
     if (lingering) setLingering(false);
+  } else if (isSuffixStrip) {
+    currentShownLen = text.length;
+    if (shownLen !== currentShownLen) setShownLen(currentShownLen);
   } else if (stopped) {
     currentShownLen = text.length;
     currentLingering = false;
