@@ -44,6 +44,7 @@ import type {
   GuideLang,
   LocalizedGuideContent,
 } from "../../data/guidesTypes";
+import { useTransitionFocus } from "../../hooks/useTransitionFocus";
 import { haptic } from "../../utils/haptics";
 import { scrollElementIntoView } from "../../utils/scroll";
 
@@ -66,7 +67,8 @@ function PlatformIcon({ icon, className }: { icon: string; className: string }) 
 
 /** Scroll whichever pane this page lives in back to its top. */
 function scrollPaneToTop(from: HTMLElement | null) {
-  from?.closest(".overflow-y-auto")?.scrollTo({ top: 0 });
+  const pane = from?.closest(".overflow-y-auto") ?? document.getElementById("main-content");
+  if (pane) pane.scrollTop = 0;
 }
 
 /** Fixed-height placeholder matching DeviceFrame bezels to prevent layout shift. */
@@ -204,6 +206,9 @@ export default function InteractiveGuideViewer({
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
   const viewerRef = useRef<HTMLDivElement>(null);
+  const stepHeadingRef = useRef<HTMLHeadingElement>(null);
+  const celebrationHeadingRef = useRef<HTMLHeadingElement>(null);
+  const { captureTrigger, scheduleFocus } = useTransitionFocus();
   const platformButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
   // Collapsible explanation toggle
@@ -288,8 +293,41 @@ export default function InteractiveGuideViewer({
     : null;
   const isLast = safeStepIndex === totalSteps - 1;
 
+  // Any step, device or finish change starts at the top of the pane, however it
+  // was reached (buttons, a link, browser history).
+  useEffect(() => {
+    scrollPaneToTop(viewerRef.current);
+  }, [platformId, safeStepIndex, showCelebration]);
+
+  const view = showCelebration
+    ? "celebration"
+    : activePlatformContent && currentStep
+      ? "steps"
+      : loadError
+        ? "error"
+        : "loading";
+  const prevViewRef = useRef({ view, platformId, safeStepIndex });
+  useEffect(() => {
+    const prev = prevViewRef.current;
+    if (
+      prev.view === view &&
+      prev.platformId === platformId &&
+      prev.safeStepIndex === safeStepIndex
+    ) {
+      return;
+    }
+    prevViewRef.current = { view, platformId, safeStepIndex };
+    // Content arriving is not a move the reader made. Leaving any focus that is
+    // already scheduled alone lets a quick retry still land on the step.
+    if (prev.view === "loading") return;
+    scheduleFocus([celebrationHeadingRef, stepHeadingRef], {
+      allowFocusLost: prev.view !== "error",
+    });
+  }, [view, platformId, safeStepIndex, scheduleFocus]);
+
   const goToStep = (nextIndex: number) => {
     const clamped = Math.max(0, Math.min(totalSteps - 1, nextIndex));
+    if (clamped !== safeStepIndex || showCelebration) captureTrigger();
     setSearchParams(
       { device: activePlatformIndex.id, step: String(clamped + 1) },
       { replace: true },
@@ -368,6 +406,22 @@ export default function InteractiveGuideViewer({
     </button>
   ) : null;
 
+  // Shared by the skeleton and the loaded step. On a narrow phone a long device
+  // name moves to its own line instead of squeezing the step counter.
+  const stepHeader = (
+    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-footnote">
+      <span className="shrink-0 font-semibold text-accent-text">
+        {t("guides.stepOf", { current: safeStepIndex + 1, total: totalSteps })}
+      </span>
+      <div className="flex min-w-0 max-w-full items-center gap-2">
+        <span className="min-w-0 text-label-2 [overflow-wrap:anywhere]">
+          {activePlatformIndex.name[lang]}
+        </span>
+        {inlineShareButton}
+      </div>
+    </div>
+  );
+
   return (
     <div ref={viewerRef} className={`${pageClass} animate-push-in`}>
       <NavBar
@@ -437,7 +491,11 @@ export default function InteractiveGuideViewer({
                 <CheckIcon className="h-8 w-8 [stroke-width:2.6]" />
               </span>
             </div>
-            <h2 className="relative z-[1] mt-5 text-title2 font-bold text-label">
+            <h2
+              ref={celebrationHeadingRef}
+              tabIndex={-1}
+              className="relative z-[1] mt-5 text-title2 font-bold text-label focus:outline-none"
+            >
               {t("guides.celebrationTitle")}
             </h2>
             <p className="relative z-[1] mt-2 max-w-sm text-body text-label-2">
@@ -474,7 +532,10 @@ export default function InteractiveGuideViewer({
         ) : loadError && !activePlatformContent ? (
           <InlineErrorBanner
             message={t("guides.loadFailed")}
-            onRetry={() => setReloadToken((n) => n + 1)}
+            onRetry={() => {
+              captureTrigger();
+              setReloadToken((n) => n + 1);
+            }}
           />
         ) : !activePlatformContent || !currentStep ? (
           <div
@@ -482,15 +543,7 @@ export default function InteractiveGuideViewer({
             aria-label={t("common.loading")}
             className="rounded-card bg-surface p-4 sm:p-6"
           >
-            <div className="flex items-center justify-between gap-3 text-footnote">
-              <span className="shrink-0 font-semibold text-accent-text">
-                {t("guides.stepOf", { current: safeStepIndex + 1, total: totalSteps })}
-              </span>
-              <div className="flex min-w-0 items-center gap-2">
-                <span className="truncate text-label-2">{activePlatformIndex.name[lang]}</span>
-                {inlineShareButton}
-              </div>
-            </div>
+            {stepHeader}
             <div className="-my-2.5 mt-1 flex gap-2">
               {Array.from({ length: totalSteps }, (_, idx) => (
                 <div key={idx} className="flex min-h-[44px] flex-1 items-center">
@@ -517,17 +570,7 @@ export default function InteractiveGuideViewer({
         ) : (
           <div className="rounded-card bg-surface p-4 sm:p-6">
             {/* Step progress */}
-            <div className="flex items-center justify-between gap-3 text-footnote">
-              <span className="shrink-0 font-semibold text-accent-text">
-                {t("guides.stepOf", { current: safeStepIndex + 1, total: totalSteps })}
-              </span>
-              <div className="flex min-w-0 items-center gap-2">
-                <span className="min-w-0 break-words text-right text-label-2">
-                  {activePlatformIndex.name[lang]}
-                </span>
-                {inlineShareButton}
-              </div>
-            </div>
+            {stepHeader}
             <div className="-my-2.5 mt-1 flex gap-2">
               {activePlatformContent.steps.map((_, idx) => (
                 <button
@@ -543,7 +586,7 @@ export default function InteractiveGuideViewer({
                       "block h-[5px] w-full rounded-full transition-[background-color,box-shadow,opacity] duration-500",
                       idx <= safeStepIndex ? "bg-accent" : "bg-control-border",
                       idx === safeStepIndex
-                        ? "shadow-[0_0_10px_color-mix(in_srgb,var(--accent)_55%,transparent)]"
+                        ? "shadow-[0_0_10px_color-mix(in_srgb,var(--color-accent)_55%,transparent)]"
                         : "",
                       idx < safeStepIndex ? "opacity-60" : "",
                     ].join(" ")}
@@ -553,13 +596,19 @@ export default function InteractiveGuideViewer({
             </div>
 
             <div key={`${platformId}-${safeStepIndex}`} className="animate-fade-up">
-              <h2 className="mt-4 text-title2 font-bold text-label">{currentStep.action}</h2>
+              <h2
+                ref={stepHeadingRef}
+                tabIndex={-1}
+                className="mt-4 text-title2 font-bold text-label [overflow-wrap:anywhere] focus:outline-none"
+              >
+                {currentStep.action}
+              </h2>
 
               <ul className="mt-4 space-y-3">
                 {currentStep.details.map((detail, idx) => (
                   <li key={idx} className="flex items-start gap-3 text-body text-label">
                     <span className="mt-[9px] h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
-                    <span>{detail}</span>
+                    <span className="min-w-0 break-words">{detail}</span>
                   </li>
                 ))}
               </ul>
@@ -637,8 +686,8 @@ export default function InteractiveGuideViewer({
                   type="button"
                   onClick={() => {
                     haptic();
+                    captureTrigger();
                     setShowCelebration(true);
-                    scrollPaneToTop(viewerRef.current);
                   }}
                   className="btn btn-lg btn-filled min-w-0 flex-1"
                 >

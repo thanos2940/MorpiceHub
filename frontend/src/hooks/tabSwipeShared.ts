@@ -1,5 +1,20 @@
 import { createContext, useContext, useEffect, useRef } from "react";
 
+export type TabRoute = "/" | "/requests" | "/subtitles" | "/guides" | "/admin" | "/account";
+
+const MEMBER_TABS: readonly TabRoute[] = ["/", "/requests", "/subtitles", "/guides", "/account"];
+const ADMIN_TABS: readonly TabRoute[] = ["/", "/requests", "/subtitles", "/admin", "/account"];
+
+/**
+ * The five tab roots for a role, in tab-bar and swipe order.
+ *
+ * For the owner, Admin takes Help's place; Help then lives one tap away in
+ * Account. The arrays are constants, so they are safe as hook dependencies.
+ */
+export function tabsForRole(role?: string | null): readonly TabRoute[] {
+  return role === "admin" ? ADMIN_TABS : MEMBER_TABS;
+}
+
 /** A quarter of the screen commits, as does a quick flick past 40 px. */
 export const TAB_SWIPE_COMMIT_FRACTION = 0.25;
 export const TAB_SWIPE_COMMIT_VELOCITY = 0.45; // px per ms

@@ -219,15 +219,15 @@ test("Layout, Guides, and InteractiveGuideViewer reset pane scroll on pathname c
   const layoutSrc = fs.readFileSync(path.join(srcDir, "components/Layout.tsx"), "utf8");
   assert.match(
     layoutSrc,
-    /useEffect\(\(\) => \{\s*mainRef\.current\?\.scrollTo\(\{ top: 0 \}\);\s*\}, \[location\.pathname, isChatPane\]\);/,
-    "Layout.tsx must reset mainRef scroll on [location.pathname, isChatPane] changes",
+    /mainRef\.current\?\.scrollTo\(\{ top: 0 \}\);\s*\}, \[location\.pathname\]\);/,
+    "Layout.tsx must reset mainRef scroll on [location.pathname] changes",
   );
 
   const guidesSrc = fs.readFileSync(path.join(srcDir, "pages/Guides.tsx"), "utf8");
   assert.match(
     guidesSrc,
-    /useEffect\(\(\) => \{\s*scrollPaneToTop\(rootRef\.current\);\s*\}, \[guideId, issueParam\]\);/,
-    "Guides.tsx must reset pane scroll in a useEffect keyed on [guideId, issueParam]",
+    /prevViewRef\.current = \{ pathname, wizardIssueId \};\s*scrollPaneToTop\(rootRef\.current\);/,
+    "Guides.tsx must reset pane scroll in its [pathname, wizardIssueId] transition effect",
   );
   assert.match(
     guidesSrc,
