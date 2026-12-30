@@ -252,7 +252,10 @@ def test_write_tool_emits_a_confirmation_and_does_not_execute(as_viewer, viewer,
 
 
 @respx.mock
-def test_model_error_becomes_a_graceful_event(as_viewer):
+def test_model_error_becomes_a_graceful_event(as_viewer, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "gemini_rate_limit_backoff_base", 0.0)
     respx.post(ENDPOINT).mock(return_value=httpx.Response(429, json={"error": "quota"}))
 
     response = as_viewer.post("/api/chat/stream", json={"message": "hi"})
@@ -260,7 +263,7 @@ def test_model_error_becomes_a_graceful_event(as_viewer):
 
     events = parse_sse(response.text)
     assert events[-1]["type"] == "error"
-    assert events[-1]["code"] == "assistant_rate_limited"
+    assert events[-1]["code"].startswith("assistant_rate_limited:")
 
 
 def test_rate_limited_user_gets_429(as_viewer, viewer, db, monkeypatch):
@@ -1469,6 +1472,8 @@ def test_failed_stream_writes_no_conversation_message_or_rate_limit_event(
     from app.models import Conversation, Message, RateLimitEvent
 
     monkeypatch.setattr(settings, "rate_limit_messages_per_hour", 10)
+    monkeypatch.setattr(settings, "gemini_rate_limit_backoff_base", 0.0)
+    monkeypatch.setattr(settings, "gemini_rate_limit_cooldown", 12.0)
     monkeypatch.setattr(gemini, "models", ["gemini-primary", "gemini-fallback"])
     monkeypatch.setattr(breaker, "threshold", 1)
     monkeypatch.setattr(breaker, "cooldown", 120)
@@ -1478,20 +1483,20 @@ def test_failed_stream_writes_no_conversation_message_or_rate_limit_event(
         return_value=httpx.Response(429, json={"error": "quota"})
     )
 
-    # First call exhausts all models with 429 and trips the breaker.
+    # First call exhausts all models with 429 and sets per-model cooldown (does not trip breaker).
     r1 = as_viewer.post("/api/chat/stream", json={"message": "hello during outage"})
     assert r1.status_code == 200
     ev1 = parse_sse(r1.text)
-    assert ev1[-1] == {"type": "error", "code": "assistant_rate_limited"}
+    assert ev1[-1] == {"type": "error", "code": "assistant_rate_limited:12"}
     assert route.call_count == 2
-    assert breaker.is_open is True
+    assert breaker.is_open is False
 
-    # Second call fails fast at stream_chat() because the breaker is open.
+    # Second call fails fast because both models are in 429 cooldown.
     r2 = as_viewer.post("/api/chat/stream", json={"message": "retry while open"})
     assert r2.status_code == 200
     ev2 = parse_sse(r2.text)
     assert ev2[-1]["type"] == "error"
-    assert ev2[-1]["code"].startswith("assistant_unavailable:")
+    assert ev2[-1]["code"].startswith("assistant_rate_limited:")
     assert route.call_count == 2  # did not hit Gemini again
 
     db.expire_all()
@@ -1549,7 +1554,9 @@ def test_retry_failed_first_turn_and_followup_turn_produce_single_rows(
 
     # Failed first turn -> zero DB writes
     r_fail1 = as_viewer.post("/api/chat/stream", json={"message": "First question"})
-    assert parse_sse(r_fail1.text)[-1] == {"type": "error", "code": "assistant_rate_limited"}
+    assert parse_sse(r_fail1.text)[-1]["type"] == "error"
+    assert parse_sse(r_fail1.text)[-1]["code"].startswith("assistant_rate_limited:")
+    gemini.clear_rate_limit_cooldowns()
 
     db.expire_all()
     assert db.exec(select(Conversation)).all() == []
@@ -1579,7 +1586,9 @@ def test_retry_failed_first_turn_and_followup_turn_produce_single_rows(
         "/api/chat/stream",
         json={"message": "Second question", "conversation_id": conv_id},
     )
-    assert parse_sse(r_fail2.text)[-1] == {"type": "error", "code": "assistant_rate_limited"}
+    assert parse_sse(r_fail2.text)[-1]["type"] == "error"
+    assert parse_sse(r_fail2.text)[-1]["code"].startswith("assistant_rate_limited:")
+    gemini.clear_rate_limit_cooldowns()
 
     db.expire_all()
     assert len(db.exec(select(Conversation)).all()) == 1

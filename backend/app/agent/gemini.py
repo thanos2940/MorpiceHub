@@ -14,6 +14,7 @@ import inspect
 import json
 import logging
 import math
+import random
 import re
 import threading
 import time
@@ -170,6 +171,112 @@ breaker = CircuitBreaker(
 )
 
 
+@dataclass
+class _BucketState:
+    tokens: float
+    last_refill: float
+
+
+class ModelRateLimiter:
+    """Global per-model token bucket that queues callers instead of bursting.
+
+    Uses negative token debt under a threading lock so concurrent coroutines
+    (and tests running on separate event loops) reserve non-overlapping slots
+    and sleep outside the lock.
+    """
+
+    def __init__(self, *, max_burst: float = 3.0) -> None:
+        self._lock = threading.Lock()
+        self._buckets: dict[str, _BucketState] = {}
+        self._max_burst = max_burst
+
+    def _effective_rpm(self) -> float:
+        return max(0.0, float(settings.gemini_rpm_limit))
+
+    def _effective_burst(self, rpm: float) -> float:
+        return max(1.0, min(self._max_burst, rpm))
+
+    def _reserve(self, model: str, max_wait: float | None) -> tuple[bool, float]:
+        rpm = self._effective_rpm()
+        if rpm <= 0:
+            return True, 0.0
+        rate = rpm / 60.0
+        burst = self._effective_burst(rpm)
+        now = time.monotonic()
+
+        with self._lock:
+            state = self._buckets.get(model)
+            if state is None:
+                state = _BucketState(tokens=burst, last_refill=now)
+                self._buckets[model] = state
+            else:
+                elapsed = max(0.0, now - state.last_refill)
+                state.tokens = min(burst, state.tokens + elapsed * rate)
+                state.last_refill = now
+
+            if state.tokens >= 1.0:
+                state.tokens -= 1.0
+                return True, 0.0
+
+            wait = (1.0 - state.tokens) / rate
+            if max_wait is not None and wait > max_wait:
+                return False, wait
+            state.tokens -= 1.0
+            return True, wait
+
+    async def acquire(
+        self, model: str, *, max_wait: float | None = None
+    ) -> tuple[bool, float]:
+        effective_max_wait = (
+            float(settings.gemini_rate_limit_max_wait)
+            if max_wait is None
+            else float(max_wait)
+        )
+        allowed, wait = self._reserve(model, effective_max_wait)
+        if not allowed:
+            return False, wait
+        if wait > 0:
+            log.debug(
+                "Gemini token bucket pacing %s: waiting %.2fs", model, wait
+            )
+            await asyncio.sleep(wait)
+        return True, wait
+
+    def reset(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+
+
+rate_limiter = ModelRateLimiter()
+
+
+def _parse_retry_after(response: Any) -> float | None:
+    """Parse an HTTP ``Retry-After`` header as positive capped seconds (delta or HTTP-date)."""
+    if response is None:
+        return None
+    headers = getattr(response, "headers", None)
+    if not headers:
+        return None
+    raw = headers.get("retry-after") or headers.get("Retry-After")
+    parsed = _parse_retry_after_header(raw)
+    return float(parsed) if parsed is not None else None
+
+
+def _compute_backoff_delay(
+    attempt: int, retry_after: float | None = None
+) -> float:
+    """Compute a jittered backoff delay in seconds for HTTP 429."""
+    cap = max(0.0, float(settings.gemini_rate_limit_backoff_max))
+    if retry_after is not None and retry_after > 0:
+        return min(retry_after, max(cap, 1.0))
+    base = max(0.0, float(settings.gemini_rate_limit_backoff_base))
+    if base <= 0:
+        return 0.0
+    exp_delay = min(cap, base * (2 ** max(0, attempt)))
+    jitter = random.uniform(0.0, min(0.5, exp_delay * 0.5))
+    return min(cap, exp_delay + jitter) if cap > 0 else 0.0
+
+
 def function_result_payload(call: FunctionCall, output: Any) -> dict:
     """Build one ``function_result`` input item matching May 2026 ``FunctionResultStepParam``."""
     text = (
@@ -320,6 +427,15 @@ _GOOGLE_SEARCH_REJECTION_KEYWORDS = (
     "combined tool",
     "tool combination",
 )
+_GOOGLE_SEARCH_RATE_LIMIT_KEYWORDS = (
+    "google_search",
+    "google search",
+    "search grounding",
+    "search_grounding",
+    "searchgrounding",
+    "grounding",
+    "web search",
+)
 
 
 def _is_google_search_rejection_error(
@@ -329,6 +445,15 @@ def _is_google_search_rejection_error(
         return False
     msg = detail.lower()
     return any(kw in msg for kw in _GOOGLE_SEARCH_REJECTION_KEYWORDS)
+
+
+def _is_google_search_rate_limit_error(
+    detail: str, google_search_added: bool
+) -> bool:
+    if not google_search_added:
+        return False
+    msg = detail.lower()
+    return any(kw in msg for kw in _GOOGLE_SEARCH_RATE_LIMIT_KEYWORDS)
 
 
 def _is_stale_interaction_error(
@@ -477,6 +602,45 @@ class GeminiClient:
         self._search_incompat_lock = threading.Lock()
         self._search_incompat_until: dict[str, float] = {}
         self._google_search_incompat_ttl: float | None = google_search_incompat_ttl
+        self._rate_limit_lock = threading.Lock()
+        self._rate_limit_until: dict[str, float] = {}
+
+    def _set_rate_limit_cooldown(
+        self, model: str, retry_after: float | None = None
+    ) -> float:
+        """Put ``model`` into a short 429 cooldown without touching ``breaker``."""
+        duration = (
+            float(retry_after)
+            if retry_after is not None and retry_after > 0
+            else float(settings.gemini_rate_limit_cooldown)
+        )
+        duration = max(1.0, duration)
+        expires_at = time.monotonic() + duration
+        with self._rate_limit_lock:
+            existing = self._rate_limit_until.get(model, 0.0)
+            self._rate_limit_until[model] = max(existing, expires_at)
+        return duration
+
+    def rate_limit_retry_after(self, model: str) -> float:
+        """Seconds remaining in ``model``'s 429 cooldown (0 if ready)."""
+        now = time.monotonic()
+        with self._rate_limit_lock:
+            expires_at = self._rate_limit_until.get(model)
+            if expires_at is None:
+                return 0.0
+            remaining = expires_at - now
+            if remaining <= 0:
+                self._rate_limit_until.pop(model, None)
+                return 0.0
+            return remaining
+
+    def clear_rate_limit_cooldowns(self) -> None:
+        with self._rate_limit_lock:
+            self._rate_limit_until.clear()
+
+    def reset_rate_limits(self) -> None:
+        self.clear_rate_limit_cooldowns()
+        rate_limiter.reset()
 
     def _effective_search_incompat_ttl(self) -> float:
         if self._google_search_incompat_ttl is not None:
@@ -612,6 +776,8 @@ class GeminiClient:
             last_error: Event | None = None
             last_fallback_reason: str | None = None
             fallback_input: str | list[dict] | None = None
+            rate_limited_waits: list[float] = []
+            rate_limit_attempt = 0
 
             owner_model: str | None = None
             if previous_interaction_id:
@@ -633,6 +799,24 @@ class GeminiClient:
                 candidate_models = list(self.models)
 
             for position, model in enumerate(candidate_models):
+                cooldown_left = self.rate_limit_retry_after(model)
+                if cooldown_left > 0:
+                    last_fallback_reason = "assistant_rate_limited"
+                    rate_limited_waits.append(cooldown_left)
+                    last_error = Event(
+                        kind="error",
+                        text=f"assistant_rate_limited:{max(1, math.ceil(cooldown_left))}",
+                    )
+                    if position + 1 < len(candidate_models):
+                        log.info(
+                            "Gemini model %s in 429 cooldown (%.1fs left); trying %s",
+                            model,
+                            cooldown_left,
+                            candidate_models[position + 1],
+                        )
+                        continue
+                    break
+
                 emitted = False
                 should_fallback = False
                 active_prev_id = (
@@ -662,23 +846,29 @@ class GeminiClient:
                     thinking_level=effective_thinking,
                 ):
                     if event.kind == "error":
-                        is_rate_limited = (
-                            event.text == "assistant_rate_limited"
-                            or event.text.startswith("assistant_rate_limited:")
-                        )
+                        err_base, _, err_arg = event.text.partition(":")
                         fallback_reasons = {
+                            "assistant_rate_limited",
                             "assistant_retryable_model_error",
                             "assistant_retryable_timeout",
                         }
-                        if is_rate_limited or event.text in fallback_reasons:
-                            last_fallback_reason = (
-                                "assistant_rate_limited"
-                                if is_rate_limited
-                                else event.text
-                            )
-                            if is_rate_limited:
-                                mapped_error = event.text
-                            elif event.text == "assistant_retryable_timeout":
+                        if err_base in fallback_reasons:
+                            last_fallback_reason = err_base
+                            if err_base == "assistant_rate_limited":
+                                parsed_wait: float | None = None
+                                if err_arg:
+                                    try:
+                                        parsed_wait = float(err_arg)
+                                    except ValueError:
+                                        parsed_wait = None
+                                wait_s = (
+                                    parsed_wait
+                                    if parsed_wait is not None and parsed_wait > 0
+                                    else float(settings.gemini_rate_limit_cooldown)
+                                )
+                                rate_limited_waits.append(wait_s)
+                                mapped_error = f"assistant_rate_limited:{max(1, math.ceil(wait_s))}"
+                            elif err_base == "assistant_retryable_timeout":
                                 mapped_error = "assistant_unreachable"
                             else:
                                 mapped_error = "assistant_error"
@@ -688,14 +878,31 @@ class GeminiClient:
                             )
                             if not emitted and position + 1 < len(candidate_models):
                                 should_fallback = True
-                                log.warning(
-                                    "Gemini model %s failed (%s); falling back to %s",
-                                    model,
-                                    event.text,
-                                    candidate_models[position + 1],
-                                )
+                                if err_base == "assistant_rate_limited":
+                                    backoff = _compute_backoff_delay(
+                                        rate_limit_attempt,
+                                        retry_after=None,
+                                    )
+                                    rate_limit_attempt += 1
+                                    if backoff > 0:
+                                        log.warning(
+                                            "Gemini model %s rate-limited; backing off %.2fs before falling back to %s",
+                                            model,
+                                            backoff,
+                                            candidate_models[position + 1],
+                                        )
+                                        await asyncio.sleep(backoff)
+                                else:
+                                    log.warning(
+                                        "Gemini model %s failed (%s); falling back to %s",
+                                        model,
+                                        err_base,
+                                        candidate_models[position + 1],
+                                    )
                                 break
-                            breaker.record_failure()
+                            # 429 uses its own per-model cooldown and must not trip the circuit breaker.
+                            if err_base != "assistant_rate_limited":
+                                breaker.record_failure()
                             yield last_error
                             return
 
@@ -710,8 +917,15 @@ class GeminiClient:
                 if not should_fallback:
                     break
 
+            if last_fallback_reason == "assistant_rate_limited":
+                wait_s = min(rate_limited_waits) if rate_limited_waits else float(settings.gemini_rate_limit_cooldown)
+                yield Event(
+                    kind="error",
+                    text=f"assistant_rate_limited:{max(1, math.ceil(wait_s))}",
+                )
+                return
+
             if last_fallback_reason in {
-                "assistant_rate_limited",
                 "assistant_retryable_model_error",
                 "assistant_retryable_timeout",
             }:
@@ -780,6 +994,20 @@ class GeminiClient:
             thinking_emitted = False
 
             try:
+                allowed, wait_needed = await rate_limiter.acquire(model)
+                if not allowed:
+                    cooldown_s = max(1.0, float(wait_needed))
+                    log.warning(
+                        "Gemini token bucket queue exceeded max wait for %s (need %.1fs)",
+                        model,
+                        cooldown_s,
+                    )
+                    yield Event(
+                        kind="error",
+                        text=f"assistant_rate_limited:{max(1, math.ceil(cooldown_s))}",
+                    )
+                    return
+
                 sdk = await self._get_sdk_client()
                 stream = await sdk.aio.interactions.create(**kwargs)
 
@@ -1000,6 +1228,13 @@ class GeminiClient:
                         )
                         if record_failure:
                             breaker.record_failure()
+                        if err_event_code == "assistant_rate_limited":
+                            cooldown_s = self._set_rate_limit_cooldown(model)
+                            yield Event(
+                                kind="error",
+                                text=f"assistant_rate_limited:{max(1, math.ceil(cooldown_s))}",
+                            )
+                            return
                         yield Event(kind="error", text=err_event_code)
                         return
 
@@ -1009,13 +1244,21 @@ class GeminiClient:
                 log.error("Gemini HTTP %s (%s): %s", status_code, model, detail)
 
                 if status_code == 429:
+                    if _is_google_search_rate_limit_error(
+                        detail, google_search_added
+                    ):
+                        self._mark_google_search_incompatible(model)
+                        log.warning(
+                            "Gemini HTTP 429 for google_search grounding on %s; caching incompatibility and retrying without google_search",
+                            model,
+                        )
+                        continue
                     retry_after = _extract_retry_after_seconds(exc)
-                    code = (
-                        f"assistant_rate_limited:{retry_after}"
-                        if retry_after is not None and retry_after > 0
-                        else "assistant_rate_limited"
+                    cooldown_s = self._set_rate_limit_cooldown(model, retry_after)
+                    yield Event(
+                        kind="error",
+                        text=f"assistant_rate_limited:{max(1, math.ceil(cooldown_s))}",
                     )
-                    yield Event(kind="error", text=code)
                     return
 
                 if _is_google_search_rejection_error(
