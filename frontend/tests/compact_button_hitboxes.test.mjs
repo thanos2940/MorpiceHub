@@ -89,12 +89,12 @@ test("index.css keeps .btn-sm::after vertical bleed for 34px buttons and zeros i
 test("all six wrapping plain .btn-sm containers enforce gap-x-2 gap-y-3 (12px vertical row gap)", () => {
   const cases = [
     {
-      file: "components/ChatWidgets.tsx",
+      file: "components/chat/ChatMediaStatusWidgets.tsx",
       label: "MediaStatusWidget action row",
       pattern: /\{hasActions && \(\s*<div className="([^"]+)">/,
     },
     {
-      file: "components/ChatWidgets.tsx",
+      file: "components/chat/ChatMediaDetailWidgets.tsx",
       label: "MediaDetailWidget action row",
       pattern:
         /\{\(widget\.plex_url \|\| \(!hasGreekSub && onActionPrompt\)\) && \(\s*<div className="([^"]+)">/,
@@ -145,7 +145,7 @@ test("all six wrapping plain .btn-sm containers enforce gap-x-2 gap-y-3 (12px ve
   }
 });
 
-test("tall .btn-sm.btn-wrap containers in Requests.tsx and ChatWidgets.tsx preserve compact gap-2", () => {
+test("tall .btn-sm.btn-wrap containers in Requests.tsx and ChatQuotaWidget.tsx preserve compact gap-2", () => {
   const requestsSrc = readSrc("pages/Requests.tsx");
   assert.match(
     requestsSrc,
@@ -153,11 +153,11 @@ test("tall .btn-sm.btn-wrap containers in Requests.tsx and ChatWidgets.tsx prese
     "Requests.tsx .btn-sm.btn-wrap action rows should keep compact gap-2 spacing",
   );
 
-  const chatWidgetsSrc = readSrc("components/ChatWidgets.tsx");
+  const chatQuotaSrc = readSrc("components/chat/ChatQuotaWidget.tsx");
   assert.match(
-    chatWidgetsSrc,
+    chatQuotaSrc,
     /<div className="flex flex-wrap items-center gap-2 sm:shrink-0">[\s\S]{0,400}btn btn-sm btn-filled btn-wrap/,
-    "ChatWidgets.tsx .btn-sm.btn-wrap action row should keep compact gap-2 spacing",
+    "ChatQuotaWidget.tsx .btn-sm.btn-wrap action row should keep compact gap-2 spacing",
   );
 });
 
