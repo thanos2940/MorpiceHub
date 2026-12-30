@@ -19,11 +19,16 @@ const server = await createServer({
 
 const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
 const i18n = i18nMod.default;
-const { ConfirmationCard } = await server.ssrLoadModule(
+const { ConfirmationCard, preloadAdminConfirmationCards } = await server.ssrLoadModule(
   "./src/components/ChatConfirmationCards.tsx",
 );
-const { ChatWidgets } = await server.ssrLoadModule("./src/components/ChatWidgets.tsx");
-const { AdminChatWidget } = await server.ssrLoadModule("./src/components/AdminChatWidgets.tsx");
+const { ChatWidgets, preloadAllUserChatWidgets } = await server.ssrLoadModule("./src/components/ChatWidgets.tsx");
+const { AdminChatWidget, preloadAllAdminChatWidgets } = await server.ssrLoadModule("./src/components/AdminChatWidgets.tsx");
+await Promise.all([
+  preloadAllUserChatWidgets(),
+  preloadAllAdminChatWidgets(),
+  preloadAdminConfirmationCards(),
+]);
 const {
   localizeEscalationStatus,
   localizePlaybackReason,
@@ -452,17 +457,17 @@ test("DownloadsWidget renders tag-gray for idle 0% downloads, tag-orange for act
   };
 
   const enHtml = await renderInLang("en", React.createElement(ChatWidgets, { widgets: [widget] }));
-  assert.match(enHtml, /Idle Movie[\s\S]*?tag shrink-0 tag-gray[^>]*>Queued</);
-  assert.match(enHtml, /Active Show[\s\S]*?tag shrink-0 tag-orange[^>]*>Downloading</);
+  assert.match(enHtml, /Idle Movie[\s\S]*?tag tag-wrap sm:shrink-0 tag-gray[^>]*>Queued</);
+  assert.match(enHtml, /Active Show[\s\S]*?tag tag-wrap sm:shrink-0 tag-orange[^>]*>Downloading</);
   assert.match(enHtml, /15 min left/);
   assert.match(enHtml, />43%</);
-  assert.match(enHtml, /Stuck Movie[\s\S]*?tag shrink-0 tag-amber[^>]*>Stuck</);
+  assert.match(enHtml, /Stuck Movie[\s\S]*?tag tag-wrap sm:shrink-0 tag-amber[^>]*>Stuck</);
 
   const elHtml = await renderInLang("el", React.createElement(ChatWidgets, { widgets: [widget] }));
-  assert.match(elHtml, /Idle Movie[\s\S]*?tag shrink-0 tag-gray[^>]*>Στην ουρά</);
-  assert.match(elHtml, /Active Show[\s\S]*?tag shrink-0 tag-orange[^>]*>Λήψη</);
+  assert.match(elHtml, /Idle Movie[\s\S]*?tag tag-wrap sm:shrink-0 tag-gray[^>]*>Στην ουρά</);
+  assert.match(elHtml, /Active Show[\s\S]*?tag tag-wrap sm:shrink-0 tag-orange[^>]*>Λήψη</);
   assert.match(elHtml, /15 λεπτά/);
-  assert.match(elHtml, /Stuck Movie[\s\S]*?tag shrink-0 tag-amber/);
+  assert.match(elHtml, /Stuck Movie[\s\S]*?tag tag-wrap sm:shrink-0 tag-amber/);
 });
 
 test("ChatWidgets renders user widgets immediately while admin widgets use height-reserved fallback", async () => {
@@ -747,11 +752,11 @@ test("MediaStatusWidget and DownloadsWidget render tag-blue Importing badge with
   assert.ok(elMedia.includes("Εισαγωγή στη βιβλιοθήκη…"));
 
   const enDownloads = await renderInLang("en", React.createElement(ChatWidgets, { widgets: [downloadsWidget] }));
-  assert.match(enDownloads, /Dune: Part Two[\s\S]*?tag shrink-0 tag-blue[^>]*>Importing</);
+  assert.match(enDownloads, /Dune: Part Two[\s\S]*?tag tag-wrap sm:shrink-0 tag-blue[^>]*>Importing</);
   assert.ok(enDownloads.includes("hub-progress-info"));
 
   const elDownloads = await renderInLang("el", React.createElement(ChatWidgets, { widgets: [downloadsWidget] }));
-  assert.match(elDownloads, /Dune: Part Two[\s\S]*?tag shrink-0 tag-blue[^>]*>Εισαγωγή</);
+  assert.match(elDownloads, /Dune: Part Two[\s\S]*?tag tag-wrap sm:shrink-0 tag-blue[^>]*>Εισαγωγή</);
 });
 
 test("all five admin chat widgets localize titles live in EN and EL even with legacy widget.title", async () => {
@@ -878,10 +883,10 @@ test("AdminHealthWidget renders canonical qBittorrent and OmniSub brand names wi
   };
 
   const enHtml = await renderInLang("en", React.createElement(AdminChatWidget, { widget }));
-  assert.match(enHtml, /<span>qBittorrent<\/span>/);
-  assert.match(enHtml, /<span>OmniSub<\/span>/);
-  assert.match(enHtml, /<span>Plex<\/span>/);
-  assert.match(enHtml, /<span>Customsvc<\/span>/);
+  assert.match(enHtml, /<span class="min-w-0 break-words">qBittorrent<\/span>/);
+  assert.match(enHtml, /<span class="min-w-0 break-words">OmniSub<\/span>/);
+  assert.match(enHtml, /<span class="min-w-0 break-words">Plex<\/span>/);
+  assert.match(enHtml, /<span class="min-w-0 break-words">Customsvc<\/span>/);
   assert.doesNotMatch(enHtml, /class="capitalize"/);
   assert.doesNotMatch(enHtml, />qbittorrent<|>omnisub</);
 });
