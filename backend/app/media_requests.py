@@ -38,6 +38,7 @@ from app.integrations.base import (
     call_integration,
     is_service_in_maintenance,
     log_integration_failure,
+    scoped_deadline,
     scoped_request_deadline,
 )
 from app.integrations.download_health import (
@@ -760,30 +761,43 @@ async def warm_plex_lookups(
     titles: list[str],
     *,
     gate: asyncio.Semaphore | None = None,
+    deadline_seconds: float = 4.0,
 ) -> None:
     """Prime the Plex search cache for titles the *arr index could not answer.
 
-    `is_media_available_on_server` awaits Plex inline, once per row. Firing
-    those searches together up front turns each inline await into a cache hit,
-    which is the difference between one round-trip and thirty in series.
+    Bounded by a shared monotonic deadline and abort event so a slow or failing
+    Plex server never blows up `/api/requests/me` latency.
     """
-    if not plex.configured or is_service_in_maintenance("plex"):
+    if not plex.configured or is_service_in_maintenance("plex") or plex.breaker.is_open:
         return
     pending = [t for t in dict.fromkeys(titles) if t]
     if not pending:
         return
 
     sem = gate or asyncio.Semaphore(6)
+    abort_event = asyncio.Event()
 
     async def warm(title: str) -> None:
+        if abort_event.is_set() or plex.breaker.is_open or is_service_in_maintenance("plex"):
+            return
         async with sem:
+            if abort_event.is_set() or plex.breaker.is_open or is_service_in_maintenance("plex"):
+                return
             try:
                 await plex.search(title, limit=5)
+            except (CircuitBreakerOpenError, ServiceMaintenanceError):
+                abort_event.set()
             except Exception:  # noqa: BLE001, S110
                 # The inline check re-runs this and reports unavailable.
                 pass
 
-    await asyncio.gather(*(warm(title) for title in pending))
+    with scoped_deadline(deadline_seconds):
+        try:
+            async with asyncio.timeout(deadline_seconds):
+                await asyncio.gather(*(warm(title) for title in pending))
+        except TimeoutError:
+            abort_event.set()
+            log.debug("Plex lookup warmup hit %.1fs deadline (%d titles)", deadline_seconds, len(pending))
 
 
 async def is_media_available_on_server(
@@ -1678,22 +1692,23 @@ async def dispatch_arr_auto_search(
         )
         if not allowed:
             return {"blocked_reason": "not_owner_request"}
-    if sync_watchlist and plex_token and rating_key:
+    async def _sync_watchlist_best_effort() -> None:
+        if not (sync_watchlist and plex_token and rating_key):
+            return
         try:
             await plex_discover.add_to_watchlist(rating_key, plex_token)
         except Exception as exc:  # noqa: BLE001
             log.debug("Watchlist sync during auto-search skipped: %s", exc)
 
     if is_movie:
-        res = await radarr.add_or_search_movie(
+        arr_coro = radarr.add_or_search_movie(
             term=title,
             tmdb_id=tmdb_id,
             year=year,
             search_now=search_now,
         )
-        audit_ext_id = str(res.get("movie_id") or rating_key or "")
     else:
-        res = await sonarr.add_or_search_series(
+        arr_coro = sonarr.add_or_search_series(
             term=title,
             tvdb_id=tvdb_id,
             year=year,
@@ -1701,7 +1716,15 @@ async def dispatch_arr_auto_search(
             episode=episode,
             search_now=search_now,
         )
-        audit_ext_id = str(res.get("series_id") or rating_key or "")
+
+    if sync_watchlist and plex_token and rating_key:
+        res, _ = await asyncio.gather(arr_coro, _sync_watchlist_best_effort())
+    else:
+        res = await arr_coro
+
+    audit_ext_id = str(
+        (res.get("movie_id") if is_movie else res.get("series_id")) or rating_key or ""
+    )
 
     if short_circuit_not_in_library and res.get("not_in_library"):
         limit_summary = await _fetch_pulsarr_limit_summary(user, session)

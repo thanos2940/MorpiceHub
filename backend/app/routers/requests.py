@@ -96,6 +96,8 @@ from app.models import (
 from app.redaction import redact_secrets
 from app.resilience import run_bounded_batch
 from app.security import decrypt_token
+from app.services.live_snapshot import filter_user_live_state, live_collector
+from app.services.request_state import enrich_request_item_state
 
 log = logging.getLogger(__name__)
 
@@ -976,13 +978,24 @@ async def get_my_requests(
             degraded.setdefault("pulsarr", partial_err)
         return discovered_pid, summary
 
+    use_live_snapshot = False
     if is_live_scope:
-        fetch_downloads = True
-        fetch_radarr = radarr.configured
-        fetch_sonarr = sonarr.configured
-        fetch_availability = False
-        fetch_watchlist = False
-        fetch_quota = False
+        live_collector.note_viewer_activity()
+        if live_collector.is_warm():
+            use_live_snapshot = True
+            fetch_downloads = False
+            fetch_radarr = False
+            fetch_sonarr = False
+            fetch_availability = False
+            fetch_watchlist = False
+            fetch_quota = False
+        else:
+            fetch_downloads = True
+            fetch_radarr = radarr.configured
+            fetch_sonarr = sonarr.configured
+            fetch_availability = False
+            fetch_watchlist = False
+            fetch_quota = False
     elif effective_offset == 0:
         fetch_downloads = True
         fetch_radarr = radarr.configured
@@ -1104,7 +1117,26 @@ async def get_my_requests(
         "quota": "pulsarr",
     }
 
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    if use_live_snapshot:
+        (
+            active_downloads,
+            radarr_queue,
+            sonarr_queue,
+            radarr_user_tags,
+            sonarr_user_tags,
+            snap_degraded,
+            snap_maintenance,
+        ) = filter_user_live_state(
+            live_collector.snapshot(),
+            username=username,
+            is_admin=is_admin,
+        )
+        for src, err_msg in snap_degraded.items():
+            degraded.setdefault(src, sanitize_error_message(err_msg))
+        for svc in snap_maintenance:
+            record_maintenance(maintenance, svc)
+
+    results = await asyncio.gather(*tasks, return_exceptions=True) if tasks else []
     for key, res in zip(task_keys, results):
         if isinstance(res, ServiceMaintenanceError):
             source = (res.service or _task_source_map.get(key, key)).strip().lower()
@@ -1807,11 +1839,21 @@ async def get_my_requests(
             # Also include user-filtered Radarr/Sonarr queue records not already
             # matched by an audit or qBittorrent download (e.g. watchlist-only
             # items currently importing or stuck in *arr queues).
+            # Rank records by severity before deduplicating so a stuck episode
+            # of a season pack is never hidden behind a healthy sibling record.
+            from app.integrations.download_health import reason_severity as _reason_severity
+
             for q_media_type, q_records in (
                 ("movie", user_radarr_queue),
                 ("show", user_sonarr_queue),
             ):
-                for q_rec in q_records:
+                ranked_records = sorted(
+                    q_records,
+                    key=lambda rec: _reason_severity(
+                        (diagnose_arr_record(rec) or (None, None))[0]
+                    ),
+                )
+                for q_rec in ranked_records:
                     if q_media_type == "movie":
                         q_meta = q_rec.get("movie") or {}
                         q_title = q_meta.get("title") or q_rec.get("title") or ""
@@ -2010,6 +2052,9 @@ async def get_my_requests(
         for it in items:
             it["plex_url"] = None
 
+    for it in items:
+        enrich_request_item_state(it)
+
     if is_live_scope:
         return {
             "requests": items,
@@ -2184,6 +2229,53 @@ async def create_request(
         "quota": limit_summary,
         "limit_message": limit_message,
     }
+
+
+def _filter_arr_queue_by_title(
+    queue: Sequence[dict[str, Any]],
+    *,
+    entity_key: str,
+    user_tags: set[int],
+    is_admin: bool,
+    title: str,
+) -> list[dict[str, Any]]:
+    """Return user-authorized Arr queue records whose entity or record title matches ``title``."""
+    matches: list[dict[str, Any]] = []
+    for record in queue:
+        entity = record.get(entity_key) or {}
+        tags = set(entity.get("tags") or [])
+        if is_admin or bool(user_tags & tags):
+            candidate_title = entity.get("title") or record.get("title") or ""
+            if _matches_title(title, candidate_title):
+                matches.append(record)
+    return matches
+
+
+def _match_arr_queue_records_by_hash(
+    lookup: tuple[set[int], list[dict[str, Any]]] | None,
+    *,
+    entity_key: str,
+    dl_hash: str,
+    is_admin: bool,
+) -> list[dict[str, Any]]:
+    """Return Arr queue records matching ``dl_hash``, raising 403 if owned by another user."""
+    if lookup is None:
+        return []
+    user_tags, queue = lookup
+    matched: list[dict[str, Any]] = []
+    for record in queue:
+        if str(record.get("downloadId", "")).strip().lower() == dl_hash:
+            entity = record.get(entity_key) or {}
+            tags = set(entity.get("tags") or [])
+            if not is_admin and not (user_tags & tags):
+                raise StructuredHTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    error_code="cancel_forbidden",
+                    detail="You cannot cancel another user's download.",
+                )
+            if record.get("id") is not None:
+                matched.append(record)
+    return matched
 
 
 async def _delete_arr_queue_item(client: Any, queue_id: int, record: dict) -> bool:
@@ -3213,6 +3305,79 @@ async def cancel_request(
             detail="Download not found.",
         )
 
+    # If the request was a direct Arr queue item (radarr-q-<id> / sonarr-q-<id>)
+    if request_id.startswith(("radarr-q-", "sonarr-q-")):
+        is_radarr_q = request_id.startswith("radarr-q-")
+        service_name = "radarr" if is_radarr_q else "sonarr"
+        client = radarr if is_radarr_q else sonarr
+        raw_qid = request_id.removeprefix("radarr-q-" if is_radarr_q else "sonarr-q-").strip()
+        if not raw_qid.isdigit():
+            raise StructuredHTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                error_code="invalid_request_id",
+                detail="Invalid queue item ID.",
+            )
+        queue_id = int(raw_qid)
+        if not client.configured:
+            raise StructuredHTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                error_code="service_not_configured",
+                detail=f"{service_name.capitalize()} is not configured.",
+            )
+        try:
+            queue_records = await client.get_queue()
+            target_rec = next(
+                (r for r in queue_records if isinstance(r, dict) and r.get("id") == queue_id),
+                None,
+            )
+            if target_rec is None:
+                return {
+                    "ok": True,
+                    "status": "cancelled",
+                    "message_key": "requests.alreadyCancelled",
+                    "message": "Already cancelled",
+                }
+            if not is_admin:
+                meta_obj = (
+                    (target_rec.get("movie") or {})
+                    if is_radarr_q
+                    else (target_rec.get("series") or {})
+                )
+                item_tags = set(meta_obj.get("tags") or [])
+                user_tags = await client.get_user_tag_ids(username)
+                if not (user_tags & item_tags):
+                    raise StructuredHTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        error_code="cancel_forbidden",
+                        detail="You cannot cancel another user's request.",
+                    )
+            deleted = await client.delete_queue_item(
+                queue_id, remove_from_client=True, blocklist=False
+            )
+        except StructuredHTTPException:
+            raise
+        except IntegrationError as exc:
+            raise map_integration_error(
+                exc,
+                fallback_error_code="cancel_failed",
+                fallback_detail=f"Could not cancel {service_name.capitalize()} queue item.",
+                logger=log,
+                log_context=f"Cancel {service_name} queue item {queue_id}",
+            ) from exc
+
+        if not deleted:
+            raise StructuredHTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                error_code="cancel_failed",
+                detail=f"Could not remove item from {service_name.capitalize()} queue.",
+            )
+        return {
+            "ok": True,
+            "status": "cancelled",
+            "message_key": "requests.cancelled",
+            "message": "Cancelled",
+        }
+
     # If the request was a direct download item (dl-<hash>)
     if request_id.startswith("dl-"):
         dl_hash = request_id.removeprefix("dl-").strip().lower()
@@ -3262,38 +3427,18 @@ async def cancel_request(
         )
 
         # Enforce authorization across all matched records BEFORE any delete executes
-        matched_radarr_records: list[dict[str, Any]] = []
-        matched_sonarr_records: list[dict[str, Any]] = []
-
-        if radarr_lookup is not None:
-            r_user_tags, r_queue = radarr_lookup
-            for r in r_queue:
-                if str(r.get("downloadId", "")).strip().lower() == dl_hash:
-                    movie = r.get("movie") or {}
-                    tags = set(movie.get("tags") or [])
-                    if not is_admin and not (r_user_tags & tags):
-                        raise StructuredHTTPException(
-                            status_code=status.HTTP_403_FORBIDDEN,
-                            error_code="cancel_forbidden",
-                            detail="You cannot cancel another user's download.",
-                        )
-                    if r.get("id") is not None:
-                        matched_radarr_records.append(r)
-
-        if sonarr_lookup is not None:
-            s_user_tags, s_queue = sonarr_lookup
-            for s in s_queue:
-                if str(s.get("downloadId", "")).strip().lower() == dl_hash:
-                    series = s.get("series") or {}
-                    tags = set(series.get("tags") or [])
-                    if not is_admin and not (s_user_tags & tags):
-                        raise StructuredHTTPException(
-                            status_code=status.HTTP_403_FORBIDDEN,
-                            error_code="cancel_forbidden",
-                            detail="You cannot cancel another user's download.",
-                        )
-                    if s.get("id") is not None:
-                        matched_sonarr_records.append(s)
+        matched_radarr_records = _match_arr_queue_records_by_hash(
+            radarr_lookup,
+            entity_key="movie",
+            dl_hash=dl_hash,
+            is_admin=is_admin,
+        )
+        matched_sonarr_records = _match_arr_queue_records_by_hash(
+            sonarr_lookup,
+            entity_key="series",
+            dl_hash=dl_hash,
+            is_admin=is_admin,
+        )
 
         if matched_radarr_records or matched_sonarr_records:
             hash_delete_tasks: list[tuple[str, Any]] = []
@@ -3725,22 +3870,19 @@ async def _find_user_arr_queue_matches(
                     continue
                 raise result
             user_tags, queue = result
-            if service_name == "radarr":
-                for r in queue:
-                    movie = r.get("movie") or {}
-                    tags = set(movie.get("tags") or [])
-                    if is_admin or bool(user_tags & tags):
-                        candidate_title = movie.get("title") or r.get("title") or ""
-                        if _matches_title(cleaned_title, candidate_title):
-                            matching_radarr_queue.append(r)
-            else:
-                for s in queue:
-                    series = s.get("series") or {}
-                    tags = set(series.get("tags") or [])
-                    if is_admin or bool(user_tags & tags):
-                        candidate_title = series.get("title") or s.get("title") or ""
-                        if _matches_title(cleaned_title, candidate_title):
-                            matching_sonarr_queue.append(s)
+            entity_key = "movie" if service_name == "radarr" else "series"
+            target_queue = (
+                matching_radarr_queue if service_name == "radarr" else matching_sonarr_queue
+            )
+            target_queue.extend(
+                _filter_arr_queue_by_title(
+                    queue,
+                    entity_key=entity_key,
+                    user_tags=user_tags,
+                    is_admin=is_admin,
+                    title=cleaned_title,
+                )
+            )
 
     return (
         matching_radarr_queue,

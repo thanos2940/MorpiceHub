@@ -70,12 +70,32 @@ _SERVICE_LABELS: dict[str, str] = {
 
 
 def get_disk_metrics() -> list[dict[str, Any]]:
-    """Return free/used/total space and watchdog thresholds for configured drives."""
+    """Return free/used/total space and watchdog thresholds for configured drives.
+
+    Isolates probe errors per drive so one disconnected or inaccessible volume
+    never crashes the admin dashboard or suppresses healthy drives.
+    """
     from app.watchdog import _default_disk_usage, get_disk_thresholds
 
     disks: list[dict[str, Any]] = []
     for drive, warn_gb, recover_gb in get_disk_thresholds():
-        usage = _default_disk_usage(drive)
+        try:
+            usage = _default_disk_usage(drive)
+        except OSError as exc:
+            log.warning("Disk probe failed for %s: %s", drive, exc)
+            disks.append(
+                {
+                    "path": drive,
+                    "total_gb": None,
+                    "used_gb": None,
+                    "free_gb": None,
+                    "warn_gb": warn_gb,
+                    "recover_gb": recover_gb,
+                    "low": False,
+                    "error": str(exc),
+                }
+            )
+            continue
         if usage is None:
             continue
         total_b, used_b, free_b = usage

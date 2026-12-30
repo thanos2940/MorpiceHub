@@ -224,6 +224,53 @@ export interface MediaCandidate {
   thumb: string | null;
 }
 
+export type DerivedRequestStateCode =
+  | "stuck"
+  | "failed"
+  | "held"
+  | "downloading"
+  | "searching"
+  | "missing_subtitles"
+  | "available"
+  | "cancelled";
+
+export interface DerivedRequestState {
+  code: DerivedRequestStateCode | string;
+  params: Record<string, unknown>;
+}
+
+export interface PulseRev {
+  requests: string;
+  subtitles: string;
+  attention: string;
+}
+
+export interface PulseBadges {
+  subtitles_unseen: number;
+  attention: number;
+}
+
+export interface PulseLiveTick {
+  request_id: string;
+  title: string;
+  state: DerivedRequestStateCode | string;
+  pct: number;
+  eta_s: number | null;
+  has_live_speed: boolean;
+}
+
+export interface PulseResponse {
+  rev: PulseRev;
+  badges: PulseBadges;
+  live: PulseLiveTick[];
+  as_of: {
+    torrents: number | null;
+    radarr_queue: number | null;
+    sonarr_queue: number | null;
+  };
+  next_ms: number;
+}
+
 export interface UserRequestItem {
   id: string;
   audit_id?: number | null;
@@ -241,6 +288,7 @@ export interface UserRequestItem {
   status: "downloading" | "importing" | "queued" | "completed" | "cancelled" | "stuck";
   progress: number;
   download_speed: string | null;
+  has_live_speed?: boolean;
   eta: string | null;
   monitored?: boolean | null;
   created_at: string | null;
@@ -252,6 +300,7 @@ export interface UserRequestItem {
   needs_owner?: boolean;
   in_library?: boolean;
   held_reason?: "quota_exceeded" | "watchlist_cap" | "pending_approval" | null;
+  derived_state?: DerivedRequestState | null;
 }
 
 export interface QuotaMeter {
@@ -2117,6 +2166,12 @@ export const api = {
   // --- app ----------------------------------------------------------------
   config: (options?: GetRequestOptions) =>
     request<AppConfig>("/config", undefined, DEFAULT_TIMEOUT_MS, options),
+
+  pulse: (options?: GetRequestOptions) =>
+    request<PulseResponse>("/pulse", undefined, DEFAULT_TIMEOUT_MS, {
+      ...options,
+      force: true,
+    }),
 
   // --- auth ---------------------------------------------------------------
   startLogin: () => request<{ auth_url: string }>("/auth/pin", { method: "POST" }),
