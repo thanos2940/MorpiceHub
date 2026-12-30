@@ -1187,7 +1187,7 @@ async def test_get_playback_logs_bounds_lines_and_total_chars(
     assert res["truncated"] is True
     assert res["lines_total"] == 30
     assert len(res["lines"]) <= 10
-    assert "watching" not in res
+    assert res["watching"] is None
     llm_text = _llm_json(res)
     assert len(llm_text) <= handlers.MODEL_PAYLOAD_BUDGET_BYTES, f"Got {len(llm_text)} bytes"
 

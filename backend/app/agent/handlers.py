@@ -2803,7 +2803,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         telemetry.get("total_download_speed_human"),
         has_live_speed=has_live_speed,
     )
-    degraded_labels_text = ", ".join(_localized_service_labels(list(degraded.keys())))
+    degraded_sources_text = ", ".join(sorted(degraded.keys()))
 
     clean_q = query.strip().lower() if query else ""
     if clean_q in GENERIC_DOWNLOAD_QUERIES:
@@ -2848,9 +2848,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         clean_missing_q = query.strip()
         if degraded:
             missing_note = (
-                f"Δεν βρέθηκε λήψη για «{query}», αλλά η τηλεμετρία είναι μερικώς μη διαθέσιμη ({degraded_labels_text})."
-                if el
-                else f"No download matching '{query}' was found, but download telemetry is partially degraded ({degraded_labels_text} unavailable)."
+                f"No download matching '{query}' was found, but download telemetry is partially degraded ({degraded_sources_text} unavailable)."
             )
         elif maintenance_services:
             missing_note = (
@@ -2910,9 +2908,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
     if not downloads:
         if degraded:
             empty_note = (
-                f"Η τηλεμετρία λήψεων είναι μερικώς μη διαθέσιμη ({degraded_labels_text}), οπότε οι ενεργές λήψεις μπορεί να μην είναι πλήρεις."
-                if el
-                else f"Download telemetry is partially degraded ({degraded_labels_text} unavailable), so active downloads may be incomplete."
+                f"Download telemetry is partially degraded ({degraded_sources_text} unavailable), so active downloads may be incomplete."
             )
         elif maintenance_services:
             empty_note = _partial_maintenance_note(
@@ -3143,11 +3139,10 @@ async def get_playback_logs(ctx: ToolContext) -> dict:
 
     out: dict[str, Any] = {
         "lines": compact_lines,
+        "watching": _truncate_text(str(watching), 80) if watching else None,
         "truncated": bool(report["truncated"] or clipped),
         "_options": _troubleshoot_options(ctx.locale),
     }
-    if watching:
-        out["watching"] = _truncate_text(str(watching), 80)
     if len(raw_lines) > len(compact_lines):
         out["lines_total"] = len(raw_lines)
     if is_admin:
@@ -3169,7 +3164,7 @@ async def get_playback_logs(ctx: ToolContext) -> dict:
     return out
 
 
-def _compact_watchlist_for_model(items: list[dict], *, limit: int = 3) -> list[dict[str, Any]]:
+def _compact_watchlist_for_model(items: list[dict], *, limit: int = 15) -> list[dict[str, Any]]:
     return [
         {
             k: v
@@ -3370,7 +3365,7 @@ async def get_my_requests(ctx: ToolContext) -> dict:
                     "watchlist items are shown in the interactive card below."
                 ),
             }
-            if len(enriched) > 3:
+            if len(enriched) > 15:
                 out_fb["watchlist_total"] = len(enriched)
             return out_fb
         return {
@@ -3559,7 +3554,7 @@ async def get_my_requests(ctx: ToolContext) -> dict:
         )
 
     _max_requests_llm = 3
-    _max_watchlist_llm = 3
+    _max_watchlist_llm = 3 if req_items else 15
     compact_requests = [
         {
             k: v
@@ -4843,7 +4838,7 @@ async def prepare_download_media(
         return _download_failure(
             service,
             title,
-            f"Δεν βρέθηκε το «{title}»." if el else f"Could not find '{title}'.",
+            f"Not found on {service.title()} lookup for {title}.",
             message=f"Δεν βρέθηκε το «{title}»." if el else f"Could not find '{title}'.",
             retryable=False,
         )

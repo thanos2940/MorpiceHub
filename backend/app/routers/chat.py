@@ -470,7 +470,7 @@ async def stream_chat(
 
 
 @router.get("/turns/{turn_id}")
-async def get_chat_turn(
+def get_chat_turn(
     turn_id: str,
     user: User = Depends(get_current_user),
 ) -> dict:
