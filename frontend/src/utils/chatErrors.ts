@@ -17,11 +17,12 @@ export type ChatActionErrorCode =
   | "offline"
   | "conversation_not_found"
   | "empty_message"
-  | "invalid_image"
+  | "invalid_image_payload"
   | "unsupported_image_type"
   | "image_too_large"
   | "subtitle_request_not_found"
   | "subtitle_request_forbidden"
+  | "turn_not_found"
   | "rate_limited"
   | "assistant_unavailable"
   | "escalation_failed"
@@ -30,12 +31,17 @@ export type ChatActionErrorCode =
 
 const NON_RETRYABLE_CHAT_ERROR_CODES: ReadonlySet<string> = new Set([
   "empty_message",
-  "invalid_image",
+  "invalid_image_payload",
   "unsupported_image_type",
   "image_too_large",
   "subtitle_request_not_found",
   "subtitle_request_forbidden",
   "conversation_not_found",
+]);
+
+const STRUCTURED_CHAT_HTTP_ERROR_CODES: ReadonlySet<string> = new Set([
+  ...NON_RETRYABLE_CHAT_ERROR_CODES,
+  "turn_not_found",
 ]);
 
 export function isNonRetryableChatErrorCode(code?: string): boolean {
@@ -67,13 +73,6 @@ export function classifyChatActionError(
     if (err.status === 401) {
       return "unauthorized";
     }
-    const structuredCode = err.errorCode?.trim();
-    if (structuredCode && NON_RETRYABLE_CHAT_ERROR_CODES.has(structuredCode)) {
-      return structuredCode;
-    }
-    if (conversationScoped && err.status === 404) {
-      return "conversation_not_found";
-    }
     if (err.status === 429) {
       if (
         typeof err.retryAfterSeconds === "number" &&
@@ -91,6 +90,13 @@ export function classifyChatActionError(
       err.retryAfterSeconds > 0
     ) {
       return `assistant_unavailable:${Math.ceil(err.retryAfterSeconds)}`;
+    }
+    const structuredCode = err.errorCode?.trim();
+    if (structuredCode && STRUCTURED_CHAT_HTTP_ERROR_CODES.has(structuredCode)) {
+      return structuredCode;
+    }
+    if (conversationScoped && err.status === 404) {
+      return "conversation_not_found";
     }
   }
   return fallbackCode;
@@ -165,11 +171,18 @@ export function parseCooldownSeconds(code?: string): number {
 export function isCooldownErrorCode(code?: string): boolean {
   if (!code) return false;
   const [base, argument] = code.split(":");
-  if (base === "assistant_rate_limited") {
-    const parsed = Number(argument ?? 0);
+  if (
+    base !== "rate_limited" &&
+    base !== "assistant_unavailable" &&
+    base !== "assistant_rate_limited"
+  ) {
+    return false;
+  }
+  if (argument != null && argument !== "") {
+    const parsed = Number(argument);
     return Number.isFinite(parsed) && parsed > 0;
   }
-  return base === "rate_limited" || base === "assistant_unavailable";
+  return parseCooldownSeconds(code) > 0;
 }
 
 export function formatCooldownDuration(seconds: number, language: string): string {

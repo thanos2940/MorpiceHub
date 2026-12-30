@@ -832,7 +832,7 @@ describe("chat action error classifier and localized recovery", () => {
 
     const structuredCases = [
       [400, "Message or image is required.", "empty_message"],
-      [400, "Invalid base64 image payload.", "invalid_image"],
+      [400, "Invalid base64 image payload.", "invalid_image_payload"],
       [400, "Unsupported image_mime_type.", "unsupported_image_type"],
       [400, "Image size must be between 1 byte and 4 MB.", "image_too_large"],
       [404, "Subtitle request not found", "subtitle_request_not_found"],
@@ -845,10 +845,18 @@ describe("chat action error classifier and localized recovery", () => {
       assert.equal(isNonRetryableChatErrorCode(code), true, `Expected ${code} to be non-retryable`);
     }
 
+    assert.equal(
+      classifyChatActionError(new ApiError(404, "Turn not found", "turn_not_found"), {
+        conversationScoped: true,
+      }),
+      "turn_not_found",
+    );
+
     // Retryable, cooldown, transport, and unknown codes remain retryable
     for (const retryableCode of [
       undefined,
       "",
+      "turn_not_found",
       "assistant_error",
       "assistant_unreachable",
       "request_timeout",
@@ -878,8 +886,8 @@ describe("chat action error classifier and localized recovery", () => {
         },
         {
           status: 400,
-          body: { detail: "Invalid base64 image payload.", error_code: "invalid_image" },
-          expected: "invalid_image",
+          body: { detail: "Invalid base64 image payload.", error_code: "invalid_image_payload" },
+          expected: "invalid_image_payload",
         },
         {
           status: 400,
@@ -979,7 +987,7 @@ describe("chat action error classifier and localized recovery", () => {
 
     const nonRetryableCodes = [
       "empty_message",
-      "invalid_image",
+      "invalid_image_payload",
       "unsupported_image_type",
       "image_too_large",
       "subtitle_request_not_found",

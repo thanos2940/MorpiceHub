@@ -7,8 +7,11 @@ import { AlertIcon, CheckIcon, Spinner, XIcon } from "../../components/Icons";
 import { Poster } from "../../components/Poster";
 import { ServiceStatusNotice } from "../../components/ServiceStatusNotice";
 import type { ToastData } from "../../components/Toast";
+import type { OfflineActionGuard } from "../../hooks/useOfflineActionGuard";
+import { usePerKeyBusy } from "./adminFormatters";
 import { resolveAdminError } from "../../utils/adminLocalization";
 import { formatDateTime } from "./adminFormatters";
+import { guardedActionProps } from "./adminFormatters";
 import type { PendingAdminConfirm } from "./types";
 
 export interface ApprovalsTabProps {
@@ -18,6 +21,7 @@ export interface ApprovalsTabProps {
   retrying?: boolean;
   onRetry?: () => void;
   lang: "el" | "en";
+  offlineGuard?: OfflineActionGuard;
   onRemoveApproval: (id: string) => void;
   onRequestConfirm: (confirm: PendingAdminConfirm) => void;
   onToast: (toast: ToastData | null) => void;
@@ -31,13 +35,14 @@ export default function ApprovalsTab({
   retrying = false,
   onRetry,
   lang,
+  offlineGuard,
   onRemoveApproval,
   onRequestConfirm,
   onToast,
   onReloadOverview,
 }: ApprovalsTabProps) {
   const { t } = useTranslation();
-  const [decidingApprovalId, setDecidingApprovalId] = useState<string | null>(null);
+  const { isBusy, runWithKey } = usePerKeyBusy();
 
   const handleApprovalDecision = useCallback(
     async (
@@ -47,45 +52,45 @@ export default function ApprovalsTab({
       onError?: (message: string) => void,
     ): Promise<boolean> => {
       const notes = note.trim() || undefined;
-      setDecidingApprovalId(item.id);
-      onToast(null);
-      try {
-        if (decision === "approve") {
-          await api.approvePulsarrRequest(item.id, notes);
-        } else {
-          await api.rejectPulsarrRequest(item.id, notes);
-        }
-        onRemoveApproval(item.id);
-        onToast({
-          id: `appr-${Date.now()}-${item.id}`,
-          type: "success",
-          title:
-            decision === "approve"
-              ? t("admin.ops.approvedToast")
-              : t("admin.ops.rejectedToast"),
-          message: item.title,
-        });
-        onReloadOverview();
-        return true;
-      } catch (err) {
-        const resolved = resolveAdminError(err, t, t("admin.ops.approvalFailed"));
-        if (onError) {
-          onError(resolved.message);
-        } else {
+      const decided = await runWithKey(item.id, async () => {
+        onToast(null);
+        try {
+          if (decision === "approve") {
+            await api.approvePulsarrRequest(item.id, notes);
+          } else {
+            await api.rejectPulsarrRequest(item.id, notes);
+          }
+          onRemoveApproval(item.id);
           onToast({
-            id: `appr-err-${Date.now()}-${item.id}`,
-            type: "error",
-            title: t("common.error"),
-            message: resolved.message,
-            diagnostic: resolved.diagnostic,
+            id: `appr-${Date.now()}-${item.id}`,
+            type: "success",
+            title:
+              decision === "approve"
+                ? t("admin.ops.approvedToast")
+                : t("admin.ops.rejectedToast"),
+            message: item.title,
           });
+          onReloadOverview();
+          return true;
+        } catch (err) {
+          const resolved = resolveAdminError(err, t, t("admin.ops.approvalFailed"));
+          if (onError) {
+            onError(resolved.message);
+          } else {
+            onToast({
+              id: `appr-err-${Date.now()}-${item.id}`,
+              type: "error",
+              title: t("common.error"),
+              message: resolved.message,
+              diagnostic: resolved.diagnostic,
+            });
+          }
+          return false;
         }
-        return false;
-      } finally {
-        setDecidingApprovalId(null);
-      }
+      });
+      return decided ?? false;
     },
-    [t, onRemoveApproval, onToast, onReloadOverview],
+    [t, runWithKey, onRemoveApproval, onToast, onReloadOverview],
   );
 
   const handleApproveItem = useCallback(
@@ -140,7 +145,8 @@ export default function ApprovalsTab({
             key={item.id}
             item={item}
             lang={lang}
-            busy={decidingApprovalId === item.id}
+            busy={isBusy(item.id)}
+            offlineGuard={offlineGuard}
             onApprove={handleApproveItem}
             onRequestReject={handleRequestRejectApproval}
           />
@@ -154,12 +160,14 @@ const ApprovalCard = memo(function ApprovalCard({
   item,
   lang,
   busy,
+  offlineGuard,
   onApprove,
   onRequestReject,
 }: {
   item: AdminApprovalItem;
   lang: "el" | "en";
   busy: boolean;
+  offlineGuard?: OfflineActionGuard;
   onApprove: (item: AdminApprovalItem, note: string) => void;
   onRequestReject: (item: AdminApprovalItem, note: string) => void;
 }) {
@@ -207,7 +215,7 @@ const ApprovalCard = memo(function ApprovalCard({
         <div className="flex flex-wrap gap-3">
           <button
             type="button"
-            disabled={busy}
+            {...guardedActionProps(offlineGuard, busy)}
             onClick={() => onApprove(item, note)}
             aria-label={`${t("admin.ops.approve")} — ${item.title}`}
             className="btn btn-sm btn-filled gap-1.5"
@@ -217,7 +225,7 @@ const ApprovalCard = memo(function ApprovalCard({
           </button>
           <button
             type="button"
-            disabled={busy}
+            {...guardedActionProps(offlineGuard, busy)}
             onClick={() => onRequestReject(item, note)}
             aria-label={`${t("admin.ops.reject")} — ${item.title}`}
             className="btn btn-sm btn-destructive gap-1.5"
