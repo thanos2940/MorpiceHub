@@ -5814,6 +5814,11 @@ export function ErrorNotice({
       remainingSeconds > 0
         ? t("chat.errors.assistant_unavailable", { seconds: remainingSeconds })
         : t("chat.errors.cooldown_ready");
+  } else if (base === "assistant_rate_limited" && isCooldown) {
+    text =
+      remainingSeconds > 0
+        ? t("chat.errors.assistant_rate_limited_countdown", { seconds: remainingSeconds })
+        : t("chat.errors.cooldown_ready");
   } else if (base === "unauthorized") {
     text = sessionExpired
       ? t("chat.errors.unauthorized", {
