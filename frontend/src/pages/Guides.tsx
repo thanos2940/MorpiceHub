@@ -6,7 +6,7 @@ import {
   type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { useAuth } from "../auth";
 import {
@@ -34,6 +34,7 @@ import type {
   GuidePlatformIndex,
 } from "../data/guidesTypes";
 import { useTabReselect } from "../hooks/useTabReselect";
+import { useTransitionFocus } from "../hooks/useTransitionFocus";
 
 // InteractiveGuideViewer and DeviceFrame are only rendered inside an active
 // guide walkthrough. Defer them off the Step 1 / Step 2 wizard initial chunk
@@ -95,7 +96,8 @@ export function getGuideBackTarget(
 
 /** Scroll whichever pane this page lives in back to its top. */
 function scrollPaneToTop(from: HTMLElement | null) {
-  from?.closest(".overflow-y-auto")?.scrollTo({ top: 0 });
+  const pane = from?.closest(".overflow-y-auto") ?? document.getElementById("main-content");
+  if (pane) pane.scrollTop = 0;
 }
 
 function GuideViewerFallback({
@@ -148,8 +150,13 @@ export default function GuidesPage() {
   const { user, setLocale } = useAuth();
   const { guideId } = useParams();
   const navigate = useNavigate();
+  const { pathname } = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const rootRef = useRef<HTMLDivElement>(null);
+  const issueListRef = useRef<HTMLHeadingElement>(null);
+  const deviceListRef = useRef<HTMLDivElement>(null);
+  const issueRowRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const { captureTrigger, scheduleFocus, clearPendingTransition } = useTransitionFocus();
 
   const lang = (i18n.language === "el" ? "el" : "en") as GuideLang;
 
@@ -183,6 +190,29 @@ export default function GuidesPage() {
     warmDeviceFrame();
     warmGuideContent(targetGuide.id, lang);
   }, [activeGuide, wizardSelectedGuide, lang]);
+
+  // Every view starts at its top. Moving between the wizard's two steps only
+  // changes the query, so it also needs its focus placed here; a new pathname
+  // gets that from useRouteAccessibility.
+  const wizardIssueId = wizardSelectedGuide?.id ?? null;
+  const prevViewRef = useRef({ pathname, wizardIssueId });
+  useEffect(() => {
+    const prev = prevViewRef.current;
+    if (prev.pathname === pathname && prev.wizardIssueId === wizardIssueId) return;
+    prevViewRef.current = { pathname, wizardIssueId };
+    scrollPaneToTop(rootRef.current);
+
+    if (prev.pathname !== pathname) {
+      clearPendingTransition();
+      return;
+    }
+    scheduleFocus(
+      wizardIssueId
+        ? deviceListRef
+        : [() => issueRowRefs.current[prev.wizardIssueId ?? ""], issueListRef],
+      { allowFocusLost: true },
+    );
+  }, [pathname, wizardIssueId, scheduleFocus, clearPendingTransition]);
 
   // Signed-out visitors have no tab bar, only the home indicator to clear.
   const pageClass = user ? "pb-tabbar" : "pb-[calc(var(--safe-bottom)+32px)]";
@@ -293,8 +323,8 @@ export default function GuidesPage() {
           back={{
             label: t("nav.guides"),
             onClick: () => {
+              captureTrigger();
               setSearchParams({});
-              scrollPaneToTop(rootRef.current);
             },
           }}
           trailing={guest}
@@ -303,7 +333,13 @@ export default function GuidesPage() {
         </NavBar>
 
         <div className="mx-auto w-full max-w-3xl px-5 sm:px-6 lg:px-8">
-          <div className="group-list group-list-icons">
+          <div
+            ref={deviceListRef}
+            role="group"
+            aria-label={t("guides.wizardStep2Title")}
+            tabIndex={-1}
+            className="group-list group-list-icons focus:outline-none"
+          >
             {wizardSelectedGuide.platforms.map((platform) => (
               <button
                 key={platform.id}
@@ -355,7 +391,9 @@ export default function GuidesPage() {
 
       <div className="mx-auto w-full max-w-3xl space-y-8 px-5 sm:px-6 lg:px-8">
         <section>
-          <h2 className="group-header">{t("guides.wizardStep1Title")}</h2>
+          <h2 ref={issueListRef} tabIndex={-1} className="group-header focus:outline-none">
+            {t("guides.wizardStep1Title")}
+          </h2>
           <div className="group-list group-list-icons">
             {guidesIndex.map((guide) => {
               const warmGuide = () => {
@@ -371,6 +409,9 @@ export default function GuidesPage() {
               return (
                 <button
                   key={guide.id}
+                  ref={(el) => {
+                    issueRowRefs.current[guide.id] = el;
+                  }}
                   type="button"
                   onMouseEnter={warmGuide}
                   onFocus={warmGuide}
@@ -379,8 +420,8 @@ export default function GuidesPage() {
                     if (guide.platforms.length === 1) {
                       navigate(`/guides/${guide.id}?device=${guide.platforms[0].id}`);
                     } else {
+                      captureTrigger();
                       setSearchParams({ issue: guide.id });
-                      scrollPaneToTop(rootRef.current);
                     }
                   }}
                   className="row row-press py-3"

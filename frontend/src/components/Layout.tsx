@@ -197,8 +197,10 @@ function LayoutShell({ children, prefetchRoute }: LayoutProps) {
   const section = location.pathname.split("/")[1] ?? "";
   const isChatPane = location.pathname === "/";
   useEffect(() => {
+    // Every pathname, not just every section: a guide opened from the bottom of
+    // the Help list must not start scrolled halfway down.
     mainRef.current?.scrollTo({ top: 0 });
-  }, [section, isChatPane]);
+  }, [location.pathname]);
 
   // Mobile browsers can still nudge window scroll when focusing an input even
   // with overflow hidden on html/body; snap it straight back so the shell stays

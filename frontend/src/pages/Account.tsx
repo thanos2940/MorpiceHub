@@ -68,7 +68,9 @@ export default function AccountPage() {
             <Avatar user={user} size={60} />
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
-                <p className="break-words text-title3 font-semibold text-label">{user?.username}</p>
+                <p className="min-w-0 max-w-full text-title3 font-semibold text-label [overflow-wrap:anywhere]">
+                  {user?.username}
+                </p>
                 <span className={`tag px-2 text-caption2 ${isAdmin ? "tag-orange" : "tag-gray"}`}>
                   {isAdmin ? t("account.owner") : t("account.member")}
                 </span>
