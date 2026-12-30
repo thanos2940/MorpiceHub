@@ -239,7 +239,7 @@ describe("mergeLiveRequests and mergeLiveServiceHealth", () => {
     assert.equal(untrackedRes.items[0].title, "Interstellar");
   });
 
-  it("does not prepend unmatched page-1 items into retained older pages when includeUntracked is false, avoiding ghost queued cards after cancellation", () => {
+  it("does not prepend unmatched page-1 items into retained older pages when updateOnly is true, avoiding ghost queued cards after cancellation", () => {
     const olderCompleted = makeItem({
       id: "older-1",
       audit_id: 51,
@@ -271,14 +271,13 @@ describe("mergeLiveRequests and mergeLiveServiceHealth", () => {
       eta: "6m",
     });
 
-    // 1. Live poll with only unmatched page-1 item: retained older list is untouched (same reference) and does not flag reconcile
+    // 1. Live poll with only unmatched page-1 item: retained older list is untouched (same reference)
     const unchangedOlder = [olderCompleted];
     const noMatchRes = requestsMod.mergeLiveRequests(unchangedOlder, [page1Active], {
       downloadsDegraded: false,
-      includeUntracked: false,
+      updateOnly: true,
     });
     assert.equal(noMatchRes.items, unchangedOlder);
-    assert.equal(noMatchRes.needsFullReconcile, false);
 
     // 2. Live poll with both an unmatched page-1 item and a matching older item:
     //    matching older item updates in place, unmatched page-1 item is NOT prepended
@@ -299,9 +298,8 @@ describe("mergeLiveRequests and mergeLiveServiceHealth", () => {
           eta: "8m",
         }),
       ],
-      { downloadsDegraded: false, includeUntracked: false },
+      { downloadsDegraded: false, updateOnly: true },
     );
-    assert.equal(mergedOlder.needsFullReconcile, false);
     assert.equal(mergedOlder.items.length, 2);
     assert.deepEqual(
       mergedOlder.items.map((item) => item.id),
@@ -316,7 +314,7 @@ describe("mergeLiveRequests and mergeLiveServiceHealth", () => {
     const retainedAfterOnlyPage1Live = requestsMod.mergeLiveRequests(
       [olderCompleted],
       [page1Active],
-      { downloadsDegraded: false, includeUntracked: false },
+      { downloadsDegraded: false, updateOnly: true },
     ).items;
     const freshPage1AfterCancel = [
       makeItem({

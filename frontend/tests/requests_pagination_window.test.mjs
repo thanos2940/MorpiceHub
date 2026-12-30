@@ -648,11 +648,11 @@ try {
     "fetchMyRequests must fetch only page 0 unless force is true",
   );
   const retainedLiveMergeMatch = fetchMyReqMatch[1].match(
-    /mergeLiveRequests\(\s*retainedOlderRequestsRef\.current,\s*liveRes\.requests,\s*\{([^}]*)\}/,
+    /mergeLiveRequests\(\s*retainedOlderRequestsRef\.current,\s*liveRequests,\s*\{([^}]*)\}/,
   );
   assert(
-    retainedLiveMergeMatch && retainedLiveMergeMatch[1].includes("includeUntracked: false"),
-    "fetchMyRequests scope=live branch must pass includeUntracked: false when merging retainedOlderRequestsRef",
+    retainedLiveMergeMatch && retainedLiveMergeMatch[1].includes("updateOnly: true"),
+    "fetchMyRequests scope=live branch must pass updateOnly: true when merging retainedOlderRequestsRef",
   );
   assert(
     fetchMyReqMatch[1].includes("reconcileRetainedOlderRequests("),

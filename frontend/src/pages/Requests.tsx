@@ -1,6 +1,5 @@
 import {
   Suspense,
-  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -16,14 +15,6 @@ import { useOfflineActionGuard } from "../hooks/useOfflineActionGuard";
 import { usePolling } from "../hooks/usePolling";
 import { useSnapshotSavedAt } from "../hooks/useSnapshotSavedAt";
 import { useUndoableDelete } from "../hooks/useUndoableDelete";
-import { useAppConfig } from "../appConfig";
-import {
-  getActiveDownloadSpeed,
-  humanEtaLabel,
-  isIdleDownloadSpeed,
-  isIdleDownloadState,
-  resolveDownloadPresentation,
-} from "../utils/media";
 import { UNDO_DELETE_DURATION_MS } from "../utils/undo";
 import { haptic } from "../utils/haptics";
 
@@ -38,6 +29,8 @@ import {
   searchMediaCacheKey,
   subscribeApiCache,
   subscribeApiTransport,
+  type AutoSearchResult,
+  type DerivedRequestState,
   type GetRequestOptions,
   type LeavingSoonItem,
   type RequestSearchCandidate,
@@ -50,13 +43,7 @@ import { readOfflineApiSnapshot } from "../utils/offlineStore";
 import {
   AlertIcon,
   BookmarkIcon,
-  ChatIcon,
-  CheckIcon,
-  ChevronRight,
-  ClockIcon,
-  SendIcon,
   ExternalLinkIcon,
-  MoreHorizontalIcon,
   PlayIcon,
   RefreshIcon,
   SearchIcon,
@@ -86,11 +73,17 @@ import {
   formatServiceNames,
 } from "../utils/statusMappers";
 import { useReportIssue } from "../components/Layout";
-import { AnimatedProgress } from "../components/Motion";
 import { BarButton, NavBar } from "../components/NavBar";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
-import { Poster } from "../components/Poster";
 import { PullToRefresh } from "../components/PullToRefresh";
+import {
+  RequestRow,
+  canKickstart,
+  formatRequestDate,
+  isIdleDownload,
+  type CardSubtitleState,
+  type RequestItemWithKey,
+} from "../components/RequestRow";
 import { useLiveAnnouncer } from "../components/LiveAnnouncer";
 import { FilterStripSkeleton } from "../components/FilterStripSkeleton";
 import {
@@ -102,7 +95,7 @@ import {
   MobileAlertStripSkeleton,
   type MobileAlertStripSkeletonVariant,
 } from "./requests/MobileAlertStripSkeleton";
-import { StuckBanner, StuckReasonBlock } from "../components/StuckNotice";
+import { StuckBanner } from "../components/StuckNotice";
 import type { ToastDiagnostic } from "../components/Toast";
 import { SnapshotFreshnessNotice } from "../components/SnapshotFreshnessNotice";
 import { useToast } from "../components/ToastProvider";
@@ -145,6 +138,8 @@ const IDLE_POLL_INTERVAL = 45_000;
 const IDLE_FULL_RECONCILE_MS = 5 * 60_000;
 const KICKSTART_COOLDOWN_MS = 20_000;
 const POST_KICKSTART_FAST_POLL_MS = 30_000;
+/** How long a cancelled request may still be reported by lagging queues and caches. */
+const CANCELLED_REQUEST_TTL_MS = 2 * 60_000;
 const REQUESTS_PAGE_SIZE = 50;
 const REQUESTS_API_MAX_LIMIT = 200;
 const REQUESTS_WINDOW_CONCURRENCY = 3;
@@ -217,6 +212,12 @@ export function isDownloadsTelemetryDegraded(
   });
 }
 
+function sameRecord(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  if (a === b) return true;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every((k) => k in b && a[k] === b[k]);
+}
+
 export function mergeLiveServiceHealth(
   prevDegraded: Record<string, string>,
   prevMaintenance: string[],
@@ -242,51 +243,51 @@ export function mergeLiveServiceHealth(
     new Set([...preservedMaintenance, ...(liveMaintenance ?? [])]),
   );
 
-  return { degraded: nextDegraded, maintenance: nextMaintenance };
+  // Keep the previous references when nothing changed, so an uneventful poll
+  // does not re-render the page.
+  return {
+    degraded: sameRecord(prevDegraded, nextDegraded) ? prevDegraded : nextDegraded,
+    maintenance:
+      prevMaintenance.length === nextMaintenance.length &&
+      prevMaintenance.every((svc) => nextMaintenance.includes(svc))
+        ? prevMaintenance
+        : nextMaintenance,
+  };
 }
 
 export interface MergeLiveRequestsResult {
   items: UserRequestItem[];
   needsFullReconcile: boolean;
+  untrackedIds: string[];
 }
 
 function isTerminalRequestStatus(status: UserRequestItem["status"]): boolean {
   return status === "completed" || status === "cancelled";
 }
 
+function sameDerivedState(
+  a: DerivedRequestState | null | undefined,
+  b: DerivedRequestState | null | undefined,
+): boolean {
+  if (a == null || b == null) return a == b;
+  return a.code === b.code && sameRecord(a.params ?? {}, b.params ?? {});
+}
+
 function applyLiveTelemetryToItem(
   existing: UserRequestItem,
   live: UserRequestItem,
 ): UserRequestItem {
-  const nextStatus = live.status;
-  const nextProgress = live.progress;
-  const nextSpeed = live.download_speed ?? null;
-  const nextEta = live.eta ?? null;
-  const nextStuckReason = live.stuck_reason ?? null;
-  const nextStuckMessage = live.stuck_message ?? null;
-  const nextStuckFor = live.stuck_for_seconds ?? null;
-  const nextStuckDetail = live.stuck_detail ?? null;
-  const nextNeedsOwner = live.needs_owner ?? false;
-  const nextHeldReason = isMovingRequestStatus(nextStatus)
+  const heldReason = isMovingRequestStatus(live.status)
     ? null
     : (existing.held_reason ?? live.held_reason ?? null);
+  // The live scope may not know about a quota hold; keep the state in step with
+  // the hold this page already knows about.
+  const liveDerived: DerivedRequestState | null =
+    heldReason && live.derived_state && live.derived_state.code !== "held"
+      ? { code: "held", params: { reason: heldReason } }
+      : (live.derived_state ?? null);
 
-  if (
-    existing.status === nextStatus &&
-    existing.progress === nextProgress &&
-    (existing.download_speed ?? null) === nextSpeed &&
-    (existing.eta ?? null) === nextEta &&
-    (existing.stuck_reason ?? null) === nextStuckReason &&
-    (existing.stuck_message ?? null) === nextStuckMessage &&
-    (existing.stuck_for_seconds ?? null) === nextStuckFor &&
-    (existing.stuck_detail ?? null) === nextStuckDetail &&
-    Boolean(existing.needs_owner) === Boolean(nextNeedsOwner) &&
-    (existing.held_reason ?? null) === nextHeldReason
-  ) {
-    return existing;
-  }
-
-  return {
+  const next: UserRequestItem = {
     ...existing,
     audit_id: existing.audit_id ?? live.audit_id,
     rating_key: existing.rating_key ?? live.rating_key,
@@ -298,18 +299,63 @@ function applyLiveTelemetryToItem(
     has_file: existing.has_file || live.has_file,
     in_library: existing.in_library || live.in_library,
     monitored: live.monitored ?? existing.monitored,
-    held_reason: nextHeldReason,
+    held_reason: heldReason,
     plex_url: existing.plex_url ?? live.plex_url,
-    status: nextStatus,
-    progress: nextProgress,
-    download_speed: nextSpeed,
-    eta: nextEta,
-    stuck_reason: nextStuckReason,
-    stuck_message: nextStuckMessage,
-    stuck_for_seconds: nextStuckFor,
-    stuck_detail: nextStuckDetail,
-    needs_owner: nextNeedsOwner,
+    status: live.status,
+    progress: live.progress,
+    download_speed: live.download_speed ?? null,
+    has_live_speed: live.has_live_speed,
+    eta: live.eta ?? null,
+    stuck_reason: live.stuck_reason ?? null,
+    stuck_message: live.stuck_message ?? null,
+    stuck_for_seconds: live.stuck_for_seconds ?? null,
+    stuck_detail: live.stuck_detail ?? null,
+    needs_owner:
+      Boolean(live.needs_owner) === Boolean(existing.needs_owner)
+        ? existing.needs_owner
+        : live.needs_owner,
+    derived_state: sameDerivedState(existing.derived_state, liveDerived)
+      ? existing.derived_state
+      : liveDerived,
   };
+
+  const keys = Object.keys(next) as (keyof UserRequestItem)[];
+  return keys.every((key) => (next[key] ?? null) === (existing[key] ?? null)) ? existing : next;
+}
+
+/** Whether two rows describe the same title, down to season and episode when both know it. */
+function isSameRequestedMedia(a: UserRequestItem, b: UserRequestItem): boolean {
+  if (a.id === b.id) return true;
+  if (a.season != null && b.season != null && a.season !== b.season) return false;
+  if (a.episode != null && b.episode != null && a.episode !== b.episode) return false;
+  if (!yearsMatchOrNull(a.year, b.year)) return false;
+  const keys = new Set(requestIdentityKeys(a));
+  return requestIdentityKeys(b).some((key) => keys.has(key));
+}
+
+export interface CancelledRequestEntry {
+  item: UserRequestItem;
+  expiresAt: number;
+}
+
+/**
+ * Drop rows the person has just cancelled that a lagging queue or cache still
+ * reports as pending. Settled rows pass through, and entries expire so that
+ * requesting the same title again later is never hidden.
+ */
+export function withoutCancelledRequests(
+  items: UserRequestItem[],
+  cancelled: readonly CancelledRequestEntry[],
+  now: number = Date.now(),
+): UserRequestItem[] {
+  const active = cancelled.filter((entry) => entry.expiresAt > now);
+  if (active.length === 0) return items;
+  const kept = items.filter(
+    (item) =>
+      isTerminalRequestStatus(item.status) ||
+      !active.some((entry) => isSameRequestedMedia(entry.item, item)),
+  );
+  return kept.length === items.length ? items : kept;
 }
 
 /**
@@ -322,16 +368,22 @@ function applyLiveTelemetryToItem(
  *   1. A previously moving item (`downloading`, `importing`, `stuck`) disappears
  *      from the live payload (while download telemetry is healthy),
  *   2. A previously moving item transitions to a terminal state, or
- *   3. A new untracked live item appears that is not yet in `existingRequests`
- *      (when `includeUntracked` is true, the default).
+ *   3. A new untracked live item appears that is not yet in `existingRequests`.
+ * - With `updateOnly`, untracked live items are never added to the list: a page-1
+ *   item has no place in retained older pages. They only ask for a reconcile.
+ * - `knownUntrackedIds` lists untracked items a full load has already been asked
+ *   about, so one outside the loaded window cannot trigger a reload every poll.
  */
 export function mergeLiveRequests(
   existingRequests: UserRequestItem[],
   liveRequests: UserRequestItem[],
-  options?: { downloadsDegraded?: boolean; includeUntracked?: boolean },
+  options?: {
+    downloadsDegraded?: boolean;
+    updateOnly?: boolean;
+    knownUntrackedIds?: ReadonlySet<string>;
+  },
 ): MergeLiveRequestsResult {
   const downloadsDegraded = Boolean(options?.downloadsDegraded);
-  const includeUntracked = options?.includeUntracked ?? true;
   const liveById = new Map<string, UserRequestItem>();
   const liveByIdentity = new Map<string, UserRequestItem>();
   for (const item of liveRequests) {
@@ -361,6 +413,12 @@ export function mergeLiveRequests(
       }
     }
 
+    // A cancelled row is history. If the title is live again, that is a new
+    // request for the full load to place, not this row coming back.
+    if (existing.status === "cancelled" && matched && matched.status !== "cancelled") {
+      return existing;
+    }
+
     if (matched) {
       matchedLive.add(matched);
       if (isMovingRequestStatus(existing.status) && isTerminalRequestStatus(matched.status)) {
@@ -380,26 +438,25 @@ export function mergeLiveRequests(
   });
 
   const untrackedNew: UserRequestItem[] = [];
-  if (includeUntracked) {
-    for (const live of liveRequests) {
-      if (!matchedLive.has(live)) {
-        untrackedNew.push(live);
-      }
-    }
-
-    if (untrackedNew.length > 0) {
-      changed = true;
-      needsFullReconcile = true;
+  for (const live of liveRequests) {
+    if (!matchedLive.has(live)) {
+      untrackedNew.push(live);
     }
   }
 
+  if (untrackedNew.some((live) => !options?.knownUntrackedIds?.has(live.id))) {
+    needsFullReconcile = true;
+  }
+  const existingIds = new Set(existingRequests.map((item) => item.id));
+  const prepended = options?.updateOnly
+    ? []
+    : untrackedNew.filter((live) => !existingIds.has(live.id));
+
   return {
-    items: changed
-      ? untrackedNew.length > 0
-        ? [...untrackedNew, ...updatedExisting]
-        : updatedExisting
-      : existingRequests,
+    items:
+      changed || prepended.length > 0 ? [...prepended, ...updatedExisting] : existingRequests,
     needsFullReconcile,
+    untrackedIds: untrackedNew.map((live) => live.id),
   };
 }
 
@@ -478,6 +535,8 @@ export function reconcileRetainedOlderRequests(
         stuck_for_seconds: null,
         stuck_detail: null,
         needs_owner: false,
+        has_live_speed: false,
+        derived_state: null,
       };
     }
 
@@ -561,6 +620,39 @@ export function resolveRequestMutationError(
   return {
     message: fallback,
     diagnostic: undefined,
+  };
+}
+
+const AUTO_SEARCH_WARNING_KEYS = new Map([
+  ["monitored_state_update_failed", "requests.kickstartDispatched" as const],
+]);
+
+/**
+ * Localized copy for an auto-search that went out with a warning, or `null` for
+ * codes this version does not know.
+ */
+export function resolveAutoSearchWarning(
+  warningCode: string | null | undefined,
+  t: TFunction,
+): ResolvedRequestMutationError | null {
+  const code = warningCode?.trim();
+  const key = code ? AUTO_SEARCH_WARNING_KEYS.get(code) : undefined;
+  return key ? { message: t(key), diagnostic: { code } } : null;
+}
+
+/**
+ * Which half of a cancellation did not go through. The Plex Watchlist and the
+ * download services are cleaned up separately, and either can fail or be
+ * skipped for maintenance.
+ */
+export function describeCancelOutcome(res: {
+  failed_services?: string[] | null;
+  maintenance_services?: string[] | null;
+}): { watchlistKept: boolean; downloadsKept: boolean } {
+  const untouched = [...(res.failed_services ?? []), ...(res.maintenance_services ?? [])];
+  return {
+    watchlistKept: untouched.includes("plex_watchlist"),
+    downloadsKept: untouched.some((svc) => svc !== "plex_watchlist"),
   };
 }
 
@@ -814,9 +906,6 @@ export async function fetchRequestsWindow(
 
 type TabKey = "all" | "downloading" | "queued" | "watchlist" | "completed" | "stuck" | "leaving";
 type MediaTypeFilter = "all" | "movie" | "show";
-type CardSubtitleState = "available" | "in_progress";
-
-export type RequestItemWithKey = UserRequestItem & { rating_key?: string | null };
 
 const ACTIVE_SUB_STATES = new Set([
   "in_progress",
@@ -891,21 +980,6 @@ function pickHigherDiscoverStatus(
 ): DiscoverRequestStatus {
   if (!current) return next;
   return DISCOVER_STATUS_PRIORITY[next] > DISCOVER_STATUS_PRIORITY[current] ? next : current;
-}
-
-const requestDateFormatters = new Map<string, Intl.DateTimeFormat>();
-
-export function formatRequestDate(iso: string, lang: "el" | "en"): string {
-  const locale = lang === "el" ? "el-GR" : "en-US";
-  let fmt = requestDateFormatters.get(locale);
-  if (!fmt) {
-    fmt = new Intl.DateTimeFormat(locale, {
-      month: "short",
-      day: "numeric",
-    });
-    requestDateFormatters.set(locale, fmt);
-  }
-  return fmt.format(new Date(iso));
 }
 
 export function normalizeTitleKey(value: string | null | undefined): string {
@@ -1226,37 +1300,13 @@ export function matchSubtitleStatusForCard(
   return hasDone ? "available" : null;
 }
 
-/** A download that has not moved yet: 0% and no transfer speed ("Waiting to start"). */
-export function isIdleDownload(item: UserRequestItem): boolean {
-  if (item.status !== "downloading") {
-    return false;
-  }
-  return isIdleDownloadState({
-    progress: item.progress,
-    speed: item.download_speed as string | number | null | undefined,
-    stuck: false,
-  });
-}
-
-export function canKickstart(item: UserRequestItem): boolean {
-  if (!item.in_library || Boolean(item.held_reason) || Boolean(item.needs_owner)) {
-    return false;
-  }
-  if (item.status === "completed" || item.status === "cancelled" || item.status === "importing") {
-    return false;
-  }
-  if (item.status === "queued" || item.status === "stuck") {
-    return true;
-  }
-  if (item.monitored === false) {
-    return true;
-  }
-  if (item.status === "downloading") {
-    return isIdleDownloadSpeed(item.download_speed as string | number | null | undefined);
-  }
-  return false;
-}
-
+export {
+  RequestRow as RequestCard,
+  canKickstart,
+  formatRequestDate,
+  isIdleDownload,
+};
+export type { RequestItemWithKey };
 export { formatDegradedServices };
 
 const REQUESTS_MOBILE_ALERT_HINT_KEY = "morpicehub:requests-mobile-alert-hint";
@@ -1437,6 +1487,8 @@ export default function RequestsPage() {
   const [loadMoreError, setLoadMoreError] = useState(false);
   const loadedLimitRef = useRef<number>(REQUESTS_PAGE_SIZE);
   const retainedOlderRequestsRef = useRef<UserRequestItem[]>([]);
+  const cancelledRequestsRef = useRef<CancelledRequestEntry[]>([]);
+  const knownUntrackedIdsRef = useRef<Set<string>>(new Set());
   const olderRefreshInFlightRef = useRef<boolean>(false);
   const olderRefreshAbortRef = useRef<AbortController | null>(null);
   const requestsSeqRef = useRef<number>(0);
@@ -1604,8 +1656,16 @@ export default function RequestsPage() {
         ) {
           return;
         }
-        retainedOlderRequestsRef.current = olderRes.requests;
-        setRequests(mergeRequestPages(firstPage, retainedOlderRequestsRef.current));
+        retainedOlderRequestsRef.current = withoutCancelledRequests(
+          olderRes.requests,
+          cancelledRequestsRef.current,
+        );
+        setRequests(
+          withoutCancelledRequests(
+            mergeRequestPages(firstPage, retainedOlderRequestsRef.current),
+            cancelledRequestsRef.current,
+          ),
+        );
         setHasMore(Boolean(olderRes.has_more));
         if (olderRes.degraded && Object.keys(olderRes.degraded).length > 0) {
           setRequestsDegraded((prev) => ({ ...prev, ...olderRes.degraded }));
@@ -1655,8 +1715,9 @@ export default function RequestsPage() {
       setRequestsMaintenance(data.maintenance ?? []);
       setAlertHint(writeRequestsAlertHint(data.requests, data.quota));
       if (loadedLimitRef.current <= REQUESTS_PAGE_SIZE) {
-        requestsRef.current = data.requests;
-        setRequests(data.requests);
+        const visible = withoutCancelledRequests(data.requests, cancelledRequestsRef.current);
+        requestsRef.current = visible;
+        setRequests(visible);
         setHasMore(Boolean(data.has_more));
       } else {
         const reconciled = reconcileRetainedOlderRequests(
@@ -1670,7 +1731,10 @@ export default function RequestsPage() {
           },
         );
         retainedOlderRequestsRef.current = reconciled.items;
-        const merged = mergeRequestPages(data.requests, retainedOlderRequestsRef.current);
+        const merged = withoutCancelledRequests(
+          mergeRequestPages(data.requests, retainedOlderRequestsRef.current),
+          cancelledRequestsRef.current,
+        );
         requestsRef.current = merged;
         setRequests(merged);
         if (reconciled.hasDepartedMoving) {
@@ -1780,9 +1844,18 @@ export default function RequestsPage() {
           liveRes.degraded,
           liveRes.maintenance,
         );
-        const merged = mergeLiveRequests(requestsRef.current, liveRes.requests, {
+        const liveRequests = withoutCancelledRequests(
+          liveRes.requests,
+          cancelledRequestsRef.current,
+        );
+        const merged = mergeLiveRequests(requestsRef.current, liveRequests, {
           downloadsDegraded,
+          updateOnly:
+            loadedLimitRef.current > REQUESTS_PAGE_SIZE ||
+            cancelledRequestsRef.current.some((entry) => entry.expiresAt > Date.now()),
+          knownUntrackedIds: knownUntrackedIdsRef.current,
         });
+        knownUntrackedIdsRef.current = new Set(merged.untrackedIds);
         if (merged.items !== requestsRef.current) {
           requestsRef.current = merged.items;
           setRequests(merged.items);
@@ -1791,8 +1864,8 @@ export default function RequestsPage() {
         if (retainedOlderRequestsRef.current.length > 0) {
           const mergedOlder = mergeLiveRequests(
             retainedOlderRequestsRef.current,
-            liveRes.requests,
-            { downloadsDegraded, includeUntracked: false },
+            liveRequests,
+            { downloadsDegraded, updateOnly: true },
           );
           if (mergedOlder.items !== retainedOlderRequestsRef.current) {
             retainedOlderRequestsRef.current = mergedOlder.items;
@@ -1836,10 +1909,14 @@ export default function RequestsPage() {
       if (force) {
         retainedOlderRequestsRef.current =
           loadedLimitRef.current > REQUESTS_PAGE_SIZE
-            ? res.requests.slice(REQUESTS_PAGE_SIZE)
+            ? withoutCancelledRequests(
+                res.requests.slice(REQUESTS_PAGE_SIZE),
+                cancelledRequestsRef.current,
+              )
             : [];
-        requestsRef.current = res.requests;
-        setRequests(res.requests);
+        const visible = withoutCancelledRequests(res.requests, cancelledRequestsRef.current);
+        requestsRef.current = visible;
+        setRequests(visible);
         setHasMore(Boolean(res.has_more));
       } else if (loadedLimitRef.current > REQUESTS_PAGE_SIZE) {
         const reconciled = reconcileRetainedOlderRequests(
@@ -1853,15 +1930,19 @@ export default function RequestsPage() {
           },
         );
         retainedOlderRequestsRef.current = reconciled.items;
-        const merged = mergeRequestPages(res.requests, retainedOlderRequestsRef.current);
+        const merged = withoutCancelledRequests(
+          mergeRequestPages(res.requests, retainedOlderRequestsRef.current),
+          cancelledRequestsRef.current,
+        );
         requestsRef.current = merged;
         setRequests(merged);
         if (reconciled.hasDepartedMoving) {
           void refreshRetainedOlderRef.current(res.requests, seq);
         }
       } else {
-        requestsRef.current = res.requests;
-        setRequests(res.requests);
+        const visible = withoutCancelledRequests(res.requests, cancelledRequestsRef.current);
+        requestsRef.current = visible;
+        setRequests(visible);
         setHasMore(Boolean(res.has_more));
       }
       quotaRef.current = res.quota ?? null;
@@ -1901,7 +1982,12 @@ export default function RequestsPage() {
         retainedOlderRequestsRef.current,
         res.requests,
       );
-      setRequests((prev) => mergeRequestPages(prev, res.requests));
+      setRequests((prev) =>
+        withoutCancelledRequests(
+          mergeRequestPages(prev, res.requests),
+          cancelledRequestsRef.current,
+        ),
+      );
       if (res.quota != null) {
         setQuota(res.quota);
       }
@@ -2162,7 +2248,7 @@ export default function RequestsPage() {
       setAutoSearchingKeys((prev) => ({ ...prev, [id]: true }));
       dismissToast();
       try {
-        const res = await api.autoSearch({
+        const res: AutoSearchResult & { warning_code?: string | null } = await api.autoSearch({
           title,
           media_type: mediaType ?? (season != null || episode != null ? "show" : "movie"),
           year: year ?? null,
@@ -2197,15 +2283,21 @@ export default function RequestsPage() {
           );
           const isMonitored = res.monitored !== false;
 
-          if (!isMonitored || res.warning) {
+          const knownWarning = resolveAutoSearchWarning(res.warning_code, t);
+
+          if (!isMonitored || res.warning || res.warning_code) {
             showToast({
               id: `${Date.now()}-${id}`,
-              type: "error",
+              type: "warning",
               title: t("requests.kickstartMonitorWarningTitle"),
-              message: localizedMsg,
+              message: knownWarning?.message ?? localizedMsg,
               actionLabel,
               monitored: isMonitored,
-              diagnostic: res.diagnostic || res.warning || undefined,
+              diagnostic:
+                knownWarning?.diagnostic ??
+                (res.diagnostic ||
+                  res.warning ||
+                  (res.warning_code ? { code: res.warning_code } : undefined)),
             });
           } else {
             showToast({
@@ -2308,6 +2400,11 @@ export default function RequestsPage() {
         if (res.quota) {
           setQuota(res.quota);
         }
+        // Asking for a title again overrides having just cancelled it.
+        const wanted = `${normalizeMediaKind(candidate.media_type)}:${normalizeTitleKey(candidate.title)}`;
+        cancelledRequestsRef.current = cancelledRequestsRef.current.filter(
+          ({ item }) => `${normalizeMediaKind(item.media_type)}:${normalizeTitleKey(item.title)}` !== wanted,
+        );
         setRequestedKeys((prev) => ({
           ...prev,
           [candidate.rating_key]: {
@@ -2378,12 +2475,17 @@ export default function RequestsPage() {
     try {
       const res = await api.cancelRequest(cancelledId);
       setItemToCancel(null);
+      cancelledRequestsRef.current = [
+        ...cancelledRequestsRef.current.filter((entry) => entry.expiresAt > Date.now()),
+        { item: cancelledItem, expiresAt: Date.now() + CANCELLED_REQUEST_TTL_MS },
+      ];
       setRequestedKeys((prev) => clearMatchingRequestedKeys(prev, cancelledItem));
       retainedOlderRequestsRef.current = retainedOlderRequestsRef.current.filter(
         (r) => r.id !== cancelledId,
       );
       setRequests((prev) => prev.filter((r) => r.id !== cancelledId));
-      if (res.partial_failure || res.warning) {
+      const { watchlistKept, downloadsKept } = describeCancelOutcome(res);
+      if (res.partial_failure || res.warning || watchlistKept) {
         const failedServices = Array.isArray(res.failed_services)
           ? res.failed_services.filter(Boolean).join(", ")
           : "";
@@ -2394,12 +2496,24 @@ export default function RequestsPage() {
         showToast({
           id: cancelToastId,
           type: "warning",
-          title: t("requests.cancelPartialTitle"),
-          message: isAdmin
-            ? t("requests.cancelPartialWarningAdmin", { title: cancelledTitle })
-            : t("requests.cancelPartialWarning", { title: cancelledTitle }),
+          // The cancelPartial* strings say the Watchlist was cleaned up, so they
+          // only fit when it was.
+          title: watchlistKept
+            ? t("requests.cancelMaintenanceTitle")
+            : t("requests.cancelPartialTitle"),
+          message: watchlistKept
+            ? [
+                t("requests.errors.watchlist_remove_failed"),
+                downloadsKept ? t("requests.errors.download_cancel_failed") : "",
+              ]
+                .filter(Boolean)
+                .join(" ")
+            : isAdmin
+              ? t("requests.cancelPartialWarningAdmin", { title: cancelledTitle })
+              : t("requests.cancelPartialWarning", { title: cancelledTitle }),
           diagnostic: adminDiagnostic,
-          action: isAdmin
+          // Both follow-ups are about a download that is still running.
+          action: watchlistKept && !downloadsKept ? undefined : isAdmin
             ? {
                 label: t("requests.cancelPartialOpenDownloads"),
                 onClick: () => {
@@ -3120,7 +3234,7 @@ export default function RequestsPage() {
                           const rk = resolveRatingKey(item);
                           const subBadge = matchSubtitleStatusForCard(item, subtitleIndex);
                           return (
-                            <RequestCard
+                            <RequestRow
                               key={item.id}
                               item={item}
                               ratingKey={rk}
@@ -3444,464 +3558,3 @@ export default function RequestsPage() {
     </div>
   );
 }
-
-const STATUS_TAG: Record<UserRequestItem["status"], string> = {
-  stuck: "tag-amber",
-  downloading: "tag-orange",
-  importing: "tag-blue",
-  completed: "tag-green",
-  queued: "tag-gray",
-  cancelled: "tag-red",
-};
-
-export const RequestCard = memo(function RequestCard({
-  item,
-  ratingKey,
-  lang,
-  offline = false,
-  canRequest = true,
-  searchingNow,
-  kickstartCooldown,
-  removingWatchlist,
-  subtitlesConfigured,
-  subBadge,
-  onSearchNow,
-  onRemoveWatchlist,
-  onAskAssistant,
-  onCancel,
-  actionsOpen = false,
-  onOpenActions,
-}: {
-  item: RequestItemWithKey;
-  ratingKey: string | null;
-  lang: "el" | "en";
-  offline?: boolean;
-  canRequest?: boolean;
-  searchingNow: boolean;
-  kickstartCooldown: boolean;
-  removingWatchlist: boolean;
-  subtitlesConfigured: boolean;
-  subBadge: CardSubtitleState | null;
-  onSearchNow: (item: RequestItemWithKey, ratingKey: string | null) => void;
-  onRemoveWatchlist: (item: RequestItemWithKey, ratingKey: string) => void;
-  onAskAssistant: (item: RequestItemWithKey) => void;
-  onCancel: (item: RequestItemWithKey) => void;
-  actionsOpen?: boolean;
-  onOpenActions?: (item: RequestItemWithKey) => void;
-}) {
-  const { t } = useTranslation();
-  const { openReportIssue } = useReportIssue();
-  const { owner_name: owner } = useAppConfig();
-  const offlineGuard = useOfflineActionGuard({ offline });
-  const isDownloading = item.status === "downloading";
-  const isImporting = item.status === "importing";
-  const downloadPresentation = isDownloading
-    ? resolveDownloadPresentation(
-        {
-          progress: item.progress,
-          speed: item.download_speed as string | number | null | undefined,
-          state: item.status,
-          stuck: false,
-        },
-        t,
-        {
-          activeBadgeLabel: t("requests.status.downloading"),
-          minActiveProgress: 2,
-        },
-      )
-    : null;
-  const isIdle = Boolean(downloadPresentation?.isIdle);
-  const isActivelyDownloading = Boolean(downloadPresentation?.hasActiveGlow);
-  const isCompleted = item.status === "completed";
-  const isCancelled = item.status === "cancelled";
-  const isStuck = item.status === "stuck";
-  const isQueued = item.status === "queued";
-  const showUnmonitoredNote = item.monitored === false && !isCompleted && !isCancelled;
-  const eta = humanEtaLabel(item.eta, lang);
-  const activeSpeed = getActiveDownloadSpeed(item.download_speed);
-  const progress = Math.max(0, Math.min(100, Number(item.progress || 0)));
-  const showSyncingHint = !offline && isQueued && !item.in_library && !item.held_reason;
-  const showSubtitlesAction =
-    subtitlesConfigured && (isCompleted || item.has_file === true) && !isCancelled;
-  const showPlexLink = Boolean(
-    item.plex_url && (isCompleted || item.has_file === true) && !isCancelled,
-  );
-  const showAskAssistant = Boolean(item.held_reason) || isQueued;
-  const showRemoveWatchlist = Boolean(isCompleted && ratingKey);
-  const showCancel = !isCompleted && !isCancelled;
-  const needsOwner = Boolean(item.needs_owner);
-  const canSearchNow = canRequest && canKickstart(item);
-  const stuckSummary = t("requests.stuckCardSummary", { title: item.title });
-  const hasStuckOverflow =
-    showCancel ||
-    showRemoveWatchlist ||
-    showSubtitlesAction ||
-    showPlexLink;
-  const hasStuckActions = needsOwner || canSearchNow || hasStuckOverflow;
-
-  const subtitlesDeepLink = `/subtitles?title=${encodeURIComponent(item.title)}&type=${encodeURIComponent(
-    item.media_type === "movie" ? "movie" : "show",
-  )}${item.year != null ? `&year=${item.year}` : ""}`;
-
-  const hasActions =
-    canSearchNow ||
-    showSyncingHint ||
-    showCancel ||
-    showRemoveWatchlist ||
-    showSubtitlesAction ||
-    showPlexLink ||
-    showAskAssistant;
-
-  return (
-    <article
-      className={`card-interactive group flex flex-col rounded-card bg-surface p-4 ${
-        isStuck
-          ? "ring-1 ring-inset ring-warning/25"
-          : isActivelyDownloading && !offline
-            ? "ring-1 ring-inset ring-accent/25"
-            : isImporting && !offline
-              ? "ring-1 ring-inset ring-info/25"
-              : ""
-      }`}
-    >
-      <div className="flex gap-3.5">
-        <Poster
-          src={item.poster ?? item.thumb}
-          alt={item.title}
-          className="h-24 w-16 rounded-[10px] transition-transform duration-300 ease-smooth group-hover:scale-[1.03]"
-        />
-
-        <div className="min-w-0 flex-1">
-          <h2 className="line-clamp-2 text-body font-semibold text-label" title={item.title}>
-            {item.title}
-          </h2>
-          <p className="mt-0.5 text-subhead text-label-2">
-            {[
-              item.year,
-              item.season != null
-                ? item.episode != null
-                  ? `S${String(item.season).padStart(2, "0")}E${String(item.episode).padStart(2, "0")}`
-                  : `${t("requests.season")} ${item.season}`
-                : null,
-              item.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show"),
-            ]
-              .filter(Boolean)
-              .join(" · ")}
-          </p>
-
-          <div className="mt-2 flex flex-wrap items-center gap-1.5">
-            <span
-              className={`tag ${
-                downloadPresentation
-                  ? downloadPresentation.badgeClass
-                  : (STATUS_TAG[item.status] ?? "tag-gray")
-              }`}
-            >
-              {isActivelyDownloading && !offline && (
-                <span
-                  aria-hidden="true"
-                  className="dot-live h-1.5 w-1.5 rounded-full bg-current"
-                />
-              )}
-              {downloadPresentation
-                ? downloadPresentation.badgeLabel
-                : t(`requests.status.${item.status}`)}
-            </span>
-            {subBadge === "in_progress" && (
-              <span className="tag tag-orange">
-                {!offline && (
-                  <span
-                    aria-hidden="true"
-                    className="dot-live h-1.5 w-1.5 rounded-full bg-current"
-                  />
-                )}
-                {t("requests.subtitlesInProgressBadge")}
-              </span>
-            )}
-            {subBadge === "available" && (
-              <span className="tag tag-green">{t("requests.subtitlesReadyBadge")}</span>
-            )}
-            {showUnmonitoredNote && (
-              <span className="tag tag-gray">{t("requests.unmonitored")}</span>
-            )}
-            {item.held_reason && (
-              <span className="tag tag-amber">
-                {item.held_reason === "pending_approval"
-                  ? t("requests.heldPendingApprovalTag")
-                  : t("requests.heldTag")}
-              </span>
-            )}
-            {item.created_at && (
-              <span className="ml-1 text-footnote text-label-3">
-                {formatRequestDate(item.created_at, lang)}
-              </span>
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* Live download progress */}
-      {isDownloading && (
-        <div className="mt-4">
-          <div className="flex items-baseline justify-between gap-3 text-footnote">
-            <span className="min-w-0 break-words leading-snug text-label-2">
-              {offline
-                ? t("requests.lastKnownProgress")
-                : isIdle
-                  ? downloadPresentation?.sublineFallback
-                  : eta
-                    ? t("now.timeLeft", { time: eta })
-                    : t("requests.status.downloading")}
-              {!offline && activeSpeed && (
-                <span className="tabular-nums text-label-3"> · {activeSpeed}</span>
-              )}
-            </span>
-            <span className="shrink-0 font-semibold tabular-nums text-label">
-              {Math.round(progress)}%
-            </span>
-          </div>
-          <AnimatedProgress
-            value={downloadPresentation?.progress ?? 0}
-            active={isActivelyDownloading && !offline}
-            className="mt-1.5"
-            toneClass="bg-accent"
-            ariaLabel={t("chat.widgets.progressLabel", { title: item.title })}
-          />
-        </div>
-      )}
-
-      {/* Library import progress */}
-      {isImporting && (
-        <div className="mt-4">
-          <div className="flex items-baseline justify-between gap-3 text-footnote">
-            <span className="min-w-0 break-words leading-snug text-label-2">
-              {t("requests.importingToLibrary")}
-            </span>
-            <span className="shrink-0 font-semibold tabular-nums text-info">
-              100%
-            </span>
-          </div>
-          <AnimatedProgress
-            value={100}
-            active={false}
-            className="mt-1.5"
-            toneClass="bg-info"
-            ariaLabel={t("chat.widgets.progressLabel", { title: item.title })}
-          />
-        </div>
-      )}
-
-      {/* Partial progress retained on stuck downloads */}
-      {isStuck && progress > 0 && (
-        <div className="mt-4">
-          <div className="flex items-baseline justify-between gap-3 text-footnote">
-            <span className="min-w-0 break-words leading-snug text-warning">
-              {t("requests.stoppedAt", { progress: Math.round(progress) })}
-            </span>
-            <span className="shrink-0 font-semibold tabular-nums text-warning">
-              {Math.round(progress)}%
-            </span>
-          </div>
-          <AnimatedProgress
-            value={progress}
-            active={false}
-            className="mt-1.5"
-            toneClass="bg-warning"
-            ariaLabel={`${item.title} — ${t("requests.stoppedAt", { progress: Math.round(progress) })}`}
-          />
-        </div>
-      )}
-
-      {showUnmonitoredNote && (
-        <div className="mt-3 rounded-[14px] bg-fill px-3 py-2.5 ring-1 ring-inset ring-white/[0.06]">
-          <p className="text-footnote text-label-2">{t("requests.unmonitoredNote")}</p>
-        </div>
-      )}
-
-      {item.held_reason && (
-        <div className="mt-3 flex items-start gap-2.5 rounded-[14px] bg-warning/[0.1] p-3 ring-1 ring-inset ring-warning/20">
-          <AlertIcon className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
-          <p className="text-footnote text-label-2">
-            {t(`requests.heldReason.${item.held_reason}`, {
-              defaultValue: t("requests.heldReason.pending_approval"),
-            })}
-          </p>
-        </div>
-      )}
-
-      {isStuck && (
-        <>
-          <StuckReasonBlock
-            reason={item.stuck_reason}
-            message={item.stuck_message}
-            stuckForSeconds={item.stuck_for_seconds}
-            detail={item.stuck_detail}
-            lang={lang}
-            summary={stuckSummary}
-            hideActions
-          />
-          {hasStuckActions && (
-            <div className="mt-4 space-y-2 border-t border-sep pt-3">
-              {offline && (needsOwner || canSearchNow) && (
-                <p id={offlineGuard.hintId} className="text-footnote text-label-2">
-                  {offlineGuard.hintText}
-                </p>
-              )}
-              <div className="flex flex-wrap items-stretch gap-2">
-                {needsOwner && (
-                  <button
-                    type="button"
-                    {...offlineGuard.getActionProps()}
-                    onClick={() => openReportIssue({ initialSummary: stuckSummary })}
-                    className="btn btn-filled btn-wrap min-w-[180px] flex-1 px-4"
-                  >
-                    <SendIcon className="h-4 w-4 shrink-0" />
-                    <span>{t("status.stuck.reportInApp", { owner })}</span>
-                  </button>
-                )}
-                {!needsOwner && canSearchNow && (
-                  <button
-                    type="button"
-                    {...offlineGuard.getActionProps(searchingNow || kickstartCooldown)}
-                    onClick={() => onSearchNow(item, ratingKey)}
-                    aria-label={`${t("requests.searchNow")} — ${item.title}`}
-                    className="btn btn-filled btn-wrap min-w-[180px] flex-1 px-4"
-                  >
-                    {searchingNow ? (
-                      <Spinner className="h-4 w-4 shrink-0" />
-                    ) : kickstartCooldown ? (
-                      <CheckIcon className="h-4 w-4 shrink-0 animate-pop-in" />
-                    ) : (
-                      <SearchIcon className="h-4 w-4 shrink-0" />
-                    )}
-                    <span>
-                      {kickstartCooldown ? t("requests.searchDispatched") : t("requests.searchNow")}
-                    </span>
-                  </button>
-                )}
-                {hasStuckOverflow && (
-                  <button
-                    type="button"
-                    onClick={() => onOpenActions?.(item)}
-                    aria-haspopup="dialog"
-                    aria-expanded={actionsOpen}
-                    aria-label={`${t("common.moreActions")} — ${item.title}`}
-                    className="btn btn-gray btn-wrap flex-1 px-4 sm:flex-none"
-                  >
-                    <MoreHorizontalIcon className="h-4 w-4 shrink-0" />
-                    <span>{t("common.moreActions")}</span>
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
-        </>
-      )}
-
-      {!isStuck && hasActions && (
-        <div className="mt-3 space-y-2 border-t border-sep pt-3">
-          {offline && (canSearchNow || showAskAssistant || showRemoveWatchlist || showCancel) && (
-            <p id={offlineGuard.hintId} className="text-footnote text-label-2">
-              {offlineGuard.hintText}
-            </p>
-          )}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
-              {showPlexLink && (
-                <a
-                  href={item.plex_url!}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  aria-label={`${t("requests.watchOnPlex")} — ${item.title}`}
-                  className="btn btn-sm btn-filled btn-wrap gap-1.5"
-                >
-                  <PlayIcon className="h-3.5 w-3.5 shrink-0 fill-current" />
-                  <span>{t("requests.watchOnPlex")}</span>
-                  <ExternalLinkIcon className="h-3.5 w-3.5 shrink-0 opacity-80" />
-                </a>
-              )}
-              {canSearchNow && (
-                <button
-                  type="button"
-                  {...offlineGuard.getActionProps(searchingNow || kickstartCooldown)}
-                  onClick={() => onSearchNow(item, ratingKey)}
-                  aria-label={`${t("requests.searchNow")} — ${item.title}`}
-                  className="btn btn-sm btn-gray btn-wrap"
-                >
-                  {searchingNow ? (
-                    <Spinner className="h-4 w-4 shrink-0" />
-                  ) : kickstartCooldown ? (
-                    <CheckIcon className="h-4 w-4 shrink-0 text-positive animate-pop-in" />
-                  ) : (
-                    <SearchIcon className="h-4 w-4 shrink-0" />
-                  )}
-                  <span>
-                    {kickstartCooldown ? t("requests.searchDispatched") : t("requests.searchNow")}
-                  </span>
-                </button>
-              )}
-              {showSyncingHint && (
-                <span className="inline-flex items-center gap-1.5 px-1 text-footnote text-label-2">
-                  <ClockIcon className="h-3.5 w-3.5 shrink-0 text-label-3" />
-                  <span>{t("requests.syncingFromWatchlist")}</span>
-                </span>
-              )}
-              {showSubtitlesAction && (
-                <Link
-                  to={subtitlesDeepLink}
-                  aria-label={`${
-                    subBadge != null ? t("requests.openSubtitles") : t("requests.requestSubtitles")
-                  } — ${item.title}`}
-                  className={`btn btn-sm btn-wrap gap-1.5 ${subBadge != null ? "btn-gray" : "btn-tinted"}`}
-                >
-                  <SubtitlesIcon className="h-4 w-4 shrink-0" />
-                  <span>
-                    {subBadge != null ? t("requests.openSubtitles") : t("requests.requestSubtitles")}
-                  </span>
-                  {subBadge != null && <ChevronRight className="h-3.5 w-3.5 shrink-0 text-label-3" />}
-                </Link>
-              )}
-              {showAskAssistant && (
-                <button
-                  type="button"
-                  {...offlineGuard.getActionProps()}
-                  onClick={() => onAskAssistant(item)}
-                  aria-label={`${t("requests.askAssistant")} — ${item.title}`}
-                  className="btn btn-sm btn-tinted btn-wrap gap-1.5"
-                >
-                  <ChatIcon className="h-4 w-4 shrink-0" />
-                  <span>{t("requests.askAssistant")}</span>
-                </button>
-              )}
-            </div>
-            {showRemoveWatchlist ? (
-              <button
-                type="button"
-                {...offlineGuard.getActionProps(removingWatchlist)}
-                onClick={() => {
-                  if (ratingKey) onRemoveWatchlist(item, ratingKey);
-                }}
-                aria-label={`${t("requests.removeFromWatchlist")} — ${item.title}`}
-                className="btn btn-sm btn-gray btn-wrap gap-1.5 text-label-2 hover:text-danger-text"
-              >
-                {removingWatchlist ? <Spinner className="h-3.5 w-3.5 shrink-0" /> : <TrashIcon className="h-3.5 w-3.5 shrink-0" />}
-                <span>{t("requests.removeFromWatchlist")}</span>
-              </button>
-            ) : showCancel ? (
-              <button
-                type="button"
-                {...offlineGuard.getActionProps()}
-                onClick={() => onCancel(item)}
-                aria-label={`${t("requests.cancelRequest")} — ${item.title}`}
-                className="btn btn-sm btn-wrap -mr-2 px-3 text-danger"
-              >
-                {t("requests.cancelRequest")}
-              </button>
-            ) : null}
-          </div>
-        </div>
-      )}
-    </article>
-  );
-});
-
