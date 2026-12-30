@@ -28,6 +28,11 @@ export type ScrollFadeStripProps = Omit<HTMLAttributes<HTMLDivElement>, "classNa
  * passed directly to the inner scrolling container so screen readers and
  * keyboard tab navigation remain intact while decorative gradients stay
  * sibling `aria-hidden="true"` overlays.
+ *
+ * A horizontal scroller also clips vertically, so 4px of block padding leaves
+ * room for the focus ring (2px outline + 2px offset); the top is cancelled by a
+ * negative margin. `scroll-px-10` stops a focused pill clear of the 40px fades.
+ * A `pb-*` in `scrollClassName` must be `pb-1` or larger to keep that room.
  */
 export function ScrollFadeStrip({
   children,
@@ -54,8 +59,8 @@ export function ScrollFadeStrip({
   const outerBleed = bleed === "dock" ? "-mx-4 sm:mx-0" : "-mx-5 sm:-mx-6 lg:-mx-8";
   const innerBase =
     bleed === "dock"
-      ? "flex gap-2 overflow-x-auto px-4 scrollbar-none sm:px-0"
-      : "flex gap-2 overflow-x-auto px-5 scrollbar-none sm:px-6 lg:px-8";
+      ? "flex gap-2 overflow-x-auto px-4 scrollbar-none sm:px-0 -mt-1 pt-1 pb-1 scroll-px-10"
+      : "flex gap-2 overflow-x-auto px-5 scrollbar-none sm:px-6 lg:px-8 -mt-1 pt-1 pb-1 scroll-px-10";
   const outerClasses = [`relative ${outerBleed}`, className]
     .filter(Boolean)
     .join(" ");

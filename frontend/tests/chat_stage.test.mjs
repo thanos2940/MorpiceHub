@@ -92,7 +92,7 @@ test("the dot field swirls, grows from the bottom and fades with the stage level
 });
 
 test("Chat page hosts the stage behind its content and clears the composer bar while active", () => {
-  assert.match(chatSrc, /className="relative isolate flex h-full[^"]*">\s*<ChatStage phase=\{stagePhase\} invokeKey=\{stageInvokeKey\} active=\{active\}/);
+  assert.match(chatSrc, /className="relative isolate flex h-full[^"]*"\s*>\s*<ChatStage phase=\{stagePhase\} invokeKey=\{stageInvokeKey\} active=\{active\}/);
   assert.match(chatSrc, /stageActive \? "bg-transparent" : "bg-canvas\/95"/);
   assert.match(cssBlock(".chat-stage"), /z-index:\s*-1/);
   assert.match(cssBlock(".chat-stage"), /pointer-events:\s*none/);

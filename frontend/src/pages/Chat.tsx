@@ -4,6 +4,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useId,
   useImperativeHandle,
   useLayoutEffect,
   useMemo,
@@ -22,7 +23,12 @@ import {
   PlaybackCheckupNoticeCard,
 } from "../components/ChatNoticeCards";
 import { useLiveAnnouncer } from "../components/LiveAnnouncer";
-import { MobileChatNoticeSlot } from "../components/MobileChatNoticeSlot";
+import {
+  isIdleDownloadSpeedFallback,
+  isImportingDownloadItem,
+  isStrugglingSession,
+  MobileChatNoticeSlot,
+} from "../components/MobileChatNoticeSlot";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { triggerInPlaceSignIn } from "../utils/inPlaceSignIn";
 import { useToast } from "../components/ToastProvider";
@@ -168,7 +174,7 @@ import {
   type ChatComposerState,
 } from "../components/ChatEffects";
 import { BarButton, NavBar } from "../components/NavBar";
-import { useReportIssue } from "../components/Layout";
+import { useAdminAttentionCounts, useReportIssue } from "../components/Layout";
 import { SidebarSlot } from "../components/SidebarSlot";
 import { useChatRequestLifecycle } from "../hooks/useChatRequestLifecycle";
 import { useChatStagePhase } from "../hooks/useChatStagePhase";
@@ -178,7 +184,7 @@ import { usePolling } from "../hooks/usePolling";
 import { useSnapshotSavedAt } from "../hooks/useSnapshotSavedAt";
 import { useTabReselect } from "../hooks/useTabReselect";
 import { useTabSwipeLeading, type TabSwipeLeadingHandler } from "../hooks/tabSwipeShared";
-import { evaluatePWAInstallBanner } from "../utils/pwaInstall";
+import { dismissPWAInstallBanner, evaluatePWAInstallBanner } from "../utils/pwaInstall";
 import {
   classifyOptionIntent,
   resolveEscalationPrompt,
@@ -191,6 +197,7 @@ import {
   parseCooldownSeconds,
   resolveConfirmationApiErrorMessage,
 } from "../utils/chatErrors";
+import { stripStreamingOptionSuffix } from "../utils/chatOptions";
 import {
   appendUniqueWidget,
   buildResolvedApprovalIdsSet,
@@ -1061,6 +1068,10 @@ const ChatPage = memo(function ChatPage({
   const historyLoadingRef = useRef(false);
   const [historyError, setHistoryError] = useState(false);
   const historyEpochRef = useRef(0);
+  // Dedicated thread epoch that increments only on thread switches/resets (not
+  // on follow-up messages), so an in-flight confirmation in the same thread
+  // settles cleanly even if the user sends a follow-up message.
+  const threadEpochRef = useRef(0);
   const isConversationHiddenRef = useRef<(id: number) => boolean>(() => false);
   const hasPendingConversationDeleteRef = useRef<() => boolean>(() => false);
   const [showHistory, setShowHistory] = useState(false);
@@ -1135,6 +1146,16 @@ const ChatPage = memo(function ChatPage({
     dismissCheckupStorage(checkup);
     setCheckup(null);
   }, [checkup]);
+
+  const handleDismissInstall = useCallback(() => {
+    dismissPWAInstallBanner();
+    setShowPWABanner(false);
+  }, []);
+
+  const { total: adminAttentionCount } = useAdminAttentionCounts(user?.role === "admin");
+
+  // While someone types on a phone the landing gives its room to the composer.
+  const [landingComposerFocused, setLandingComposerFocused] = useState(false);
 
   // Attached Stream & Ephemeral Image UX State
   const [attachedStream, setAttachedStream] = useState<PlaybackSession | null>(null);
@@ -1236,6 +1257,11 @@ const ChatPage = memo(function ChatPage({
 
   const attachImageFile = useCallback(
     async (file: File) => {
+      // Covers the picker, a paste, and a picker left open as the hub dropped.
+      if (offlineRef.current) {
+        notifyOfflineAction();
+        return;
+      }
       setImageError(null);
       try {
         const prepared = await compressImageFile(file);
@@ -1272,7 +1298,7 @@ const ChatPage = memo(function ChatPage({
         }
       }
     },
-    [lang, t],
+    [lang, notifyOfflineAction, t],
   );
 
   const handlePaste = useCallback(
@@ -1772,6 +1798,7 @@ const ChatPage = memo(function ChatPage({
   }, []);
 
   const resetChatLocal = useCallback(() => {
+    threadEpochRef.current += 1;
     abortRequest();
     cancelScheduledTextFlush();
     cancelPendingScrollUi();
@@ -1851,7 +1878,9 @@ const ChatPage = memo(function ChatPage({
     ) {
       startNewChat();
     } else {
+      // Phones scroll the landing pane, wider screens the page around it.
       scrollElementTo(scrollRef.current, { top: 0 });
+      scrollElementTo(landingScrollRef.current, { top: 0 });
     }
   });
 
@@ -2429,6 +2458,7 @@ const ChatPage = memo(function ChatPage({
   }, [reconcileConfirmation]);
 
   const openConversation = useCallback(async (id: number) => {
+    threadEpochRef.current += 1;
     clearReconcilingConfirmations();
     pendingSubtitleContextRef.current = null;
     pendingDraftRef.current = null;
@@ -2941,13 +2971,13 @@ const ChatPage = memo(function ChatPage({
       if (!targetConfirm) return;
 
       const snapshotConversationId = conversationIdRef.current;
-      const snapshotEpoch = getRequestEpoch();
+      const snapshotThreadEpoch = threadEpochRef.current;
       const isStaleContext = () =>
         isConfirmationContextStale({
           mounted: mountedRef.current,
           snapshotConversationId,
           currentConversationId: conversationIdRef.current,
-          isEpochCurrent: isCurrentRequest(snapshotEpoch),
+          isEpochCurrent: threadEpochRef.current === snapshotThreadEpoch,
         });
 
       setMessages((current) =>
@@ -3122,7 +3152,7 @@ const ChatPage = memo(function ChatPage({
         );
       }
     },
-    [getRequestEpoch, isBusy, isCurrentRequest, notifyOfflineAction, reconcileConfirmation, stopReconcilingToken, t],
+    [isBusy, notifyOfflineAction, reconcileConfirmation, stopReconcilingToken, t],
   );
 
   const checkConfirmationStatus = useCallback(
@@ -3486,8 +3516,13 @@ const ChatPage = memo(function ChatPage({
   );
   useTabSwipeLeading(active ? historySwipe : null);
   const handleAttachImageClick = useCallback(() => {
+    if (offlineRef.current) {
+      notifyOfflineAction();
+      return;
+    }
+    if (isBusy()) return;
     fileInputRef.current?.click();
-  }, []);
+  }, [isBusy, notifyOfflineAction]);
   const handleDetachStream = useCallback(() => {
     externalStreamHandoffRef.current = false;
     userDetachedRef.current = true;
@@ -3619,6 +3654,19 @@ const ChatPage = memo(function ChatPage({
     },
     [updateLandingScrollCue],
   );
+  const handleStatusCardAsk = useCallback(
+    (prompt: string, stream?: PlaybackSession | null) => {
+      const streamOverride = resolveStatusCardAskStream(stream);
+      if (streamOverride) {
+        externalStreamHandoffRef.current = false;
+        userDetachedRef.current = false;
+        attachedStreamRef.current = streamOverride;
+        setAttachedStream(streamOverride);
+      }
+      void send(prompt, streamOverride);
+    },
+    [send],
+  );
   const handleComposerSubmit = useCallback(
     (text: string) => {
       const savedSubtitleCtx = pendingSubtitleContextRef.current;
@@ -3664,6 +3712,19 @@ const ChatPage = memo(function ChatPage({
   // before they had said anything.
   const isHomeVisible = !loadingConversation && threadLoadError === null && messages.length === 0;
   const canStartNewChat = !isHomeVisible;
+
+  // A composer that unmounts or is hidden while focused never reports a blur.
+  useEffect(() => {
+    if (!active || !isHomeVisible) setLandingComposerFocused(false);
+  }, [active, isHomeVisible]);
+
+  // The page stays mounted behind other routes. `inert` keeps it out of reach
+  // and tells closing dialogs not to hand focus back to a hidden control.
+  const pageRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (pageRef.current) pageRef.current.inert = !active;
+  }, [active]);
+
   const { quickAsks, greeting } = useChatHomePrompts({
     isHomeVisible,
     lang,
@@ -3673,7 +3734,11 @@ const ChatPage = memo(function ChatPage({
   });
 
   return (
-    <div className="relative isolate flex h-full min-h-0 flex-1 flex-col overflow-hidden">
+    <div
+      ref={pageRef}
+      aria-hidden={active ? undefined : true}
+      className="relative isolate flex h-full min-h-0 flex-1 flex-col overflow-hidden"
+    >
       <ChatStage phase={stagePhase} invokeKey={stageInvokeKey} active={active} />
       {/* On phones and tablets, History and New chat live in the NavBar so the
           composer gets the full horizontal width (especially while a Plex stream
@@ -3736,9 +3801,9 @@ const ChatPage = memo(function ChatPage({
         type="file"
         accept="image/jpeg,image/png,image/webp"
         className="sr-only"
-        aria-label={t("chat.attachImage", {
-          defaultValue: lang === "el" ? "Επισύναψη εικόνας" : "Attach screenshot",
-        })}
+        tabIndex={-1}
+        aria-hidden="true"
+        disabled={offline || busy}
         onChange={(event) => {
           const file = event.target.files?.[0];
           event.target.value = "";
@@ -3780,68 +3845,83 @@ const ChatPage = memo(function ChatPage({
                 className="min-h-0 flex-1 touch-pan-y overflow-y-auto overflow-x-hidden overscroll-contain [-webkit-overflow-scrolling:touch] sm:flex-none sm:overflow-visible"
               >
                 <div className="mx-auto flex w-full max-w-3xl flex-col gap-2.5 px-4 pb-9 pt-0.5 sm:gap-7 sm:px-0 sm:pb-0 sm:pt-0">
-                  <div className="min-w-0 px-0.5">
+                  <div className={`min-w-0 px-0.5 ${landingComposerFocused ? "hidden sm:block" : ""}`}>
                     <p className="break-words [overflow-wrap:anywhere] text-subhead text-label-2 sm:text-body">{greeting}</p>
                     <h2 className="headline-gradient mt-0.5 break-words [overflow-wrap:anywhere] text-[calc(30px*var(--dt,1))] font-bold leading-[1.15] tracking-[-0.026em] sm:mt-1.5 sm:text-large md:text-[calc(44px*var(--dt,1))]">
                       {t("home.question")}
                     </h2>
                   </div>
 
-                  {/* What is happening right now, if anything — small, and only
-                      when there is something to say. */}
-                  {activeSession || activeDownloads.length > 0 ? (
-                    <StatusCard
-                      session={activeSession}
-                      downloads={activeDownloads}
-                      streamMaintenance={streamMaintenance}
-                      offline={offline}
-                      snapshotSavedAt={offline ? telemetrySavedAt : null}
-                      lang={lang}
-                      onAsk={(prompt, stream) => {
-                        const streamOverride = resolveStatusCardAskStream(stream);
-                        if (streamOverride) {
-                          externalStreamHandoffRef.current = false;
-                          userDetachedRef.current = false;
-                          attachedStreamRef.current = streamOverride;
-                          setAttachedStream(streamOverride);
-                        }
-                        void send(prompt, streamOverride);
-                      }}
-                    />
-                  ) : streamMaintenance ? (
-                    <p
-                      role="status"
-                      className="flex items-center gap-2 text-subhead text-warning"
-                    >
-                      <WrenchIcon className="h-4 w-4 shrink-0" />
-                      <span>{t("home.streamTelemetryMaintenance")}</span>
-                    </p>
-                  ) : (
-                    <p className="flex items-center gap-2 text-subhead text-label-2">
-                      <span className="h-[7px] w-[7px] rounded-full bg-positive" />
-                      {t("home.readyToHelp", {
-                        defaultValue: lang === "el" ? "Έτοιμος να βοηθήσω" : "Ready to help",
-                      })}
-                    </p>
-                  )}
-
-                  {(ownerReply || checkup) && (
-                    <>
-                      <MobileChatNoticeSlot
-                        ownerReply={ownerReply}
-                        checkup={checkup}
-                        ownerName={ownerName}
-                        onDismissReply={handleDismissOwnerReply}
-                        onDismissCheckup={handleDismissCheckup}
+                  {/* Phones: one strip with the most urgent notice, the rest in a sheet. */}
+                  <MobileChatNoticeSlot
+                    active={active}
+                    hidden={landingComposerFocused}
+                    streamMaintenance={streamMaintenance}
+                    ownerReply={ownerReply}
+                    ownerName={ownerName}
+                    attentionCount={adminAttentionCount}
+                    session={activeSession}
+                    downloads={activeDownloads}
+                    checkup={checkup}
+                    showInstall={showPWABanner}
+                    renderStatusCard={(part) => (
+                      <StatusCard
+                        session={part === "session" ? activeSession : null}
+                        downloads={part === "downloads" ? activeDownloads : []}
+                        offline={offline}
+                        snapshotSavedAt={offline ? telemetrySavedAt : null}
+                        lang={lang}
+                        onAsk={handleStatusCardAsk}
                       />
+                    )}
+                    onDismissReply={handleDismissOwnerReply}
+                    onDismissCheckup={handleDismissCheckup}
+                    onDismissInstall={handleDismissInstall}
+                  />
 
+                  {/* Wider screens have room for every card. */}
+                  <div className="hidden sm:contents">
+                    {/* What is happening right now, if anything — small, and only
+                        when there is something to say. */}
+                    {activeSession || activeDownloads.length > 0 ? (
+                      <StatusCard
+                        session={activeSession}
+                        downloads={activeDownloads}
+                        streamMaintenance={streamMaintenance}
+                        offline={offline}
+                        snapshotSavedAt={offline ? telemetrySavedAt : null}
+                        lang={lang}
+                        onAsk={handleStatusCardAsk}
+                      />
+                    ) : streamMaintenance ? (
+                      <p
+                        role="status"
+                        className="flex items-center gap-2 text-subhead text-warning"
+                      >
+                        <WrenchIcon className="h-4 w-4 shrink-0" />
+                        <span>{t("home.streamTelemetryMaintenance")}</span>
+                      </p>
+                    ) : offline ? (
+                      <p className="flex items-center gap-2 text-subhead text-label-2">
+                        <span className="h-[7px] w-[7px] rounded-full bg-label-3" />
+                        {t("common.offlineBanner")}
+                      </p>
+                    ) : (
+                      <p className="flex items-center gap-2 text-subhead text-label-2">
+                        <span className="h-[7px] w-[7px] rounded-full bg-positive" />
+                        {t("home.readyToHelp", {
+                          defaultValue: lang === "el" ? "Έτοιμος να βοηθήσω" : "Ready to help",
+                        })}
+                      </p>
+                    )}
+
+                    {(ownerReply || checkup) && (
                       <div className="hidden sm:flex sm:flex-col sm:gap-3">
                         {ownerReply && (
                           <OwnerReplyNoticeCard
                             ownerReply={ownerReply}
                             ownerName={ownerName}
                             onDismiss={handleDismissOwnerReply}
-                            variant="desktop"
                           />
                         )}
 
@@ -3849,20 +3929,19 @@ const ChatPage = memo(function ChatPage({
                           <PlaybackCheckupNoticeCard
                             checkup={checkup}
                             onDismiss={handleDismissCheckup}
-                            variant="desktop"
                           />
                         )}
                       </div>
-                    </>
-                  )}
+                    )}
 
-                  {showPWABanner && (
-                    <ChunkErrorBoundary variant="silent" onRetry={PWAInstallBanner.reset}>
-                      <Suspense fallback={null}>
-                        <PWAInstallBanner active={active} />
-                      </Suspense>
-                    </ChunkErrorBoundary>
-                  )}
+                    {showPWABanner && (
+                      <ChunkErrorBoundary variant="silent" onRetry={PWAInstallBanner.reset}>
+                        <Suspense fallback={null}>
+                          <PWAInstallBanner active={active} />
+                        </Suspense>
+                      </ChunkErrorBoundary>
+                    )}
+                  </div>
                 </div>
               </div>
 
@@ -3874,7 +3953,7 @@ const ChatPage = memo(function ChatPage({
                   aria-hidden="true"
                   className="pointer-events-none absolute inset-x-0 -top-7 h-7 bg-gradient-to-t from-canvas/95 to-transparent sm:hidden"
                 />
-                {showLandingScrollCue && !isSmUp && (
+                {showLandingScrollCue && !isSmUp && !landingComposerFocused && (
                   <div className="pointer-events-none absolute inset-x-0 -top-8 z-10 flex justify-center sm:hidden">
                     <button
                       type="button"
@@ -3918,6 +3997,7 @@ const ChatPage = memo(function ChatPage({
                         onPaste={handlePaste}
                         onSubmit={handleComposerSubmit}
                         onBlur={handleLandingBlur}
+                        onFocusChange={setLandingComposerFocused}
                         lang={lang}
                       />
                     </div>
@@ -3928,7 +4008,8 @@ const ChatPage = memo(function ChatPage({
                       bleed="dock"
                       data-horizontal-scroll=""
                       className="chat-landing-chips"
-                      scrollClassName="-my-1 touch-pan-x items-center overscroll-x-contain py-1 [-webkit-overflow-scrolling:touch] sm:my-0 sm:flex-wrap sm:justify-start sm:gap-2.5 sm:overflow-visible sm:py-0 sm:touch-auto"
+                      scrollClassName="flex-nowrap !touch-pan-x items-center overscroll-x-contain [-webkit-overflow-scrolling:touch] sm:mt-0 sm:flex-wrap sm:justify-start sm:gap-2.5 sm:overflow-visible sm:py-0 sm:!touch-auto"
+                      data-no-tab-swipe=""
                     >
                       {quickAsks.map(({ key, label, prompt, stream }) => (
                         <button
@@ -4195,6 +4276,8 @@ interface ChatComposerProps {
   onSubmit: (text: string) => void;
   onStop?: () => void;
   onBlur?: () => void;
+  /** Focus entering or leaving the whole composer, buttons included. */
+  onFocusChange?: (focused: boolean) => void;
   lang: "el" | "en";
 }
 
@@ -4213,6 +4296,7 @@ export const ChatComposer = memo(
       onSubmit,
       onStop,
       onBlur,
+      onFocusChange,
       lang,
     },
     ref,
@@ -4222,6 +4306,7 @@ export const ChatComposer = memo(
     const [focused, setFocused] = useState(false);
     const [textareaOverflow, setTextareaOverflow] = useState(false);
     const [isMultiline, setIsMultiline] = useState(false);
+    const offlineHintId = useId();
     const textareaRef = useRef<HTMLTextAreaElement>(null);
     const prevInputRef = useRef("");
     const appliedHeightRef = useRef<number | null>(null);
@@ -4351,172 +4436,186 @@ export const ChatComposer = memo(
       attachedStream?.title?.trim() || t("chat.attachedStream.defaultTitle");
 
     return (
-      <ComposerAuraShell state={composerState}>
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            submitCurrent();
-          }}
-          onFocus={() => setFocused(true)}
-          onBlur={(event) => {
-            if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-              setFocused(false);
-            }
-          }}
-          className={`relative z-[1] flex w-full rounded-[28px] ring-1 ring-inset ring-control-border ${
-            offline
-              ? `flex-row gap-1.5 ${isExpandedMultiline ? "items-end" : "items-center"}`
-              : `flex-col gap-1.5 px-3.5 pb-2.5 pt-2 lg:flex-row ${
-                  isExpandedMultiline ? "lg:items-end" : "lg:items-center"
-                } lg:gap-1.5`
-          } ${
-            isLanding
-              ? `bg-surface-composer/[0.94] ${offline ? "min-h-[60px] p-2" : "lg:min-h-[60px] lg:p-2"}`
-              : `bg-surface-composer/[0.94] ${offline ? "p-1.5" : "lg:p-1.5"}`
-          }`}
-        >
-          <div
-            className={
+      <>
+        <ComposerAuraShell state={composerState}>
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              submitCurrent();
+            }}
+            onFocus={() => {
+              setFocused(true);
+              onFocusChange?.(true);
+            }}
+            onBlur={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                setFocused(false);
+                onFocusChange?.(false);
+              }
+            }}
+            className={`relative z-[1] flex w-full rounded-[28px] ring-1 ring-inset ring-control-border ${
               offline
-                ? "order-2 min-w-0 flex-1 px-0"
-                : "w-full px-0.5 lg:order-2 lg:min-w-0 lg:flex-1 lg:px-0"
-            }
-          >
-            <div className="grid min-w-0 flex-1 grid-cols-1 items-center">
-              {input.length === 0 && (
-                <span
-                  aria-hidden="true"
-                  className={`pointer-events-none col-start-1 row-start-1 min-w-0 select-none py-2.5 text-body text-label-3 ${
-                    offline ? "truncate" : "whitespace-normal break-words"
-                  }`}
-                >
-                  {placeholderText}
-                </span>
-              )}
-              <textarea
-                ref={textareaRef}
-                value={input}
-                rows={1}
-                onChange={(event) => {
-                  const nextValue = event.target.value;
-                  setInput(nextValue);
-                  scheduleAutosize(event.target, nextValue);
-                }}
-                onPaste={onPaste}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-                    event.preventDefault();
-                    submitCurrent();
-                  }
-                }}
-                onBlur={onBlur}
-                enterKeyHint="send"
-                aria-label={textareaAriaLabel}
-                className={`col-start-1 row-start-1 block max-h-[160px] min-h-[44px] w-full min-w-0 resize-none select-text bg-transparent py-2.5 text-body text-label outline-none ${
-                  textareaOverflow
-                    ? "touch-pan-y overflow-y-auto overscroll-contain"
-                    : isLanding
-                      ? "overflow-y-hidden overscroll-none"
-                      : "overflow-y-hidden overscroll-none"
-                }`}
-              />
-            </div>
-          </div>
-          <div
-            className={
-              offline
-                ? "contents"
-                : "flex items-center justify-between gap-2 lg:contents"
-            }
+                ? `flex-row gap-1.5 ${isExpandedMultiline ? "items-end" : "items-center"}`
+                : `flex-col gap-1.5 px-3.5 pb-2.5 pt-2 lg:flex-row ${
+                    isExpandedMultiline ? "lg:items-end" : "lg:items-center"
+                  } lg:gap-1.5`
+            } ${
+              isLanding
+                ? `bg-surface-composer/[0.94] ${offline ? "min-h-[60px] p-2" : "lg:min-h-[60px] lg:p-2"}`
+                : `bg-surface-composer/[0.94] ${offline ? "p-1.5" : "lg:p-1.5"}`
+            }`}
           >
             <div
               className={
                 offline
-                  ? "order-1 flex items-center gap-1.5"
-                  : "flex items-center gap-2 lg:order-1 lg:gap-1.5"
+                  ? "order-2 min-w-0 flex-1 px-0"
+                  : "w-full px-0.5 lg:order-2 lg:min-w-0 lg:flex-1 lg:px-0"
               }
             >
-              <button
-                type="button"
-                disabled={offline}
-                onClick={onAttachImageClick}
-                aria-label={attachLabel}
-                title={attachLabel}
-                className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-[transform,background-color,color] duration-200 active:scale-90 disabled:opacity-40 ${
-                  hasPendingImage
-                    ? "bg-accent/[0.16] text-accent-text ring-1 ring-inset ring-accent/30 lg:ring-0"
-                    : offline
-                      ? "bg-transparent text-label-3 ring-0"
-                      : "bg-surface-2 text-label-2 ring-1 ring-inset ring-sep hover:bg-surface-3 hover:text-label lg:bg-transparent lg:text-label-3 lg:ring-0 lg:hover:bg-transparent lg:hover:text-label"
-                }`}
+              <div className="grid min-w-0 flex-1 grid-cols-1 items-center">
+                {input.length === 0 && (
+                  <span
+                    aria-hidden="true"
+                    className={`pointer-events-none col-start-1 row-start-1 min-w-0 select-none py-2.5 text-body text-label-3 ${
+                      offline ? "truncate" : "whitespace-normal break-words"
+                    }`}
+                  >
+                    {placeholderText}
+                  </span>
+                )}
+                <textarea
+                  ref={textareaRef}
+                  value={input}
+                  rows={1}
+                  onChange={(event) => {
+                    const nextValue = event.target.value;
+                    setInput(nextValue);
+                    scheduleAutosize(event.target, nextValue);
+                  }}
+                  onPaste={onPaste}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                      event.preventDefault();
+                      submitCurrent();
+                    }
+                  }}
+                  onBlur={onBlur}
+                  enterKeyHint="send"
+                  aria-label={textareaAriaLabel}
+                  aria-describedby={offline ? offlineHintId : undefined}
+                  className={`col-start-1 row-start-1 block max-h-[160px] min-h-[44px] w-full min-w-0 resize-none select-text bg-transparent py-2.5 text-body text-label outline-none ${
+                    textareaOverflow
+                      ? "touch-pan-y overflow-y-auto overscroll-contain"
+                      : isLanding
+                        ? "overflow-y-hidden overscroll-none"
+                        : "overflow-y-hidden overscroll-none"
+                  }`}
+                />
+              </div>
+            </div>
+            <div
+              className={
+                offline
+                  ? "contents"
+                  : "flex items-center justify-between gap-2 lg:contents"
+              }
+            >
+              <div
+                className={
+                  offline
+                    ? "order-1 flex items-center gap-1.5"
+                    : "flex items-center gap-2 lg:order-1 lg:gap-1.5"
+                }
               >
-                <ImageAttachIcon className={iconSizeClass} />
-              </button>
-              {(attachedStream || activeSession) && (
                 <button
                   type="button"
-                  onClick={onToggleStream}
-                  aria-pressed={Boolean(attachedStream)}
-                  aria-label={
-                    attachedStream
-                      ? `${t("chat.attachedStream.detach")}: ${attachedStreamTitle}`
-                      : t("chat.attachedStream.attachActive")
-                  }
-                  title={
-                    attachedStream
-                      ? `${t("now.askingAbout")} ${attachedStreamTitle}`
-                      : t("chat.attachedStream.attachActive")
-                  }
-                  className={`relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-[transform,background-color,color] duration-300 active:scale-90 ${
-                    attachedStream
-                      ? "bg-warning/[0.14] text-warning ring-1 ring-inset ring-warning/30 hover:bg-warning/[0.2] lg:ring-0"
+                  disabled={offline || busy}
+                  onClick={onAttachImageClick}
+                  aria-label={attachLabel}
+                  title={attachLabel}
+                  className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-[transform,background-color,color] duration-200 active:scale-90 disabled:opacity-40 ${
+                    hasPendingImage
+                      ? "bg-accent/[0.16] text-accent-text ring-1 ring-inset ring-accent/30 lg:ring-0"
                       : offline
-                        ? "bg-transparent text-label-3 ring-0 hover:text-label"
-                        : "bg-surface-2 text-label-2 ring-1 ring-inset ring-sep hover:bg-surface-3 hover:text-label active:bg-fill-2 lg:bg-transparent lg:text-label-3 lg:ring-0 lg:hover:bg-transparent lg:hover:text-label"
+                        ? "bg-transparent text-label-3 ring-0"
+                        : "bg-surface-2 text-label-2 ring-1 ring-inset ring-sep hover:bg-surface-3 hover:text-label lg:bg-transparent lg:text-label-3 lg:ring-0 lg:hover:bg-transparent lg:hover:text-label"
                   }`}
                 >
-                  <FilmIcon className={iconSizeClass} />
-                  {attachedStream && (
-                    <span className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-warning ring-2 ring-surface-solid" />
-                  )}
+                  <ImageAttachIcon className={iconSizeClass} />
                 </button>
-              )}
+                {(attachedStream || activeSession) && (
+                  <button
+                    type="button"
+                    onClick={onToggleStream}
+                    aria-pressed={Boolean(attachedStream)}
+                    aria-label={
+                      attachedStream
+                        ? `${t("chat.attachedStream.detach")}: ${attachedStreamTitle}`
+                        : t("chat.attachedStream.attachActive")
+                    }
+                    title={
+                      attachedStream
+                        ? `${t("now.askingAbout")} ${attachedStreamTitle}`
+                        : t("chat.attachedStream.attachActive")
+                    }
+                    className={`relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-[transform,background-color,color] duration-300 active:scale-90 ${
+                      attachedStream
+                        ? "bg-warning/[0.14] text-warning ring-1 ring-inset ring-warning/30 hover:bg-warning/[0.2] lg:ring-0"
+                        : offline
+                          ? "bg-transparent text-label-3 ring-0 hover:text-label"
+                          : "bg-surface-2 text-label-2 ring-1 ring-inset ring-sep hover:bg-surface-3 hover:text-label active:bg-fill-2 lg:bg-transparent lg:text-label-3 lg:ring-0 lg:hover:bg-transparent lg:hover:text-label"
+                    }`}
+                  >
+                    <FilmIcon className={iconSizeClass} />
+                    {attachedStream && (
+                      <span className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-warning ring-2 ring-surface-solid" />
+                    )}
+                  </button>
+                )}
+              </div>
+              <div
+                className={
+                  offline
+                    ? "order-3 flex items-center gap-1.5"
+                    : "flex items-center gap-2 lg:order-3 lg:gap-1.5"
+                }
+              >
+                {!isLanding && busy ? (
+                  <button
+                    type="button"
+                    onClick={onStop}
+                    className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-label text-canvas shadow-[0_6px_18px_-6px_rgb(235_229_222/0.45)] transition-transform duration-300 active:scale-90"
+                    aria-label={t("chat.stop")}
+                    title={t("chat.stop")}
+                  >
+                    <StopIcon className="h-4 w-4" />
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    disabled={offline || (input.trim().length === 0 && !hasPendingImage)}
+                    aria-label={offline ? t("chat.offlinePlaceholder") : t("chat.send")}
+                    className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-accent-grad-from to-accent-grad-to text-accent-on active:scale-90 ${
+                      isLanding
+                        ? "shadow-[0_6px_18px_-6px_rgb(216_140_90/0.8)] transition-[transform,opacity,filter] duration-500 ease-spring disabled:opacity-40 disabled:saturate-50"
+                        : "shadow-[0_6px_18px_-6px_rgb(216_140_90/0.75)] transition-[transform,background-color,color,opacity,box-shadow] duration-300 disabled:bg-fill-2 disabled:bg-none disabled:text-label-3 disabled:shadow-none"
+                    }`}
+                  >
+                    <ArrowUpIcon className="h-5 w-5 [stroke-width:2.4]" />
+                  </button>
+                )}
+              </div>
             </div>
-            <div
-              className={
-                offline
-                  ? "order-3 flex items-center gap-1.5"
-                  : "flex items-center gap-2 lg:order-3 lg:gap-1.5"
-              }
-            >
-              {!isLanding && busy ? (
-                <button
-                  type="button"
-                  onClick={onStop}
-                  className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-label text-canvas shadow-[0_6px_18px_-6px_rgb(235_229_222/0.45)] transition-transform duration-300 active:scale-90"
-                  aria-label={t("chat.stop")}
-                  title={t("chat.stop")}
-                >
-                  <StopIcon className="h-4 w-4" />
-                </button>
-              ) : (
-                <button
-                  type="submit"
-                  disabled={offline || (input.trim().length === 0 && !hasPendingImage)}
-                  aria-label={offline ? t("chat.offlinePlaceholder") : t("chat.send")}
-                  className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-accent-grad-from to-accent-grad-to text-accent-on active:scale-90 ${
-                    isLanding
-                      ? "shadow-[0_6px_18px_-6px_rgb(216_140_90/0.8)] transition-[transform,opacity,filter] duration-500 ease-spring disabled:opacity-40 disabled:saturate-50"
-                      : "shadow-[0_6px_18px_-6px_rgb(216_140_90/0.75)] transition-[transform,background-color,color,opacity,box-shadow] duration-300 disabled:bg-fill-2 disabled:bg-none disabled:text-label-3 disabled:shadow-none"
-                  }`}
-                >
-                  <ArrowUpIcon className="h-5 w-5 [stroke-width:2.4]" />
-                </button>
-              )}
-            </div>
-          </div>
-        </form>
-      </ComposerAuraShell>
+          </form>
+        </ComposerAuraShell>
+        {offline && (
+          <p id={offlineHintId} className="px-3 pt-1.5 text-footnote text-label-2">
+            {input.trim().length > 0 || hasPendingImage
+              ? t("chat.offlineDraftKept")
+              : t("chat.offlineComposerHint")}
+          </p>
+        )}
+      </>
     );
   }),
 );
@@ -4735,22 +4834,6 @@ function ImageAttachmentPreview({
   );
 }
 
-function isImportingDownloadItem(item: Pick<DownloadItem, "state" | "stuck">): boolean {
-  return (
-    !item.stuck &&
-    ["importing", "importpending"].includes(String(item.state || "").trim().toLowerCase())
-  );
-}
-
-function isIdleDownloadSpeedFallback(speed: string | number | null | undefined): boolean {
-  if (speed == null) return true;
-  if (typeof speed === "number") return !Number.isFinite(speed) || speed <= 0;
-  const trimmed = speed.trim();
-  if (!trimmed) return true;
-  const match = trimmed.match(/^([+-]?\d+(?:\.\d+)?)/);
-  return match ? Number(match[1]) <= 0 : false;
-}
-
 export function resolveStatusCardDownloadPromptKey(
   downloads: Pick<DownloadItem, "state" | "stuck">[],
 ): "chat.downloadsStuckPrompt" | "chat.downloadsImportingPrompt" | "chat.downloadsEtaPrompt" {
@@ -4800,12 +4883,7 @@ export function StatusCard({
     };
   }, [downloads.length, mediaHelpers]);
 
-  const struggling = Boolean(
-    session &&
-      (session.diagnosis.is_transcoding ||
-        session.state === "buffering" ||
-        (session.diagnosis.transcode_speed !== null && session.diagnosis.transcode_speed < 1)),
-  );
+  const struggling = isStrugglingSession(session);
   // Stuck items sort first server-side, so the lead decides what this says.
   const stuckCount = downloads.filter((d) => d.stuck).length;
   const lead = downloads[0];
@@ -4862,7 +4940,7 @@ export function StatusCard({
       {offline && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sep px-4 py-2">
           <SnapshotFreshnessNotice savedAt={snapshotSavedAt} />
-          <span className="text-caption text-label-3">{t("requests.offlineAction")}</span>
+          <span className="text-caption text-label-3">{t("common.offlineBanner")}</span>
         </div>
       )}
       {session && (
@@ -5271,15 +5349,21 @@ export const MessageBubble = memo(function MessageBubble({
       ? statusMappers.localizeStreamTitle(title, t)
       : title?.trim() || t("chat.attachedStream.defaultTitle");
 
-  const { cleanContent, options: parsedOptions } = useMemo(
-    () =>
-      message.role === "assistant"
-        ? mediaHelpers
-          ? mediaHelpers.parseOptions(message.content)
-          : { cleanContent: message.content, options: [] }
-        : { cleanContent: "", options: [] },
-    [message.role, message.content, mediaHelpers],
-  );
+  const isStreaming = Boolean(isLatestAssistant && isBusy);
+  const { cleanContent, options: parsedOptions } = useMemo(() => {
+    if (message.role !== "assistant") {
+      return { cleanContent: "", options: [] };
+    }
+    const parsed = mediaHelpers
+      ? mediaHelpers.parseOptions(message.content)
+      : { cleanContent: message.content, options: [] };
+    return isStreaming
+      ? {
+          cleanContent: stripStreamingOptionSuffix(parsed.cleanContent),
+          options: parsed.options,
+        }
+      : parsed;
+  }, [message.role, message.content, mediaHelpers, isStreaming]);
 
   const handleRetry = useCallback(() => {
     onRetry?.(message);
@@ -5287,7 +5371,6 @@ export const MessageBubble = memo(function MessageBubble({
 
   // Streamed text flows in at a steady pace, word by word, rather than in
   // network-sized bursts. History and reduced-motion users get it at once.
-  const isStreaming = Boolean(isLatestAssistant && isBusy);
   const { shown: shownContent, revealing } = useSmoothReveal(cleanContent, isStreaming, {
     stopped: Boolean(message.stopped),
     resetKey: message.revealGeneration,
@@ -5766,12 +5849,20 @@ export function ErrorNotice({
     text =
       remainingSeconds > 0
         ? t("chat.errors.rate_limited_countdown", { time: countdownLabel })
-        : t("chat.errors.cooldown_ready");
+        : initialSeconds > 0
+          ? t("chat.errors.cooldown_ready")
+          : t("chat.errors.rate_limited_generic", {
+              defaultValue: t("chat.errors.assistant_rate_limited"),
+            });
   } else if (base === "assistant_unavailable") {
     text =
       remainingSeconds > 0
         ? t("chat.errors.assistant_unavailable", { seconds: remainingSeconds })
-        : t("chat.errors.cooldown_ready");
+        : initialSeconds > 0
+          ? t("chat.errors.cooldown_ready")
+          : t("chat.errors.assistant_unavailable_generic", {
+              defaultValue: t("chat.errors.assistant_unreachable"),
+            });
   } else if (base === "assistant_rate_limited" && isCooldown) {
     text =
       remainingSeconds > 0

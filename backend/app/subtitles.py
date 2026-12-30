@@ -294,6 +294,15 @@ async def _fetch_local_library(client, id_field: str) -> list[dict]:
     return rows if isinstance(rows, list) else []
 
 
+async def _get_local_library_index_async(id_field: str, library_rows: list[dict]) -> _LocalLibraryIndex:
+    cached = _local_library_index_cache.get(id_field)
+    if cached is not None and cached[0] is library_rows:
+        return cached[1]
+    index = await asyncio.to_thread(_build_local_library_index, id_field, library_rows)
+    _local_library_index_cache[id_field] = (library_rows, index)
+    return index
+
+
 async def _local_library_search(
     client,
     id_field: str,
@@ -305,7 +314,7 @@ async def _local_library_search(
     """Search the cached local Arr library and index downloaded records by external ID."""
     wanted = _normalise(query)
     library_rows = await _fetch_local_library(client, id_field)
-    index = _get_local_library_index(id_field, library_rows)
+    index = await _get_local_library_index_async(id_field, library_rows)
 
     if not wanted or limit <= 0:
         return [], index.downloaded_by_id
@@ -1947,17 +1956,39 @@ def _finished_unseen(session: Session, user: User) -> list[SubtitleRequest]:
 
 
 def unseen_count(session: Session, user: User) -> int:
-    """Finished requests (a batch counts once) the user has not looked at yet."""
-    keys = {r.batch_id or f"row-{r.id}" for r in _finished_unseen(session, user)}
+    """Finished requests (a batch counts once) the user has not looked at yet.
+
+    Uses a lightweight scalar projection instead of loading full ORM rows
+    (including JSON metadata blobs).
+    """
+    rows = session.exec(
+        select(SubtitleRequest.id, SubtitleRequest.batch_id).where(
+            SubtitleRequest.user_id == user.id,
+            ~col(SubtitleRequest.status).in_(ACTIVE_REQUEST_STATUSES),
+            SubtitleRequest.status != "cancelled",
+            SubtitleRequest.seen_at == None,  # SQL IS NULL
+        )
+    ).all()
+    keys = {batch_id or f"row-{row_id}" for row_id, batch_id in rows}
     return len(keys)
 
 
 def mark_seen(session: Session, user: User) -> None:
+    from sqlalchemy import update as sa_update
+
     now = utcnow()
-    for row in _finished_unseen(session, user):
-        row.seen_at = now
-        session.add(row)
-    session.commit()
+    result = session.exec(
+        sa_update(SubtitleRequest)
+        .where(
+            SubtitleRequest.user_id == user.id,
+            ~col(SubtitleRequest.status).in_(ACTIVE_REQUEST_STATUSES),
+            SubtitleRequest.status != "cancelled",
+            SubtitleRequest.seen_at == None,  # SQL IS NULL
+        )
+        .values(seen_at=now)
+    )
+    if int(result.rowcount or 0) > 0:
+        session.commit()
 
 
 # --------------------------------------------------------------------------

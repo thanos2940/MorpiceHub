@@ -7,7 +7,7 @@ test("Chat.tsx signed-in empty-state hero does not apply .stagger or animate-ris
 
   // Locate the empty-state hero container immediately preceding the greeting and home.question heading.
   const heroMatch = src.match(
-    /<div className="([^"]+)">\s*<div(?: className="[^"]*")?>\s*<p[^>]*>\{greeting\}<\/p>/,
+    /<div className="([^"]+)">\s*<div(?: className=(?:"[^"]*"|\{`[^`]*`\}))?>\s*<p[^>]*>\{greeting\}<\/p>/,
   );
   assert.ok(heroMatch, "Could not locate Chat.tsx empty-state hero container");
   const heroClasses = heroMatch[1].split(/\s+/);

@@ -141,6 +141,37 @@ class _CookielessJar(http.cookiejar.CookieJar):
 _client: httpx.AsyncClient | None = None
 _client_lock = asyncio.Lock()
 
+# Ambient request deadline propagated across ServiceClient and qBittorrent calls.
+_request_deadline_var: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "_request_deadline_var", default=None
+)
+
+
+def get_active_deadline() -> float | None:
+    """Return the active monotonic request deadline, if one is scoped."""
+    return _request_deadline_var.get()
+
+
+def remaining_deadline(default: float | None = None) -> float | None:
+    """Return remaining seconds until the active deadline, or `default` if unset."""
+    deadline = _request_deadline_var.get()
+    if deadline is None:
+        return default
+    return max(0.0, deadline - time.monotonic())
+
+
+@contextmanager
+def scoped_deadline(seconds: float) -> Iterator[float]:
+    """Scope a shared monotonic deadline, tightening (never extending) any outer deadline."""
+    proposed = time.monotonic() + max(0.01, float(seconds))
+    existing = _request_deadline_var.get()
+    effective = min(existing, proposed) if existing is not None else proposed
+    token = _request_deadline_var.set(effective)
+    try:
+        yield effective
+    finally:
+        _request_deadline_var.reset(token)
+
 # In-memory cache of persisted per-integration maintenance flags.
 _maintenance_flags: dict[str, bool] = {}
 _maintenance_loaded: bool = False
@@ -207,23 +238,20 @@ def ensure_maintenance_state_loaded(session: Session | None = None) -> None:
 
 
 def is_service_in_maintenance(service: str) -> bool:
-    """Return True if the named integration is currently paused in maintenance mode."""
-    global _maintenance_loaded
-    if not _maintenance_loaded:
-        with _maintenance_lock:
-            if not _maintenance_loaded:
-                from app.db import engine
-                from app.models import IntegrationStateEntry
+    """Return True if the named integration is currently paused in maintenance mode.
 
-                try:
-                    with Session(engine) as db_session:
-                        rows = db_session.exec(select(IntegrationStateEntry)).all()
-                    _maintenance_flags.clear()
-                    for row in rows:
-                        _maintenance_flags[row.service.strip().lower()] = bool(row.maintenance)
-                    _maintenance_loaded = True
-                except Exception as exc:  # noqa: BLE001
-                    log.debug("Could not load integration maintenance state: %s", exc)
+    Maintenance flags are preloaded during app lifespan startup via
+    `load_maintenance_state()`. Avoids synchronous SQLite fallback on the
+    running asyncio event loop once initialized.
+    """
+    if not _maintenance_loaded:
+        try:
+            asyncio.get_running_loop()
+            in_loop = True
+        except RuntimeError:
+            in_loop = False
+        if not in_loop:
+            load_maintenance_state()
     return bool(_maintenance_flags.get((service or "").strip().lower(), False))
 
 
@@ -947,6 +975,11 @@ class ServiceClient:
         record_read_timeout_failure: bool = True,
         **kwargs,
     ) -> httpx.Response:
+        ambient_deadline = _request_deadline_var.get()
+        if ambient_deadline is not None:
+            deadline = (
+                ambient_deadline if deadline is None else min(deadline, ambient_deadline)
+            )
         if deadline is not None and deadline - time.monotonic() <= 0:
             raise httpx.TimeoutException("request deadline exceeded")
 
