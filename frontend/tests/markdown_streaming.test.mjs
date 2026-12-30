@@ -444,6 +444,7 @@ test("streaming benchmark: block-memoized parsing achieves O(N) scaling and <250
     const step = doc.length / chunks;
     const memoCache = new Map();
     const perFrame = [];
+    let parsedChars = 0;
     const t0 = performance.now();
     for (let i = 1; i <= chunks; i += 1) {
       const slice = doc.slice(0, Math.round(i * step));
@@ -453,15 +454,32 @@ test("streaming benchmark: block-memoized parsing achieves O(N) scaling and <250
         const block = completed[b];
         if (memoCache.get(b) !== block) {
           parseChunkWithMarked(block);
+          parsedChars += block.length;
           memoCache.set(b, block);
         }
       }
       if (tail) {
         parseChunkWithMarked(tail);
+        parsedChars += tail.length;
       }
       perFrame.push(performance.now() - f0);
     }
-    return { totalMs: performance.now() - t0, perFrame };
+    return { totalMs: performance.now() - t0, perFrame, parsedChars };
+  }
+
+  // Take the fastest of several samples for the short (~20-50 ms) memoized
+  // runs so a single V8 GC pause or OS scheduling stall from parallel
+  // `node --test` workers cannot spike the 2k->4k timing ratio, while any real
+  // algorithmic regression still slows every sample.
+  function sampleBestBlockMemoized(doc, chunks, samples = 5) {
+    let best = null;
+    for (let s = 0; s < samples; s += 1) {
+      const run = runBlockMemoizedBenchmark(doc, chunks);
+      if (!best || run.totalMs < best.totalMs) {
+        best = run;
+      }
+    }
+    return best;
   }
 
   // Warm up V8 / marked lexer pipeline before timing
@@ -478,12 +496,13 @@ test("streaming benchmark: block-memoized parsing achieves O(N) scaling and <250
   for (const { chars, chunks } of sizes) {
     const doc = buildRealisticMarkdown(chars);
     const full = runFullDocumentBenchmark(doc, chunks);
-    const memoized = runBlockMemoizedBenchmark(doc, chunks);
+    const memoized = sampleBestBlockMemoized(doc, chunks);
     const last10Full = full.perFrame.slice(-10).reduce((a, b) => a + b, 0) / 10;
     const last10Memo = memoized.perFrame.slice(-10).reduce((a, b) => a + b, 0) / 10;
     results[chars] = {
       fullTotalMs: full.totalMs,
       memoTotalMs: memoized.totalMs,
+      memoParsedChars: memoized.parsedChars,
       last10FullMs: last10Full,
       last10MemoMs: last10Memo,
     };
@@ -498,6 +517,7 @@ test("streaming benchmark: block-memoized parsing achieves O(N) scaling and <250
           {
             fullMs: Number(v.fullTotalMs.toFixed(1)),
             memoMs: Number(v.memoTotalMs.toFixed(1)),
+            memoParsedChars: v.memoParsedChars,
             speedup: `${(v.fullTotalMs / Math.max(v.memoTotalMs, 0.01)).toFixed(1)}x`,
             last10FullMs: Number(v.last10FullMs.toFixed(2)),
             last10MemoMs: Number(v.last10MemoMs.toFixed(2)),
@@ -523,8 +543,14 @@ test("streaming benchmark: block-memoized parsing achieves O(N) scaling and <250
   );
 
   // Success metric 3: Linear O(N) scaling when doubling from 2,000 to 4,000 chars
-  // (ratio ~2x, quadratic would be ~4x). The ceiling leaves room for timer noise
-  // when node --test runs files in parallel on a shared runner.
+  // (ratio ~2x, quadratic would be ~4x). Check both deterministic parsed
+  // character volume and best-of-5 wall-clock time.
+  const memoCharsGrowth2kTo4k =
+    results[4000].memoParsedChars / Math.max(results[2000].memoParsedChars, 1);
+  assert.ok(
+    memoCharsGrowth2kTo4k < 2.6,
+    `Expected linear O(N) parsed-character growth from 2,000 to 4,000 chars (<2.6x), got ${memoCharsGrowth2kTo4k.toFixed(2)}x`,
+  );
   const memoGrowth2kTo4k = results[4000].memoTotalMs / Math.max(results[2000].memoTotalMs, 0.1);
   assert.ok(
     memoGrowth2kTo4k < 3.3,
