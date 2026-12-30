@@ -98,6 +98,26 @@ from app.services.admin_ops import AdminOpsError
 log = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
+# Target per-tool LLM JSON payload budget (~1.5 KB) so long conversations with
+# `previous_interaction_id` do not accumulate bloated tool outputs while UI
+# widgets continue receiving full detail.
+MODEL_PAYLOAD_BUDGET_BYTES = 1600
+
+
+@dataclass
+class ToolResult:
+    """Structured split between compact model payload, full UI widget, and 1-line digest."""
+
+    model: dict[str, Any]
+    widget: dict[str, Any] | None = None
+    digest: str = ""
+
+    def to_handler_dict(self) -> dict[str, Any]:
+        out = dict(self.model)
+        if self.widget is not None:
+            out["_widgets"] = [self.widget]
+        return out
+
 
 @dataclass
 class ToolContext:
@@ -1241,11 +1261,11 @@ async def get_my_playback_history(ctx: ToolContext, limit: int = 8) -> dict:
     compact_history: list[dict[str, Any]] = []
     for entry in llm_source:
         compact_row: dict[str, Any] = {
-            "title": entry["title"],
+            "title": _truncate_text(str(entry["title"]), 80) or "Unknown",
             "is_transcoding": entry["is_transcoding"],
         }
         if entry.get("player"):
-            compact_row["player"] = entry["player"]
+            compact_row["player"] = _truncate_text(str(entry["player"]), 40)
         if entry["is_transcoding"]:
             for key in ("transcode_decision", "video_decision", "audio_decision", "subtitle_decision"):
                 if entry.get(key):
@@ -2226,6 +2246,8 @@ async def get_media_tracks(
     plex_url = plex.build_plex_web_url(target_rk) if settings.plex_machine_id else None
     is_admin = getattr(ctx.user, "role", None) == Role.ADMIN
 
+    _max_audio_llm = 5
+    _max_subs_llm = 8
     compact_audio = [
         {
             k: v
@@ -2233,11 +2255,11 @@ async def get_media_tracks(
                 "language": a.get("language"),
                 "codec": a.get("codec") if is_admin else None,
                 "channels": a.get("channels"),
-                "title": a.get("title"),
+                "title": _truncate_text(a.get("title"), 60) if a.get("title") else None,
             }.items()
             if v is not None
         }
-        for a in audio[:12]
+        for a in audio[:_max_audio_llm]
     ]
     compact_subs = [
         {
@@ -2250,7 +2272,7 @@ async def get_media_tracks(
             }.items()
             if v is not None
         }
-        for s in subs[:20]
+        for s in subs[:_max_subs_llm]
     ]
     compact_video = None
     if isinstance(video, dict):
@@ -2266,37 +2288,41 @@ async def get_media_tracks(
             if v is not None
         }
 
-    out: dict[str, Any] = {
-        "found": True,
-        "title": resolved_title,
-        "year": resolved_year,
-        "media_type": resolved_type,
-        "season": resolved_season,
-        "episode": resolved_episode,
-        "video": compact_video,
-        "audio": compact_audio,
-        "subtitles": compact_subs,
-        "note": (
-            sampled_note
-            or (
-                "An interactive tracks card is shown below. Summarize concisely without listing every track."
-            )
-        ),
-        "_widgets": [
-            {
-                "kind": "media_tracks",
-                "title": resolved_title,
-                "year": resolved_year,
-                "media_type": resolved_type,
-                "season": resolved_season,
-                "episode": resolved_episode,
-                "plex_url": plex_url,
-                "video": video,
-                "audio": audio,
-                "subtitles": subs,
-            }
-        ],
-    }
+    out: dict[str, Any] = _strip_none(
+        {
+            "found": True,
+            "title": _truncate_text(resolved_title, 80) or resolved_title,
+            "year": resolved_year,
+            "media_type": resolved_type,
+            "season": resolved_season,
+            "episode": resolved_episode,
+            "video": compact_video,
+            "audio": compact_audio,
+            "subtitles": compact_subs,
+            "audio_total": len(audio) if len(audio) > _max_audio_llm else None,
+            "subtitles_total": len(subs) if len(subs) > _max_subs_llm else None,
+            "note": (
+                sampled_note
+                or (
+                    "An interactive tracks card is shown below. Summarize concisely without listing every track."
+                )
+            ),
+        }
+    )
+    out["_widgets"] = [
+        {
+            "kind": "media_tracks",
+            "title": resolved_title,
+            "year": resolved_year,
+            "media_type": resolved_type,
+            "season": resolved_season,
+            "episode": resolved_episode,
+            "plex_url": plex_url,
+            "video": video,
+            "audio": audio,
+            "subtitles": subs,
+        }
+    ]
     if not any(
         "greek" in str(s.get("language") or "").lower()
         or str(s.get("language_code") or "").lower() in {"el", "ell", "gre"}
@@ -2405,7 +2431,9 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
     _max_whats_new_llm = 5
 
     def _compact_recent_item(row: dict[str, Any]) -> dict[str, Any]:
-        compact: dict[str, Any] = {"title": row.get("title")}
+        compact: dict[str, Any] = {
+            "title": _truncate_text(str(row.get("title") or ""), 80) or row.get("title")
+        }
         if row.get("media_type"):
             compact["media_type"] = row["media_type"]
         if row.get("year") is not None:
@@ -2413,7 +2441,9 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
         return compact
 
     def _compact_upcoming_item(row: dict[str, Any]) -> dict[str, Any]:
-        compact: dict[str, Any] = {"title": row.get("title")}
+        compact: dict[str, Any] = {
+            "title": _truncate_text(str(row.get("title") or ""), 80) or row.get("title")
+        }
         if row.get("media_type"):
             compact["media_type"] = row["media_type"]
         if row.get("release_date"):
@@ -3037,12 +3067,32 @@ async def get_playback_logs(ctx: ToolContext) -> dict:
             "_options": [_escalate_option(ctx.locale)],
         }
 
+    raw_lines = report["lines"]
+    _max_log_lines = 10
+    _max_log_line_chars = 140
+    _max_log_total_chars = 950
+    compact_lines: list[str] = []
+    used_chars = 0
+    clipped = False
+    for line in raw_lines[:_max_log_lines]:
+        trimmed = _truncate_text(str(line), _max_log_line_chars) or ""
+        if used_chars + len(trimmed) > _max_log_total_chars and compact_lines:
+            clipped = True
+            break
+        compact_lines.append(trimmed)
+        used_chars += len(trimmed)
+    if len(raw_lines) > len(compact_lines):
+        clipped = True
+
     out: dict[str, Any] = {
-        "lines": report["lines"],
-        "watching": watching,
-        "truncated": report["truncated"],
+        "lines": compact_lines,
+        "truncated": bool(report["truncated"] or clipped),
         "_options": _troubleshoot_options(ctx.locale),
     }
+    if watching:
+        out["watching"] = _truncate_text(str(watching), 80)
+    if len(raw_lines) > len(compact_lines):
+        out["lines_total"] = len(raw_lines)
     if is_admin:
         out["reading_note"] = (
             "Admin diagnostics mode: you may reference exact errors, codecs, bitrates, "
@@ -3062,12 +3112,12 @@ async def get_playback_logs(ctx: ToolContext) -> dict:
     return out
 
 
-def _compact_watchlist_for_model(items: list[dict]) -> list[dict[str, Any]]:
+def _compact_watchlist_for_model(items: list[dict], *, limit: int = 3) -> list[dict[str, Any]]:
     return [
         {
             k: v
             for k, v in {
-                "title": item.get("title"),
+                "title": _truncate_text(str(item.get("title")), 40) if item.get("title") else None,
                 "year": item.get("year"),
                 "media_type": item.get("media_type"),
                 "status": item.get("status"),
@@ -3077,12 +3127,16 @@ def _compact_watchlist_for_model(items: list[dict]) -> list[dict[str, Any]]:
                 "download_speed": item.get("download_speed"),
                 "eta": item.get("eta"),
                 "stuck_reason": item.get("stuck_reason"),
-                "stuck_explanation": item.get("stuck_explanation"),
+                "stuck_explanation": (
+                    _truncate_text(str(item.get("stuck_explanation")), 40)
+                    if item.get("stuck_explanation")
+                    else None
+                ),
                 "needs_owner": item.get("needs_owner") if item.get("needs_owner") else None,
             }.items()
             if v is not None
         }
-        for item in items[:15]
+        for item in items[:limit]
     ]
 
 
@@ -3259,7 +3313,7 @@ async def get_my_requests(ctx: ToolContext) -> dict:
                     "watchlist items are shown in the interactive card below."
                 ),
             }
-            if len(enriched) > 15:
+            if len(enriched) > 3:
                 out_fb["watchlist_total"] = len(enriched)
             return out_fb
         return {
@@ -3447,20 +3501,22 @@ async def get_my_requests(ctx: ToolContext) -> dict:
             "active download progress or ETA details may be incomplete."
         )
 
+    _max_requests_llm = 3
+    _max_watchlist_llm = 3
     compact_requests = [
         {
             k: v
             for k, v in {
-                "title": r.get("title"),
+                "title": _truncate_text(str(r.get("title")), 40) if r.get("title") else None,
                 "media_type": r.get("media_type"),
                 "status": r.get("status"),
-                "reason": r.get("reason"),
-                "notes": r.get("notes"),
+                "reason": _truncate_text(str(r.get("reason")), 30) if r.get("reason") else None,
+                "notes": _truncate_text(str(r.get("notes")), 30) if r.get("notes") else None,
                 "expires_at": r.get("expires_at"),
             }.items()
             if v is not None
         }
-        for r in req_items[:20]
+        for r in req_items[:_max_requests_llm]
         if isinstance(r, dict)
     ]
     compact_quota = (
@@ -3472,7 +3528,7 @@ async def get_my_requests(ctx: ToolContext) -> dict:
     out_req: dict[str, Any] = {
         "requests": compact_requests,
         "quota": compact_quota,
-        "watchlist": _compact_watchlist_for_model(enriched_items),
+        "watchlist": _compact_watchlist_for_model(enriched_items, limit=_max_watchlist_llm),
         "_widgets": [widget],
         "note": note,
     }
@@ -3481,7 +3537,9 @@ async def get_my_requests(ctx: ToolContext) -> dict:
     if limit_breaker is not None:
         out_req["circuit_breaker_open"] = True
         out_req["retry_after"] = max(0, int(limit_breaker.retry_after))
-    if len(enriched_items) > 15:
+    if len(req_items) > _max_requests_llm:
+        out_req["requests_total"] = len(req_items)
+    if len(enriched_items) > _max_watchlist_llm:
         out_req["watchlist_total"] = len(enriched_items)
 
     if any_exceeded:
