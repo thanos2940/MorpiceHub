@@ -70,3 +70,32 @@ export function resolveEscalationPrompt(
   if (explicitPrompt) return explicitPrompt;
   return lastUserContent || label;
 }
+
+const COMPLETE_OPTION_BLOCK_RE = /\s*\[Options:[^\]]*\]\s*$/i;
+const PARTIAL_OPTION_OPEN_RE = /\s*\[Options:[^\]]*$/i;
+const PARTIAL_OPTION_PREFIX = "[options:";
+
+/**
+ * Hide complete or partially streamed trailing `[Options: ...]` blocks while
+ * assistant text is still arriving so raw option syntax never flashes on screen.
+ */
+export function stripStreamingOptionSuffix(text: string): string {
+  if (!text) return text;
+  let out = text.replace(COMPLETE_OPTION_BLOCK_RE, "");
+  out = out.replace(PARTIAL_OPTION_OPEN_RE, "");
+
+  // Also hold back an incomplete leading prefix of "[Options:" at the very end
+  // (e.g. "[", "[O", "[Opt", "[Options") right after whitespace or start of text.
+  const lastBracket = out.lastIndexOf("[");
+  if (lastBracket !== -1) {
+    const tail = out.slice(lastBracket);
+    if (
+      tail.length < PARTIAL_OPTION_PREFIX.length &&
+      PARTIAL_OPTION_PREFIX.startsWith(tail.toLowerCase()) &&
+      (lastBracket === 0 || /\s/.test(out[lastBracket - 1]))
+    ) {
+      out = out.slice(0, lastBracket).trimEnd();
+    }
+  }
+  return out;
+}

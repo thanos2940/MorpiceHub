@@ -1894,22 +1894,23 @@ async def dispatch_arr_auto_search(
         )
         if not allowed:
             return {"blocked_reason": "not_owner_request"}
-    if sync_watchlist and plex_token and rating_key:
+    async def _sync_watchlist_best_effort() -> None:
+        if not (sync_watchlist and plex_token and rating_key):
+            return
         try:
             await plex_discover.add_to_watchlist(rating_key, plex_token)
         except Exception as exc:  # noqa: BLE001
             log.debug("Watchlist sync during auto-search skipped: %s", exc)
 
     if is_movie:
-        res = await radarr.add_or_search_movie(
+        arr_coro = radarr.add_or_search_movie(
             term=title,
             tmdb_id=tmdb_id,
             year=year,
             search_now=search_now,
         )
-        audit_ext_id = str(res.get("movie_id") or rating_key or "")
     else:
-        res = await sonarr.add_or_search_series(
+        arr_coro = sonarr.add_or_search_series(
             term=title,
             tvdb_id=tvdb_id,
             year=year,
@@ -1917,7 +1918,15 @@ async def dispatch_arr_auto_search(
             episode=episode,
             search_now=search_now,
         )
-        audit_ext_id = str(res.get("series_id") or rating_key or "")
+
+    if sync_watchlist and plex_token and rating_key:
+        res, _ = await asyncio.gather(arr_coro, _sync_watchlist_best_effort())
+    else:
+        res = await arr_coro
+
+    audit_ext_id = str(
+        (res.get("movie_id") if is_movie else res.get("series_id")) or rating_key or ""
+    )
 
     if short_circuit_not_in_library and res.get("not_in_library"):
         limit_summary = await _fetch_pulsarr_limit_summary(user, session)

@@ -134,7 +134,10 @@ export function useModalDialog({
       if (rootEl && activeModalStack.length === 0) {
         rootEl.inert = false;
       }
-      if (restoreFocusRef.current?.isConnected) {
+      if (
+        restoreFocusRef.current?.isConnected &&
+        !restoreFocusRef.current.closest?.("[inert], [hidden]")
+      ) {
         restoreFocusRef.current?.focus?.({ preventScroll: true });
       } else {
         (document.getElementById("main-content") as HTMLElement | null)?.focus?.({
