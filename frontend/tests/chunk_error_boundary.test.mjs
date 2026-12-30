@@ -884,7 +884,7 @@ test("main.tsx, Layout.tsx, ChatWidgets.tsx, Chat.tsx, PWAInstallPrompt.tsx, Adm
   // PWAInstallPrompt.tsx wraps PWAInstallModal in LazySheetSlot
   assert.match(
     pwaPromptSrc,
-    /<LazySheetSlot[\s\S]*?chunk=\{PWAInstallModal\}[\s\S]*?open=\{showModal\}[\s\S]*?onClose=\{[\s\S]*?setShowModal\(false\)[\s\S]*?\}[\s\S]*?<PWAInstallModal/,
+    /<LazySheetSlot[\s\S]*?chunk=\{PWAInstallModal\}[\s\S]*?open=\{modalOpen\}[\s\S]*?onClose=\{[\s\S]*?setShowModal\(false\)[\s\S]*?\}[\s\S]*?<PWAInstallModal/,
     "PWAInstallPrompt.tsx must wrap PWAInstallModal in LazySheetSlot",
   );
 
@@ -1389,7 +1389,7 @@ test("page-level lazy sheets, toasts and prompts are isolated so a failed chunk 
 });
 
 test("PWAInstallBanner shows overlay fallback on rejected PWAInstallModal load, dismisses cleanly, and retries on tap", async () => {
-  const modalPath = path.join(frontendDir, "src", "components", "PWAInstallModal.tsx");
+  const modalPath = path.join(frontendDir, "src", "components", "PWAInstallModal.tsx").replace(/\\/g, "/");
   const mockState = { attempts: 0, fail: true, invalidate: () => {} };
   globalThis.__pwaInstallModalMock = mockState;
 
@@ -1404,7 +1404,7 @@ test("PWAInstallBanner shows overlay fallback on rejected PWAInstallModal load, 
         name: "mock-flaky-pwa-install-modal",
         enforce: "pre",
         load(id) {
-          const cleanId = id.split("?")[0];
+          const cleanId = id.split("?")[0].replace(/\\/g, "/");
           if (cleanId === modalPath) {
             return `
 import React from "react";

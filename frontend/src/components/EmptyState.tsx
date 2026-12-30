@@ -25,11 +25,12 @@ export function EmptyState({
     <div
       role={role}
       className={`flex flex-col items-center text-center animate-fade-up ${
-        framed ? "card px-6 py-10" : "px-6 py-14"
+        framed ? "card px-6 py-10 overflow-hidden" : "px-6 py-14"
       }${className ? ` ${className}` : ""}`}
     >
       <span
-        className={`flex h-14 w-14 items-center justify-center rounded-full ${
+        data-tone={tone === "amber" ? "amber" : undefined}
+        className={`dot-field-halo empty-halo ${
           tone === "amber" ? "bg-warning/[0.12] text-warning" : "bg-fill-2 text-label-2"
         }`}
       >

@@ -1407,7 +1407,3 @@ async def find_user_download(
 
     scored.sort(key=lambda s: s[0], reverse=True)
     return scored[0][1]
-
-
-async def _empty_set() -> set[int]:
-    return set()

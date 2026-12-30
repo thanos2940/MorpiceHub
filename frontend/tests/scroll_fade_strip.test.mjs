@@ -17,17 +17,21 @@ function readSrc(relPath) {
 
 test("ScrollFadeStrip encapsulates scroll-fade overlays, observers, and ARIA passthrough", () => {
   const strip = readSrc("components/ScrollFadeStrip.tsx");
+  const hook = readSrc("hooks/useScrollFade.ts");
+  const overlays = readSrc("components/ScrollFadeOverlays.tsx");
 
-  assert.match(strip, /new ResizeObserver\(/, "ScrollFadeStrip must observe container size changes");
-  assert.match(strip, /new MutationObserver\(/, "ScrollFadeStrip must observe child/text mutations");
+  assert.match(strip, /\buseScrollFade\(/, "ScrollFadeStrip must delegate observer lifecycle to useScrollFade");
+  assert.match(strip, /<ScrollFadeOverlays\b/, "ScrollFadeStrip must render shared ScrollFadeOverlays");
+  assert.match(hook, /new ResizeObserver\(/, "useScrollFade must observe container size changes");
+  assert.match(hook, /new MutationObserver\(/, "useScrollFade must observe child/text mutations");
   assert.match(strip, /i18n\.language/, "ScrollFadeStrip must react to active language changes");
   assert.match(strip, /\{\.\.\.rest\}/, "ScrollFadeStrip must forward HTML/ARIA attributes to the inner scrolling container");
   assert.match(strip, /-mx-5 sm:-mx-6 lg:-mx-8/, "ScrollFadeStrip must preserve full-bleed mobile gutters");
   assert.match(strip, /overflow-x-auto px-5 scrollbar-none sm:px-6 lg:px-8/, "ScrollFadeStrip must preserve hidden scrollbar and horizontal padding");
-  assert.match(strip, /aria-hidden="true"[\s\S]*?data-scroll-fade="left"[\s\S]*?pointer-events-none[\s\S]*?bg-gradient-to-r from-canvas/, "Left fade overlay must be pointer-events-none and aria-hidden");
-  assert.match(strip, /aria-hidden="true"[\s\S]*?data-scroll-fade="right"[\s\S]*?pointer-events-none[\s\S]*?bg-gradient-to-l from-canvas/, "Right fade overlay must be pointer-events-none and aria-hidden");
-  assert.match(strip, /\brequestAnimationFrame\(/, "ScrollFadeStrip must coalesce layout reads with requestAnimationFrame");
-  assert.match(strip, /\bcancelAnimationFrame\(/, "ScrollFadeStrip must cancel pending animation frames on unmount");
+  assert.match(overlays, /aria-hidden="true"[\s\S]*?data-scroll-fade="left"[\s\S]*?pointer-events-none[\s\S]*?bg-gradient-to-r from-canvas/, "Left fade overlay must be pointer-events-none and aria-hidden");
+  assert.match(overlays, /aria-hidden="true"[\s\S]*?data-scroll-fade="right"[\s\S]*?pointer-events-none[\s\S]*?bg-gradient-to-l from-canvas/, "Right fade overlay must be pointer-events-none and aria-hidden");
+  assert.match(hook, /\brequestAnimationFrame\(/, "useScrollFade must coalesce layout reads with requestAnimationFrame");
+  assert.match(hook, /\bcancelAnimationFrame\(/, "useScrollFade must cancel pending animation frames on unmount");
   assert.doesNotMatch(
     strip,
     /useEffect\([\s\S]*?\},\s*\[[^\]]*\bchildren\b[^\]]*\]\)/,
@@ -451,10 +455,11 @@ test("Mobile horizontal pill strips use ScrollFadeStrip instead of raw overflow-
   const subtitles =
     readSrc("pages/Subtitles.tsx") + "\n" + readSrc("pages/subtitles/SubtitleLibraryPicker.tsx");
   const subtitleStripMatches = subtitles.match(/<ScrollFadeStrip\b/g) ?? [];
+  // Recently Watched poster shelf + request filter bar + season selector
   assert.equal(
     subtitleStripMatches.length,
-    2,
-    "Subtitles.tsx + SubtitleLibraryPicker.tsx must wrap both the season selector and request filter bars with ScrollFadeStrip",
+    3,
+    "Subtitles.tsx + SubtitleLibraryPicker.tsx must wrap the Recently Watched shelf, request filter bar, and season selector with ScrollFadeStrip",
   );
 
   // Admin.tsx uses a grouped desktop SidebarSlot and wrapping mobile selector

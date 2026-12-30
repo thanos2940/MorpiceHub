@@ -48,23 +48,27 @@ export function MobileChatNoticeSlot({
   const [selected, setSelected] = useState<"ownerReply" | "checkup">(initialNotice);
   const [expanded, setExpanded] = useState(initialExpanded);
   const [measuredOverflow, setMeasuredOverflow] = useState<boolean | null>(null);
+  const [announcement, setAnnouncement] = useState("");
   const panelId = useId();
   const bodyId = useId();
   const bodyRef = useRef<HTMLParagraphElement | null>(null);
 
-  const active: "ownerReply" | "checkup" =
-    selected === "ownerReply"
-      ? ownerReply
-        ? "ownerReply"
-        : "checkup"
-      : checkup
-        ? "checkup"
-        : "ownerReply";
+  const active: "ownerReply" | "checkup" | null =
+    !ownerReply && !checkup
+      ? null
+      : selected === "ownerReply"
+        ? ownerReply
+          ? "ownerReply"
+          : "checkup"
+        : checkup
+          ? "checkup"
+          : "ownerReply";
+  const prevActiveRef = useRef<"ownerReply" | "checkup" | null>(active);
 
   const checkupIdentity = checkup
     ? `${checkup.kind}:${checkup.device}:${checkup.guide_id}:${checkup.count}:${checkup.from_res ?? ""}:${checkup.to_res ?? ""}:${checkup.codec ?? ""}`
     : "";
-  const noticeKey = `${active}|${ownerReply?.id ?? ""}|${checkupIdentity}`;
+  const noticeKey = `${active ?? ""}|${ownerReply?.id ?? ""}|${checkupIdentity}`;
   const prevNoticeKeyRef = useRef(noticeKey);
 
   useEffect(() => {
@@ -75,9 +79,9 @@ export function MobileChatNoticeSlot({
     }
   }, [noticeKey]);
 
-  const checkupBlurb = checkup
-    ? t(`home.checkup.${checkup.kind}Blurb`, buildCheckupTranslationParams(checkup))
-    : "";
+  const checkupParams = checkup ? buildCheckupTranslationParams(checkup) : null;
+  const checkupTitle = checkup && checkupParams ? t(`home.checkup.${checkup.kind}Title`, checkupParams) : "";
+  const checkupBlurb = checkup && checkupParams ? t(`home.checkup.${checkup.kind}Blurb`, checkupParams) : "";
 
   const activeText =
     active === "ownerReply" && ownerReply ? (ownerReply.admin_reply ?? "") : checkupBlurb;
@@ -88,6 +92,31 @@ export function MobileChatNoticeSlot({
       : checkup
         ? exceedsTextThreshold(activeText, CHECKUP_BLURB_CHAR_THRESHOLD, CHECKUP_BLURB_LINE_THRESHOLD)
         : false;
+
+  useEffect(() => {
+    if (active === null) {
+      setAnnouncement("");
+      prevActiveRef.current = null;
+      return;
+    }
+
+    if (prevActiveRef.current !== null && prevActiveRef.current !== active) {
+      if (active === "ownerReply" && ownerReply) {
+        const title = t("home.ownerReplyTitle", { owner: ownerName });
+        const summary = [ownerReply.summary, ownerReply.admin_reply].filter(Boolean).join(" — ");
+        setAnnouncement(t("home.mobileNotice.switchedAnnouncement", { title, summary }));
+      } else if (active === "checkup" && checkup) {
+        setAnnouncement(
+          t("home.mobileNotice.switchedAnnouncement", {
+            title: checkupTitle,
+            summary: checkupBlurb,
+          }),
+        );
+      }
+    }
+
+    prevActiveRef.current = active;
+  }, [active, checkup, checkupBlurb, checkupTitle, ownerName, ownerReply, t]);
 
   useEffect(() => {
     if (expanded) return;
@@ -109,12 +138,24 @@ export function MobileChatNoticeSlot({
 
   const hasBoth = Boolean(ownerReply && checkup);
   const showExpandToggle = expanded || (measuredOverflow ?? likelyClipped);
+  const nextNoticeLabel = hasBoth
+    ? t("home.mobileNotice.nextNotice", {
+        title:
+          active === "ownerReply"
+            ? t("home.checkup.badge")
+            : t("home.ownerReplyTitle", { owner: ownerName }),
+      })
+    : "";
 
   return (
     <section
       aria-label={t("home.mobileNotice.regionLabel")}
       className="overflow-hidden rounded-card bg-surface sm:hidden"
     >
+      <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
+        {announcement}
+      </div>
+
       <div id={panelId} className="p-3.5">
         {active === "ownerReply" && ownerReply ? (
           <OwnerReplyNoticeCard
@@ -147,8 +188,8 @@ export function MobileChatNoticeSlot({
         <div className="border-t border-sep">
           <button
             type="button"
-            aria-expanded={active === "checkup"}
             aria-controls={panelId}
+            aria-label={t("home.mobileNotice.switchNoticeAria", { label: nextNoticeLabel })}
             onClick={() => {
               setSelected(active === "ownerReply" ? "checkup" : "ownerReply");
               setExpanded(false);
@@ -164,12 +205,7 @@ export function MobileChatNoticeSlot({
                 }`}
               />
               <span className="min-w-0 whitespace-normal break-words text-caption font-medium leading-snug text-label-2">
-                {t("home.mobileNotice.nextNotice", {
-                  title:
-                    active === "ownerReply"
-                      ? t("home.checkup.badge")
-                      : t("home.ownerReplyTitle", { owner: ownerName }),
-                })}
+                {nextNoticeLabel}
               </span>
             </span>
             <ChevronRight className="h-4 w-4 shrink-0 text-label-3" />
