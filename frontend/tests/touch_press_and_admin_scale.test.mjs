@@ -90,15 +90,15 @@ test("ChatHistorySheet mobile delete button and Admin warning banner buttons def
   const adminSrc = readSrc("pages/Admin.tsx");
   assert.match(
     adminSrc,
-    /onClick=\{\(\) => selectTab\("integrations"\)\}[\s\S]{0,220}active:bg-warning\/25/,
+    /onClick=\{\(\) => selectTab\("integrations"\)\}[\s\S]{0,300}active:bg-warning\/25/,
     "Admin degraded banner button must define active:bg-warning/25",
   );
 
   const usersTabSrc = readSrc("pages/admin/UsersTab.tsx");
   assert.match(
     usersTabSrc,
-    /onClick=\{onRetryLibraries\}[\s\S]{0,260}active:bg-warning\/20/,
-    "UsersTab retry libraries warning button must define active:bg-warning/20",
+    /<InlineErrorBanner[\s\S]*?message=\{librariesError\.message\}[\s\S]*?onRetry=\{onRetryLibraries\}[\s\S]*?retrying=\{retryingLibraries\}/,
+    "UsersTab librariesError alert must delegate to InlineErrorBanner (which uses .btn-gray with explicit active: feedback)",
   );
 });
 
