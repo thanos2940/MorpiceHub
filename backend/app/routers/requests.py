@@ -95,6 +95,7 @@ from app.models import (
 from app.redaction import redact_secrets
 from app.resilience import run_bounded_batch
 from app.security import decrypt_token
+from app.services.live_snapshot import filter_user_live_state, live_collector
 from app.services.request_state import enrich_request_item_state
 
 log = logging.getLogger(__name__)
@@ -965,13 +966,24 @@ async def get_my_requests(
             degraded.setdefault("pulsarr", partial_err)
         return discovered_pid, summary
 
+    use_live_snapshot = False
     if is_live_scope:
-        fetch_downloads = True
-        fetch_radarr = radarr.configured
-        fetch_sonarr = sonarr.configured
-        fetch_availability = False
-        fetch_watchlist = False
-        fetch_quota = False
+        live_collector.note_viewer_activity()
+        if live_collector.is_warm():
+            use_live_snapshot = True
+            fetch_downloads = False
+            fetch_radarr = False
+            fetch_sonarr = False
+            fetch_availability = False
+            fetch_watchlist = False
+            fetch_quota = False
+        else:
+            fetch_downloads = True
+            fetch_radarr = radarr.configured
+            fetch_sonarr = sonarr.configured
+            fetch_availability = False
+            fetch_watchlist = False
+            fetch_quota = False
     elif effective_offset == 0:
         fetch_downloads = True
         fetch_radarr = radarr.configured
@@ -1093,7 +1105,26 @@ async def get_my_requests(
         "quota": "pulsarr",
     }
 
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    if use_live_snapshot:
+        (
+            active_downloads,
+            radarr_queue,
+            sonarr_queue,
+            radarr_user_tags,
+            sonarr_user_tags,
+            snap_degraded,
+            snap_maintenance,
+        ) = filter_user_live_state(
+            live_collector.snapshot(),
+            username=username,
+            is_admin=is_admin,
+        )
+        for src, err_msg in snap_degraded.items():
+            degraded.setdefault(src, sanitize_error_message(err_msg))
+        for svc in snap_maintenance:
+            record_maintenance(maintenance, svc)
+
+    results = await asyncio.gather(*tasks, return_exceptions=True) if tasks else []
     for key, res in zip(task_keys, results):
         if isinstance(res, ServiceMaintenanceError):
             source = (res.service or _task_source_map.get(key, key)).strip().lower()
