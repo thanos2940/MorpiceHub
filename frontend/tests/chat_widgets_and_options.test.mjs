@@ -635,8 +635,8 @@ test("MediaStatusWidget and DownloadsWidget wrap download ETA and speed metadata
 });
 
 test("PlaybackWidget stacks status badge below title on mobile and wraps long badges in EN and EL", async () => {
-  const playbackStart = chatListWidgetsSrc.indexOf("function PlaybackWidget(");
-  const playbackEnd = chatListWidgetsSrc.indexOf("function WhatsNewWidget(");
+  const playbackStart = chatListWidgetsSrc.indexOf("export function PlaybackWidget(");
+  const playbackEnd = chatListWidgetsSrc.indexOf("export function WhatsNewWidget(");
   assert.ok(playbackStart !== -1 && playbackEnd > playbackStart, "PlaybackWidget block must exist");
   const playbackSrc = chatListWidgetsSrc.slice(playbackStart, playbackEnd);
 

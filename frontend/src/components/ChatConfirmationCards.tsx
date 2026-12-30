@@ -39,7 +39,7 @@ import {
 } from "./Icons";
 import { formatDaysLeft } from "../utils/statusMappers";
 import { ChunkErrorBoundary, retryableLazy as lazy } from "./ChunkErrorBoundary";
-import { triggerInPlaceSignIn } from "./SessionExpiredBanner";
+import { triggerInPlaceSignIn } from "../utils/inPlaceSignIn";
 import { FadeImage } from "./FadeImage";
 
 const NotifyPrompt = lazy(() =>

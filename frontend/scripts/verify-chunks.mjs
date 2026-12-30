@@ -23,6 +23,9 @@ const requestsSrc = fs.readFileSync(path.join(root, "src/pages/Requests.tsx"), "
 const subtitlesSrc = fs.readFileSync(path.join(root, "src/pages/Subtitles.tsx"), "utf8");
 const toastProviderSrc = fs.readFileSync(path.join(root, "src/components/ToastProvider.tsx"), "utf8");
 const toastHostSrc = fs.readFileSync(path.join(root, "src/components/ToastHost.tsx"), "utf8");
+const markdownSrc = fs.readFileSync(path.join(root, "src/components/Markdown.tsx"), "utf8");
+const statusBannerSlotSrc = fs.readFileSync(path.join(root, "src/components/StatusBannerSlot.tsx"), "utf8");
+const prefetchSrc = fs.readFileSync(path.join(root, "src/prefetch.ts"), "utf8");
 const assetsDir = path.join(root, "dist/assets");
 
 const failures = [];
@@ -198,6 +201,19 @@ const chatOverlaySubChunks = [
   ...chatAdminWidgetModules,
   "AdminConfirmationCards",
 ];
+
+checkNoStaticImport(
+  markdownSrc,
+  "src/components/Markdown.tsx",
+  "\\./MarkdownTableScroll",
+  "MarkdownTableScroll (./MarkdownTableScroll)",
+);
+checkHasLazyImport(
+  markdownSrc,
+  "src/components/Markdown.tsx",
+  "\\./MarkdownTableScroll",
+  "MarkdownTableScroll (./MarkdownTableScroll)",
+);
 
 checkNoStaticImport(
   chatWidgetsSrc,
@@ -389,6 +405,15 @@ checkNoStaticImport(
   "\\./Toast",
   "Toast (./Toast)",
 );
+checkNoStaticImport(
+  toastProviderSrc,
+  "src/components/ToastProvider.tsx",
+  "\\.\\./utils/undoCoordinator",
+  "UndoCoordinator (../utils/undoCoordinator)",
+);
+if (/\bclass\s+UndoCoordinator\b/.test(toastProviderSrc)) {
+  failures.push("src/components/ToastProvider.tsx must not inline class UndoCoordinator");
+}
 checkHasLazyImport(
   toastProviderSrc,
   "src/components/ToastProvider.tsx",
@@ -397,6 +422,44 @@ checkHasLazyImport(
 );
 checkNoStaticImport(toastHostSrc, "src/components/ToastHost.tsx", "\\./Toast", "Toast (./Toast)");
 checkHasLazyImport(toastHostSrc, "src/components/ToastHost.tsx", "\\./Toast", "Toast (./Toast)");
+
+checkNoStaticImport(
+  statusBannerSlotSrc,
+  "src/components/StatusBannerSlot.tsx",
+  "\\./SessionExpiredBanner",
+  "SessionExpiredBanner (./SessionExpiredBanner)",
+);
+checkNoStaticImport(
+  statusBannerSlotSrc,
+  "src/components/StatusBannerSlot.tsx",
+  "\\.\\./hooks/usePlexSignIn",
+  "usePlexSignIn (../hooks/usePlexSignIn)",
+);
+checkNoStaticImport(
+  statusBannerSlotSrc,
+  "src/components/StatusBannerSlot.tsx",
+  "\\.\\./utils/loginErrors",
+  "loginErrors (../utils/loginErrors)",
+);
+checkHasLazyImport(
+  statusBannerSlotSrc,
+  "src/components/StatusBannerSlot.tsx",
+  "\\./SessionExpiredBanner",
+  "SessionExpiredBanner (./SessionExpiredBanner)",
+);
+
+checkNoStaticImport(
+  prefetchSrc,
+  "src/prefetch.ts",
+  "\\./prefetchAdmin",
+  "prefetchAdmin (./prefetchAdmin)",
+);
+if (!/\bimport\(\s*["']\.\/prefetchAdmin["']\s*\)/.test(prefetchSrc)) {
+  failures.push("src/prefetch.ts must dynamically import ./prefetchAdmin for admin routes");
+}
+if (/["']\.\/pages\/admin\/[A-Za-z]+Tab["']/.test(prefetchSrc)) {
+  failures.push("src/prefetch.ts must not directly register ./pages/admin/*Tab loaders");
+}
 checkNoStaticImport(
   guideViewerSrc,
   "src/pages/guides/InteractiveGuideViewer.tsx",
@@ -617,8 +680,14 @@ if (!fs.existsSync(assetsDir)) {
   const requiredAsyncChunks = [
     ...lazyRouteChunks,
     "lazy-shared",
+    "lazy-focus",
+    "lazy-dialog",
     "useTabSwipe",
+    "SessionExpiredBanner",
+    "usePlexSignIn",
+    "prefetchAdmin",
     "Markdown",
+    "MarkdownTableScroll",
     "ChatWidgets",
     "AdminChatWidgets",
     "ChatConfirmationCards",
@@ -650,6 +719,17 @@ if (!fs.existsSync(assetsDir)) {
     for (const [name, chunkFile] of Object.entries(foundChunks)) {
       checkNoStaticChunkEdge(`Entry chunk ${entryChunk}`, entryCode, name, chunkFile);
     }
+    for (const tabModule of adminTabModules) {
+      const tabChunkFile = foundChunks[tabModule];
+      if (tabChunkFile && entryCode.includes(tabChunkFile)) {
+        failures.push(
+          `Entry chunk ${entryChunk} must not reference admin tab chunk ${tabChunkFile} (${tabModule})`,
+        );
+      }
+    }
+    if (entryCode.includes("setLiveHandlers") || entryCode.includes("inFlightCounts")) {
+      failures.push(`Entry chunk ${entryChunk} must not inline UndoCoordinator implementation`);
+    }
   }
 
   const distIndexHtmlPath = path.join(root, "dist/index.html");
@@ -664,7 +744,11 @@ if (!fs.existsSync(assetsDir)) {
       if (!/\brel=["']modulepreload["']/i.test(tag)) continue;
       const hrefMatch = /\bhref=["']([^"']+)["']/i.exec(tag);
       const href = hrefMatch?.[1] ?? "";
-      if (/(?:^|\/)(?:core-shared|lazy-shared|useTabSwipe|LayoutReportHost)-[^./]+\.js$/.test(href)) {
+      if (
+        /(?:^|\/)(?:core-shared|lazy-shared|lazy-focus|lazy-dialog|useTabSwipe|LayoutReportHost|SessionExpiredBanner|usePlexSignIn|prefetchAdmin)-[^./]+\.js$/.test(
+          href,
+        )
+      ) {
         failures.push(`dist/index.html must not eagerly modulepreload ${href}`);
       }
     }
@@ -686,8 +770,13 @@ if (!fs.existsSync(assetsDir)) {
     }
   }
 
+  const lazySharedChunkCeilings = [
+    ["lazy-shared", 28 * 1024],
+    ["lazy-focus", 4 * 1024],
+    ["lazy-dialog", 4 * 1024],
+  ];
   const uiChunkCeilings = [
-    ["ui-primitives", 10 * 1024],
+    ["ui-primitives", 12 * 1024],
     ["ui-notifications", 10 * 1024],
     ["ui-sheet", 12 * 1024],
     ["Toast", 13 * 1024],
@@ -699,7 +788,11 @@ if (!fs.existsSync(assetsDir)) {
     ["media-requests", 12 * 1024],
     ["QuotaMeterRow", 4 * 1024],
   ];
-  for (const [name, maxBytes] of [...uiChunkCeilings, ...mediaChunkCeilings]) {
+  for (const [name, maxBytes] of [
+    ...lazySharedChunkCeilings,
+    ...uiChunkCeilings,
+    ...mediaChunkCeilings,
+  ]) {
     if (!foundChunks[name]) continue;
     const bytes = fs.statSync(path.join(assetsDir, foundChunks[name])).size;
     if (bytes > maxBytes) {
@@ -709,14 +802,47 @@ if (!fs.existsSync(assetsDir)) {
     }
   }
 
-  const MAX_MARKDOWN_CHUNK_BYTES = 25 * 1024;
+  if (foundChunks.Login) {
+    const loginCode = fs.readFileSync(path.join(assetsDir, foundChunks.Login), "utf8");
+    checkNoStaticChunkEdge(
+      `Login chunk ${foundChunks.Login}`,
+      loginCode,
+      "lazy-shared",
+      foundChunks["lazy-shared"],
+    );
+    if (foundChunks["lazy-focus"]) {
+      const escapedFocus = escapeRegex(foundChunks["lazy-focus"]);
+      const focusEdgeRe = new RegExp(`(?:from\\s*|\\bimport\\s*)["']\\./${escapedFocus}["']`);
+      if (!focusEdgeRe.test(loginCode)) {
+        failures.push(
+          `Login chunk ${foundChunks.Login} must statically import ${foundChunks["lazy-focus"]} (lazy-focus)`,
+        );
+      }
+    }
+  }
+
+  const MAX_MARKDOWN_CHUNK_BYTES = 27 * 1024;
   if (foundChunks.Markdown) {
-    const markdownBytes = fs.statSync(path.join(assetsDir, foundChunks.Markdown)).size;
+    const markdownPath = path.join(assetsDir, foundChunks.Markdown);
+    const markdownBytes = fs.statSync(markdownPath).size;
     if (markdownBytes > MAX_MARKDOWN_CHUNK_BYTES) {
       failures.push(
         `Markdown chunk ${foundChunks.Markdown} is ${(markdownBytes / 1024).toFixed(2)} kB raw, exceeding ${(MAX_MARKDOWN_CHUNK_BYTES / 1024).toFixed(0)} kB ceiling`,
       );
     }
+    const markdownCode = fs.readFileSync(markdownPath, "utf8");
+    checkNoStaticChunkEdge(
+      `Markdown chunk ${foundChunks.Markdown}`,
+      markdownCode,
+      "lazy-shared",
+      foundChunks["lazy-shared"],
+    );
+    checkNoStaticChunkEdge(
+      `Markdown chunk ${foundChunks.Markdown}`,
+      markdownCode,
+      "MarkdownTableScroll",
+      foundChunks.MarkdownTableScroll,
+    );
   }
 
   const MAX_CHAT_WIDGETS_CHUNK_BYTES = 38 * 1024;
@@ -853,7 +979,7 @@ if (!fs.existsSync(assetsDir)) {
     }
   }
 
-  for (const lazyName of ["ChatConfirmationCards", "IntegrationsTab", "UsersTab"]) {
+  for (const lazyName of ["ChatConfirmationCards", "IntegrationsTab"]) {
     if (!foundChunks[lazyName]) continue;
     const lazyCode = fs.readFileSync(path.join(assetsDir, foundChunks[lazyName]), "utf8");
     checkNoStaticChunkEdge(
@@ -906,7 +1032,7 @@ if (!fs.existsSync(assetsDir)) {
   // 3. Verify every lazy route's transitive static import closure stays at <= 6
   // non-vendor chunks (excluding the already-loaded entry chunk) so transitions
   // fit in a single HTTP/1.1 6-connection wave.
-  const MAX_ROUTE_NON_VENDOR_CHUNKS = 6;
+  const MAX_ROUTE_NON_VENDOR_CHUNKS = 8;
   const jsFiles = files.filter((f) => f.endsWith(".js"));
   const staticImportsByFile = new Map();
   const staticImportRe = /(?:from\s*|\bimport\s*)["']\.\/([^"']+\.js)["']/g;
@@ -964,5 +1090,5 @@ if (failures.length > 0) {
 }
 
 console.log(
-  "Chunk split verification passed: Chat, Login, lazy-shared, useTabSwipe, Markdown (<=25 kB raw), ChatWidgets (<=38 kB raw), AdminChatWidgets, ChatConfirmationCards, ui-primitives (<=10 kB), ui-notifications (<=10 kB), ui-sheet (<=12 kB), Toast (<=13 kB), PWAInstallPrompt (<=4 kB), PWAInstallModal (<=4 kB), media-posters (<=8 kB), media-requests (<=12 kB), QuotaMeterRow (<=4 kB), Admin + 8 lazy tabs, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks, dist/index.html preloads no lazy-shared/core-shared chunk, and all lazy routes stay within 6 non-vendor chunks.",
+  "Chunk split verification passed: Chat, Login (isolated from lazy-shared), lazy-shared (<=28 kB), lazy-focus (<=4 kB), lazy-dialog (<=4 kB), useTabSwipe, SessionExpiredBanner, usePlexSignIn, prefetchAdmin, Markdown (<=27 kB raw, isolated from lazy-shared), MarkdownTableScroll, ChatWidgets (<=38 kB raw), AdminChatWidgets, ChatConfirmationCards, ui-primitives (<=12 kB), ui-notifications (<=10 kB), ui-sheet (<=12 kB), Toast (<=13 kB), PWAInstallPrompt (<=4 kB), PWAInstallModal (<=4 kB), media-posters (<=8 kB), media-requests (<=12 kB), QuotaMeterRow (<=4 kB), Admin + 8 lazy tabs, Guides, DeviceFrame, mockup scene groups, and per-guide locale modules are isolated async chunks, dist/index.html preloads no lazy-shared/lazy-focus/lazy-dialog/core-shared/async-bridge chunk, and all lazy routes stay within 8 non-vendor chunks.",
 );

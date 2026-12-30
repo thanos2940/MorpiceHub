@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { ChatWidget } from "../../api";
+import { ChatLink } from "../ChatNavigationContext";
 import { sliceWidgetItems } from "../../utils/chatWidgets";
 import { formatShortDate } from "../../utils/dateFormat";
 import {
@@ -10,7 +11,6 @@ import {
   resolvePlaybackReasons,
 } from "../../utils/widgetI18n";
 import { ChatActionButton } from "../ChatBusyContext";
-import { ChatLink } from "../ChatNavigationContext";
 import {
   ChevronDown,
   ChevronRight,
