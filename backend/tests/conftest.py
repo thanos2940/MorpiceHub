@@ -207,6 +207,7 @@ def fresh_upstream_caches():
         push._ready_outages.clear()
         push._last_ready_check_degraded = False
         gemini_client.clear_google_search_capability_cache()
+        gemini_client.reset_rate_limits()
         gemini_breaker.reset()
         _tracker.reset()
 

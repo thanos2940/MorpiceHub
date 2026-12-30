@@ -129,12 +129,20 @@ export function parseCooldownSeconds(code?: string): number {
     const parsed = argument != null && argument !== "" ? Number(argument) : 60;
     return Number.isFinite(parsed) && parsed > 0 ? Math.ceil(parsed) : 0;
   }
+  if (base === "assistant_rate_limited") {
+    const parsed = Number(argument ?? 0);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.ceil(parsed) : 0;
+  }
   return 0;
 }
 
 export function isCooldownErrorCode(code?: string): boolean {
   if (!code) return false;
-  const base = code.split(":")[0];
+  const [base, argument] = code.split(":");
+  if (base === "assistant_rate_limited") {
+    const parsed = Number(argument ?? 0);
+    return Number.isFinite(parsed) && parsed > 0;
+  }
   return base === "rate_limited" || base === "assistant_unavailable";
 }
 
