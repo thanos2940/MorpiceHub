@@ -19,7 +19,7 @@ const PWAInstallModal = lazy(() =>
  * A quiet install nudge for the chat's home screen. First-time visitors get a
  * clean screen; it appears from the second visit, and a dismissal is final.
  */
-export function PWAInstallBanner() {
+export function PWAInstallBanner({ active = true }: { active?: boolean } = {}) {
   const { t } = useTranslation();
   const { isStandalone } = usePWAInstall();
   const [visible, setVisible] = useState(false);
@@ -29,6 +29,14 @@ export function PWAInstallBanner() {
   useEffect(() => {
     setVisible(evaluatePWAInstallBanner());
   }, []);
+
+  useEffect(() => {
+    if (!active) {
+      setShowModal(false);
+    }
+  }, [active]);
+
+  const modalOpen = active && showModal;
 
   const dismiss = () => {
     dismissPWAInstallBanner();
@@ -80,10 +88,10 @@ export function PWAInstallBanner() {
       {hasOpenedModal && (
         <LazySheetSlot
           chunk={PWAInstallModal}
-          open={showModal}
+          open={modalOpen}
           onClose={() => setShowModal(false)}
         >
-          <PWAInstallModal isOpen={showModal} onClose={() => setShowModal(false)} />
+          <PWAInstallModal isOpen={modalOpen} onClose={() => setShowModal(false)} />
         </LazySheetSlot>
       )}
     </>

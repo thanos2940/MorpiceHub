@@ -1525,6 +1525,9 @@ const ChatPage = memo(function ChatPage({
       cancelScheduledTextFlush();
       cancelPendingScrollUi();
       smoothScrollingRef.current = false;
+      pendingHistoryDragRef.current = null;
+      setShowHistory(false);
+      setHistoryPeeking(false);
       return;
     }
     if (!returned) return;
@@ -3598,11 +3601,11 @@ const ChatPage = memo(function ChatPage({
           very first right swipe tracks the finger at 60fps; the closed shell
           renders null and adds zero DOM nodes, while the inner list chunk
           loads lazily inside. */}
-      {!isDesktop && (
+      {active && !isDesktop && (
         <ChatHistoryDrawer
           attachHistoryDrawer={attachHistoryDrawer}
-          showHistory={showHistory}
-          historyPeeking={historyPeeking}
+          showHistory={active && showHistory}
+          historyPeeking={active && historyPeeking}
           hasOpenedHistory={hasOpenedHistory}
           closeHistory={closeHistory}
           history={history}
@@ -3750,7 +3753,7 @@ const ChatPage = memo(function ChatPage({
                   {showPWABanner && (
                     <ChunkErrorBoundary variant="silent" onRetry={PWAInstallBanner.reset}>
                       <Suspense fallback={null}>
-                        <PWAInstallBanner />
+                        <PWAInstallBanner active={active} />
                       </Suspense>
                     </ChunkErrorBoundary>
                   )}
