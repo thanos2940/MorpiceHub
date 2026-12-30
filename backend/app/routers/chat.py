@@ -69,8 +69,12 @@ router = APIRouter(tags=["chat"])
 
 ALLOWED_IMAGE_MIMES = frozenset({"image/jpeg", "image/png", "image/webp"})
 MAX_IMAGE_BYTES = 4 * 1024 * 1024  # 4 MB
+# Upper bound on raw base64 characters (including optional data URL prefix & minor
+# whitespace) checked BEFORE base64.b64decode to prevent oversized memory spikes.
+MAX_IMAGE_BASE64_CHARS = ((MAX_IMAGE_BYTES + 2) // 3) * 4 + 256
 SSE_KEEPALIVE_SECONDS = 12.0
 _DATA_URL_RE = re.compile(r"^data:([^;]+);base64,(.*)$", re.DOTALL | re.IGNORECASE)
+_WHITESPACE_RE = re.compile(r"\s")
 _STREAM_CONTEXT_KEYS = frozenset(
     {"session_key", "player", "state", "transcode_decision", "is_transcoding"}
 )
@@ -123,37 +127,67 @@ def _validate_image(
     if image_base64 is None and image_mime_type is None:
         return None
     if not image_base64 or not image_mime_type:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
-            "Both image_base64 and image_mime_type are required when attaching an image.",
+        raise StructuredHTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="invalid_image_payload",
+            detail="Both image_base64 and image_mime_type are required when attaching an image.",
         )
 
     mime = image_mime_type.strip().lower()
     if mime not in ALLOWED_IMAGE_MIMES:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
-            "Unsupported image_mime_type. Allowed: image/jpeg, image/png, image/webp.",
+        raise StructuredHTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="unsupported_image_type",
+            detail="Unsupported image_mime_type. Allowed: image/jpeg, image/png, image/webp.",
         )
 
     raw_b64 = image_base64.strip()
+    if len(raw_b64) > MAX_IMAGE_BASE64_CHARS:
+        raise StructuredHTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="image_too_large",
+            detail="Image size must be between 1 byte and 4 MB.",
+        )
     if match := _DATA_URL_RE.match(raw_b64):
         raw_b64 = match.group(2).strip()
 
+    has_ws = bool(_WHITESPACE_RE.search(raw_b64))
+    compact_b64 = _WHITESPACE_RE.sub("", raw_b64) if has_ws else raw_b64
+    if not compact_b64:
+        raise StructuredHTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="invalid_image_payload",
+            detail="Image size must be between 1 byte and 4 MB.",
+        )
+
+    # Pre-check decoded byte length before allocating decoded bytes.
+    padding = 2 if compact_b64.endswith("==") else (1 if compact_b64.endswith("=") else 0)
+    estimated_bytes = (len(compact_b64) * 3) // 4 - padding
+    if estimated_bytes > MAX_IMAGE_BYTES:
+        raise StructuredHTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="image_too_large",
+            detail="Image size must be between 1 byte and 4 MB.",
+        )
+
     try:
-        decoded = base64.b64decode(raw_b64, validate=True)
+        decoded = base64.b64decode(compact_b64, validate=True)
     except (ValueError, binascii.Error) as exc:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST, "Invalid base64 image payload."
+        raise StructuredHTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="invalid_image_payload",
+            detail="Invalid base64 image payload.",
         ) from exc
 
     if not decoded or len(decoded) > MAX_IMAGE_BYTES:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
-            "Image size must be between 1 byte and 4 MB.",
+        raise StructuredHTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="image_too_large" if decoded else "invalid_image_payload",
+            detail="Image size must be between 1 byte and 4 MB.",
         )
 
     return {
-        "data": base64.b64encode(decoded).decode("ascii"),
+        "data": compact_b64,
         "mime_type": mime,
     }
 
@@ -165,10 +199,16 @@ def _format_request_context(
     if payload.subtitle_request_id is not None:
         sub_row = session.get(SubtitleRequest, payload.subtitle_request_id)
         if sub_row is None:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Subtitle request not found")
+            raise StructuredHTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                error_code="subtitle_request_not_found",
+                detail="Subtitle request not found",
+            )
         if sub_row.user_id != user.id and not subtitles.is_admin(user):
-            raise HTTPException(
-                status.HTTP_403_FORBIDDEN, "Not allowed to access this subtitle request"
+            raise StructuredHTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                error_code="subtitle_request_forbidden",
+                detail="Not allowed to access this subtitle request",
             )
         sub_rows = subtitles.batch_rows(session, sub_row)
         sub_ctx = subtitles.chat_context(sub_rows, admin=subtitles.is_admin(user))
@@ -241,7 +281,11 @@ def _resolve_conversation(
     if conversation_id is not None:
         conversation = session.get(Conversation, conversation_id)
         if conversation is None or conversation.user_id != user.id:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
+            raise StructuredHTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                error_code="conversation_not_found",
+                detail="Conversation not found",
+            )
         return conversation
 
     conversation = Conversation(user_id=user.id or 0)
@@ -268,24 +312,36 @@ async def stream_chat(
       {"type":"done","conversation_id":n}
       {"type":"error","code":"…"}
     """
-    image = _validate_image(payload.image_base64, payload.image_mime_type)
+    image = (
+        await asyncio.to_thread(_validate_image, payload.image_base64, payload.image_mime_type)
+        if (payload.image_base64 is not None or payload.image_mime_type is not None)
+        else None
+    )
     if not payload.message.strip() and image is None:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST, "Message or image is required."
+        raise StructuredHTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            error_code="empty_message",
+            detail="Message or image is required.",
         )
 
     def _prepare_stream(session: Session) -> tuple[str | None, int | None]:
         if wait := check_rate_limit(session, user):
+            safe_wait = max(1, int(wait))
             raise HTTPException(
                 status.HTTP_429_TOO_MANY_REQUESTS,
-                detail={"code": "rate_limited", "retry_after": wait},
+                detail={"code": "rate_limited", "retry_after": safe_wait},
+                headers={"Retry-After": str(safe_wait)},
             )
         ctx_text = _format_request_context(session, user, payload)
         conv_id: int | None = None
         if payload.conversation_id is not None:
             conversation = session.get(Conversation, payload.conversation_id)
             if conversation is None or conversation.user_id != user.id:
-                raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
+                raise StructuredHTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    error_code="conversation_not_found",
+                    detail="Conversation not found",
+                )
             conv_id = conversation.id
         return ctx_text, conv_id
 
@@ -295,10 +351,15 @@ async def stream_chat(
     user_id = user.id
 
     if gemini.configured and breaker.is_open:
-        retry_after = breaker.retry_after()
+        retry_after = max(0, int(breaker.retry_after()))
+        err_code = (
+            f"assistant_unavailable:{retry_after}"
+            if retry_after > 0
+            else "assistant_unavailable"
+        )
 
         async def unavailable_generator() -> AsyncIterator[str]:
-            yield _sse({"type": "error", "code": f"assistant_unavailable:{retry_after}"})
+            yield _sse({"type": "error", "code": err_code})
 
         return StreamingResponse(
             unavailable_generator(),
@@ -771,7 +832,11 @@ def conversation_detail(
 ) -> dict:
     conversation = session.get(Conversation, conversation_id)
     if conversation is None or conversation.user_id != user.id:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
+        raise StructuredHTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            error_code="conversation_not_found",
+            detail="Conversation not found",
+        )
 
     stmt = select(Message).where(Message.conversation_id == conversation_id)
     if before_id is not None:
@@ -840,7 +905,11 @@ def delete_conversation(
         )
     ).first()
     if exists is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
+        raise StructuredHTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            error_code="conversation_not_found",
+            detail="Conversation not found",
+        )
 
     session.exec(
         update(Escalation)

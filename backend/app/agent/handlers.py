@@ -2697,13 +2697,38 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         src for src in (k.strip().lower() for k in degraded) if src not in circuit_breakers
     ]
 
+    # Detect partial maintenance across download services without leaking raw service names.
+    maintenance_services: list[str] = []
+    raw_maint = telemetry.get("maintenance_services")
+    if isinstance(raw_maint, (list, tuple, set)):
+        maintenance_services = sorted(
+            {str(s).strip().lower() for s in raw_maint if str(s).strip()}
+        )
+    else:
+        reason_lower = str(telemetry.get("reason") or "").lower()
+        for svc_key, configured in (
+            ("qbittorrent", qbittorrent.configured),
+            ("radarr", radarr.configured),
+            ("sonarr", sonarr.configured),
+        ):
+            if not configured:
+                continue
+            if is_service_in_maintenance(svc_key) or (
+                f"{svc_key} is in maintenance mode" in reason_lower
+            ):
+                maintenance_services.append(svc_key)
+        maintenance_services = sorted(set(maintenance_services))
+
     if telemetry.get("available") is False:
         if telemetry.get("maintenance"):
             log.info("get_download_status skipped: download services in maintenance mode")
-            return {
+            out_maint = {
                 "available": False,
                 **build_maintenance_tool_result("downloads", ctx.locale),
             }
+            if maintenance_services:
+                out_maint["maintenance_services"] = maintenance_services
+            return out_maint
         if circuit_breakers and not non_breaker_degraded:
             service_name = (
                 next(iter(circuit_breakers))
@@ -2723,9 +2748,13 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         reason = telemetry.get("reason")
         sanitized_reason = sanitize_error_message(reason) if reason else ""
         error_msg = (
-            f"Download telemetry is currently unavailable ({sanitized_reason})."
-            if sanitized_reason
-            else "Download telemetry is currently unavailable because the download services are not responding."
+            "Οι υπηρεσίες λήψεων δεν ανταποκρίνονται αυτή τη στιγμή."
+            if el
+            else (
+                f"Download telemetry is currently unavailable ({sanitized_reason})."
+                if sanitized_reason
+                else "Download telemetry is currently unavailable because the download services are not responding."
+            )
         )
         out_unavail: dict[str, Any] = {
             "error": error_msg,
@@ -2734,21 +2763,29 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         }
         if degraded:
             out_unavail["degraded"] = degraded
+        if maintenance_services:
+            out_unavail["maintenance"] = True
+            out_unavail["maintenance_services"] = maintenance_services
         return out_unavail
 
-    _download_breaker_labels: dict[str, tuple[str, str]] = {
-        "radarr": ("the movie manager", "η διαχείριση ταινιών"),
-        "sonarr": ("the series manager", "η διαχείριση σειρών"),
-        "qbittorrent": ("the download service", "η υπηρεσία λήψεων"),
-    }
+    def _localized_service_labels(services: list[str]) -> list[str]:
+        labels: list[str] = []
+        for svc in sorted(services):
+            en_title, en_lower, el_title, el_lower, _ = _download_service_labels(svc)
+            labels.append(el_lower if el else en_lower)
+        return labels
 
-    def _attach_partial_breakers(target_payload: dict[str, Any]) -> None:
+    def _attach_partial_status(target_payload: dict[str, Any]) -> None:
+        if maintenance_services:
+            target_payload["maintenance"] = True
+            target_payload["maintenance_services"] = maintenance_services
+            target_payload["maintenance_note"] = _partial_maintenance_note(
+                _localized_service_labels(maintenance_services),
+                ctx.locale,
+            )
         if not circuit_breakers:
             return
-        labels = [
-            _download_breaker_labels.get(svc, (svc, svc))[1 if el else 0]
-            for svc in sorted(circuit_breakers)
-        ]
+        labels = _localized_service_labels(list(circuit_breakers.keys()))
         max_retry = max(circuit_breakers.values())
         target_payload["circuit_breaker_open"] = True
         target_payload["retry_after"] = max_retry
@@ -2756,13 +2793,17 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
             labels, max_retry, ctx.locale
         )
 
-    has_live_speed = qbittorrent.configured and "qbittorrent" not in degraded
+    has_live_speed = (
+        qbittorrent.configured
+        and "qbittorrent" not in degraded
+        and "qbittorrent" not in maintenance_services
+    )
     downloads = telemetry.get("downloads", [])
     total_dl_speed = _display_speed(
         telemetry.get("total_download_speed_human"),
         has_live_speed=has_live_speed,
     )
-    degraded_sources_text = ", ".join(sorted(degraded.keys()))
+    degraded_labels_text = ", ".join(_localized_service_labels(list(degraded.keys())))
 
     clean_q = query.strip().lower() if query else ""
     if clean_q in GENERIC_DOWNLOAD_QUERIES:
@@ -2797,7 +2838,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
             }
             if degraded:
                 out["degraded"] = degraded
-            _attach_partial_breakers(out)
+            _attach_partial_status(out)
             if stuck_info.get("stuck"):
                 out["note"] = _stuck_note([match])
                 stuck_options = _stuck_download_options(ctx.locale, [match], ctx.user)
@@ -2805,11 +2846,20 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
                     out["_options"] = stuck_options
             return out
         clean_missing_q = query.strip()
-        missing_note = (
-            f"No download matching '{query}' was found, but download telemetry is partially degraded ({degraded_sources_text} unavailable)."
-            if degraded
-            else f"No download matching '{query}' was found for your requests."
-        )
+        if degraded:
+            missing_note = (
+                f"Δεν βρέθηκε λήψη για «{query}», αλλά η τηλεμετρία είναι μερικώς μη διαθέσιμη ({degraded_labels_text})."
+                if el
+                else f"No download matching '{query}' was found, but download telemetry is partially degraded ({degraded_labels_text} unavailable)."
+            )
+        elif maintenance_services:
+            missing_note = (
+                f"Δεν βρέθηκε λήψη για «{query}». {_partial_maintenance_note(_localized_service_labels(maintenance_services), ctx.locale)}"
+                if el
+                else f"No download matching '{query}' was found. {_partial_maintenance_note(_localized_service_labels(maintenance_services), ctx.locale)}"
+            )
+        else:
+            missing_note = f"No download matching '{query}' was found for your requests."
         missing_options = [
             _opt(
                 f"Έλεγχος «{clean_missing_q}»" if el else f"Check {clean_missing_q}",
@@ -2840,7 +2890,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         }
         if degraded:
             out_missing["degraded"] = degraded
-        _attach_partial_breakers(out_missing)
+        _attach_partial_status(out_missing)
         if downloads:
             out_missing["_widgets"] = [
                 {
@@ -2858,15 +2908,22 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         return out_missing
 
     if not downloads:
-        empty_note = (
-            f"Download telemetry is partially degraded ({degraded_sources_text} unavailable), so active downloads may be incomplete."
-            if degraded
-            else (
+        if degraded:
+            empty_note = (
+                f"Η τηλεμετρία λήψεων είναι μερικώς μη διαθέσιμη ({degraded_labels_text}), οπότε οι ενεργές λήψεις μπορεί να μην είναι πλήρεις."
+                if el
+                else f"Download telemetry is partially degraded ({degraded_labels_text} unavailable), so active downloads may be incomplete."
+            )
+        elif maintenance_services:
+            empty_note = _partial_maintenance_note(
+                _localized_service_labels(maintenance_services), ctx.locale
+            )
+        else:
+            empty_note = (
                 "You have no active downloads in progress right now."
                 if getattr(ctx.user, "role", None) != Role.ADMIN
                 else "There are no active downloads in progress right now."
             )
-        )
         out_empty: dict[str, Any] = {
             "active_downloads": [],
             "count": 0,
@@ -2875,7 +2932,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         }
         if degraded:
             out_empty["degraded"] = degraded
-        _attach_partial_breakers(out_empty)
+        _attach_partial_status(out_empty)
         return out_empty
 
     stuck = [d for d in downloads if d.get("stuck")]
@@ -2923,7 +2980,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
     }
     if degraded:
         payload["degraded"] = degraded
-    _attach_partial_breakers(payload)
+    _attach_partial_status(payload)
     if len(downloads) > len(llm_downloads):
         payload["omitted_active_count"] = len(downloads) - len(llm_downloads)
     if stuck:
@@ -4690,7 +4747,33 @@ async def prepare_download_media(
 
             rad_cand = [] if isinstance(rad_res, IntegrationError) else rad_res
             son_cand = [] if isinstance(son_res, IntegrationError) else son_res
-            resolved_type = "show" if son_cand and not rad_cand else "movie"
+            if son_cand and not rad_cand:
+                resolved_type = "show"
+            elif rad_cand:
+                resolved_type = "movie"
+            else:
+                # Neither lookup returned matches. If one of the services failed
+                # (outage, circuit breaker, or maintenance), propagate that failure
+                # instead of hiding a Sonarr/Radarr outage as "Not found".
+                for svc_name, res in (("sonarr", son_res), ("radarr", rad_res)):
+                    if isinstance(res, ServiceMaintenanceError):
+                        raise res
+                    if isinstance(res, CircuitBreakerOpenError):
+                        return _download_breaker_failure(svc_name, title, res, ctx.locale)
+                    if isinstance(res, IntegrationError):
+                        _, en_lower, _, el_lower, _ = _download_service_labels(svc_name)
+                        return _download_failure(
+                            svc_name,
+                            title,
+                            res.public_message,
+                            message=(
+                                f"Δεν ήταν δυνατή η αναζήτηση για το «{title}» γιατί {el_lower} δεν ανταποκρίνεται αυτή τη στιγμή. Δοκίμασε ξανά σε λίγο."
+                                if el
+                                else f"Could not look up {title} because {en_lower} is currently unavailable. Please try again shortly."
+                            ),
+                            retryable=True,
+                        )
+                resolved_type = "movie"
 
     if resolved_type == "movie":
         service, client = "radarr", radarr
@@ -4698,7 +4781,18 @@ async def prepare_download_media(
         service, client = "sonarr", sonarr
 
     if not client.configured:
-        return _download_failure(service, title, f"{service.title()} is not configured on this server.")
+        en_title, _, el_title, _, _ = _download_service_labels(service)
+        return _download_failure(
+            service,
+            title,
+            f"{service.title()} is not configured on this server.",
+            message=(
+                f"{el_title} δεν έχει ρυθμιστεί σε αυτόν τον διακομιστή."
+                if el
+                else f"{en_title} is not configured on this server."
+            ),
+            retryable=False,
+        )
 
     if service in inferred_candidates:
         cached_lookup = inferred_candidates[service]
@@ -4707,7 +4801,18 @@ async def prepare_download_media(
         if isinstance(cached_lookup, CircuitBreakerOpenError):
             return _download_breaker_failure(service, title, cached_lookup, ctx.locale)
         if isinstance(cached_lookup, IntegrationError):
-            return _download_failure(service, title, cached_lookup.public_message)
+            _, en_lower, _, el_lower, _ = _download_service_labels(service)
+            return _download_failure(
+                service,
+                title,
+                cached_lookup.public_message,
+                message=(
+                    f"Δεν ήταν δυνατή η αναζήτηση για το «{title}» γιατί {el_lower} δεν ανταποκρίνεται αυτή τη στιγμή. Δοκίμασε ξανά σε λίγο."
+                    if el
+                    else f"Could not look up {title} because {en_lower} is currently unavailable. Please try again shortly."
+                ),
+                retryable=True,
+            )
         candidates = cached_lookup
     else:
         try:
@@ -4717,14 +4822,31 @@ async def prepare_download_media(
         except CircuitBreakerOpenError as exc:
             return _download_breaker_failure(service, title, exc, ctx.locale)
         except IntegrationError as exc:
-            return _download_failure(service, title, exc.public_message)
+            _, en_lower, _, el_lower, _ = _download_service_labels(service)
+            return _download_failure(
+                service,
+                title,
+                exc.public_message,
+                message=(
+                    f"Δεν ήταν δυνατή η αναζήτηση για το «{title}» γιατί {el_lower} δεν ανταποκρίνεται αυτή τη στιγμή. Δοκίμασε ξανά σε λίγο."
+                    if el
+                    else f"Could not look up {title} because {en_lower} is currently unavailable. Please try again shortly."
+                ),
+                retryable=True,
+            )
 
     if year:
         exact = [c for c in candidates if c.get("year") == year]
         if exact:
             candidates = exact
     if not candidates:
-        return _download_failure(service, title, f"Not found on {service.title()} lookup for {title}.")
+        return _download_failure(
+            service,
+            title,
+            f"Δεν βρέθηκε το «{title}»." if el else f"Could not find '{title}'.",
+            message=f"Δεν βρέθηκε το «{title}»." if el else f"Could not find '{title}'.",
+            retryable=False,
+        )
 
     best = candidates[0]
     resolved_title = best.get("title") or title
@@ -6313,6 +6435,7 @@ async def prepare_admin_review_pulsarr_approval(
     else:
         return {"error": "decision must be 'approve' or 'reject'."}
 
+    el = ctx.locale == "el"
     matched: dict[str, Any] | None = None
     try:
         pending = await pulsarr.get_all_pending_approvals()
@@ -6328,20 +6451,39 @@ async def prepare_admin_review_pulsarr_approval(
                     break
     except TRANSIENT_SERVICE_ERRORS:
         raise
-    except IntegrationError:
-        matched = None
-
-    el = ctx.locale == "el"
-    item_title = str((matched or {}).get("title") or f"Request #{clean_id}")
-    item_media_type = (matched or {}).get("media_type")
-    requester = (
-        (matched or {}).get("username")
-        or (matched or {}).get("requester")
-        or (
-            str((matched or {}).get("user_id"))
-            if (matched or {}).get("user_id") is not None
-            else None
+    except IntegrationError as exc:
+        log.warning(
+            "prepare_admin_review_pulsarr_approval lookup failed for %s: %s",
+            clean_id,
+            sanitize_error_message(exc),
         )
+        return {
+            "ok": False,
+            "error": (
+                "Δεν ήταν δυνατή η φόρτωση των αιτημάτων έγκρισης από το Pulsarr αυτή τη στιγμή."
+                if el
+                else "Could not load approval requests from Pulsarr right now."
+            ),
+            "retryable": True,
+        }
+
+    if matched is None:
+        return {
+            "ok": False,
+            "error": (
+                f"Δεν βρέθηκε αίτημα έγκρισης με αναγνωριστικό #{clean_id}."
+                if el
+                else f"No approval request found with ID #{clean_id}."
+            ),
+            "retryable": False,
+        }
+
+    item_title = str(matched.get("title") or f"Request #{clean_id}")
+    item_media_type = matched.get("media_type")
+    requester = (
+        matched.get("username")
+        or matched.get("requester")
+        or (str(matched.get("user_id")) if matched.get("user_id") is not None else None)
     )
     clean_notes = (notes or "").strip() or None
     if norm_decision == "approve":
