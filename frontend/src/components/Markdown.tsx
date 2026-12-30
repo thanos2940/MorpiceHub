@@ -55,8 +55,14 @@ const ENTITY_RE = /&(?:#(\d+)|#x([0-9a-fA-F]+)|([a-zA-Z]+));/g;
 function decodeHtmlEntities(value: string): string {
   if (!value.includes("&")) return value;
   return value.replace(ENTITY_RE, (match, dec?: string, hex?: string, named?: string) => {
-    if (dec || hex) {
-      const code = Number.parseInt(dec ?? hex!, dec ? 10 : 16);
+    if (dec) {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : match;
+    }
+    if (hex) {
+      const code = Number.parseInt(hex, 16);
       return Number.isFinite(code) && code > 0 && code <= 0x10ffff
         ? String.fromCodePoint(code)
         : match;
@@ -74,6 +80,7 @@ function decodeHtmlEntities(value: string): string {
 const CONTROL_AND_SPACE_RE = /[\u0000-\u001f\u007f\s]+/g;
 const SAFE_EXTERNAL_SCHEME_RE = /^https?:\/\//i;
 const SAFE_MAILTO_SCHEME_RE = /^mailto:/i;
+const HAS_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 
 type ClassifiedHref =
   | { kind: "internal"; href: string }
@@ -81,12 +88,10 @@ type ClassifiedHref =
   | { kind: "mailto"; href: string }
   | { kind: "unsafe" };
 
-const UNSAFE_HREF: ClassifiedHref = { kind: "unsafe" };
-
 function classifyHref(rawHref: string | undefined): ClassifiedHref {
-  if (!rawHref) return UNSAFE_HREF;
+  if (!rawHref) return { kind: "unsafe" };
   const trimmed = rawHref.trim();
-  if (!trimmed) return UNSAFE_HREF;
+  if (!trimmed) return { kind: "unsafe" };
 
   const normalized = trimmed.replace(CONTROL_AND_SPACE_RE, "");
   if (normalized.startsWith("#")) {
@@ -101,7 +106,10 @@ function classifyHref(rawHref: string | undefined): ClassifiedHref {
   if (SAFE_MAILTO_SCHEME_RE.test(normalized)) {
     return { kind: "mailto", href: trimmed };
   }
-  return UNSAFE_HREF;
+  if (HAS_SCHEME_RE.test(normalized) || normalized.startsWith("//")) {
+    return { kind: "unsafe" };
+  }
+  return { kind: "unsafe" };
 }
 
 const WORD_SPLIT_RE = /(\s+)/;
@@ -146,8 +154,6 @@ function renderInlineTokens(
   animate = false,
 ): ReactNode[] {
   if (!tokens || tokens.length === 0) return [];
-  const kids = (inner?: InlineToken[]) =>
-    renderInlineTokens(inner, navigate, resolveHref, animate);
   const out: ReactNode[] = [];
 
   for (let i = 0; i < tokens.length; i += 1) {
@@ -155,13 +161,17 @@ function renderInlineTokens(
     switch (token.type) {
       case "text": {
         const textToken = token as TextToken;
-        out.push(
-          <Fragment key={i}>
-            {textToken.tokens?.length
-              ? kids(textToken.tokens)
-              : textNode(decodeHtmlEntities(textToken.text), animate)}
-          </Fragment>,
-        );
+        if (textToken.tokens && textToken.tokens.length > 0) {
+          out.push(
+            <Fragment key={i}>
+              {renderInlineTokens(textToken.tokens, navigate, resolveHref, animate)}
+            </Fragment>,
+          );
+        } else {
+          out.push(
+            <Fragment key={i}>{textNode(decodeHtmlEntities(textToken.text), animate)}</Fragment>,
+          );
+        }
         break;
       }
       case "escape": {
@@ -170,19 +180,31 @@ function renderInlineTokens(
         break;
       }
       case "strong": {
-        out.push(<strong key={i}>{kids((token as StrongToken).tokens)}</strong>);
+        const strongToken = token as StrongToken;
+        out.push(
+          <strong key={i}>
+            {renderInlineTokens(strongToken.tokens, navigate, resolveHref, animate)}
+          </strong>,
+        );
         break;
       }
       case "em": {
-        out.push(<em key={i}>{kids((token as EmToken).tokens)}</em>);
+        const emToken = token as EmToken;
+        out.push(
+          <em key={i}>{renderInlineTokens(emToken.tokens, navigate, resolveHref, animate)}</em>,
+        );
         break;
       }
       case "del": {
-        out.push(<del key={i}>{kids((token as DelToken).tokens)}</del>);
+        const delToken = token as DelToken;
+        out.push(
+          <del key={i}>{renderInlineTokens(delToken.tokens, navigate, resolveHref, animate)}</del>,
+        );
         break;
       }
       case "codespan": {
-        out.push(<code key={i}>{(token as CodespanToken).text}</code>);
+        const codeToken = token as CodespanToken;
+        out.push(<code key={i}>{codeToken.text}</code>);
         break;
       }
       case "br": {
@@ -191,17 +213,19 @@ function renderInlineTokens(
       }
       case "link": {
         const linkToken = token as LinkToken;
-        const children = linkToken.tokens?.length
-          ? kids(linkToken.tokens)
-          : textNode(decodeHtmlEntities(linkToken.text), animate);
+        const children =
+          linkToken.tokens && linkToken.tokens.length > 0
+            ? renderInlineTokens(linkToken.tokens, navigate, resolveHref, animate)
+            : textNode(decodeHtmlEntities(linkToken.text), animate);
         const title = linkToken.title || undefined;
         const classified = classifyHref(linkToken.href);
 
         if (classified.kind === "internal") {
+          const resolvedHref = resolveHref(classified.href);
           out.push(
             <a
               key={i}
-              href={resolveHref(classified.href)}
+              href={resolvedHref}
               title={title}
               onClick={(e) => {
                 if (!navigate || !shouldInterceptLinkClick(e)) return;
@@ -258,7 +282,11 @@ function renderInlineTokens(
       default: {
         const fallback = token as { tokens?: InlineToken[]; text?: string };
         if (Array.isArray(fallback.tokens)) {
-          out.push(<Fragment key={i}>{kids(fallback.tokens)}</Fragment>);
+          out.push(
+            <Fragment key={i}>
+              {renderInlineTokens(fallback.tokens, navigate, resolveHref, animate)}
+            </Fragment>,
+          );
         } else if (typeof fallback.text === "string") {
           out.push(<Fragment key={i}>{textNode(decodeHtmlEntities(fallback.text), animate)}</Fragment>);
         }
@@ -270,34 +298,58 @@ function renderInlineTokens(
   return out;
 }
 
+function renderHeading(
+  token: HeadingToken,
+  key: number,
+  navigate: NavigateFunction | null,
+  resolveHref: ResolveHref,
+  animate: boolean,
+): ReactNode {
+  const children = renderInlineTokens(token.tokens, navigate, resolveHref, animate);
+  switch (token.depth) {
+    case 1:
+      return <h1 key={key}>{children}</h1>;
+    case 2:
+      return <h2 key={key}>{children}</h2>;
+    case 3:
+      return <h3 key={key}>{children}</h3>;
+    case 4:
+      return <h4 key={key}>{children}</h4>;
+    case 5:
+      return <h5 key={key}>{children}</h5>;
+    default:
+      return <h6 key={key}>{children}</h6>;
+  }
+}
+
 function renderBlockTokens(
   tokens: BlockToken[],
   navigate: NavigateFunction | null,
   resolveHref: ResolveHref,
-  tableLabel: string,
   animate = false,
+  tableLabel = "Scrollable table",
 ): ReactNode[] {
-  const inline = (inner?: InlineToken[]) =>
-    renderInlineTokens(inner, navigate, resolveHref, animate);
-  const sub = (inner: BlockToken[]) =>
-    renderBlockTokens(inner, navigate, resolveHref, tableLabel, animate);
   const out: ReactNode[] = [];
 
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i];
     switch (token.type) {
       case "heading": {
-        const hToken = token as HeadingToken;
-        const Tag = `h${Math.min(Math.max(hToken.depth, 1), 6)}` as "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
-        out.push(<Tag key={i}>{inline(hToken.tokens)}</Tag>);
+        out.push(renderHeading(token as HeadingToken, i, navigate, resolveHref, animate));
         break;
       }
       case "paragraph": {
-        out.push(<p key={i}>{inline((token as ParagraphToken).tokens)}</p>);
+        const pToken = token as ParagraphToken;
+        out.push(<p key={i}>{renderInlineTokens(pToken.tokens, navigate, resolveHref, animate)}</p>);
         break;
       }
       case "blockquote": {
-        out.push(<blockquote key={i}>{sub((token as BlockquoteToken).tokens)}</blockquote>);
+        const bqToken = token as BlockquoteToken;
+        out.push(
+          <blockquote key={i}>
+            {renderBlockTokens(bqToken.tokens, navigate, resolveHref, animate)}
+          </blockquote>,
+        );
         break;
       }
       case "code": {
@@ -313,7 +365,7 @@ function renderBlockTokens(
       case "list": {
         const listToken = token as ListToken;
         const items = listToken.items.map((item, itemIdx) => (
-          <li key={itemIdx}>{sub(item.tokens)}</li>
+          <li key={itemIdx}>{renderBlockTokens(item.tokens, navigate, resolveHref, animate)}</li>
         ));
         if (listToken.ordered) {
           const start =
@@ -343,23 +395,33 @@ function renderBlockTokens(
       }
       case "table": {
         const tableToken = token as TableToken;
-        const renderCell = (cell: { tokens?: InlineToken[] }, cIdx: number, Tag: "th" | "td") => {
-          const align = tableToken.align[cIdx];
-          return (
-            <Tag key={cIdx} style={align ? { textAlign: align } : undefined}>
-              {inline(cell.tokens)}
-            </Tag>
-          );
-        };
         const tableEl = (
           <table>
             <thead>
-              <tr>{tableToken.header.map((cell, cIdx) => renderCell(cell, cIdx, "th"))}</tr>
+              <tr>
+                {tableToken.header.map((cell, cIdx) => {
+                  const align = tableToken.align[cIdx];
+                  return (
+                    <th key={cIdx} style={align ? { textAlign: align } : undefined}>
+                      {renderInlineTokens(cell.tokens, navigate, resolveHref, animate)}
+                    </th>
+                  );
+                })}
+              </tr>
             </thead>
             {tableToken.rows.length > 0 && (
               <tbody>
                 {tableToken.rows.map((row, rIdx) => (
-                  <tr key={rIdx}>{row.map((cell, cIdx) => renderCell(cell, cIdx, "td"))}</tr>
+                  <tr key={rIdx}>
+                    {row.map((cell, cIdx) => {
+                      const align = tableToken.align[cIdx];
+                      return (
+                        <td key={cIdx} style={align ? { textAlign: align } : undefined}>
+                          {renderInlineTokens(cell.tokens, navigate, resolveHref, animate)}
+                        </td>
+                      );
+                    })}
+                  </tr>
                 ))}
               </tbody>
             )}
@@ -389,19 +451,27 @@ function renderBlockTokens(
       case "text": {
         // Tight list items emit block-level `text` tokens carrying inline `tokens`.
         const textToken = token as TextToken;
-        out.push(
-          <Fragment key={i}>
-            {textToken.tokens?.length
-              ? inline(textToken.tokens)
-              : textNode(decodeHtmlEntities(textToken.text), animate)}
-          </Fragment>,
-        );
+        if (textToken.tokens && textToken.tokens.length > 0) {
+          out.push(
+            <Fragment key={i}>
+              {renderInlineTokens(textToken.tokens, navigate, resolveHref, animate)}
+            </Fragment>,
+          );
+        } else {
+          out.push(
+            <Fragment key={i}>{textNode(decodeHtmlEntities(textToken.text), animate)}</Fragment>,
+          );
+        }
         break;
       }
       default: {
         const fallback = token as { tokens?: BlockToken[] };
         if (Array.isArray(fallback.tokens)) {
-          out.push(<Fragment key={i}>{sub(fallback.tokens)}</Fragment>);
+          out.push(
+            <Fragment key={i}>
+              {renderBlockTokens(fallback.tokens, navigate, resolveHref, animate)}
+            </Fragment>,
+          );
         }
         break;
       }
@@ -431,17 +501,17 @@ const MarkdownBlock = memo(function MarkdownBlock({
   content,
   navigate,
   resolveHref,
-  tableLabel,
   animate = false,
+  tableLabel,
 }: {
   content: string;
   navigate: NavigateFunction | null;
   resolveHref: ResolveHref;
-  tableLabel: string;
   animate?: boolean;
+  tableLabel: string;
 }) {
   const tokens = useMemo(() => lexMarkdown(content), [content]);
-  return <>{renderBlockTokens(tokens, navigate, resolveHref, tableLabel, animate)}</>;
+  return <>{renderBlockTokens(tokens, navigate, resolveHref, animate, tableLabel)}</>;
 });
 
 function Markdown({
@@ -466,22 +536,29 @@ function Markdown({
     [streaming, children],
   );
 
-  const blockProps = { navigate, resolveHref, tableLabel };
-
   if (blocks) {
     const reveal = animate ? " prose-reveal" : "";
     const balancedTail = blocks.tail ? balanceStreamingInlineMarkdown(blocks.tail) : "";
     return (
       <div className={`prose-hub${compact ? " prose-chat" : ""}${reveal}`}>
         {blocks.completed.map((block, index) => (
-          <MarkdownBlock key={index} content={block} animate={animate} {...blockProps} />
+          <MarkdownBlock
+            key={index}
+            content={block}
+            navigate={navigate}
+            resolveHref={resolveHref}
+            animate={animate}
+            tableLabel={tableLabel}
+          />
         ))}
         {balancedTail && (
           <MarkdownBlock
             key={blocks.completed.length}
             content={balancedTail}
+            navigate={navigate}
+            resolveHref={resolveHref}
             animate={animate}
-            {...blockProps}
+            tableLabel={tableLabel}
           />
         )}
       </div>
@@ -490,7 +567,12 @@ function Markdown({
 
   return (
     <div className={`prose-hub${compact ? " prose-chat" : ""}`}>
-      <MarkdownBlock content={children} {...blockProps} />
+      <MarkdownBlock
+        content={children}
+        navigate={navigate}
+        resolveHref={resolveHref}
+        tableLabel={tableLabel}
+      />
     </div>
   );
 }
