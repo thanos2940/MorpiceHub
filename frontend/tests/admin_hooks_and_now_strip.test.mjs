@@ -318,7 +318,7 @@ describe("StreamsTab health hero", () => {
     const { default: StreamsTab } = await load("pages/admin/StreamsTab.tsx");
     const { LiveAnnouncerProvider } = await load("components/LiveAnnouncer.tsx");
     const { UNSAFE_NavigationContext, UNSAFE_LocationContext, UNSAFE_RouteContext } =
-      await server.ssrLoadModule("react-router-dom");
+      await import("react-router-dom");
     // Drive the component directly: contexts are read through _currentValue.
     const spoken = [];
     const announcer = { announce: (text) => spoken.push(text) };
