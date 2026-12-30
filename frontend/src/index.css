@@ -337,6 +337,15 @@
     backdrop-filter: saturate(180%) blur(22px);
     @apply shadow-glass;
   }
+  /* Each pane of glass is its own stacking context and layout boundary, with or
+     without a live blur. Not `contain: paint`: that would clip tab badges, hit
+     targets and focus rings that extend past the edge. */
+  .material,
+  .material-thick,
+  .glass {
+    isolation: isolate;
+    contain: layout;
+  }
 
   /* --- Navigation bar ----------------------------------------------------- */
   /* Transparent while the large title is on screen; takes on material and a
@@ -445,19 +454,33 @@
     transform: translate(-50%, -50%);
   }
 
-  /* Compact (App Store "Get" style). The visual pill is 34px; the pseudo-
-     element extends the touch target to 44px without taking layout space. */
+  /* Compact (App Store "Get" style). The visual pill is 34px; the centred
+     pseudo-element tops the touch target up to 44px without taking layout
+     space. Once a label wraps and the pill is 44px or taller it adds nothing. */
   .btn-sm {
     @apply relative min-h-[34px] px-4 py-1.5 text-subhead font-semibold;
   }
   .btn-sm::after {
     content: "";
     position: absolute;
-    inset: -5px -2px;
+    left: 50%;
+    top: 50%;
+    width: max(100%, 44px);
+    height: max(100%, 44px);
+    transform: translate(-50%, -50%);
   }
-  /* Opt-in wrapping for buttons with longer localized labels on narrow screens. */
+  /* Opt-in wrapping for buttons with longer localized labels on narrow screens.
+     Already 44px tall, so it needs no hit-target expansion. */
   .btn-wrap {
     @apply h-auto min-h-[44px] whitespace-normal rounded-[22px] py-2.5 text-center leading-snug;
+  }
+  .btn-wrap::after {
+    content: none;
+  }
+  /* Two wrapped 34px pills each reach 5px into the row gap, so it must be at
+     least 10px. Outranks the `gap-*` utilities on purpose. */
+  .flex-wrap:has(> .btn-sm:not(.btn-wrap)) {
+    row-gap: 12px;
   }
 
   .btn-filled {
@@ -470,7 +493,7 @@
     @apply bg-fill-2 text-label hover:bg-fill-3 active:bg-[rgb(255_246_236/0.2)];
   }
   .btn-plain {
-    @apply min-h-[44px] px-2 text-accent-text hover:opacity-80 active:bg-fill-2;
+    @apply min-h-[44px] px-2 text-accent-text hover:bg-fill active:bg-fill-2;
   }
   .btn-destructive {
     @apply bg-danger/[0.16] text-danger-text hover:bg-danger/[0.22] active:bg-danger/[0.28];
@@ -781,6 +804,7 @@
      replying. Compositor-only (opacity on a static box-shadow layer). */
   .chat-composer-stage {
     position: relative;
+    isolation: isolate;
   }
   .chat-composer-stage::after {
     content: "";
@@ -1273,6 +1297,23 @@
   .group-list > * {
     position: relative;
   }
+  /* The list clips its corners, so a ring outside a full-bleed row would be cut
+     off. Draw it inside the row, following the rounded first and last corners.
+     Padded buttons within a row have room and keep the normal outer ring. */
+  .group-list > :focus-visible,
+  .group-list .row:focus-visible,
+  .group-list .row-press:focus-visible,
+  .group-list > * > :is(a, button):not(.btn):focus-visible {
+    outline-offset: -2px;
+  }
+  :where(.group-list > :first-child, .group-list > :first-child > :only-child) {
+    border-top-left-radius: inherit;
+    border-top-right-radius: inherit;
+  }
+  :where(.group-list > :last-child, .group-list > :last-child > :only-child) {
+    border-bottom-left-radius: inherit;
+    border-bottom-right-radius: inherit;
+  }
   .group-list > * + *::before {
     content: "";
     position: absolute;
@@ -1496,6 +1537,43 @@
   }
   .label {
     @apply text-footnote font-medium uppercase tracking-[0.04em] text-label-2;
+  }
+
+  /* --- Compositing tier: phones, tablets and touch screens ------------------ */
+  /* A live backdrop blur is re-sampled on every frame that anything moves
+     beneath it, and the chat stage always moves. Here the glass becomes a
+     near-opaque fill in the colour the blurred pane settles to on the canvas,
+     and keeps its rim, lit edge and shadow. The nav bar has long content
+     sliding under it, so it keeps a smaller blur. */
+  @media (max-width: 1023px), (pointer: coarse) {
+    .material,
+    .material-thick,
+    .glass {
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+    }
+    .material {
+      background-color: rgb(20 18 17 / 0.94);
+    }
+    .material-thick {
+      background-color: rgb(28 25 23 / 0.97);
+    }
+    .glass {
+      background-color: rgb(38 34 32 / 0.94);
+    }
+    .nav-bar::before {
+      -webkit-backdrop-filter: saturate(160%) blur(12px);
+      backdrop-filter: saturate(160%) blur(12px);
+    }
+    /* All five lights stay, but hold still: the screen-blended group is then
+       rasterized once and only the parent swell and breath move. */
+    .chat-stage-lobe {
+      animation: none;
+    }
+    .chat-stage-grain {
+      mix-blend-mode: normal;
+      opacity: 0.03;
+    }
   }
 }
 

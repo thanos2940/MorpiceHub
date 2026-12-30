@@ -84,15 +84,12 @@ test("Subtitles.tsx lazily splits SubtitleLibraryPicker with ErrorBoundary, Susp
 
 test("RequestCard in Requests.tsx and Subtitles.tsx renders zero <Sheet> instances while each page mounts a single lifted overflow <Sheet>", () => {
   const requestsSrc = readSrc("pages/Requests.tsx");
-  const reqCardStart = requestsSrc.indexOf("export const RequestCard = memo(function RequestCard(");
-  assert.ok(reqCardStart !== -1, "Requests.tsx must export RequestCard");
-  const reqCardSrc = requestsSrc.slice(reqCardStart);
-  const reqPageSrc = requestsSrc.slice(0, reqCardStart);
-
-  assert.doesNotMatch(reqCardSrc, /<Sheet\b/, "Requests.tsx RequestCard must render zero <Sheet> elements");
-  assert.match(reqCardSrc, /aria-expanded=\{actionsOpen\}/, "Requests.tsx RequestCard overflow trigger must expose aria-expanded={actionsOpen}");
-  assert.match(reqCardSrc, /onOpenActions\?\.\(item\)/, "Requests.tsx RequestCard overflow trigger must delegate to onOpenActions");
-  assert.equal((reqPageSrc.match(/<Sheet\b/g) ?? []).length, 1, "RequestsPage must mount exactly one lifted overflow <Sheet>");
+  const reqRowSrc = readSrc("components/RequestRow.tsx");
+  assert.match(requestsSrc, /RequestRow as RequestCard/, "Requests.tsx must re-export RequestRow as RequestCard");
+  assert.doesNotMatch(reqRowSrc, /<Sheet\b/, "RequestRow.tsx must render zero <Sheet> elements");
+  assert.match(reqRowSrc, /aria-expanded=\{actionsOpen\}/, "RequestRow.tsx overflow trigger must expose aria-expanded={actionsOpen}");
+  assert.match(reqRowSrc, /onOpenActions\?\.\(item\)/, "RequestRow.tsx overflow trigger must delegate to onOpenActions");
+  assert.equal((requestsSrc.match(/<Sheet\b/g) ?? []).length, 1, "RequestsPage must mount exactly one lifted overflow <Sheet>");
 
   const subtitlesSrc = readSrc("pages/Subtitles.tsx");
   const subCardStart = subtitlesSrc.indexOf("const RequestCard = memo(function RequestCard(");
