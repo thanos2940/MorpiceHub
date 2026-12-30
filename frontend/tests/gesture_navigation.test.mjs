@@ -80,8 +80,9 @@ test("tab swipes leave text fields, swipe rows, opted-out areas and anything out
 
 test("Layout swipes between the tab roots in tab-bar order and lets the pill follow the finger", async () => {
   const layout = readSrc("components/Layout.tsx");
-  assert.match(layout, /\[\.\.\.tabs\.map\(\(tab\) => tab\.to\), "\/account"\]/);
-  assert.match(layout, /index: swipeRoutes\.indexOf\(location\.pathname\)/);
+  assert.match(layout, /const tabRoutes = tabsForRole\(user\?\.role\);/);
+  assert.match(layout, /const swipeIndex = tabRoutes\.findIndex\(\(to\) => to === location\.pathname\);/);
+  assert.match(layout, /routes: tabRoutes,\s+index: swipeIndex,/);
   assert.match(layout, /ref=\{mobilePillRef\}\s+data-mobile-tab-pill=""/);
   assert.match(layout, /<TabSwipeLeadingContext\.Provider value=\{swipeLeadingRef\}>/);
   assert.match(layout, /window\.matchMedia\("\(max-width: 1023px\)"\)/);

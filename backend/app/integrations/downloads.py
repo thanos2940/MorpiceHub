@@ -285,13 +285,15 @@ def _is_active_download(torrent: dict) -> bool:
 
     Mirrors the filter `qbittorrent.get_download_telemetry` applies, so the
     queue-first path here classifies items the same way the client-first path
-    always did.
+    always did. Retains `moving` and `checking` states even at 100% progress.
     """
+    state = torrent.get("state")
     return bool(
         torrent.get("raw_state") in ACTIVE_DOWNLOAD_STATES
+        or state in {"moving", "checking"}
         or (
             float(torrent.get("progress") or 0) < 100.0
-            and torrent.get("state") not in {"completed", "seeding"}
+            and state not in {"completed", "seeding"}
         )
     )
 

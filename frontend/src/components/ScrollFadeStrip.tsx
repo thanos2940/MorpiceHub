@@ -26,6 +26,11 @@ export type ScrollFadeStripProps = Omit<HTMLAttributes<HTMLDivElement>, "classNa
  * passed directly to the inner scrolling container so screen readers and
  * keyboard tab navigation remain intact while decorative gradients stay
  * sibling `aria-hidden="true"` overlays.
+ *
+ * A horizontal scroller also clips vertically, so 4px of block padding leaves
+ * room for the focus ring (2px outline + 2px offset); the top is cancelled by a
+ * negative margin. `scroll-px-10` stops a focused pill clear of the 40px fades.
+ * A `pb-*` in `scrollClassName` must be `pb-1` or larger to keep that room.
  */
 export function ScrollFadeStrip({
   children,
@@ -48,8 +53,17 @@ export function ScrollFadeStrip({
     onScroll?.(event);
   };
 
-  const outerClasses = `relative -mx-5 sm:-mx-6 lg:-mx-8${className ? ` ${className}` : ""}`;
-  const innerClasses = `flex gap-2 overflow-x-auto px-5 scrollbar-none sm:px-6 lg:px-8 scroll-px-5 sm:scroll-px-6 lg:scroll-px-8${scrollClassName ? ` ${scrollClassName}` : ""}`;
+  const outerClasses = ["relative -mx-5 sm:-mx-6 lg:-mx-8", className]
+    .filter(Boolean)
+    .join(" ");
+  const innerClasses = [
+    scrollClassName?.includes("scroll-px-")
+      ? "flex gap-2 overflow-x-auto px-5 scrollbar-none sm:px-6 lg:px-8 -mt-1 pt-1 pb-1"
+      : "flex gap-2 overflow-x-auto px-5 scrollbar-none sm:px-6 lg:px-8 -mt-1 pt-1 pb-1 scroll-px-10",
+    scrollClassName,
+  ]
+    .filter(Boolean)
+    .join(" ");
 
   return (
     <div className={outerClasses}>

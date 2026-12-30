@@ -8,7 +8,7 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
-import type { TFunction } from "i18next";
+import type { ParseKeys, TFunction } from "i18next";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 
 import {
@@ -19,6 +19,7 @@ import {
   peekApiCache,
   RequestTimeoutError,
   resolveApiErrorCodeMessage,
+  searchSubtitleTitlesCacheKey,
   subscribeApiCache,
   subtitleLookupCacheKey,
   type ServiceHealthMeta,
@@ -30,6 +31,8 @@ import {
 import { useAppConfig } from "../appConfig";
 import { useAuth } from "../auth";
 import { useOfflineActionGuard } from "../hooks/useOfflineActionGuard";
+import { useSnapshotSavedAt } from "../hooks/useSnapshotSavedAt";
+import { readOfflineApiSnapshot } from "../utils/offlineStore";
 import {
   AlertIcon,
   ChatIcon,
@@ -56,6 +59,7 @@ import {
 import { EmptyState } from "../components/EmptyState";
 import { InlineErrorBanner } from "../components/InlineErrorBanner";
 import { ServiceStatusNotice, resolveStatusBanner } from "../components/ServiceStatusNotice";
+import { SnapshotFreshnessNotice } from "../components/SnapshotFreshnessNotice";
 import { excludeMaintenanceFromDegraded, formatServiceNames } from "../utils/maintenanceDegraded";
 import { useReportIssue } from "../components/Layout";
 import { BarButton, NavBar } from "../components/NavBar";
@@ -108,6 +112,8 @@ const ACTIVE_POLL_MS = 15_000;
 const IDLE_POLL_MS = 60_000;
 
 type MySubtitles = Awaited<ReturnType<typeof api.mySubtitles>>;
+type RecentSubtitles = Awaited<ReturnType<typeof api.recentSubtitles>>;
+type SubtitleSearch = Awaited<ReturnType<typeof api.searchSubtitleTitles>>;
 /** A season number, or the whole show. */
 type Scope = number | "all";
 type RequestFilter = "all" | "in_progress" | "completed" | "failed";
@@ -202,6 +208,148 @@ export function resolveSubtitleErrorMessage(
   return resolveSubtitleError(err, t, fallback).message;
 }
 
+/** Known Omnisub / hub reason codes mapped onto existing EN/EL catalog keys. */
+export const SUBTITLE_REASON_KEYS: Readonly<Record<string, ParseKeys>> = {
+  image_subtitles_only: "subtitles.reason.image_subtitles_only",
+  no_subtitles: "subtitles.reason.no_subtitles",
+  no_subs: "subtitles.reason.no_subtitles",
+  no_source_language: "subtitles.reason.no_source_language",
+  no_english: "subtitles.reason.no_source_language",
+  no_english_subs: "subtitles.reason.no_source_language",
+  no_english_subtitles: "subtitles.reason.no_source_language",
+  media_unreachable: "subtitles.reason.media_unreachable",
+  media_not_found: "subtitles.reason.media_unreachable",
+  file_not_found: "subtitles.reason.media_unreachable",
+  ffmpeg_unavailable: "subtitles.reason.ffmpeg_unavailable",
+  probe_failed: "subtitles.reason.probe_failed",
+  embedded_text: "subtitles.reason.embedded_text",
+  embedded_image: "subtitles.reason.embedded_image",
+  daily_quota: "subtitles.reason.daily_quota",
+  daily_limit: "subtitles.reason.daily_quota",
+  quota: "subtitles.reason.daily_quota",
+  quota_exceeded: "subtitles.reason.daily_quota",
+  postponed: "subtitles.reason.postponed",
+  cancelled: "subtitles.status.cancelled",
+  stopped: "subtitles.waitStopped",
+  timeout: "common.requestTimeout",
+  timed_out: "common.requestTimeout",
+  rate_limited: "chat.errors.confirm_rate_limited",
+  rate_limit: "chat.errors.confirm_rate_limited",
+  too_many_requests: "chat.errors.confirm_rate_limited",
+  not_found: "chat.errors.subtitle_request_not_found",
+  request_not_found: "chat.errors.subtitle_request_not_found",
+  not_in_library: "requests.errors.title_not_found",
+  title_not_found: "requests.errors.title_not_found",
+  no_episodes: "subtitles.noDownloadedEpisodes",
+  nothing_to_do: "subtitles.nothingMissing",
+  not_configured: "subtitles.notConfigured",
+  maintenance: "subtitles.errors.service_in_maintenance",
+  service_in_maintenance: "subtitles.errors.service_in_maintenance",
+  unavailable: "subtitles.errors.service_temporarily_unavailable",
+  service_unavailable: "subtitles.errors.service_temporarily_unavailable",
+  service_temporarily_unavailable: "subtitles.errors.service_temporarily_unavailable",
+  circuit_breaker_open: "subtitles.errors.service_temporarily_unavailable",
+  unreachable: "subtitles.errors.upstream_unavailable",
+  connection_error: "subtitles.errors.upstream_unavailable",
+  upstream_unavailable: "subtitles.errors.upstream_unavailable",
+};
+
+const REASON_CODE_PREFIX = /^(?:omnisub|subtitles?|unavailable|error)_/;
+const EMBEDDED_CODE = /\b[a-z0-9]+(?:_[a-z0-9]+)+\b/gi;
+
+function reasonKeyForCode(code: string): ParseKeys | null {
+  let current = code.trim().toLowerCase().replace(/[:.\-]+/g, "_");
+  for (;;) {
+    if (Object.prototype.hasOwnProperty.call(SUBTITLE_REASON_KEYS, current)) {
+      return SUBTITLE_REASON_KEYS[current];
+    }
+    const stripped = current.replace(REASON_CODE_PREFIX, "");
+    if (stripped === current) break;
+    current = stripped;
+  }
+  if (/(?:^|_)(?:timeout|timed_out)$/.test(current)) return SUBTITLE_REASON_KEYS.timeout;
+  if (/(?:^|_)rate_limit(?:ed)?$/.test(current)) return SUBTITLE_REASON_KEYS.rate_limited;
+  if (/(?:^|_)unreachable$/.test(current)) return SUBTITLE_REASON_KEYS.unreachable;
+  return null;
+}
+
+/** Localized text for a known reason code, or null when the code is not recognised. */
+export function resolveSubtitleReason(
+  code: string | null | undefined,
+  t: TFunction,
+): string | null {
+  if (!code?.trim()) return null;
+  const key = reasonKeyForCode(code);
+  return key ? t(key) : null;
+}
+
+/**
+ * Turn an error reported for a request into something a person can read.
+ * Known codes are localized (also when embedded in a longer message), readable
+ * sentences are kept, and unknown machine codes become a generic message.
+ */
+export function describeSubtitleError(
+  raw: string | null | undefined,
+  t: TFunction,
+): string | null {
+  const text = raw?.trim();
+  if (!text) return null;
+  const known = resolveSubtitleReason(text, t);
+  if (known) return known;
+  const embedded = text.match(EMBEDDED_CODE) ?? [];
+  for (const code of embedded) {
+    const localized = resolveSubtitleReason(code, t);
+    if (localized) return localized;
+  }
+  if (embedded.length > 0 || !/\s/.test(text)) return t("common.error");
+  return text;
+}
+
+type EpisodeError = Pick<SubtitleRequestItem["episodes"][number], "state" | "detail" | "error">;
+
+/** An episode's `detail` code localizes better than the English sentence built from it. */
+function describeEpisodeError(episode: EpisodeError, t: TFunction): string | null {
+  return resolveSubtitleReason(episode.detail, t) ?? describeSubtitleError(episode.error, t);
+}
+
+/** The one line a request card shows about what went wrong, or null. */
+export function resolveRequestError(
+  request: Pick<SubtitleRequestItem, "error" | "episodes" | "throughput">,
+  t: TFunction,
+): string | null {
+  if (request.error) {
+    // The backend repeats the queue note here in English; WaitNote localizes it.
+    if (request.throughput?.reason) return null;
+    const source = request.episodes.find((e) => e.error === request.error);
+    return source ? describeEpisodeError(source, t) : describeSubtitleError(request.error, t);
+  }
+  for (const episode of request.episodes) {
+    if (episode.error) return describeEpisodeError(episode, t);
+    if (isHardFailureStatus(episode.state) && episode.detail) {
+      return describeSubtitleError(episode.detail, t);
+    }
+  }
+  return null;
+}
+
+function isHardFailureStatus(status: string): boolean {
+  return status !== "partial" && isRetryableFailureStatus(status);
+}
+
+/** In-memory data first; when offline, the snapshot saved on this device. */
+export function readCachedView<T>(path: string, offline: boolean): T | null {
+  return peekApiCache<T>(path) ?? (offline ? (readOfflineApiSnapshot<T>(path)?.data ?? null) : null);
+}
+
+/** Request id from `?request=12`, `?id=12`, `#request-12` or `#12`, else null. */
+export function parseSubtitleRequestLink(params: URLSearchParams, hash: string): number | null {
+  const raw =
+    params.get("request") ?? params.get("id") ?? hash.replace(/^#(?:request[-=])?/, "");
+  if (!/^\d+$/.test(raw.trim())) return null;
+  const id = Number(raw);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
 const clockTimeFormatters = new Map<string, Intl.DateTimeFormat>();
 
 /** "14:00", or "Tue 14:00" when it is not today, in the device's own time. */
@@ -266,9 +414,14 @@ export default function SubtitlesPage() {
   const isAdmin = user?.role === "admin";
   const { owner_name: owner } = useAppConfig();
 
-  const [mine, setMine] = useState<MySubtitles | null>(
-    () => peekApiCache<MySubtitles>("/subtitles/me") ?? null,
+  const [initialCache] = useState(() => ({
+    mine: readCachedView<MySubtitles>("/subtitles/me", offline),
+    recent: readCachedView<RecentSubtitles>("/subtitles/recent", offline),
+  }));
+  const [mineSnapshotAt, noteMineSnapshot] = useSnapshotSavedAt(
+    () => readOfflineApiSnapshot("/subtitles/me")?.savedAt ?? null,
   );
+  const [mine, setMine] = useState<MySubtitles | null>(initialCache.mine);
   const [mineError, setMineError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [requestFilter, setRequestFilter] = useState<RequestFilter>("all");
@@ -299,23 +452,15 @@ export default function SubtitlesPage() {
   const { showToast, dismissToast } = useToast();
   const { announce } = useLiveAnnouncer();
   const [recentItems, setRecentItems] = useState<SubtitleCandidate[]>(
-    () =>
-      peekApiCache<{ items: SubtitleCandidate[] } & ServiceHealthMeta>("/subtitles/recent")
-        ?.items ?? [],
+    () => initialCache.recent?.items ?? [],
   );
   const [recentDegraded, setRecentDegraded] = useState<Record<string, string>>(
-    () =>
-      peekApiCache<{ items: SubtitleCandidate[] } & ServiceHealthMeta>("/subtitles/recent")
-        ?.degraded ?? {},
+    () => initialCache.recent?.degraded ?? {},
   );
   const [recentMaintenance, setRecentMaintenance] = useState<string[]>(
-    () =>
-      peekApiCache<{ items: SubtitleCandidate[] } & ServiceHealthMeta>("/subtitles/recent")
-        ?.maintenance ?? [],
+    () => initialCache.recent?.maintenance ?? [],
   );
-  const [recentLoading, setRecentLoading] = useState(
-    () => peekApiCache<{ items: SubtitleCandidate[] }>("/subtitles/recent") === undefined,
-  );
+  const [recentLoading, setRecentLoading] = useState(() => initialCache.recent === null);
   const [recentRetrying, setRecentRetrying] = useState(false);
 
   const [cancelTarget, setCancelTarget] = useState<SubtitleRequestItem | null>(null);
@@ -380,7 +525,9 @@ export default function SubtitlesPage() {
       const res = await api.mySubtitles(
         force ? { force: true } : signal ? { signal, revalidate: "await" } : undefined,
       );
-      if (signal?.aborted || lastMineRef.current === res) return;
+      if (signal?.aborted) return;
+      noteMineSnapshot(res);
+      if (lastMineRef.current === res) return;
       lastMineRef.current = res;
       setMine(res);
       setMineError(null);
@@ -389,7 +536,19 @@ export default function SubtitlesPage() {
       lastMineRef.current = null;
       setMineError(resolveSubtitleErrorMessage(err, t, t("subtitles.loadFailed")));
     }
-  }, [t]);
+  }, [t, noteMineSnapshot]);
+
+  // Connection lost before anything loaded: show what this device saved earlier.
+  useEffect(() => {
+    if (!offline) return;
+    const savedMine = readCachedView<MySubtitles>("/subtitles/me", true);
+    if (savedMine) setMine((current) => current ?? savedMine);
+    const savedRecent = readCachedView<RecentSubtitles>("/subtitles/recent", true);
+    if (savedRecent?.items?.length) {
+      setRecentItems((current) => (current.length > 0 ? current : savedRecent.items));
+    }
+  }, [offline]);
+
   const allRequests = useMemo(() => mine?.requests ?? [], [mine]);
   const { countInProgress, countCompleted, countFailed } = useMemo(() => {
     let inProgress = 0;
@@ -515,6 +674,22 @@ export default function SubtitlesPage() {
     rootRef.current?.closest<HTMLElement>(".overflow-y-auto")?.scrollTo({ top: 0 });
   }, []);
 
+  // setSearchParams changes identity with every navigation; keep callers stable.
+  const setSearchParamsRef = useRef(setSearchParams);
+  setSearchParamsRef.current = setSearchParams;
+  const clearDeepLink = useCallback(() => {
+    setSearchParamsRef.current(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        for (const key of ["title", "type", "year", "request", "id"]) next.delete(key);
+        return next;
+      },
+      { replace: true },
+    );
+  }, []);
+  const hasTitleLinkRef = useRef(false);
+  hasTitleLinkRef.current = Boolean(searchParams.get("title")?.trim());
+
   useEffect(() => {
     const titleParam = searchParams.get("title")?.trim();
     if (!titleParam) return;
@@ -523,40 +698,59 @@ export default function SubtitlesPage() {
     const yearParam = yearRaw ? Number(yearRaw) : null;
     const paramKey = `${location.key}:${titleParam}:${typeParam ?? ""}:${yearRaw ?? ""}`;
     if (handledParamRef.current === paramKey) return;
-    handledParamRef.current = paramKey;
-    skipNextDebounceRef.current = titleParam;
 
     searchInputRef.current?.setValue(titleParam);
     setHasQuery(true);
     setCommittedQuery(titleParam);
     setSelected(null);
+
+    const applyResults = (res: SubtitleSearch) => {
+      setSearchError(null);
+      setCandidates(res.candidates);
+      setSearchDegraded(res.degraded ?? {});
+      setSearchMaintenance(res.maintenance ?? []);
+      setHasSearched(true);
+      const match = pickBestSubtitleCandidate(
+        res.candidates,
+        titleParam,
+        typeParam,
+        Number.isFinite(yearParam) ? yearParam : null,
+      );
+      if (match) {
+        choose(match);
+      }
+      return match !== null;
+    };
+
+    const cached = peekApiCache<SubtitleSearch>(searchSubtitleTitlesCacheKey(titleParam));
+    if (offline) {
+      // Open from cache when possible; otherwise leave the link in the URL so
+      // it is followed as soon as the connection is back.
+      if (cached && applyResults(cached)) {
+        handledParamRef.current = paramKey;
+        clearDeepLink();
+      }
+      return;
+    }
+
+    handledParamRef.current = paramKey;
+    skipNextDebounceRef.current = titleParam;
     setSearchError(null);
     setSearchDegraded({});
     setSearchMaintenance([]);
-    setSearching(true);
+    setSearching(cached === undefined);
     searchAbortRef.current?.abort();
     const controller = new AbortController();
     searchAbortRef.current = controller;
     const seq = ++searchSeqRef.current;
+    let settled = false;
+    let disposed = false;
 
     void api
       .searchSubtitleTitles(titleParam, controller.signal)
       .then((res) => {
         if (seq !== searchSeqRef.current || controller.signal.aborted) return;
-        setSearchError(null);
-        setCandidates(res.candidates);
-        setSearchDegraded(res.degraded ?? {});
-        setSearchMaintenance(res.maintenance ?? []);
-        setHasSearched(true);
-        const match = pickBestSubtitleCandidate(
-          res.candidates,
-          titleParam,
-          typeParam,
-          Number.isFinite(yearParam) ? yearParam : null,
-        );
-        if (match) {
-          choose(match);
-        }
+        applyResults(res);
       })
       .catch((err) => {
         if (isAbortError(err) || seq !== searchSeqRef.current) return;
@@ -567,19 +761,24 @@ export default function SubtitlesPage() {
         setHasSearched(true);
       })
       .finally(() => {
+        // Left the page or re-running: the URL is no longer ours to rewrite.
+        if (disposed) return;
+        settled = true;
         if (searchAbortRef.current === controller) {
           searchAbortRef.current = null;
         }
         if (seq === searchSeqRef.current && !controller.signal.aborted) setSearching(false);
-        setSearchParams({}, { replace: true });
+        clearDeepLink();
       });
     return () => {
+      disposed = true;
+      if (!settled) handledParamRef.current = null;
       controller.abort();
       if (searchAbortRef.current === controller) {
         searchAbortRef.current = null;
       }
     };
-  }, [searchParams, location.key, choose, setSearchParams, t]);
+  }, [searchParams, location.key, choose, clearDeepLink, offline, t]);
 
   const fetchRecent = useCallback(async (forceOrSignal?: boolean | AbortSignal) => {
     const force = forceOrSignal === true;
@@ -601,7 +800,8 @@ export default function SubtitlesPage() {
   }, []);
 
   useEffect(() => {
-    if (!configured) {
+    // Offline keeps what is already on screen; reconnecting loads it again.
+    if (!configured || offline) {
       setRecentLoading(false);
       return;
     }
@@ -610,10 +810,13 @@ export default function SubtitlesPage() {
     return () => {
       controller.abort();
     };
-  }, [configured, fetchRecent]);
+  }, [configured, offline, fetchRecent]);
 
   // Library search: only titles the server actually has (debounced 400 ms in DebouncedSearchInput).
+  const lastSearchNonceRef = useRef(searchNonce);
   useEffect(() => {
+    const isForcedRetry = searchNonce !== lastSearchNonceRef.current;
+    lastSearchNonceRef.current = searchNonce;
     const trimmed = committedQuery.trim();
     if (!trimmed || !configured || offline) {
       if (configured && !offline && skipNextDebounceRef.current) {
@@ -639,12 +842,32 @@ export default function SubtitlesPage() {
     searchAbortRef.current?.abort();
     searchAbortRef.current = controller;
     const seq = ++searchSeqRef.current;
-    setSearching(true);
+    const cached = !isForcedRetry
+      ? peekApiCache<SubtitleSearch>(searchSubtitleTitlesCacheKey(trimmed))
+      : undefined;
     setSearchError(null);
-    setSearchDegraded({});
-    setSearchMaintenance([]);
+    if (cached) {
+      setCandidates(cached.candidates);
+      setSearchDegraded(cached.degraded ?? {});
+      setSearchMaintenance(cached.maintenance ?? []);
+      setHasSearched(true);
+      setSearching(false);
+    } else {
+      // A new query must not show the previous one's results. A retry of the
+      // same query keeps them until the answer arrives.
+      if (!isForcedRetry) {
+        setCandidates([]);
+        setSearchDegraded({});
+        setSearchMaintenance([]);
+      }
+      setSearching(true);
+    }
     void api
-      .searchSubtitleTitles(trimmed, controller.signal)
+      .searchSubtitleTitles(trimmed, {
+        signal: controller.signal,
+        force: isForcedRetry,
+        revalidate: "await",
+      })
       .then((res) => {
         if (seq !== searchSeqRef.current || controller.signal.aborted) return;
         setSearchError(null);
@@ -654,9 +877,7 @@ export default function SubtitlesPage() {
       })
       .catch((err) => {
         if (isAbortError(err) || seq !== searchSeqRef.current) return;
-        setCandidates([]);
-        setSearchDegraded({});
-        setSearchMaintenance([]);
+        // Results already on screen stay; the picker shows the error above them.
         setSearchError(resolveSubtitleErrorMessage(err, t, t("subtitles.searchFailed")));
       })
       .finally(() => {
@@ -692,6 +913,14 @@ export default function SubtitlesPage() {
       lookupAbortRef.current = null;
     };
   }, [selected, scope, lookupNonce, fetchLookup]);
+
+  // A lookup that failed while offline is asked again once the connection is back.
+  const wasOfflineRef = useRef(offline);
+  useEffect(() => {
+    const reconnected = wasOfflineRef.current && !offline;
+    wasOfflineRef.current = offline;
+    if (reconnected && lookupError) setLookupNonce((n) => n + 1);
+  }, [offline, lookupError]);
 
   const episodes = useMemo(() => lookup?.episodes ?? [], [lookup]);
   const requestable = useMemo(
@@ -809,7 +1038,9 @@ export default function SubtitlesPage() {
     setHasQuery(false);
     setCommittedQuery("");
     closeSelectionRef.current();
-  }, []);
+    // Drop a link still waiting for the connection, or it would reopen later.
+    if (hasTitleLinkRef.current) clearDeepLink();
+  }, [clearDeepLink]);
 
   const pickScope = useCallback((next: Scope) => {
     setScope(next);
@@ -921,7 +1152,7 @@ export default function SubtitlesPage() {
         context: {
           title: req.title,
           badge: <StateBadge state={req.status} group="status" />,
-          error: req.error,
+          error: resolveRequestError(req, t),
         },
         onSubmit: async (summary) => {
           const res = await api.escalateSubtitleRequest(req.id, summary);
@@ -936,9 +1167,28 @@ export default function SubtitlesPage() {
     [openReportIssue, owner, t],
   );
 
+  // Held from the first tap until the chat opens, so a double tap cannot send
+  // the prompt twice. The ref blocks taps that land before the re-render.
+  const askingAiRef = useRef(false);
+  const [askingAiId, setAskingAiId] = useState<number | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    askingAiRef.current = false;
+    setAskingAiId(null);
+    return () => {
+      mountedRef.current = false;
+    };
+  }, [location.key]);
+
   const askAi = useCallback(
     async (req: SubtitleRequestItem) => {
+      if (askingAiRef.current) return;
+      askingAiRef.current = true;
+      setAskingAiId(req.id);
       const detailed = await resolveAskAiRequest(req, (id) => api.subtitleRequest(id));
+      if (!mountedRef.current) return;
+      setActionsOpen(false);
       navigate("/", {
         state: {
           prompt: t("subtitles.askAiPrompt", { title: detailed.title }),
@@ -967,7 +1217,7 @@ export default function SubtitlesPage() {
       setRetryingId(req.id);
       dismissToast();
       try {
-        const searchRes = await api.searchSubtitleTitles(req.title);
+        const searchRes = await api.searchSubtitleTitles(req.title, { force: true });
         const match = pickBestSubtitleCandidate(
           searchRes.candidates,
           req.title,
@@ -1056,6 +1306,58 @@ export default function SubtitlesPage() {
     setActionsOpen(true);
   }, []);
   const closeCardActions = useCallback(() => setActionsOpen(false), []);
+
+  // ?request=12 / ?id=12 / #request-12 opens that request's actions, from the
+  // saved list when it is there and from the server otherwise.
+  const linkedRequestId = parseSubtitleRequestLink(searchParams, location.hash);
+  const linkedRequest =
+    linkedRequestId === null
+      ? null
+      : (allRequests.find((r) => r.id === linkedRequestId) ?? null);
+  const mineLoaded = mine !== null || mineError !== null;
+  useEffect(() => {
+    if (linkedRequestId === null) return;
+    const open = (request: SubtitleRequestItem) => {
+      setRequestFilter("all");
+      handleOpenCardActions(request);
+      clearDeepLink();
+    };
+    if (linkedRequest) {
+      open(linkedRequest);
+      return;
+    }
+    if (offline || !mineLoaded) return;
+    const controller = new AbortController();
+    void api
+      .subtitleRequest(linkedRequestId, controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) open(res.request);
+      })
+      .catch((err) => {
+        if (isAbortError(err) || controller.signal.aborted) return;
+        showToast({
+          id: `sub-link-${linkedRequestId}`,
+          type: "error",
+          title: t("subtitles.loadFailed"),
+          message: resolveSubtitleErrorMessage(
+            err,
+            t,
+            t("chat.errors.subtitle_request_not_found"),
+          ),
+        });
+        clearDeepLink();
+      });
+    return () => controller.abort();
+  }, [
+    linkedRequestId,
+    linkedRequest,
+    mineLoaded,
+    offline,
+    handleOpenCardActions,
+    clearDeepLink,
+    showToast,
+    t,
+  ]);
 
   const activeSheetRequest = useMemo(() => {
     if (!actionsTarget) return null;
@@ -1373,7 +1675,7 @@ export default function SubtitlesPage() {
                   )}
                   <ScrollFadeStrip
                     data-no-tab-swipe=""
-                    scrollClassName="items-start snap-x snap-mandatory gap-2.5 pb-1.5"
+                    scrollClassName="snap-x snap-mandatory scroll-px-5 items-start gap-2.5 pb-1.5 sm:scroll-px-6 lg:scroll-px-8"
                   >
                     {recentItems.map((item) => (
                       <button
@@ -1387,7 +1689,7 @@ export default function SubtitlesPage() {
                         onMouseEnter={offline ? undefined : prefetchSubtitlePicker}
                         onFocus={offline ? undefined : prefetchSubtitlePicker}
                         onClick={() => chooseFromUi(item)}
-                        className={`card-interactive group flex w-[118px] shrink-0 snap-start flex-col items-stretch justify-start rounded-[14px] bg-surface p-2 text-left sm:w-[132px] ${
+                        className={`card-interactive group flex w-[calc(118px*var(--dt,1))] shrink-0 snap-start flex-col items-stretch justify-start rounded-[14px] bg-surface p-2 text-left sm:w-[calc(132px*var(--dt,1))] ${
                           offline ? "cursor-not-allowed opacity-50" : "active:scale-[0.97]"
                         }`}
                       >
@@ -1397,10 +1699,10 @@ export default function SubtitlesPage() {
                             className="aspect-[2/3] w-full rounded-[9px] transition-transform duration-300 ease-smooth group-hover:scale-[1.03]"
                           />
                         </div>
-                        <span className="mt-2 block w-full truncate text-footnote font-medium text-label">
+                        <span className="mt-2 line-clamp-2 text-footnote font-medium text-label [overflow-wrap:anywhere]">
                           {item.title}
                         </span>
-                        <span className="mt-0.5 block truncate text-caption text-label-2">
+                        <span className="mt-0.5 block text-caption text-label-2">
                           {[
                             item.year,
                             item.media_type === "movie" ? t("subtitles.movie") : t("subtitles.show"),
@@ -1436,7 +1738,7 @@ export default function SubtitlesPage() {
                 />
               )}
             </section>
-          ) : recentLoading ? (
+          ) : !offline && recentLoading ? (
             <RecentWatchedSkeleton />
           ) : null)}
 
@@ -1482,7 +1784,7 @@ export default function SubtitlesPage() {
           {!offline && mine !== null && mineError && (
             <InlineErrorBanner
               message={mineError}
-              onRetry={() => void fetchMine()}
+              onRetry={() => void fetchMine(true)}
               className="mb-4"
             />
           )}
@@ -1518,7 +1820,7 @@ export default function SubtitlesPage() {
             />
           )}
 
-          {mine === null && !mineError ? (
+          {offline && mine === null ? null : mine === null && !mineError ? (
             <FilterStripSkeleton className="mb-4" />
           ) : mine !== null && allRequests.length > 0 ? (
             <ScrollFadeStrip className="mb-4" scrollClassName="pb-1">
@@ -1572,7 +1874,7 @@ export default function SubtitlesPage() {
                 action={
                   <button
                     type="button"
-                    onClick={() => void fetchMine()}
+                    onClick={() => void fetchMine(true)}
                     className="btn btn-sm btn-gray"
                   >
                     {t("common.retry")}
@@ -1620,25 +1922,31 @@ export default function SubtitlesPage() {
               }
             />
           ) : (
-            <div
-              key={requestFilter}
-              className="grid grid-cols-1 gap-3.5 sm:gap-4 md:grid-cols-2 animate-tab-content-in"
-            >
-              {filteredRequests.map((r, index) => (
-                <StaggerItem key={r.batch_id ?? r.id} index={index}>
-                  <RequestCard
-                    request={r}
-                    offline={offline}
-                    retrying={retryingId === r.id}
-                    onRetry={handleRetryRequest}
-                    onCancel={handleCancelRequest}
-                    onAskAi={askAi}
-                    actionsOpen={actionsOpen && actionsTarget?.id === r.id}
-                    onOpenActions={handleOpenCardActions}
-                  />
-                </StaggerItem>
-              ))}
-            </div>
+            <>
+              {offline && (
+                <SnapshotFreshnessNotice savedAt={mineSnapshotAt} className="mb-3 px-0.5" />
+              )}
+              <div
+                key={requestFilter}
+                className="grid grid-cols-1 gap-3.5 sm:gap-4 md:grid-cols-2 animate-tab-content-in"
+              >
+                {filteredRequests.map((r, index) => (
+                  <StaggerItem key={r.batch_id ?? r.id} index={index}>
+                    <RequestCard
+                      request={r}
+                      offline={offline}
+                      retrying={retryingId === r.id}
+                      onRetry={handleRetryRequest}
+                      onCancel={handleCancelRequest}
+                      onAskAi={askAi}
+                      askingAi={askingAiId === r.id}
+                      actionsOpen={actionsOpen && actionsTarget?.id === r.id}
+                      onOpenActions={handleOpenCardActions}
+                    />
+                  </StaggerItem>
+                ))}
+              </div>
+            </>
           )}
           </section>
           ))}
@@ -1704,14 +2012,16 @@ export default function SubtitlesPage() {
                   <button
                     type="button"
                     {...sheetOfflineGuard.getActionProps()}
-                    onClick={() => {
-                      const target = activeSheetRequest;
-                      closeCardActions();
-                      askAi(target);
-                    }}
+                    disabled={offline || askingAiId !== null}
+                    aria-busy={askingAiId !== null || undefined}
+                    onClick={() => void askAi(activeSheetRequest)}
                     className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
                   >
-                    <ChatIcon className="h-4 w-4 shrink-0 text-label-2" />
+                    {askingAiId !== null ? (
+                      <Spinner className="h-4 w-4 shrink-0" />
+                    ) : (
+                      <ChatIcon className="h-4 w-4 shrink-0 text-label-2" />
+                    )}
                     <span>{t("subtitles.askAi")}</span>
                   </button>
                 )}
@@ -1882,6 +2192,7 @@ export const RequestCard = memo(function RequestCard({
   onRetry,
   onCancel,
   onAskAi,
+  askingAi = false,
   actionsOpen = false,
   onOpenActions,
 }: {
@@ -1891,6 +2202,7 @@ export const RequestCard = memo(function RequestCard({
   onRetry: (req: SubtitleRequestItem) => void;
   onCancel: (req: SubtitleRequestItem) => void;
   onAskAi: (req: SubtitleRequestItem) => void;
+  askingAi?: boolean;
   actionsOpen?: boolean;
   onOpenActions?: (req: SubtitleRequestItem) => void;
 }) {
@@ -1919,19 +2231,7 @@ export const RequestCard = memo(function RequestCard({
   const perSeason = useMemo(() => resolvePerSeasonCounts(request), [request]);
   const movieQueuePosition = resolveMovieQueuePosition(request);
 
-  const inlineError = useMemo(() => {
-    if (request.error) return request.error;
-    for (const ep of request.episodes) {
-      if (ep.error) return ep.error;
-      if (
-        (ep.state === "failed" || ep.state === "errored" || ep.state === "unavailable") &&
-        ep.detail
-      ) {
-        return t(`subtitles.reason.${ep.detail}`, { defaultValue: ep.detail });
-      }
-    }
-    return null;
-  }, [request.error, request.episodes, t]);
+  const inlineError = useMemo(() => resolveRequestError(request, t), [request, t]);
 
   const hasProblem =
     PROBLEM_STATUSES.has(request.status) ||
@@ -1949,16 +2249,17 @@ export const RequestCard = memo(function RequestCard({
       <div className="flex gap-3.5">
         <Poster
           src={request.poster}
-          className="h-24 w-16 rounded-[10px] transition-transform duration-300 ease-smooth group-hover:scale-[1.03]"
+          className="h-24 w-16 shrink-0 rounded-[10px] transition-transform duration-300 ease-smooth group-hover:scale-[1.03]"
         />
         <div className="min-w-0 flex-1">
-          <h3 className="line-clamp-2 text-body font-semibold text-label" title={request.title}>
+          <h3 className="line-clamp-2 text-body font-semibold text-label [overflow-wrap:anywhere]" title={request.title}>
             {request.title}
           </h3>
           <p className="mt-0.5 text-subhead text-label-2">
             {[request.year, scope].filter(Boolean).join(" · ")}
           </p>
-          <div className="mt-2 flex flex-wrap gap-1.5">
+          {/* A saved snapshot is not live, so its badges do not pulse. */}
+          <div className={`mt-2 flex flex-wrap gap-1.5 ${offline ? "[&_.dot-live]:hidden" : ""}`}>
             <StateBadge state={request.status} group="status" />
             {working && request.stage && request.stage !== request.status && (
               <StateBadge state={request.stage} group="state" />
@@ -1972,14 +2273,14 @@ export const RequestCard = memo(function RequestCard({
       {request.total > 0 && (
         <div className="mt-4">
           <div className="flex justify-between gap-3 text-footnote">
-            <span className="text-label-2">
+            <span className="min-w-0 text-label-2">
               {t("subtitles.progress", { done: request.done, total: request.total })}
             </span>
-            <span className="font-semibold tabular-nums text-label">{percent}%</span>
+            <span className="shrink-0 font-semibold tabular-nums text-label">{percent}%</span>
           </div>
           <AnimatedProgress
             value={Math.max(2, percent)}
-            active={working}
+            active={working && !offline}
             className="mt-1.5"
             ariaLabel={t("subtitles.progressAria", { title: request.title })}
             toneClass={
@@ -2043,7 +2344,7 @@ export const RequestCard = memo(function RequestCard({
             const stateSummary = [
               t(`subtitles.state.${e.state}`, { defaultValue: e.state }),
               e.queue_position ? t("subtitles.queuePosition", { n: e.queue_position }) : "",
-              e.error ?? (e.detail ? t(`subtitles.reason.${e.detail}`, { defaultValue: e.detail }) : ""),
+              describeEpisodeError(e, t),
             ]
               .filter(Boolean)
               .join(" · ");
@@ -2069,9 +2370,9 @@ export const RequestCard = memo(function RequestCard({
               >
                 {isDoneState ? (
                   <CheckIcon className="h-3 w-3 shrink-0 [stroke-width:2.6]" />
-                ) : isWorkingState ? (
+                ) : isWorkingState && !offline ? (
                   <Spinner className="h-3 w-3 shrink-0" />
-                ) : isWaitingState ? (
+                ) : isWaitingState || isWorkingState ? (
                   <ClockIcon className="h-3 w-3 shrink-0 [stroke-width:2.2]" />
                 ) : isFailedState ? (
                   <AlertIcon className="h-3 w-3 shrink-0 [stroke-width:2.2]" />
@@ -2121,7 +2422,7 @@ export const RequestCard = memo(function RequestCard({
       )}
 
       {(canCancel || hasProblem) && (
-        <div className="mt-3 flex flex-wrap items-stretch gap-2 border-t border-sep pt-3">
+        <div className="mt-3 flex flex-wrap items-stretch gap-2.5 border-t border-sep pt-3">
           {offline && (
             <span id={offlineGuard.hintId} className="sr-only">
               {offlineGuard.hintText}
@@ -2134,8 +2435,9 @@ export const RequestCard = memo(function RequestCard({
                   type="button"
                   {...offlineGuard.getActionProps(retrying)}
                   onClick={() => onRetry(request)}
+                  aria-busy={retrying || undefined}
                   aria-label={`${t("common.retry")} — ${request.title}`}
-                  className="btn btn-filled btn-wrap min-w-0 flex-1 gap-1.5 px-4"
+                  className="btn btn-filled btn-wrap min-w-0 flex-auto gap-1.5 px-4"
                 >
                   {retrying ? (
                     <Spinner className="h-4 w-4 shrink-0" />
@@ -2148,10 +2450,16 @@ export const RequestCard = memo(function RequestCard({
                 <button
                   type="button"
                   {...offlineGuard.getActionProps()}
+                  disabled={offline || askingAi}
+                  aria-busy={askingAi || undefined}
                   onClick={() => onAskAi(request)}
-                  className="btn btn-tinted btn-wrap min-w-0 flex-1 gap-1.5 px-4"
+                  className="btn btn-tinted btn-wrap min-w-0 flex-auto gap-1.5 px-4"
                 >
-                  <ChatIcon className="h-4 w-4 shrink-0" />
+                  {askingAi ? (
+                    <Spinner className="h-4 w-4 shrink-0" />
+                  ) : (
+                    <ChatIcon className="h-4 w-4 shrink-0" />
+                  )}
                   <span>{t("subtitles.askAi")}</span>
                 </button>
               )}
@@ -2161,7 +2469,7 @@ export const RequestCard = memo(function RequestCard({
                 aria-haspopup="dialog"
                 aria-expanded={actionsOpen}
                 aria-label={`${t("common.moreActions")} — ${request.title}`}
-                className="btn btn-gray btn-wrap min-w-0 max-w-full gap-1.5 px-4"
+                className="btn btn-gray btn-wrap min-w-0 flex-auto gap-1.5 px-4"
               >
                 <MoreHorizontalIcon className="h-4 w-4 shrink-0" />
                 <span>{t("common.moreActions")}</span>

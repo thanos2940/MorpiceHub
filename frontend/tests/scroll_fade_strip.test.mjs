@@ -27,7 +27,8 @@ test("ScrollFadeStrip encapsulates scroll-fade overlays, observers, and ARIA pas
   assert.match(strip, /i18n\.language/, "ScrollFadeStrip must react to active language changes");
   assert.match(strip, /\{\.\.\.rest\}/, "ScrollFadeStrip must forward HTML/ARIA attributes to the inner scrolling container");
   assert.match(strip, /-mx-5 sm:-mx-6 lg:-mx-8/, "ScrollFadeStrip must preserve full-bleed mobile gutters");
-  assert.match(strip, /overflow-x-auto px-5 scrollbar-none sm:px-6 lg:px-8 scroll-px-5 sm:scroll-px-6 lg:scroll-px-8/, "ScrollFadeStrip must preserve hidden scrollbar, horizontal padding, and gutter-matched scroll-px");
+  assert.match(strip, /overflow-x-auto px-5 scrollbar-none sm:px-6 lg:px-8 -mt-1 pt-1 pb-1/, "ScrollFadeStrip must preserve hidden scrollbar, horizontal padding, and focus-ring block padding");
+  assert.match(strip, /scrollClassName\?\.includes\("scroll-px-"\)/, "ScrollFadeStrip must let caller scroll-px-* classes override the default scroll-px-10");
   assert.match(strip, /<ScrollFadeOverlays[\s\S]*?widthClassName="w-5 sm:w-6 lg:w-8"/, "ScrollFadeStrip must pass gutter-matched fade widths to ScrollFadeOverlays");
   assert.match(overlays, /aria-hidden="true"[\s\S]*?data-scroll-fade="left"[\s\S]*?pointer-events-none[\s\S]*?bg-gradient-to-r from-canvas/, "Left fade overlay must be pointer-events-none and aria-hidden");
   assert.match(overlays, /aria-hidden="true"[\s\S]*?data-scroll-fade="right"[\s\S]*?pointer-events-none[\s\S]*?bg-gradient-to-l from-canvas/, "Right fade overlay must be pointer-events-none and aria-hidden");
@@ -40,23 +41,23 @@ test("ScrollFadeStrip encapsulates scroll-fade overlays, observers, and ARIA pas
   );
 });
 
-test("Subtitles Recently Watched shelf cards top-align posters and truncate titles without line-clamp/block conflict", () => {
+test("Subtitles Recently Watched shelf cards top-align posters and clamp titles without line-clamp/block conflict", () => {
   const subtitles = readSrc("pages/Subtitles.tsx");
 
   assert.match(
     subtitles,
-    /<ScrollFadeStrip\s+data-no-tab-swipe=""\s+scrollClassName="items-start snap-x snap-mandatory gap-2\.5 pb-1\.5"/,
-    "Recently Watched ScrollFadeStrip must align cards to the top edge",
+    /<ScrollFadeStrip\s+data-no-tab-swipe=""\s+scrollClassName="snap-x snap-mandatory scroll-px-5 items-start gap-2\.5 pb-1\.5 sm:scroll-px-6 lg:scroll-px-8"/,
+    "Recently Watched ScrollFadeStrip must align cards to the top edge with gutter-matched snap padding",
   );
   assert.match(
     subtitles,
-    /card-interactive group flex w-\[118px\] shrink-0 snap-start flex-col items-stretch justify-start rounded-\[14px\] bg-surface p-2 text-left sm:w-\[132px\]/,
-    "Recently Watched card buttons must use flex-col top alignment",
+    /card-interactive group flex w-\[calc\(118px\*var\(--dt,1\)\)\] shrink-0 snap-start flex-col items-stretch justify-start rounded-\[14px\] bg-surface p-2 text-left sm:w-\[calc\(132px\*var\(--dt,1\)\)\]/,
+    "Recently Watched card buttons must use flex-col top alignment with Dynamic Type width scaling",
   );
   assert.match(
     subtitles,
-    /<span className="mt-2 block w-full truncate text-footnote font-medium text-label">\s*\{item\.title\}\s*<\/span>/,
-    "Recently Watched card titles must use single-line block w-full truncate",
+    /<span className="mt-2 line-clamp-2 text-footnote font-medium text-label \[overflow-wrap:anywhere\]">\s*\{item\.title\}\s*<\/span>/,
+    "Recently Watched card titles must clamp cleanly without display: block",
   );
   assert.doesNotMatch(
     subtitles,
