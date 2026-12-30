@@ -115,9 +115,8 @@ export function isLineHexExempt(relPath, line) {
 
 /**
  * Files whose undefined custom properties are reported as deferred, not failed.
- * TODO: remove once Admin.tsx and StreamsTab.tsx use `--color-*` tokens.
  */
-const CSS_VAR_DEFERRED_PREFIXES = ["src/pages/Admin.tsx", "src/pages/admin/"];
+const CSS_VAR_DEFERRED_PREFIXES = [];
 
 export function isCssVarDeferred(relPath) {
   const posix = toPosix(relPath);

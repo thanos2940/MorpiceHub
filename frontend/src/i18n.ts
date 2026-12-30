@@ -142,6 +142,7 @@ export const en = {
       importing: "Adding to library: {{title}}",
       waiting: "Waiting to start: {{title}}",
       moreAria: "+{{count}} — show all notices",
+      showMore: "Show more",
     },
     checkup: {
       badge: "Playback tip",
@@ -1611,6 +1612,7 @@ export const el: typeof en = {
       importing: "Μπαίνει στη βιβλιοθήκη: {{title}}",
       waiting: "Αναμονή εκκίνησης: {{title}}",
       moreAria: "+{{count}} — όλες οι ειδοποιήσεις",
+      showMore: "Περισσότερα",
     },
     checkup: {
       badge: "Συμβουλή ποιότητας",
