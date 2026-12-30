@@ -884,7 +884,7 @@ test("main.tsx, Layout.tsx, ChatWidgets.tsx, Chat.tsx, PWAInstallPrompt.tsx, Adm
   // PWAInstallPrompt.tsx wraps PWAInstallModal in LazySheetSlot
   assert.match(
     pwaPromptSrc,
-    /<LazySheetSlot[\s\S]*?chunk=\{PWAInstallModal\}[\s\S]*?open=\{showModal\}[\s\S]*?onClose=\{[\s\S]*?setShowModal\(false\)[\s\S]*?\}[\s\S]*?<PWAInstallModal/,
+    /<LazySheetSlot[\s\S]*?chunk=\{PWAInstallModal\}[\s\S]*?open=\{modalOpen\}[\s\S]*?onClose=\{[\s\S]*?setShowModal\(false\)[\s\S]*?\}[\s\S]*?<PWAInstallModal/,
     "PWAInstallPrompt.tsx must wrap PWAInstallModal in LazySheetSlot",
   );
 

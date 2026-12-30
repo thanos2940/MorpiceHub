@@ -1,8 +1,11 @@
-import type { ReactNode } from "react";
+import { Suspense, type ReactNode } from "react";
 
 import { useAuth } from "../auth";
+import { retryableLazy as lazy } from "../utils/retryableLazy";
 import { OfflineBanner } from "./OfflineBanner";
-import { SessionExpiredBanner } from "./SessionExpiredBanner";
+import { QuietChunkBoundary } from "./QuietChunkBoundary";
+
+const SessionExpiredBanner = lazy(() => import("./SessionExpiredBanner"));
 
 export type ActiveStatusBanner = "session-expired" | "offline" | null;
 
@@ -96,7 +99,16 @@ export function StatusBannerSlot() {
       data-status-banner-slot=""
       className="relative z-20 shrink-0 px-5 pb-0.5 pt-[calc(var(--safe-top)+12px)] sm:px-6 sm:pb-2 lg:px-8"
     >
-      <SessionExpiredBanner />
+      {activeBanner === "session-expired" && (
+        <QuietChunkBoundary
+          resetKey={activeBanner}
+          onRetry={SessionExpiredBanner.reset}
+        >
+          <Suspense fallback={null}>
+            <SessionExpiredBanner />
+          </Suspense>
+        </QuietChunkBoundary>
+      )}
       <OfflineBanner />
     </div>
   );
