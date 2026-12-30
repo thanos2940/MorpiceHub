@@ -25,7 +25,8 @@ const server = await createServer({
 
 const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
 const i18n = i18nMod.default;
-const { AdminChatWidget } = await server.ssrLoadModule("./src/components/AdminChatWidgets.tsx");
+const { AdminChatWidget, preloadAllAdminChatWidgets } = await server.ssrLoadModule("./src/components/AdminChatWidgets.tsx");
+await preloadAllAdminChatWidgets();
 const {
   filterDegradedForMaintenance,
   isCompositeDegradedKeyInMaintenance,
@@ -61,10 +62,10 @@ test("AdminHealthWidget renders tag-amber maintenance pill in EN and EL while ke
     React.createElement(AdminChatWidget, { widget }),
   );
   assert.match(enHtml, /icon-tile tile-red/);
-  assert.match(enHtml, /tag tag-green"><span>Plex<\/span><span class="font-normal">· Online<\/span>/);
-  assert.match(enHtml, /tag tag-amber"><span>Radarr<\/span><span class="font-normal">· Maintenance<\/span>/);
-  assert.match(enHtml, /tag tag-red"><span>Sonarr<\/span><span class="font-normal">· Unreachable<\/span>/);
-  assert.match(enHtml, /tag tag-gray"><span>OmniSub<\/span><span class="font-normal">· Not configured<\/span>/);
+  assert.match(enHtml, /tag tag-wrap flex-wrap gap-y-0 tag-green"><span class="min-w-0 break-words">Plex<\/span><span class="min-w-0 break-words font-normal">· Online<\/span>/);
+  assert.match(enHtml, /tag tag-wrap flex-wrap gap-y-0 tag-amber"><span class="min-w-0 break-words">Radarr<\/span><span class="min-w-0 break-words font-normal">· Maintenance<\/span>/);
+  assert.match(enHtml, /tag tag-wrap flex-wrap gap-y-0 tag-red"><span class="min-w-0 break-words">Sonarr<\/span><span class="min-w-0 break-words font-normal">· Unreachable<\/span>/);
+  assert.match(enHtml, /tag tag-wrap flex-wrap gap-y-0 tag-gray"><span class="min-w-0 break-words">OmniSub<\/span><span class="min-w-0 break-words font-normal">· Not configured<\/span>/);
   assert.match(enHtml, /text-danger">1 configured service is unreachable\.<\/p>/);
   assert.doesNotMatch(enHtml, /All configured services are reachable\./);
 
@@ -73,8 +74,8 @@ test("AdminHealthWidget renders tag-amber maintenance pill in EN and EL while ke
     React.createElement(AdminChatWidget, { widget }),
   );
   assert.match(elHtml, /icon-tile tile-red/);
-  assert.match(elHtml, /tag tag-amber"><span>Radarr<\/span><span class="font-normal">· Σε συντήρηση<\/span>/);
-  assert.match(elHtml, /tag tag-red"><span>Sonarr<\/span><span class="font-normal">· Μη προσβάσιμη<\/span>/);
+  assert.match(elHtml, /tag tag-wrap flex-wrap gap-y-0 tag-amber"><span class="min-w-0 break-words">Radarr<\/span><span class="min-w-0 break-words font-normal">· Σε συντήρηση<\/span>/);
+  assert.match(elHtml, /tag tag-wrap flex-wrap gap-y-0 tag-red"><span class="min-w-0 break-words">Sonarr<\/span><span class="min-w-0 break-words font-normal">· Μη προσβάσιμη<\/span>/);
   assert.match(elHtml, /text-danger">1 ρυθμισμένη υπηρεσία δεν είναι προσβάσιμη\.<\/p>/);
   assert.doesNotMatch(elHtml, /Όλες οι ρυθμισμένες υπηρεσίες είναι προσβάσιμες\./);
 });
