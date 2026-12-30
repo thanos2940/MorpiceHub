@@ -3868,12 +3868,6 @@ def _my_recent_requests_with_note_code(
     return out, first_note_code
 
 
-def _my_recent_requests(ctx: ToolContext, item: dict) -> list[dict]:
-    """The caller's own requests for this title, newest first — 'are mine ready?'."""
-    entries, _ = _my_recent_requests_with_note_code(ctx, item)
-    return entries
-
-
 def _subtitle_service_label(service: str, locale: str) -> str:
     en_label, el_label, _ = _MAINTENANCE_SERVICE_LABELS.get(
         service,
