@@ -1013,3 +1013,253 @@ async def test_check_media_compacts_downloads_caps_non_stuck_and_preserves_widge
         assert all(v is not None for v in item.values())
 
 
+def test_tool_result_dataclass_splits_model_widget_and_digest():
+    res = handlers.ToolResult(
+        model={"found": True, "title": "Dune"},
+        widget={"kind": "media_detail", "title": "Dune", "poster": "https://img/dune.jpg"},
+        digest="Dune (2021)",
+    )
+    payload = res.to_handler_dict()
+    assert payload["_widgets"] == [res.widget]
+    assert "poster" not in _llm_json(payload)
+    assert len(_llm_json(payload)) <= handlers.MODEL_PAYLOAD_BUDGET_BYTES
+
+
+async def test_get_media_tracks_caps_llm_tracks_and_preserves_full_widget(
+    monkeypatch, db: Session, viewer: User
+):
+    from app.integrations.plex import plex
+
+    ctx = ToolContext(user=viewer, session=db)
+    monkeypatch.setattr(plex, "base_url", "http://plex.test:32400")
+    monkeypatch.setattr(plex, "token", "plex-tok")
+
+    async def fake_search(_query, **_kwargs):
+        return [
+            {
+                "rating_key": "rk-101",
+                "title": "Dune: Part Two " + ("Extended Edition " * 5),
+                "year": 2024,
+                "media_type": "movie",
+            }
+        ]
+
+    async def fake_tracks(_rk):
+        return {
+            "video": {"resolution": "4k", "hdr": "HDR10", "codec": "hevc", "bitrate": 45000},
+            "audio": [
+                {
+                    "language": f"Language {i}",
+                    "codec": "truehd",
+                    "channels": 8,
+                    "title": f"Surround Track {i} " + ("Dolby Atmos " * 6),
+                }
+                for i in range(14)
+            ],
+            "subtitles": [
+                {"language": f"SubLang {i}", "codec": "srt", "forced": i == 0, "external": i % 2 == 0}
+                for i in range(25)
+            ],
+        }
+
+    monkeypatch.setattr(plex, "search", fake_search)
+    monkeypatch.setattr(plex, "get_media_tracks", fake_tracks)
+
+    res = await handlers.get_media_tracks(ctx, title="Dune: Part Two", media_type="movie")
+    assert res["found"] is True
+    assert len(res["audio"]) == 5
+    assert res["audio_total"] == 14
+    assert len(res["subtitles"]) == 8
+    assert res["subtitles_total"] == 25
+    # Widget keeps all tracks
+    assert len(res["_widgets"][0]["audio"]) == 14
+    assert len(res["_widgets"][0]["subtitles"]) == 25
+    # Model payload stays within budget
+    llm_text = _llm_json(res)
+    assert len(llm_text) <= handlers.MODEL_PAYLOAD_BUDGET_BYTES, f"Got {len(llm_text)} bytes"
+
+
+async def test_get_my_playback_history_and_whats_new_stay_within_budget(
+    monkeypatch, db: Session, viewer: User
+):
+    from app.integrations.plex import plex
+
+    ctx = ToolContext(user=viewer, session=db)
+    monkeypatch.setattr(tautulli, "base_url", "http://tautulli.test:8181")
+    monkeypatch.setattr(tautulli, "api_key", "tk")
+
+    long_rows = [
+        {
+            "media_type": "movie",
+            "full_title": f"Very Long Movie Title Number {i} " + ("Director's Cut " * 8),
+            "player": "Living Room Apple TV 4K " * 3,
+            "transcode_decision": "direct play" if i % 2 == 0 else "transcode",
+            "video_decision": "transcode" if i % 2 else "copy",
+            "percent_complete": 95,
+        }
+        for i in range(12)
+    ]
+
+    async def fake_history(*_args, **_kwargs):
+        return long_rows
+
+    monkeypatch.setattr(tautulli, "get_user_history", fake_history)
+    monkeypatch.setattr("app.routers.status._analyze_playback_checkup_rows", lambda _rows: _async_val(None))
+
+    hist_res = await handlers.get_my_playback_history(ctx, limit=12)
+    assert len(hist_res["history"]) == 5
+    assert hist_res["history_truncated"] is True
+    assert hist_res["checkup"] is None
+    assert len(hist_res["_widgets"][0]["items"]) == 12
+    assert len(_llm_json(hist_res)) <= handlers.MODEL_PAYLOAD_BUDGET_BYTES
+
+    # Whats new & upcoming
+    async def fake_fetch_whats_new(*_args, **_kwargs):
+        return {
+            "recently_added": [
+                {"title": f"Recent Title {i} " + ("Special " * 10), "media_type": "movie", "year": 2025}
+                for i in range(12)
+            ],
+            "upcoming": [
+                {
+                    "title": f"Upcoming Show {i} " + ("Finale " * 10),
+                    "media_type": "show",
+                    "season": 1,
+                    "episode": i + 1,
+                    "release_date": "2026-12-31T00:00:00Z",
+                    "has_file": False,
+                }
+                for i in range(12)
+            ],
+            "degraded": {},
+            "errors": [],
+            "maintenance_errors": [],
+            "breaker_errors": [],
+            "maintenance_labels": [],
+            "breaker_labels": [],
+            "partial_sources": [],
+            "requested_configured_count": 2,
+        }
+
+    monkeypatch.setattr(plex, "base_url", "http://plex.test:32400")
+    monkeypatch.setattr(plex, "token", "tok")
+    monkeypatch.setattr(handlers, "fetch_upcoming_and_recent", fake_fetch_whats_new)
+
+    new_res = await handlers.get_whats_new_and_upcoming(ctx, kind="both")
+    assert len(new_res["recently_added"]) == 5
+    assert len(new_res["upcoming"]) == 5
+    assert new_res["recently_added_truncated"] is True
+    assert new_res["upcoming_truncated"] is True
+    assert len(new_res["_widgets"][0]["recently_added"]) == 12
+    assert len(_llm_json(new_res)) <= handlers.MODEL_PAYLOAD_BUDGET_BYTES
+
+
+async def _async_val(v):
+    return v
+
+
+async def test_get_playback_logs_bounds_lines_and_total_chars(
+    monkeypatch, db: Session, viewer: User
+):
+    from app.integrations.plex import plex
+
+    ctx = ToolContext(user=viewer, session=db)
+    monkeypatch.setattr(plex, "base_url", "http://plex.test:32400")
+    monkeypatch.setattr(plex, "token", "tok")
+    monkeypatch.setattr(tautulli, "base_url", None)
+
+    async def fake_download_logs(*_args, **_kwargs):
+        return "raw log data"
+
+    def fake_extract(*_args, **_kwargs):
+        return {
+            "lines": [
+                f"ERROR 2026-12-30 line {i}: " + ("transcoder buffer stall detected " * 8)
+                for i in range(30)
+            ],
+            "truncated": False,
+        }
+
+    monkeypatch.setattr(plex, "get_server_log", fake_download_logs)
+    monkeypatch.setattr(handlers, "extract_relevant_lines", fake_extract)
+
+    res = await handlers.get_playback_logs(ctx)
+    assert res["truncated"] is True
+    assert res["lines_total"] == 30
+    assert len(res["lines"]) <= 10
+    assert res["watching"] is None
+    llm_text = _llm_json(res)
+    assert len(llm_text) <= handlers.MODEL_PAYLOAD_BUDGET_BYTES, f"Got {len(llm_text)} bytes"
+
+
+async def test_get_my_requests_caps_requests_and_watchlist_within_budget(
+    monkeypatch, db: Session
+):
+    user = User(
+        plex_uuid="uuid-myreq-budget",
+        plex_user_id="601",
+        username="nikos",
+        tautulli_user_id="601",
+        pulsarr_user_id="pul-601",
+        plex_token_encrypted=encrypt_token("tok-601"),
+        locale="en",
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    ctx = ToolContext(user=user, session=db)
+
+    monkeypatch.setattr(pulsarr, "base_url", "http://pulsarr.test:3003")
+    monkeypatch.setattr(pulsarr, "api_key", "pk")
+
+    async def fake_user_requests(_uid):
+        return [
+            {
+                "title": f"Requested Movie {i} " + ("Special Edition " * 4),
+                "media_type": "movie",
+                "status": "pending",
+                "reason": "Waiting for approval " * 6,
+                "notes": "Requested from mobile app " * 6,
+            }
+            for i in range(18)
+        ]
+
+    async def fake_limit_summary(_ctx):
+        return {
+            "movie": {"used": 2, "limit": 5, "exceeded": False},
+            "show": None,
+            "held": {"movie": 0, "show": 0},
+            "watchlist_items": [
+                {
+                    "title": f"Watchlist Item {i} " + ("Remastered " * 4),
+                    "year": 2024,
+                    "media_type": "movie",
+                    "status": "downloading",
+                    "on_server": False,
+                    "is_complete": False,
+                    "progress": 50,
+                    "stuck_explanation": "Waiting for more seeds on tracker " * 5,
+                }
+                for i in range(18)
+            ],
+        }
+
+    async def fake_enrich(items, **_kwargs):
+        return items
+
+    monkeypatch.setattr(pulsarr, "get_user_requests", fake_user_requests)
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", fake_limit_summary)
+    monkeypatch.setattr(handlers, "_call_enrich_watchlist", fake_enrich)
+
+    res = await handlers.get_my_requests(ctx)
+    assert len(res["requests"]) == 3
+    assert res["requests_total"] == 18
+    assert len(res["watchlist"]) == 3
+    assert res["watchlist_total"] == 18
+    # Widget keeps all 18 items
+    assert len(res["_widgets"][0]["items"]) == 18
+    llm_text = _llm_json(res)
+    assert len(llm_text) <= handlers.MODEL_PAYLOAD_BUDGET_BYTES, f"Got {len(llm_text)} bytes"
+
+
+
