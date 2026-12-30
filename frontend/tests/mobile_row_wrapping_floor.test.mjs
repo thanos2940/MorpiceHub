@@ -94,13 +94,13 @@ test("SubtitleLibraryPicker.tsx SeasonRow and EpisodeRow use .row-wrap and .row-
   assert.ok(!hasClass(episodePair[2], "min-w-0"), `EpisodeRow text column must not pair row-wrap with bare min-w-0, got: ${episodePair[2]}`);
 });
 
-test("ChatWidgets.tsx DownloadsWidget and PlaybackHistoryWidget use .row-wrap items-start and .row-wrap-body", () => {
-  const src = readSrc("components/ChatWidgets.tsx");
+test("ChatMediaStatusWidgets.tsx DownloadsWidget and ChatListWidgets.tsx PlaybackHistoryWidget use .row-wrap items-start and .row-wrap-body", () => {
+  const downloadsSrc = readSrc("components/chat/ChatMediaStatusWidgets.tsx");
 
   const downloadsBlock = sliceBetween(
-    src,
-    "function DownloadsWidget(",
-    "function PlaybackWidget(",
+    downloadsSrc,
+    "export function DownloadsWidget(",
+    "export default function ChatMediaStatusWidget(",
     "DownloadsWidget",
   );
   const downloadsPair = downloadsBlock.match(
@@ -112,10 +112,11 @@ test("ChatWidgets.tsx DownloadsWidget and PlaybackHistoryWidget use .row-wrap it
   assert.ok(hasClass(downloadsPair[2], "row-wrap-body"), `DownloadsWidget title must use row-wrap-body, got: ${downloadsPair[2]}`);
   assert.ok(!hasClass(downloadsPair[2], "min-w-0"), `DownloadsWidget title must not use bare min-w-0, got: ${downloadsPair[2]}`);
 
+  const listSrc = readSrc("components/chat/ChatListWidgets.tsx");
   const playbackHistoryBlock = sliceBetween(
-    src,
-    "function PlaybackHistoryWidget(",
-    null,
+    listSrc,
+    "export function PlaybackHistoryWidget(",
+    "export default function ChatListWidget(",
     "PlaybackHistoryWidget",
   );
   const playbackPair = playbackHistoryBlock.match(
@@ -128,8 +129,8 @@ test("ChatWidgets.tsx DownloadsWidget and PlaybackHistoryWidget use .row-wrap it
   assert.ok(!hasClass(playbackPair[2], "min-w-0"), `PlaybackHistoryWidget title must not use bare min-w-0, got: ${playbackPair[2]}`);
 });
 
-test("AdminChatWidgets.tsx AdminSessionsWidget uses .row-wrap items-start and .row-wrap-body", () => {
-  const src = readSrc("components/AdminChatWidgets.tsx");
+test("AdminStatusWidgets.tsx AdminSessionsWidget uses .row-wrap items-start and .row-wrap-body", () => {
+  const src = readSrc("components/chat/AdminStatusWidgets.tsx");
 
   const sessionsBlock = sliceBetween(
     src,
