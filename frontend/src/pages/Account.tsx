@@ -7,6 +7,7 @@ import { useAuth } from "../auth";
 import { Avatar } from "../components/Avatar";
 import { LazySheetSlot, retryableLazy as lazy } from "../components/ChunkErrorBoundary";
 import {
+  BookIcon,
   ChevronRight,
   LogOutIcon,
   PhoneIcon,
@@ -119,6 +120,22 @@ export default function AccountPage() {
                       }
                     : undefined
                 }
+              />
+            </div>
+          </section>
+        )}
+
+        {/* The owner's tab bar has Admin where everyone else has Help. */}
+        {isAdmin && (
+          <section>
+            <h2 className="group-header">{t("account.support")}</h2>
+            <div className="group-list group-list-icons">
+              <LinkRow
+                to="/guides"
+                tile="tile-blue"
+                icon={<BookIcon className="h-[18px] w-[18px] [stroke-width:2]" />}
+                title={t("guides.title")}
+                subtitle={t("account.helpGuidesSub")}
               />
             </div>
           </section>

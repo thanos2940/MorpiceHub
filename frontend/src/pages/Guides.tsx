@@ -17,6 +17,7 @@ import {
   MonitorIcon,
   PhoneIcon,
   TvIcon,
+  UserIcon,
 } from "../components/Icons";
 import { ChunkErrorBoundary, retryableLazy as lazy } from "../components/ChunkErrorBoundary";
 import { BrandMark } from "../components/Layout";
@@ -450,7 +451,13 @@ function GuestBrand() {
   );
 }
 
-/** Signed-out bar actions: language and a way in. */
+/**
+ * Signed-out bar actions: language and a way in.
+ *
+ * Guide titles are long and phones are narrow, so there Sign in is an icon
+ * and the language button leaves once the title moves into the bar (unless it
+ * has keyboard focus). It is back as soon as the page is scrolled to the top.
+ */
 function GuestActions({
   lang,
   setLocale,
@@ -464,14 +471,22 @@ function GuestActions({
       <button
         type="button"
         onClick={() => void setLocale(lang === "el" ? "en" : "el")}
-        className="bar-btn bar-btn-icon text-subhead font-semibold"
+        className="bar-btn bar-btn-icon text-subhead font-semibold max-sm:group-data-[scrolled=true]/nav:[&:not(:focus-visible)]:hidden"
         aria-label={t("guides.switchLanguageAria")}
       >
         {t("guides.switchLanguageShort")}
       </button>
       <Link
         to="/login"
-        className="bar-btn whitespace-nowrap bg-accent px-3 text-subhead text-accent-on hover:bg-accent-hover sm:px-4"
+        aria-label={t("guides.signIn")}
+        className="bar-btn bar-btn-icon bg-accent text-accent-on hover:bg-accent-hover sm:hidden"
+      >
+        <UserIcon className="h-5 w-5" />
+      </Link>
+      <Link
+        to="/login"
+        data-nav-wide=""
+        className="bar-btn hidden whitespace-nowrap bg-accent px-4 text-subhead text-accent-on hover:bg-accent-hover sm:flex"
       >
         {t("guides.signIn")}
       </Link>

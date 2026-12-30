@@ -234,13 +234,13 @@ test("Admin.tsx merges server health & load metrics and gates usePolling to live
   const layout = readSrc("components/Layout.tsx");
   assert.match(
     layout,
-    /useAdminAttentionCount\(\s*Boolean\(user\?\.id\) && isAdmin,\s*section(?:,\s*sessionExpired)?,?\s*\)/,
-    "Layout.tsx must pass section to useAdminAttentionCount",
+    /useAdminBadge\(isAdmin, section\)/,
+    "Layout.tsx must pass section to useAdminBadge",
   );
   assert.match(
     layout,
-    /enabled:\s*enabled && section !== "admin"/,
-    "Layout.tsx must pause useAdminAttentionCount polling on /admin",
+    /if \(!isAdmin \|\| section === "admin"\) return;/,
+    "Layout.tsx must leave /admin/attention to AdminPage while on /admin",
   );
   const streamsTab = readSrc("pages/admin/StreamsTab.tsx");
   for (const key of [
