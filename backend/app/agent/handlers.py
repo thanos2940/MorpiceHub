@@ -98,6 +98,26 @@ from app.services.admin_ops import AdminOpsError
 log = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
+# Target per-tool LLM JSON payload budget (~1.5 KB) so long conversations with
+# `previous_interaction_id` do not accumulate bloated tool outputs while UI
+# widgets continue receiving full detail.
+MODEL_PAYLOAD_BUDGET_BYTES = 1600
+
+
+@dataclass
+class ToolResult:
+    """Structured split between compact model payload, full UI widget, and 1-line digest."""
+
+    model: dict[str, Any]
+    widget: dict[str, Any] | None = None
+    digest: str = ""
+
+    def to_handler_dict(self) -> dict[str, Any]:
+        out = dict(self.model)
+        if self.widget is not None:
+            out["_widgets"] = [self.widget]
+        return out
+
 
 @dataclass
 class ToolContext:
@@ -1241,11 +1261,11 @@ async def get_my_playback_history(ctx: ToolContext, limit: int = 8) -> dict:
     compact_history: list[dict[str, Any]] = []
     for entry in llm_source:
         compact_row: dict[str, Any] = {
-            "title": entry["title"],
+            "title": _truncate_text(str(entry["title"]), 80) or "Unknown",
             "is_transcoding": entry["is_transcoding"],
         }
         if entry.get("player"):
-            compact_row["player"] = entry["player"]
+            compact_row["player"] = _truncate_text(str(entry["player"]), 40)
         if entry["is_transcoding"]:
             for key in ("transcode_decision", "video_decision", "audio_decision", "subtitle_decision"):
                 if entry.get(key):
@@ -2102,7 +2122,7 @@ def _compact_check_media_downloads(raw_dl: Any) -> tuple[Any, dict[str, Any]]:
 
 
 _MAX_MODEL_AUDIO_TRACKS = 5
-_MAX_MODEL_SUBTITLE_TRACKS = 6
+_MAX_MODEL_SUBTITLE_TRACKS = 8
 
 
 _MEDIA_YEAR_RE = re.compile(r"\s*[\(\[]\s*((?:19|20)\d{2})\s*[\)\]]\s*")
@@ -2259,21 +2279,6 @@ async def get_media_tracks(
 
     audio_count = len(audio)
     subtitle_count = len(subs)
-    audio_languages = list(
-        dict.fromkeys(
-            str(a["language"]).strip()
-            for a in audio
-            if a.get("language") and str(a["language"]).strip()
-        )
-    )
-    subtitle_languages = list(
-        dict.fromkeys(
-            str(s["language"]).strip()
-            for s in subs
-            if s.get("language") and str(s["language"]).strip()
-        )
-    )
-
     compact_audio = [
         {
             k: v
@@ -2281,7 +2286,7 @@ async def get_media_tracks(
                 "language": a.get("language"),
                 "codec": a.get("codec") if is_admin else None,
                 "channels": a.get("channels"),
-                "title": _truncate_text(a.get("title"), 80),
+                "title": _truncate_text(a.get("title"), 60) if a.get("title") else None,
             }.items()
             if v is not None
         }
@@ -2314,47 +2319,45 @@ async def get_media_tracks(
             if v is not None
         }
 
-    out: dict[str, Any] = {
-        "found": True,
-        "title": resolved_title,
-        "year": resolved_year,
-        "media_type": resolved_type,
-        "season": resolved_season,
-        "episode": resolved_episode,
-        "video": compact_video,
-        "audio_count": audio_count,
-        "subtitle_count": subtitle_count,
-        "audio": compact_audio,
-        "subtitles": compact_subs,
-        "note": (
-            sampled_note
-            or (
-                "An interactive tracks card is shown below. Summarize concisely without listing every track."
-            )
-        ),
-        "_widgets": [
-            {
-                "kind": "media_tracks",
-                "title": resolved_title,
-                "year": resolved_year,
-                "media_type": resolved_type,
-                "season": resolved_season,
-                "episode": resolved_episode,
-                "plex_url": plex_url,
-                "video": video,
-                "audio": audio,
-                "subtitles": subs,
-            }
-        ],
-    }
-    if audio_languages:
-        out["audio_languages"] = audio_languages
-    if subtitle_languages:
-        out["subtitle_languages"] = subtitle_languages
-    if audio_count > _MAX_MODEL_AUDIO_TRACKS:
-        out["audio_truncated"] = True
-    if subtitle_count > _MAX_MODEL_SUBTITLE_TRACKS:
-        out["subtitles_truncated"] = True
+    out: dict[str, Any] = _strip_none(
+        {
+            "found": True,
+            "title": _truncate_text(resolved_title, 80) or resolved_title,
+            "year": resolved_year,
+            "media_type": resolved_type,
+            "season": resolved_season,
+            "episode": resolved_episode,
+            "video": compact_video,
+            "audio_count": audio_count,
+            "subtitle_count": subtitle_count,
+            "audio": compact_audio,
+            "subtitles": compact_subs,
+            "audio_total": audio_count if audio_count > _MAX_MODEL_AUDIO_TRACKS else None,
+            "subtitles_total": subtitle_count if subtitle_count > _MAX_MODEL_SUBTITLE_TRACKS else None,
+            "audio_truncated": True if audio_count > _MAX_MODEL_AUDIO_TRACKS else None,
+            "subtitles_truncated": True if subtitle_count > _MAX_MODEL_SUBTITLE_TRACKS else None,
+            "note": (
+                sampled_note
+                or (
+                    "An interactive tracks card is shown below. Summarize concisely without listing every track."
+                )
+            ),
+        }
+    )
+    out["_widgets"] = [
+        {
+            "kind": "media_tracks",
+            "title": resolved_title,
+            "year": resolved_year,
+            "media_type": resolved_type,
+            "season": resolved_season,
+            "episode": resolved_episode,
+            "plex_url": plex_url,
+            "video": video,
+            "audio": audio,
+            "subtitles": subs,
+        }
+    ]
     if not any(
         "greek" in str(s.get("language") or "").lower()
         or str(s.get("language_code") or "").lower() in {"el", "ell", "gre"}
@@ -2463,7 +2466,9 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
     _max_whats_new_llm = 5
 
     def _compact_recent_item(row: dict[str, Any]) -> dict[str, Any]:
-        compact: dict[str, Any] = {"title": row.get("title")}
+        compact: dict[str, Any] = {
+            "title": _truncate_text(str(row.get("title") or ""), 80) or row.get("title")
+        }
         if row.get("media_type"):
             compact["media_type"] = row["media_type"]
         if row.get("year") is not None:
@@ -2471,7 +2476,9 @@ async def get_whats_new_and_upcoming(ctx: ToolContext, kind: str = "both") -> di
         return compact
 
     def _compact_upcoming_item(row: dict[str, Any]) -> dict[str, Any]:
-        compact: dict[str, Any] = {"title": row.get("title")}
+        compact: dict[str, Any] = {
+            "title": _truncate_text(str(row.get("title") or ""), 80) or row.get("title")
+        }
         if row.get("media_type"):
             compact["media_type"] = row["media_type"]
         if row.get("release_date"):
@@ -2725,13 +2732,38 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         src for src in (k.strip().lower() for k in degraded) if src not in circuit_breakers
     ]
 
+    # Detect partial maintenance across download services without leaking raw service names.
+    maintenance_services: list[str] = []
+    raw_maint = telemetry.get("maintenance_services")
+    if isinstance(raw_maint, (list, tuple, set)):
+        maintenance_services = sorted(
+            {str(s).strip().lower() for s in raw_maint if str(s).strip()}
+        )
+    else:
+        reason_lower = str(telemetry.get("reason") or "").lower()
+        for svc_key, configured in (
+            ("qbittorrent", qbittorrent.configured),
+            ("radarr", radarr.configured),
+            ("sonarr", sonarr.configured),
+        ):
+            if not configured:
+                continue
+            if is_service_in_maintenance(svc_key) or (
+                f"{svc_key} is in maintenance mode" in reason_lower
+            ):
+                maintenance_services.append(svc_key)
+        maintenance_services = sorted(set(maintenance_services))
+
     if telemetry.get("available") is False:
         if telemetry.get("maintenance"):
             log.info("get_download_status skipped: download services in maintenance mode")
-            return {
+            out_maint = {
                 "available": False,
                 **build_maintenance_tool_result("downloads", ctx.locale),
             }
+            if maintenance_services:
+                out_maint["maintenance_services"] = maintenance_services
+            return out_maint
         if circuit_breakers and not non_breaker_degraded:
             service_name = (
                 next(iter(circuit_breakers))
@@ -2751,9 +2783,13 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         reason = telemetry.get("reason")
         sanitized_reason = sanitize_error_message(reason) if reason else ""
         error_msg = (
-            f"Download telemetry is currently unavailable ({sanitized_reason})."
-            if sanitized_reason
-            else "Download telemetry is currently unavailable because the download services are not responding."
+            "Οι υπηρεσίες λήψεων δεν ανταποκρίνονται αυτή τη στιγμή."
+            if el
+            else (
+                f"Download telemetry is currently unavailable ({sanitized_reason})."
+                if sanitized_reason
+                else "Download telemetry is currently unavailable because the download services are not responding."
+            )
         )
         out_unavail: dict[str, Any] = {
             "error": error_msg,
@@ -2762,21 +2798,29 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         }
         if degraded:
             out_unavail["degraded"] = degraded
+        if maintenance_services:
+            out_unavail["maintenance"] = True
+            out_unavail["maintenance_services"] = maintenance_services
         return out_unavail
 
-    _download_breaker_labels: dict[str, tuple[str, str]] = {
-        "radarr": ("the movie manager", "η διαχείριση ταινιών"),
-        "sonarr": ("the series manager", "η διαχείριση σειρών"),
-        "qbittorrent": ("the download service", "η υπηρεσία λήψεων"),
-    }
+    def _localized_service_labels(services: list[str]) -> list[str]:
+        labels: list[str] = []
+        for svc in sorted(services):
+            en_title, en_lower, el_title, el_lower, _ = _download_service_labels(svc)
+            labels.append(el_lower if el else en_lower)
+        return labels
 
-    def _attach_partial_breakers(target_payload: dict[str, Any]) -> None:
+    def _attach_partial_status(target_payload: dict[str, Any]) -> None:
+        if maintenance_services:
+            target_payload["maintenance"] = True
+            target_payload["maintenance_services"] = maintenance_services
+            target_payload["maintenance_note"] = _partial_maintenance_note(
+                _localized_service_labels(maintenance_services),
+                ctx.locale,
+            )
         if not circuit_breakers:
             return
-        labels = [
-            _download_breaker_labels.get(svc, (svc, svc))[1 if el else 0]
-            for svc in sorted(circuit_breakers)
-        ]
+        labels = _localized_service_labels(list(circuit_breakers.keys()))
         max_retry = max(circuit_breakers.values())
         target_payload["circuit_breaker_open"] = True
         target_payload["retry_after"] = max_retry
@@ -2784,7 +2828,11 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
             labels, max_retry, ctx.locale
         )
 
-    has_live_speed = qbittorrent.configured and "qbittorrent" not in degraded
+    has_live_speed = (
+        qbittorrent.configured
+        and "qbittorrent" not in degraded
+        and "qbittorrent" not in maintenance_services
+    )
     downloads = telemetry.get("downloads", [])
     total_dl_speed = _display_speed(
         telemetry.get("total_download_speed_human"),
@@ -2825,7 +2873,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
             }
             if degraded:
                 out["degraded"] = degraded
-            _attach_partial_breakers(out)
+            _attach_partial_status(out)
             if stuck_info.get("stuck"):
                 out["note"] = _stuck_note([match])
                 stuck_options = _stuck_download_options(ctx.locale, [match], ctx.user)
@@ -2833,11 +2881,18 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
                     out["_options"] = stuck_options
             return out
         clean_missing_q = query.strip()
-        missing_note = (
-            f"No download matching '{query}' was found, but download telemetry is partially degraded ({degraded_sources_text} unavailable)."
-            if degraded
-            else f"No download matching '{query}' was found for your requests."
-        )
+        if degraded:
+            missing_note = (
+                f"No download matching '{query}' was found, but download telemetry is partially degraded ({degraded_sources_text} unavailable)."
+            )
+        elif maintenance_services:
+            missing_note = (
+                f"Δεν βρέθηκε λήψη για «{query}». {_partial_maintenance_note(_localized_service_labels(maintenance_services), ctx.locale)}"
+                if el
+                else f"No download matching '{query}' was found. {_partial_maintenance_note(_localized_service_labels(maintenance_services), ctx.locale)}"
+            )
+        else:
+            missing_note = f"No download matching '{query}' was found for your requests."
         missing_options = [
             _opt(
                 f"Έλεγχος «{clean_missing_q}»" if el else f"Check {clean_missing_q}",
@@ -2868,7 +2923,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         }
         if degraded:
             out_missing["degraded"] = degraded
-        _attach_partial_breakers(out_missing)
+        _attach_partial_status(out_missing)
         if downloads:
             out_missing["_widgets"] = [
                 {
@@ -2886,15 +2941,20 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         return out_missing
 
     if not downloads:
-        empty_note = (
-            f"Download telemetry is partially degraded ({degraded_sources_text} unavailable), so active downloads may be incomplete."
-            if degraded
-            else (
+        if degraded:
+            empty_note = (
+                f"Download telemetry is partially degraded ({degraded_sources_text} unavailable), so active downloads may be incomplete."
+            )
+        elif maintenance_services:
+            empty_note = _partial_maintenance_note(
+                _localized_service_labels(maintenance_services), ctx.locale
+            )
+        else:
+            empty_note = (
                 "You have no active downloads in progress right now."
                 if getattr(ctx.user, "role", None) != Role.ADMIN
                 else "There are no active downloads in progress right now."
             )
-        )
         out_empty: dict[str, Any] = {
             "active_downloads": [],
             "count": 0,
@@ -2903,7 +2963,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
         }
         if degraded:
             out_empty["degraded"] = degraded
-        _attach_partial_breakers(out_empty)
+        _attach_partial_status(out_empty)
         return out_empty
 
     stuck = sorted(
@@ -2951,7 +3011,7 @@ async def get_download_status(ctx: ToolContext, query: str | None = None) -> dic
     }
     if degraded:
         payload["degraded"] = degraded
-    _attach_partial_breakers(payload)
+    _attach_partial_status(payload)
     omitted_stuck_count = len(stuck) - len(kept_stuck)
     if omitted_stuck_count > 0:
         payload["omitted_stuck_count"] = omitted_stuck_count
@@ -3107,12 +3167,31 @@ async def get_playback_logs(ctx: ToolContext) -> dict:
             "_options": [_escalate_option(ctx.locale)],
         }
 
+    raw_lines = report["lines"]
+    _max_log_lines = 10
+    _max_log_line_chars = 140
+    _max_log_total_chars = 950
+    compact_lines: list[str] = []
+    used_chars = 0
+    clipped = False
+    for line in raw_lines[:_max_log_lines]:
+        trimmed = _truncate_text(str(line), _max_log_line_chars) or ""
+        if used_chars + len(trimmed) > _max_log_total_chars and compact_lines:
+            clipped = True
+            break
+        compact_lines.append(trimmed)
+        used_chars += len(trimmed)
+    if len(raw_lines) > len(compact_lines):
+        clipped = True
+
     out: dict[str, Any] = {
-        "lines": report["lines"],
-        "watching": watching,
-        "truncated": report["truncated"],
+        "lines": compact_lines,
+        "watching": _truncate_text(str(watching), 80) if watching else None,
+        "truncated": bool(report["truncated"] or clipped),
         "_options": _troubleshoot_options(ctx.locale),
     }
+    if len(raw_lines) > len(compact_lines):
+        out["lines_total"] = len(raw_lines)
     if is_admin:
         out["reading_note"] = (
             "Admin diagnostics mode: you may reference exact errors, codecs, bitrates, "
@@ -3132,10 +3211,10 @@ async def get_playback_logs(ctx: ToolContext) -> dict:
     return out
 
 
-_MAX_MODEL_REQUESTS = 8
+_MAX_MODEL_REQUESTS = 3
 _MAX_MODEL_WATCHLIST_ITEMS = 8
-_MAX_REQUEST_TEXT_LEN = 120
-_MAX_STUCK_EXPLANATION_LEN = 140
+_MAX_REQUEST_TEXT_LEN = 24
+_MAX_STUCK_EXPLANATION_LEN = 40
 
 
 def _request_priority(req: dict[str, Any]) -> int:
@@ -3167,14 +3246,14 @@ def _watchlist_priority(item: dict[str, Any]) -> int:
 def _compact_watchlist_for_model(
     items: list[dict],
     *,
-    max_items: int = _MAX_MODEL_WATCHLIST_ITEMS,
+    limit: int = _MAX_MODEL_WATCHLIST_ITEMS,
 ) -> list[dict[str, Any]]:
     prioritized = sorted(items, key=_watchlist_priority)
     return [
         {
             k: v
             for k, v in {
-                "title": item.get("title"),
+                "title": _truncate_text(str(item.get("title")), 40) if item.get("title") else None,
                 "year": item.get("year"),
                 "media_type": item.get("media_type"),
                 "status": item.get("status"),
@@ -3184,14 +3263,16 @@ def _compact_watchlist_for_model(
                 "download_speed": item.get("download_speed"),
                 "eta": item.get("eta"),
                 "stuck_reason": item.get("stuck_reason"),
-                "stuck_explanation": _truncate_text(
-                    item.get("stuck_explanation"), _MAX_STUCK_EXPLANATION_LEN
+                "stuck_explanation": (
+                    _truncate_text(str(item.get("stuck_explanation")), _MAX_STUCK_EXPLANATION_LEN)
+                    if item.get("stuck_explanation")
+                    else None
                 ),
                 "needs_owner": item.get("needs_owner") if item.get("needs_owner") else None,
             }.items()
             if v is not None
         }
-        for item in prioritized[:max_items]
+        for item in prioritized[:limit]
     ]
 
 
@@ -3560,20 +3641,30 @@ async def get_my_requests(ctx: ToolContext) -> dict:
 
     dict_requests = [r for r in req_items if isinstance(r, dict)]
     prioritized_requests = sorted(dict_requests, key=_request_priority)
+    _max_requests_llm = _MAX_MODEL_REQUESTS
+    _max_watchlist_llm = 3 if dict_requests else _MAX_MODEL_WATCHLIST_ITEMS
     compact_requests = [
         {
             k: v
             for k, v in {
-                "title": r.get("title"),
+                "title": _truncate_text(str(r.get("title")), 40) if r.get("title") else None,
                 "media_type": r.get("media_type"),
                 "status": r.get("status"),
-                "reason": _truncate_text(r.get("reason"), _MAX_REQUEST_TEXT_LEN),
-                "notes": _truncate_text(r.get("notes"), _MAX_REQUEST_TEXT_LEN),
+                "reason": (
+                    _truncate_text(str(r.get("reason")), _MAX_REQUEST_TEXT_LEN)
+                    if r.get("reason")
+                    else None
+                ),
+                "notes": (
+                    _truncate_text(str(r.get("notes")), _MAX_REQUEST_TEXT_LEN)
+                    if r.get("notes")
+                    else None
+                ),
                 "expires_at": r.get("expires_at"),
             }.items()
             if v is not None
         }
-        for r in prioritized_requests[:_MAX_MODEL_REQUESTS]
+        for r in prioritized_requests[:_max_requests_llm]
     ]
     compact_quota = (
         {"note": "Quota details are temporarily unavailable."}
@@ -3584,7 +3675,7 @@ async def get_my_requests(ctx: ToolContext) -> dict:
     out_req: dict[str, Any] = {
         "requests": compact_requests,
         "quota": compact_quota,
-        "watchlist": _compact_watchlist_for_model(enriched_items),
+        "watchlist": _compact_watchlist_for_model(enriched_items, limit=_max_watchlist_llm),
         "_widgets": [widget],
         "note": note,
     }
@@ -3593,10 +3684,10 @@ async def get_my_requests(ctx: ToolContext) -> dict:
     if limit_breaker is not None:
         out_req["circuit_breaker_open"] = True
         out_req["retry_after"] = max(0, int(limit_breaker.retry_after))
-    if len(dict_requests) > _MAX_MODEL_REQUESTS:
+    if len(dict_requests) > _max_requests_llm:
         out_req["requests_total"] = len(dict_requests)
         out_req["requests_truncated"] = True
-    if len(enriched_items) > _MAX_MODEL_WATCHLIST_ITEMS:
+    if len(enriched_items) > _max_watchlist_llm:
         out_req["watchlist_total"] = len(enriched_items)
         out_req["watchlist_truncated"] = True
 
@@ -3983,12 +4074,6 @@ def _my_recent_requests_with_note_code(
                 first_note_code = subtitles.throughput_note_code(view["throughput"])
         out.append(entry)
     return out, first_note_code
-
-
-def _my_recent_requests(ctx: ToolContext, item: dict) -> list[dict]:
-    """The caller's own requests for this title, newest first — 'are mine ready?'."""
-    entries, _ = _my_recent_requests_with_note_code(ctx, item)
-    return entries
 
 
 def _subtitle_service_label(service: str, locale: str) -> str:
@@ -4766,7 +4851,33 @@ async def prepare_download_media(
 
             rad_cand = [] if isinstance(rad_res, IntegrationError) else rad_res
             son_cand = [] if isinstance(son_res, IntegrationError) else son_res
-            resolved_type = "show" if son_cand and not rad_cand else "movie"
+            if son_cand and not rad_cand:
+                resolved_type = "show"
+            elif rad_cand:
+                resolved_type = "movie"
+            else:
+                # Neither lookup returned matches. If one of the services failed
+                # (outage, circuit breaker, or maintenance), propagate that failure
+                # instead of hiding a Sonarr/Radarr outage as "Not found".
+                for svc_name, res in (("sonarr", son_res), ("radarr", rad_res)):
+                    if isinstance(res, ServiceMaintenanceError):
+                        raise res
+                    if isinstance(res, CircuitBreakerOpenError):
+                        return _download_breaker_failure(svc_name, title, res, ctx.locale)
+                    if isinstance(res, IntegrationError):
+                        _, en_lower, _, el_lower, _ = _download_service_labels(svc_name)
+                        return _download_failure(
+                            svc_name,
+                            title,
+                            res.public_message,
+                            message=(
+                                f"Δεν ήταν δυνατή η αναζήτηση για το «{title}» γιατί {el_lower} δεν ανταποκρίνεται αυτή τη στιγμή. Δοκίμασε ξανά σε λίγο."
+                                if el
+                                else f"Could not look up {title} because {en_lower} is currently unavailable. Please try again shortly."
+                            ),
+                            retryable=True,
+                        )
+                resolved_type = "movie"
 
     if resolved_type == "movie":
         service, client = "radarr", radarr
@@ -4774,7 +4885,18 @@ async def prepare_download_media(
         service, client = "sonarr", sonarr
 
     if not client.configured:
-        return _download_failure(service, title, f"{service.title()} is not configured on this server.")
+        en_title, _, el_title, _, _ = _download_service_labels(service)
+        return _download_failure(
+            service,
+            title,
+            f"{service.title()} is not configured on this server.",
+            message=(
+                f"{el_title} δεν έχει ρυθμιστεί σε αυτόν τον διακομιστή."
+                if el
+                else f"{en_title} is not configured on this server."
+            ),
+            retryable=False,
+        )
 
     if service in inferred_candidates:
         cached_lookup = inferred_candidates[service]
@@ -4783,7 +4905,18 @@ async def prepare_download_media(
         if isinstance(cached_lookup, CircuitBreakerOpenError):
             return _download_breaker_failure(service, title, cached_lookup, ctx.locale)
         if isinstance(cached_lookup, IntegrationError):
-            return _download_failure(service, title, cached_lookup.public_message)
+            _, en_lower, _, el_lower, _ = _download_service_labels(service)
+            return _download_failure(
+                service,
+                title,
+                cached_lookup.public_message,
+                message=(
+                    f"Δεν ήταν δυνατή η αναζήτηση για το «{title}» γιατί {el_lower} δεν ανταποκρίνεται αυτή τη στιγμή. Δοκίμασε ξανά σε λίγο."
+                    if el
+                    else f"Could not look up {title} because {en_lower} is currently unavailable. Please try again shortly."
+                ),
+                retryable=True,
+            )
         candidates = cached_lookup
     else:
         try:
@@ -4793,14 +4926,31 @@ async def prepare_download_media(
         except CircuitBreakerOpenError as exc:
             return _download_breaker_failure(service, title, exc, ctx.locale)
         except IntegrationError as exc:
-            return _download_failure(service, title, exc.public_message)
+            _, en_lower, _, el_lower, _ = _download_service_labels(service)
+            return _download_failure(
+                service,
+                title,
+                exc.public_message,
+                message=(
+                    f"Δεν ήταν δυνατή η αναζήτηση για το «{title}» γιατί {el_lower} δεν ανταποκρίνεται αυτή τη στιγμή. Δοκίμασε ξανά σε λίγο."
+                    if el
+                    else f"Could not look up {title} because {en_lower} is currently unavailable. Please try again shortly."
+                ),
+                retryable=True,
+            )
 
     if year:
         exact = [c for c in candidates if c.get("year") == year]
         if exact:
             candidates = exact
     if not candidates:
-        return _download_failure(service, title, f"Not found on {service.title()} lookup for {title}.")
+        return _download_failure(
+            service,
+            title,
+            f"Not found on {service.title()} lookup for {title}.",
+            message=f"Δεν βρέθηκε το «{title}»." if el else f"Could not find '{title}'.",
+            retryable=False,
+        )
 
     best = candidates[0]
     resolved_title = best.get("title") or title
@@ -6389,6 +6539,7 @@ async def prepare_admin_review_pulsarr_approval(
     else:
         return {"error": "decision must be 'approve' or 'reject'."}
 
+    el = ctx.locale == "el"
     matched: dict[str, Any] | None = None
     try:
         pending = await pulsarr.get_all_pending_approvals()
@@ -6404,20 +6555,39 @@ async def prepare_admin_review_pulsarr_approval(
                     break
     except TRANSIENT_SERVICE_ERRORS:
         raise
-    except IntegrationError:
-        matched = None
-
-    el = ctx.locale == "el"
-    item_title = str((matched or {}).get("title") or f"Request #{clean_id}")
-    item_media_type = (matched or {}).get("media_type")
-    requester = (
-        (matched or {}).get("username")
-        or (matched or {}).get("requester")
-        or (
-            str((matched or {}).get("user_id"))
-            if (matched or {}).get("user_id") is not None
-            else None
+    except IntegrationError as exc:
+        log.warning(
+            "prepare_admin_review_pulsarr_approval lookup failed for %s: %s",
+            clean_id,
+            sanitize_error_message(exc),
         )
+        return {
+            "ok": False,
+            "error": (
+                "Δεν ήταν δυνατή η φόρτωση των αιτημάτων έγκρισης από το Pulsarr αυτή τη στιγμή."
+                if el
+                else "Could not load approval requests from Pulsarr right now."
+            ),
+            "retryable": True,
+        }
+
+    if matched is None:
+        return {
+            "ok": False,
+            "error": (
+                f"Δεν βρέθηκε αίτημα έγκρισης με αναγνωριστικό #{clean_id}."
+                if el
+                else f"No approval request found with ID #{clean_id}."
+            ),
+            "retryable": False,
+        }
+
+    item_title = str(matched.get("title") or f"Request #{clean_id}")
+    item_media_type = matched.get("media_type")
+    requester = (
+        matched.get("username")
+        or matched.get("requester")
+        or (str(matched.get("user_id")) if matched.get("user_id") is not None else None)
     )
     clean_notes = (notes or "").strip() or None
     if norm_decision == "approve":
