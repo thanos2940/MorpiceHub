@@ -7,6 +7,7 @@ import { useAuth } from "../auth";
 import { Avatar } from "../components/Avatar";
 import { LazySheetSlot, retryableLazy as lazy } from "../components/ChunkErrorBoundary";
 import {
+  BookIcon,
   ChevronRight,
   LogOutIcon,
   PhoneIcon,
@@ -67,7 +68,9 @@ export default function AccountPage() {
             <Avatar user={user} size={60} />
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
-                <p className="min-w-0 max-w-full break-words [overflow-wrap:anywhere] text-title3 font-semibold text-label">{user?.username}</p>
+                <p className="min-w-0 max-w-full text-title3 font-semibold text-label [overflow-wrap:anywhere]">
+                  {user?.username}
+                </p>
                 <span className={`tag px-2 text-caption2 ${isAdmin ? "tag-orange" : "tag-gray"}`}>
                   {isAdmin ? t("account.owner") : t("account.member")}
                 </span>
@@ -119,6 +122,22 @@ export default function AccountPage() {
                       }
                     : undefined
                 }
+              />
+            </div>
+          </section>
+        )}
+
+        {/* The owner's tab bar has Admin where everyone else has Help. */}
+        {isAdmin && (
+          <section>
+            <h2 className="group-header">{t("account.support")}</h2>
+            <div className="group-list group-list-icons">
+              <LinkRow
+                to="/guides"
+                tile="tile-blue"
+                icon={<BookIcon className="h-[18px] w-[18px] [stroke-width:2]" />}
+                title={t("guides.title")}
+                subtitle={t("account.helpGuidesSub")}
               />
             </div>
           </section>
