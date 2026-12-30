@@ -17,17 +17,22 @@ function readSrc(relPath) {
 
 test("ScrollFadeStrip encapsulates scroll-fade overlays, observers, and ARIA passthrough", () => {
   const strip = readSrc("components/ScrollFadeStrip.tsx");
+  const hook = readSrc("hooks/useScrollFade.ts");
+  const overlays = readSrc("components/ScrollFadeOverlays.tsx");
 
-  assert.match(strip, /new ResizeObserver\(/, "ScrollFadeStrip must observe container size changes");
-  assert.match(strip, /new MutationObserver\(/, "ScrollFadeStrip must observe child/text mutations");
+  assert.match(strip, /\buseScrollFade\(/, "ScrollFadeStrip must delegate observer lifecycle to useScrollFade");
+  assert.match(strip, /<ScrollFadeOverlays\b/, "ScrollFadeStrip must render shared ScrollFadeOverlays");
+  assert.match(hook, /new ResizeObserver\(/, "useScrollFade must observe container size changes");
+  assert.match(hook, /new MutationObserver\(/, "useScrollFade must observe child/text mutations");
   assert.match(strip, /i18n\.language/, "ScrollFadeStrip must react to active language changes");
   assert.match(strip, /\{\.\.\.rest\}/, "ScrollFadeStrip must forward HTML/ARIA attributes to the inner scrolling container");
   assert.match(strip, /-mx-5 sm:-mx-6 lg:-mx-8/, "ScrollFadeStrip must preserve full-bleed mobile gutters");
   assert.match(strip, /overflow-x-auto px-5 scrollbar-none sm:px-6 lg:px-8 scroll-px-5 sm:scroll-px-6 lg:scroll-px-8/, "ScrollFadeStrip must preserve hidden scrollbar, horizontal padding, and gutter-matched scroll-px");
-  assert.match(strip, /aria-hidden="true"[\s\S]*?data-scroll-fade="left"[\s\S]*?pointer-events-none[\s\S]*?w-5 sm:w-6 lg:w-8[\s\S]*?bg-gradient-to-r from-canvas/, "Left fade overlay must be pointer-events-none, aria-hidden, and gutter-matched width");
-  assert.match(strip, /aria-hidden="true"[\s\S]*?data-scroll-fade="right"[\s\S]*?pointer-events-none[\s\S]*?w-5 sm:w-6 lg:w-8[\s\S]*?bg-gradient-to-l from-canvas/, "Right fade overlay must be pointer-events-none, aria-hidden, and gutter-matched width");
-  assert.match(strip, /\brequestAnimationFrame\(/, "ScrollFadeStrip must coalesce layout reads with requestAnimationFrame");
-  assert.match(strip, /\bcancelAnimationFrame\(/, "ScrollFadeStrip must cancel pending animation frames on unmount");
+  assert.match(strip, /<ScrollFadeOverlays[\s\S]*?widthClassName="w-5 sm:w-6 lg:w-8"/, "ScrollFadeStrip must pass gutter-matched fade widths to ScrollFadeOverlays");
+  assert.match(overlays, /aria-hidden="true"[\s\S]*?data-scroll-fade="left"[\s\S]*?pointer-events-none[\s\S]*?bg-gradient-to-r from-canvas/, "Left fade overlay must be pointer-events-none and aria-hidden");
+  assert.match(overlays, /aria-hidden="true"[\s\S]*?data-scroll-fade="right"[\s\S]*?pointer-events-none[\s\S]*?bg-gradient-to-l from-canvas/, "Right fade overlay must be pointer-events-none and aria-hidden");
+  assert.match(hook, /\brequestAnimationFrame\(/, "useScrollFade must coalesce layout reads with requestAnimationFrame");
+  assert.match(hook, /\bcancelAnimationFrame\(/, "useScrollFade must cancel pending animation frames on unmount");
   assert.doesNotMatch(
     strip,
     /useEffect\([\s\S]*?\},\s*\[[^\]]*\bchildren\b[^\]]*\]\)/,

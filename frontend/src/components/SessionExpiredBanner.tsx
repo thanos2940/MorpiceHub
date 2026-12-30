@@ -4,25 +4,11 @@ import { useLocation } from "react-router-dom";
 
 import { useAuth } from "../auth";
 import { type PlexSignInPhase, usePlexSignIn } from "../hooks/usePlexSignIn";
+import { registerInPlaceSignInListener } from "../utils/inPlaceSignIn";
 import { saveReturnPath } from "../utils/returnPath";
 import { AlertIcon, Spinner } from "./Icons";
 import { useLiveAnnouncer } from "./LiveAnnouncer";
 import { StatusBannerCard } from "./StatusBannerSlot";
-
-type InPlaceSignInListener = () => void;
-const inPlaceSignInListeners = new Set<InPlaceSignInListener>();
-
-/**
- * Trigger the mounted SessionExpiredBanner's in-place Plex PIN sign-in flow
- * without unmounting the active page.
- */
-export function triggerInPlaceSignIn(): boolean {
-  if (inPlaceSignInListeners.size === 0) return false;
-  for (const listener of inPlaceSignInListeners) {
-    listener();
-  }
-  return true;
-}
 
 /**
  * In-flow frosted-glass session-expired recovery card.
@@ -76,14 +62,10 @@ export function SessionExpiredBanner() {
   signInRef.current = signIn;
 
   useEffect(() => {
-    const onTrigger = () => {
+    return registerInPlaceSignInListener(() => {
       if (phaseRef.current === "waiting") return;
       void signInRef.current();
-    };
-    inPlaceSignInListeners.add(onTrigger);
-    return () => {
-      inPlaceSignInListeners.delete(onTrigger);
-    };
+    });
   }, []);
 
   const isVisible = Boolean(user && sessionExpired);
@@ -176,3 +158,5 @@ export function SessionExpiredBanner() {
     />
   );
 }
+
+export default SessionExpiredBanner;
