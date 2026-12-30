@@ -26,6 +26,7 @@ from app.integrations.base import (
     ServiceMaintenanceError,
     async_ttl_cache,
     format_transport_error,
+    get_active_deadline,
 )
 from app.redaction import redact_secrets, sanitize_error_message
 from app.resilience import run_bounded_batch
@@ -40,10 +41,13 @@ ACTIVE_DOWNLOAD_STATES = {
     "stalledDL",
     "queuedDL",
     "checkingDL",
+    "checkingUP",
+    "checkingResumeData",
     "forcedDL",
     "metaDL",
     "forcedMetaDL",
     "allocating",
+    "moving",
 }
 
 TORRENT_HASH_CHUNK_SIZE = 50
@@ -70,12 +74,15 @@ _qb_login_max_attempts_var: contextvars.ContextVar[int | None] = contextvars.Con
 
 @contextmanager
 def _scoped_qb_deadline(seconds: float = QB_REQUEST_DEADLINE_SECONDS) -> Iterator[float]:
-    """Scope a shared monotonic deadline in `_qb_deadline_var`, inheriting any outer deadline."""
+    """Scope a shared monotonic deadline in `_qb_deadline_var`, honoring any outer deadline."""
+    proposed = time.monotonic() + seconds
     existing = _qb_deadline_var.get()
-    if existing is not None:
+    ambient = get_active_deadline()
+    candidates = [d for d in (existing, ambient, proposed) if d is not None]
+    deadline = min(candidates)
+    if existing is not None and deadline == existing:
         yield existing
         return
-    deadline = time.monotonic() + seconds
     token = _qb_deadline_var.set(deadline)
     try:
         yield deadline
@@ -699,8 +706,14 @@ class QBittorrentClient(ServiceClient):
 
         size = _safe_int(torrent.get("total_size") or torrent.get("size"))
         downloaded = _safe_int(torrent.get("downloaded") or torrent.get("completed"))
-        seeds = _safe_int(torrent.get("num_seeds") or torrent.get("num_complete"))
-        peers = _safe_int(torrent.get("num_leechs") or torrent.get("num_incomplete"))
+        raw_seeds = torrent.get("num_seeds")
+        if raw_seeds is None:
+            raw_seeds = torrent.get("num_complete")
+        seeds = _safe_int(raw_seeds)
+        raw_peers = torrent.get("num_leechs")
+        if raw_peers is None:
+            raw_peers = torrent.get("num_incomplete")
+        peers = _safe_int(raw_peers)
 
         return {
             "hash": str(torrent.get("hash") or ""),

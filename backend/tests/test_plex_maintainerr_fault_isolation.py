@@ -307,7 +307,11 @@ async def test_maintainerr_aborts_mid_batch_when_plex_trips_breaker_or_maintenan
         await asyncio.sleep(0.01)
         return {"title": f"Movie {rating_key}", "year": 2024, "media_type": "movie"}
 
+    async def fake_batch_404(path: str, **kwargs: Any) -> Any:
+        raise IntegrationError("plex", "HTTP 404: Not Found", status_code=404)
+
     monkeypatch.setattr(client, "get", fake_collections)
+    monkeypatch.setattr(plex, "get", fake_batch_404)
     monkeypatch.setattr(plex, "get_metadata", fake_metadata)
 
     with pytest.raises(CircuitBreakerOpenError) as exc_info:
@@ -424,14 +428,18 @@ async def test_maintainerr_fault_isolated_aborts_mid_batch_and_returns_items(
         await asyncio.sleep(0.01)
         return {"title": f"Movie {rating_key}", "year": 2024, "media_type": "movie"}
 
+    async def fake_batch_404(path: str, **kwargs: Any) -> Any:
+        raise IntegrationError("plex", "HTTP 404: Not Found", status_code=404)
+
     monkeypatch.setattr(client, "get", fake_collections)
+    monkeypatch.setattr(plex, "get", fake_batch_404)
     monkeypatch.setattr(plex, "get_metadata", fake_metadata)
 
     res = await client.get_leaving_soon_with_status()
     assert res.plex_status == "degraded"
     assert res.enriched is False
     assert len(res.items) == 20
-    assert plex_calls < 20
+    assert 1 <= plex_calls < 20
 
 
 @pytest.mark.asyncio

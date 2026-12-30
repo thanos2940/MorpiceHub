@@ -10,11 +10,13 @@ from typing import Any, Literal, overload
 from app.config import settings
 from app.integrations.base import (
     TTL_QUERY,
+    CircuitBreakerOpenError,
     IntegrationError,
     ServiceClient,
     ServiceMaintenanceError,
     async_ttl_cache,
     sanitize_error_message,
+    scoped_deadline,
 )
 from app.integrations.plex import plex
 from app.resilience import run_bounded_batch
@@ -62,6 +64,8 @@ def _read_cached_plex_metadata(rating_keys: list[str]) -> dict[str, dict[str, An
 def _apply_plex_metadata(
     pending: list[dict[str, Any]],
     metadata_by_key: dict[str, dict[str, Any]],
+    *,
+    mark_degraded: bool = False,
 ) -> bool:
     """Populate title/year/media_type from metadata map with Plex #<id> fallback.
 
@@ -79,6 +83,8 @@ def _apply_plex_metadata(
             all_resolved = False
             entry["title"] = f"Plex #{ms_id}"
             entry["year"] = None
+            if mark_degraded:
+                entry["plex_enrichment_degraded"] = True
     pending.sort(key=lambda x: (x["days_left"], x.get("title") or ""))
     return all_resolved
 
@@ -188,7 +194,7 @@ class MaintainerrClient(ServiceClient):
             exc: Exception = ServiceMaintenanceError(plex.name)
             log.debug("Maintainerr Plex metadata lookup skipped (maintenance mode)")
             cached = _read_cached_plex_metadata(rating_keys)
-            all_cached = _apply_plex_metadata(pending, cached)
+            all_cached = _apply_plex_metadata(pending, cached, mark_degraded=True)
             return LeavingSoonResult(
                 items=pending,
                 enriched=all_cached,
@@ -202,7 +208,7 @@ class MaintainerrClient(ServiceClient):
                 exc,
             )
             cached = _read_cached_plex_metadata(rating_keys)
-            all_cached = _apply_plex_metadata(pending, cached)
+            all_cached = _apply_plex_metadata(pending, cached, mark_degraded=True)
             return LeavingSoonResult(
                 items=pending,
                 enriched=all_cached,
@@ -214,20 +220,21 @@ class MaintainerrClient(ServiceClient):
         get_metadata_batch = getattr(plex, "get_metadata_batch", None)
         if callable(get_metadata_batch):
             try:
-                metadata_by_key = await get_metadata_batch(rating_keys)
+                with scoped_deadline(8.0):
+                    metadata_by_key = await get_metadata_batch(rating_keys)
             except ServiceMaintenanceError as exc:
                 log.debug("Maintainerr Plex metadata lookup interrupted (maintenance mode)")
                 cached = _read_cached_plex_metadata(rating_keys)
-                all_cached = _apply_plex_metadata(pending, cached)
+                all_cached = _apply_plex_metadata(pending, cached, mark_degraded=True)
                 return LeavingSoonResult(
                     items=pending,
                     enriched=all_cached,
                     plex_status="maintenance",
                     plex_exception=exc,
                 )
-            except IntegrationError as exc:
+            except (CircuitBreakerOpenError, IntegrationError) as exc:
                 cached = _read_cached_plex_metadata(rating_keys)
-                all_cached = _apply_plex_metadata(pending, cached)
+                all_cached = _apply_plex_metadata(pending, cached, mark_degraded=True)
                 return LeavingSoonResult(
                     items=pending,
                     enriched=all_cached,
@@ -241,11 +248,12 @@ class MaintainerrClient(ServiceClient):
         async def _fetch_metadata(entry: dict[str, Any]) -> dict | None:
             return await plex.get_metadata(entry["media_server_id"])
 
-        outcome = await run_bounded_batch(
-            pending,
-            _fetch_metadata,
-            concurrency=8,
-        )
+        with scoped_deadline(8.0):
+            outcome = await run_bounded_batch(
+                pending,
+                _fetch_metadata,
+                concurrency=8,
+            )
         metadata_by_key = _read_cached_plex_metadata(rating_keys)
         for item_outcome in outcome.items:
             if item_outcome.ok and isinstance(item_outcome.value, dict):
@@ -259,7 +267,7 @@ class MaintainerrClient(ServiceClient):
                 len(pending),
                 aborted_exc,
             )
-            all_resolved = _apply_plex_metadata(pending, metadata_by_key)
+            all_resolved = _apply_plex_metadata(pending, metadata_by_key, mark_degraded=True)
             if isinstance(aborted_exc, ServiceMaintenanceError):
                 return LeavingSoonResult(
                     items=pending,
@@ -285,7 +293,7 @@ class MaintainerrClient(ServiceClient):
                 None,
             )
             if first_integration_error is not None:
-                all_resolved = _apply_plex_metadata(pending, metadata_by_key)
+                all_resolved = _apply_plex_metadata(pending, metadata_by_key, mark_degraded=True)
                 if isinstance(first_integration_error, ServiceMaintenanceError):
                     return LeavingSoonResult(
                         items=pending,
@@ -305,27 +313,39 @@ class MaintainerrClient(ServiceClient):
         return LeavingSoonResult(items=pending, enriched=True, plex_status="ok")
 
     @overload
-    async def get_leaving_soon(self, *, fault_isolated: Literal[False] = False) -> list[dict[str, Any]]: ...
+    async def get_leaving_soon(
+        self,
+        *,
+        fault_isolated: Literal[False] = False,
+        allow_plex_fallback: bool = False,
+    ) -> list[dict[str, Any]]: ...
 
     @overload
-    async def get_leaving_soon(self, *, fault_isolated: Literal[True]) -> LeavingSoonResult: ...
+    async def get_leaving_soon(
+        self,
+        *,
+        fault_isolated: Literal[True],
+        allow_plex_fallback: bool = False,
+    ) -> LeavingSoonResult: ...
 
     async def get_leaving_soon(
         self,
         *,
         fault_isolated: bool = False,
+        allow_plex_fallback: bool = False,
     ) -> list[dict[str, Any]] | LeavingSoonResult:
         """Active Maintainerr items scheduled for automatic deletion, soonest first.
 
         By default (strict mode), Plex maintenance or outages raise so title-dependent
         callers (assistant rescue matching, watchdog alerts) never act on placeholder
         titles. Pass ``fault_isolated=True`` to receive a ``LeavingSoonResult`` with
-        items and Plex status instead.
+        items and Plex status, or ``allow_plex_fallback=True`` to return fallback items
+        directly without raising on Plex errors.
         """
         result = await self.get_leaving_soon_with_status()
         if fault_isolated:
             return result
-        if result.plex_exception is not None:
+        if result.plex_exception is not None and not allow_plex_fallback:
             raise result.plex_exception
         return result.items
 
