@@ -439,10 +439,14 @@ test("scoped useUndoableDelete preserves the full 10s window across tab switches
       let requestsApi = null;
       let toastApi = null;
       let coordinator = null;
+      let initialCoordinatorBeforeMount = "unset";
 
       function RootSpy() {
         toastApi = useToast();
         coordinator = useUndoCoordinator();
+        if (initialCoordinatorBeforeMount === "unset") {
+          initialCoordinatorBeforeMount = coordinator;
+        }
         return null;
       }
 
@@ -491,6 +495,11 @@ test("scoped useUndoableDelete preserves the full 10s window across tab switches
       await act(async () => {
         root.render(React.createElement(Shell, { tab: "requests" }));
       });
+      assert.equal(
+        initialCoordinatorBeforeMount,
+        null,
+        "ToastProvider must not eagerly instantiate UndoCoordinator before a scoped caller mounts",
+      );
 
       // 1. Delete item on RequestsPage, then immediately switch to Subtitles tab (unmounting RequestsPage).
       await act(async () => {
@@ -584,7 +593,7 @@ test("scoped useUndoableDelete preserves the full 10s window across tab switches
 });
 
 test("UndoCoordinator flushAll flushes all pending scopes immediately on sign-out without double-committing", async () => {
-  const { UndoCoordinator } = await server.ssrLoadModule("./src/components/ToastProvider.tsx");
+  const { UndoCoordinator } = await server.ssrLoadModule("./src/utils/undoCoordinator.ts");
   const coordinator = new UndoCoordinator();
 
   const commits = [];
@@ -620,7 +629,7 @@ test("UndoCoordinator flushAll flushes all pending scopes immediately on sign-ou
 });
 
 test("UndoCoordinator.setToastPaused pauses only matching toastId and resumes with remaining duration", async () => {
-  const { UndoCoordinator } = await server.ssrLoadModule("./src/components/ToastProvider.tsx");
+  const { UndoCoordinator } = await server.ssrLoadModule("./src/utils/undoCoordinator.ts");
   await withFakeClock(async (clock) => {
     const coordinator = new UndoCoordinator();
     const commits = [];
