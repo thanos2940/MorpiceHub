@@ -9,11 +9,11 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
-from sqlmodel import Session, select
+from sqlmodel import select
 
 from app import watchdog
 from app.config import settings
-from app.db import begin_immediate, engine, open_session
+from app.db import begin_immediate, open_session
 from app.main import app
 from app.models import WatchdogStateEntry
 from app.routers import status as status_router
