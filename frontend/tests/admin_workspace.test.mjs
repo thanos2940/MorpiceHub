@@ -420,7 +420,12 @@ test("Admin.tsx enables active 10s polling on Integrations tab when any configur
   const { createServer } = await import("vite");
   const frontendRoot = path.resolve(__dirname, "..");
   if (!globalThis.document) {
-    globalThis.document = { documentElement: { lang: "en" } };
+    globalThis.document = {
+      documentElement: { lang: "en" },
+      visibilityState: "visible",
+      addEventListener() {},
+      removeEventListener() {},
+    };
   }
   const server = await createServer({
     root: frontendRoot,
@@ -476,17 +481,17 @@ test("IntegrationsTab ticks open breaker countdown every second, stops at zero/c
   // Controls lock while Force Refresh is active and handlers guard against overlapping Force Refresh
   assert.match(
     src,
-    /disabled=\{\s*forceRefreshingIntegrations\s*\|\|\s*isResetting\s*\|\|\s*isTesting\s*\|\|\s*isToggling\s*\}/,
+    /const rowLocked = forceRefreshingIntegrations \|\| isBusy\(name\);[\s\S]*?\{\.\.\.guardedActionProps\(offlineGuard, rowLocked\)\}\s*onClick=\{\(\) => void handleResetBreaker\(name\)\}/,
     "Reset Breaker must be disabled during Force Refresh",
   );
   assert.match(
     src,
-    /disabled=\{\s*forceRefreshingIntegrations\s*\|\|\s*inMaintenance\s*\|\|\s*isTesting\s*\|\|\s*isToggling\s*\|\|\s*isResetting\s*\}/,
+    /\{\.\.\.guardedActionProps\(offlineGuard, rowLocked \|\| inMaintenance\)\}\s*onClick=\{\(\) => void handleTestIntegration\(name\)\}/,
     "Test Now must be disabled during Force Refresh",
   );
   assert.match(
     src,
-    /disabled=\{\s*forceRefreshingIntegrations\s*\|\|\s*isToggling\s*\|\|\s*isTesting\s*\|\|\s*isResetting\s*\}/,
+    /disabled=\{rowLocked \|\| Boolean\(offlineGuard\?\.offline\)\}/,
     "Maintenance Switch must be disabled during Force Refresh",
   );
   assert.match(
@@ -500,7 +505,12 @@ test("IntegrationsTab ticks open breaker countdown every second, stops at zero/c
   const { createServer } = await import("vite");
   const frontendRoot = path.resolve(__dirname, "..");
   if (!globalThis.document) {
-    globalThis.document = { documentElement: { lang: "en" } };
+    globalThis.document = {
+      documentElement: { lang: "en" },
+      visibilityState: "visible",
+      addEventListener() {},
+      removeEventListener() {},
+    };
   }
   const server = await createServer({
     root: frontendRoot,
@@ -530,7 +540,7 @@ test("IntegrationsTab ticks open breaker countdown every second, stops at zero/c
     const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
     await i18nMod.default.changeLanguage("en");
     const apiMod = await server.ssrLoadModule("./src/api.ts");
-    const { default: IntegrationsTab } = await server.ssrLoadModule("./src/pages/admin/IntegrationsTab.tsx");
+    const { default: IntegrationsTab, BreakerBadge } = await server.ssrLoadModule("./src/pages/admin/IntegrationsTab.tsx");
 
     const ReactInternals = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED;
     const depsChanged = (prev, next) =>
@@ -669,34 +679,44 @@ test("IntegrationsTab ticks open breaker countdown every second, stops at zero/c
 
     const mounted = mountComponent(IntegrationsTab, baseProps());
 
-    // Initial render shows 2s countdown and starts a 1s interval
-    assert.match(collectText(mounted.tree), /2s/, "initial open breaker countdown must show 2s");
-    assert.equal(intervals.size, 1, "active open breaker must register one 1s interval");
-    const [activeTimer] = Array.from(intervals.values());
-    assert.equal(activeTimer.ms, 1_000);
+    // The tab itself never owns a timer; only the isolated badge ticks.
+    assert.equal(intervals.size, 0, "IntegrationsTab must not register an interval");
+    const [badge] = findElements(mounted.tree, (el) => el.type === BreakerBadge);
+    assert.ok(badge, "an open breaker must render BreakerBadge");
+    const realNow = Date.now;
+    let now = 1_000_000;
+    Date.now = () => now;
+    try {
+      const mountedBadge = mountComponent(BreakerBadge.type, badge.props);
+      assert.match(collectText(mountedBadge.tree), /2s/, "initial open breaker countdown must show 2s");
+      assert.equal(intervals.size, 1, "active open breaker must register one 1s interval");
+      const [activeTimer] = Array.from(intervals.values());
+      assert.equal(activeTimer.ms, 1_000);
 
-    // Tick 1: 2s -> 1s
-    activeTimer.fn();
-    assert.match(collectText(mounted.tree), /1s/, "countdown must decrement to 1s after 1s");
-    assert.equal(intervals.size, 1, "interval must remain active while countdown > 0");
+      now += 1_000;
+      activeTimer.fn();
+      assert.match(collectText(mountedBadge.tree), /1s/, "countdown must decrement to 1s after 1s");
+      assert.equal(intervals.size, 1, "interval must remain active while countdown > 0");
 
-    // Tick 2: 1s -> 0s (timer stops automatically)
-    activeTimer.fn();
-    assert.doesNotMatch(collectText(mounted.tree), /\b1s\b|\b2s\b/, "countdown must clear retry seconds at 0");
-    assert.equal(intervals.size, 0, "interval must stop when countdown reaches 0");
+      now += 1_000;
+      activeTimer.fn();
+      assert.doesNotMatch(collectText(mountedBadge.tree), /\b1s\b|\b2s\b/, "countdown must clear retry seconds at 0");
+      assert.equal(intervals.size, 0, "interval must stop when countdown reaches 0");
 
-    // Resetting to open breaker restarts timer, and closing the breaker stops the timer immediately
-    currentIntegrations = {
-      radarr: {
-        configured: true,
-        reachable: false,
-        maintenance: false,
-        checked_at: "2026-12-23T10:01:00Z",
-        circuit_breaker: { state: "open", failures: 3, threshold: 3, retry_after_seconds: 10 },
-      },
-    };
-    mounted.rerender(baseProps());
-    assert.equal(intervals.size, 1, "new open breaker must restart 1s interval");
+      // A new open reading restarts the timer; closing the breaker stops it.
+      const open = { state: "open", failures: 3, threshold: 3, retry_after_seconds: 10 };
+      mountedBadge.rerender({ breaker: open, checkedAt: "2026-12-23T10:01:00Z" });
+      assert.match(collectText(mountedBadge.tree), /10s/);
+      assert.equal(intervals.size, 1, "new open breaker must restart 1s interval");
+      mountedBadge.rerender({
+        breaker: { ...open, state: "half_open", retry_after_seconds: 0 },
+        checkedAt: "2026-12-23T10:01:05Z",
+      });
+      assert.equal(intervals.size, 0, "leaving the open state must stop the 1s interval");
+      mountedBadge.unmount();
+    } finally {
+      Date.now = realNow;
+    }
 
     currentIntegrations = {
       radarr: {
@@ -708,7 +728,11 @@ test("IntegrationsTab ticks open breaker countdown every second, stops at zero/c
       },
     };
     mounted.rerender(baseProps());
-    assert.equal(intervals.size, 0, "closing the breaker must stop the 1s interval");
+    assert.equal(
+      findElements(mounted.tree, (el) => el.type === BreakerBadge).length,
+      0,
+      "a closed breaker must not render BreakerBadge",
+    );
 
     // Force Refresh race guard: an in-flight Test Now finishing after Force Refresh starts must not be overwritten by the slower Force Refresh
     let resolveTest;
@@ -762,6 +786,7 @@ test("IntegrationsTab ticks open breaker countdown every second, stops at zero/c
         },
       });
       await forcePromise;
+      await new Promise((resolve) => setImmediate(resolve)); // let the busy key release
       assert.equal(
         currentIntegrations.radarr.reachable,
         true,
@@ -794,6 +819,7 @@ test("IntegrationsTab ticks open breaker countdown every second, stops at zero/c
         },
       });
       await cleanForcePromise;
+      await new Promise((resolve) => setImmediate(resolve)); // let the busy key release
       assert.equal(currentIntegrations.radarr.latency_ms, 19);
       assert.equal(markLoadedCalls, 1, "clean Force Refresh must call onMarkLoaded");
       assert.equal(
@@ -816,8 +842,8 @@ test("IntegrationsTab ticks open breaker countdown every second, stops at zero/c
 test("Admin.tsx subscribes to background SWR cache revalidation for all non-live Admin tabs", () => {
   const admin = readSrc("pages/Admin.tsx");
   const expectedSubscriptions = [
-    ["/admin/summary", "setSummary"],
-    ["/admin/overview", "setOverview"],
+    ["/admin/summary", "applySummary"],
+    ["/admin/overview", "applyOverview"],
     ["/admin/escalations", "setEscalations"],
     ["/admin/approvals", "setApprovals"],
     ["/admin/quotas", "setQuotas"],
@@ -890,12 +916,12 @@ test("Admin.tsx coordinates Integrations polling (60 req/hr healthy, 360 req/hr 
   // 2. loadOverview and /admin/overview subscriber sync integrations and loadedTabs from ov.services
   assert.match(
     admin,
-    /subscribeApiCache<AdminOverview>\("\/admin\/overview",[\s\S]*?setIntegrations\(ov\.services\);[\s\S]*?markTabRevalidated\("integrations"\);/,
+    /subscribeApiCache<AdminOverview>\("\/admin\/overview",[\s\S]*?if \(applyOverview\(ov\)\) \{[\s\S]*?markTabRevalidated\("integrations"\);/,
     "/admin/overview cache subscriber must sync integrations and markTabRevalidated('integrations')",
   );
   assert.match(
     admin,
-    /const loadOverview = useCallback\([\s\S]*?setOverview\(ov\);[\s\S]*?setIntegrations\(ov\.services\);/,
+    /const applyOverview = useCallback\([\s\S]*?applyIntegrations\(ov\.services\);[\s\S]*?const loadOverview = useCallback\([\s\S]*?if \(applyOverview\(ov\)\)/,
     "loadOverview must sync integrations from ov.services",
   );
 
@@ -907,7 +933,7 @@ test("Admin.tsx coordinates Integrations polling (60 req/hr healthy, 360 req/hr 
   );
   assert.match(
     admin,
-    /else if \(targetTab === "integrations"\) \{[\s\S]*?setIntegrations\(i\);\s*setOverview\(\(prev\) => \(prev \? \{ \.\.\.prev, services: i \} : prev\)\);/,
+    /else if \(targetTab === "integrations"\) \{[\s\S]*?applyIntegrations\(fresh\);\s*if \(i !== known\) \{\s*setOverview\(\(prev\) => \(prev \? \{ \.\.\.prev, services: i \} : prev\)\);/,
     "loadTab('integrations') must patch overview.services in-place so recovery leaves no stale degraded entries",
   );
 
