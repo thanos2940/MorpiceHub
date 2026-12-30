@@ -87,7 +87,7 @@ test("non-admin monitor warning toast renders localized EN and EL warning_code c
     i18n,
     resolveApiMessage: makeResolveApiMessage(),
   });
-  assert.equal(enToast.type, "error");
+  assert.equal(enToast.type, "warning");
   assert.equal(enToast.title, i18n.t("requests.kickstartMonitorWarningTitle"));
   assert.equal(enToast.diagnostic, undefined);
   assert.ok(enToast.message.includes("Search command dispatched."));
@@ -108,7 +108,7 @@ test("non-admin monitor warning toast renders localized EN and EL warning_code c
     i18n,
     resolveApiMessage: makeResolveApiMessage(),
   });
-  assert.equal(elToast.type, "error");
+  assert.equal(elToast.type, "warning");
   assert.equal(elToast.title, i18n.t("requests.kickstartMonitorWarningTitle"));
   assert.equal(elToast.diagnostic, undefined);
   assert.ok(elToast.message.includes("Στάλθηκε εντολή αναζήτησης."));
@@ -145,7 +145,7 @@ test("unknown future warning_code falls back to localized generic settings warni
     i18n,
     resolveApiMessage: makeResolveApiMessage(),
   });
-  assert.equal(enToast.type, "error");
+  assert.equal(enToast.type, "warning");
   assert.ok(enToast.message.includes("Some library settings could not be updated automatically."));
   assert.equal(enToast.diagnostic, undefined);
 
@@ -158,7 +158,7 @@ test("unknown future warning_code falls back to localized generic settings warni
     i18n,
     resolveApiMessage: makeResolveApiMessage(),
   });
-  assert.equal(elToast.type, "error");
+  assert.equal(elToast.type, "warning");
   assert.ok(elToast.message.includes("Ορισμένες ρυθμίσεις δεν μπόρεσαν να ενημερωθούν αυτόματα."));
   assert.equal(elToast.diagnostic, undefined);
 });
@@ -190,7 +190,7 @@ test("admin monitor warning toast renders both localized warning_code text and d
     i18n,
     resolveApiMessage: makeResolveApiMessage(),
   });
-  assert.equal(adminToast.type, "error");
+  assert.equal(adminToast.type, "warning");
   assert.ok(adminToast.message.includes("Could not update the monitored state."));
   assert.ok(!adminToast.message.includes("HTTP 400"));
   assert.equal(adminToast.diagnostic, "HTTP 400 Bad monitor payload");
