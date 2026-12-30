@@ -12,16 +12,13 @@ import pytest
 from app import media_requests, subtitles
 from app.integrations.arr import SonarrClient
 from app.integrations.base import (
-    CircuitBreakerOpenError,
     IntegrationError,
-    ServiceMaintenanceError,
     get_active_deadline,
     scoped_deadline,
 )
 from app.integrations.download_health import (
     DOWNLOAD_ERROR,
     IMPORT_STUCK,
-    NO_SEEDS,
     _tracker,
     diagnose,
 )
