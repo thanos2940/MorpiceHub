@@ -880,7 +880,7 @@ describe("mutation timeout budgets, RequestTimeoutError, and confirmation reconc
     const resolveEnd = chatSrc.indexOf("const checkConfirmationStatus = useCallback(", resolveStart);
     const resolveBlock = chatSrc.slice(resolveStart, resolveEnd);
     assert.match(resolveBlock, /const snapshotConversationId = conversationIdRef\.current;/);
-    assert.match(resolveBlock, /const snapshotEpoch = getRequestEpoch\(\);/);
+    assert.match(resolveBlock, /const snapshotThreadEpoch = threadEpochRef\.current;/);
     assert.match(resolveBlock, /if \(isStaleContext\(\)\) return;/);
     assert.match(resolveBlock, /getReconcilingConfirmationUpdate\(/);
     assert.match(resolveBlock, /reconcileConfirmation\(snapshotConversationId,\s*messageId,\s*token\)/);
