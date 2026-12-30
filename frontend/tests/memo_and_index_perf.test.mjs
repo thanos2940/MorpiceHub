@@ -260,6 +260,7 @@ test("date formatters reuse cached Intl.DateTimeFormat instances and match local
 
 test("memoization and indexing regressions are guarded in Requests.tsx, Subtitles.tsx, and Admin.tsx", () => {
   const reqSrc = fs.readFileSync("./src/pages/Requests.tsx", "utf-8");
+  const reqRowSrc = fs.readFileSync("./src/components/RequestRow.tsx", "utf-8");
   const reqDiscoverSrc = fs.readFileSync("./src/pages/requests/DiscoverSearchSection.tsx", "utf-8");
   const reqLeavingSrc = fs.readFileSync("./src/pages/requests/LeavingSoonTab.tsx", "utf-8");
   const subSrc = fs.readFileSync("./src/pages/Subtitles.tsx", "utf-8");
@@ -272,9 +273,8 @@ test("memoization and indexing regressions are guarded in Requests.tsx, Subtitle
 
   // Requests.tsx guards
   const reqPageStart = reqSrc.indexOf("export default function RequestsPage()");
-  const reqPageEnd = reqSrc.indexOf("export const RequestCard = memo(");
-  assert.ok(reqPageStart !== -1 && reqPageEnd > reqPageStart, "RequestsPage body boundaries must exist");
-  const reqPageBody = reqSrc.slice(reqPageStart, reqPageEnd);
+  assert.ok(reqPageStart !== -1, "RequestsPage body boundaries must exist");
+  const reqPageBody = reqSrc.slice(reqPageStart);
 
   assert.match(reqPageBody, /const \[initialCache\] = useState\(\(\) => \(\{[\s\S]*?peekApiCache/);
   assert.ok(!reqPageBody.includes("const cachedRequests = peekApiCache"), "Must not call peekApiCache unconditionally in RequestsPage render body");
@@ -288,7 +288,7 @@ test("memoization and indexing regressions are guarded in Requests.tsx, Subtitle
   assert.match(reqSrc, /const tabs = useMemo</);
   assert.ok(reqSrc.includes("<DebouncedSearchInput"), "Requests.tsx must use shared DebouncedSearchInput");
   assert.match(reqDiscoverSrc, /const DiscoverCandidateRow = memo\(function DiscoverCandidateRow/);
-  assert.match(reqSrc, /const RequestCard = memo\(function RequestCard/);
+  assert.match(reqRowSrc, /export const RequestRow = memo\(function RequestRow/);
   assert.match(reqLeavingSrc, /const LeavingSoonCard = memo\(function LeavingSoonCard/);
   assert.ok(reqSrc.includes("onHasQueryChange={handleHasQueryChange}"), "Must pass stable handleHasQueryChange to DebouncedSearchInput");
   assert.ok(reqSrc.includes("onCommitQuery={handleCommitQuery}"), "Must pass stable handleCommitQuery to DebouncedSearchInput");
