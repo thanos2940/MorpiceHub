@@ -146,6 +146,224 @@ async def test_run_turn_executes_pure_read_tools_in_parallel(viewer, db, monkeyp
     assert [item["call_id"] for item in second_input] == ["c1", "c2"]
 
 
+@pytest.mark.asyncio
+async def test_run_turn_parallelizes_session_touching_reads_when_session_is_none(
+    viewer, db, monkeypatch
+):
+    """When ctx.session is None (production chat turns), all read tools run in parallel."""
+    conv = Conversation(user_id=viewer.id, title="Parallel reads")
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+
+    both_started = asyncio.Event()
+    active = 0
+    max_active = 0
+
+    async def slow_check_media(ctx, query: str = ""):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        if active >= 2:
+            both_started.set()
+        await asyncio.wait_for(both_started.wait(), timeout=2.0)
+        active -= 1
+        return {"tool": "check_media", "query": query}
+
+    async def slow_get_my_requests(ctx):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        if active >= 2:
+            both_started.set()
+        await asyncio.wait_for(both_started.wait(), timeout=2.0)
+        active -= 1
+        return {"tool": "get_my_requests"}
+
+    monkeypatch.setitem(loop_module.READ_HANDLERS, "check_media", slow_check_media)
+    monkeypatch.setitem(loop_module.READ_HANDLERS, "get_my_requests", slow_get_my_requests)
+
+    round_num = 0
+    seen_inputs = []
+
+    async def fake_stream(**kwargs):
+        nonlocal round_num
+        seen_inputs.append(kwargs["user_input"])
+        round_num += 1
+        if round_num == 1:
+            yield Event(
+                kind="complete",
+                result=InteractionResult(
+                    interaction_id="int_par_none_1",
+                    status="requires_action",
+                    function_calls=[
+                        FunctionCall(id="c1", name="check_media", arguments={"query": "Dune"}),
+                        FunctionCall(id="c2", name="get_my_requests", arguments={}),
+                    ],
+                ),
+            )
+        else:
+            yield Event(kind="text", text="Done!")
+            yield Event(
+                kind="complete",
+                result=InteractionResult(
+                    interaction_id="int_par_none_2",
+                    status="completed",
+                ),
+            )
+
+    monkeypatch.setattr(gemini, "stream", fake_stream)
+
+    # ctx.session=None -> both SESSION_TOUCHING_TOOLS read handlers execute concurrently
+    events = [
+        ev
+        async for ev in run_turn(
+            ToolContext(user=viewer, session=None), conv, "check dune and requests"
+        )
+    ]
+    assert max_active == 2
+    assert any(ev.get("type") == "done" for ev in events)
+    assert [item["call_id"] for item in seen_inputs[1]] == ["c1", "c2"]
+
+
+@pytest.mark.asyncio
+async def test_run_turn_serializes_session_touching_reads_when_shared_session_attached(
+    viewer, db, monkeypatch
+):
+    """When a shared ctx.session is attached, SESSION_TOUCHING_TOOLS stay serialized."""
+    conv = Conversation(user_id=viewer.id, title="Serial reads")
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+
+    active = 0
+    max_active = 0
+
+    async def slow_check_media(ctx, query: str = ""):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        await asyncio.sleep(0.03)
+        active -= 1
+        return {"tool": "check_media", "query": query}
+
+    async def slow_get_my_requests(ctx):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        await asyncio.sleep(0.03)
+        active -= 1
+        return {"tool": "get_my_requests"}
+
+    monkeypatch.setitem(loop_module.READ_HANDLERS, "check_media", slow_check_media)
+    monkeypatch.setitem(loop_module.READ_HANDLERS, "get_my_requests", slow_get_my_requests)
+
+    round_num = 0
+
+    async def fake_stream(**kwargs):
+        nonlocal round_num
+        round_num += 1
+        if round_num == 1:
+            yield Event(
+                kind="complete",
+                result=InteractionResult(
+                    interaction_id="int_ser_1",
+                    status="requires_action",
+                    function_calls=[
+                        FunctionCall(id="c1", name="check_media", arguments={"query": "Dune"}),
+                        FunctionCall(id="c2", name="get_my_requests", arguments={}),
+                    ],
+                ),
+            )
+        else:
+            yield Event(kind="text", text="Done!")
+            yield Event(
+                kind="complete",
+                result=InteractionResult(
+                    interaction_id="int_ser_2",
+                    status="completed",
+                ),
+            )
+
+    monkeypatch.setattr(gemini, "stream", fake_stream)
+
+    events = [
+        ev
+        async for ev in run_turn(
+            ToolContext(user=viewer, session=db), conv, "check dune and requests"
+        )
+    ]
+    assert max_active == 1
+    assert any(ev.get("type") == "done" for ev in events)
+
+
+@pytest.mark.asyncio
+async def test_run_turn_bounds_parallel_reads_to_max_concurrency(
+    viewer, db, monkeypatch
+):
+    """Concurrent read tools are capped at MAX_PARALLEL_READ_TOOLS while preserving call order."""
+    conv = Conversation(user_id=viewer.id, title="Bounded reads")
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+
+    active = 0
+    max_active = 0
+
+    async def slow_check_media(ctx, query: str = ""):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        await asyncio.sleep(0.03)
+        active -= 1
+        return {"query": query}
+
+    monkeypatch.setitem(loop_module.READ_HANDLERS, "check_media", slow_check_media)
+
+    round_num = 0
+    seen_inputs = []
+
+    async def fake_stream(**kwargs):
+        nonlocal round_num
+        seen_inputs.append(kwargs["user_input"])
+        round_num += 1
+        if round_num == 1:
+            yield Event(
+                kind="complete",
+                result=InteractionResult(
+                    interaction_id="int_bound_1",
+                    status="requires_action",
+                    function_calls=[
+                        FunctionCall(
+                            id=f"c{i}", name="check_media", arguments={"query": f"Movie {i}"}
+                        )
+                        for i in range(6)
+                    ],
+                ),
+            )
+        else:
+            yield Event(kind="text", text="Checked all 6!")
+            yield Event(
+                kind="complete",
+                result=InteractionResult(
+                    interaction_id="int_bound_2",
+                    status="completed",
+                ),
+            )
+
+    monkeypatch.setattr(gemini, "stream", fake_stream)
+
+    events = [
+        ev
+        async for ev in run_turn(
+            ToolContext(user=viewer, session=None), conv, "check 6 movies"
+        )
+    ]
+    assert 2 <= max_active <= loop_module.MAX_PARALLEL_READ_TOOLS
+    assert any(ev.get("type") == "done" for ev in events)
+    assert [item["call_id"] for item in seen_inputs[1]] == [f"c{i}" for i in range(6)]
+
+
 # ---------------------------------------------------------------------------
 # Round-cap and empty-text confirmation fallbacks
 # ---------------------------------------------------------------------------

@@ -27,12 +27,13 @@ const { ConfirmationCard } = await server.ssrLoadModule(
 const { ChatHistoryContent } = await server.ssrLoadModule(
   "./src/components/ChatHistorySheet.tsx",
 );
-const { ChatWidgets } = await server.ssrLoadModule(
+const { ChatWidgets, preloadAllUserChatWidgets } = await server.ssrLoadModule(
   "./src/components/ChatWidgets.tsx",
 );
-const { AdminChatWidget } = await server.ssrLoadModule(
+const { AdminChatWidget, preloadAllAdminChatWidgets } = await server.ssrLoadModule(
   "./src/components/AdminChatWidgets.tsx",
 );
+await Promise.all([preloadAllUserChatWidgets(), preloadAllAdminChatWidgets()]);
 const {
   StatusCard,
   MessageBubble,

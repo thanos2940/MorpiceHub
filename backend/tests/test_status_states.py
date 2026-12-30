@@ -507,6 +507,16 @@ def test_get_disk_metrics_isolates_per_drive_oserror(
 
     assert disks == [
         {
+            "path": "D:\\",
+            "total_gb": None,
+            "used_gb": None,
+            "free_gb": None,
+            "warn_gb": 50.0,
+            "recover_gb": 60.0,
+            "low": False,
+            "error": "Input/output error",
+        },
+        {
             "path": "E:\\",
             "total_gb": 500.0,
             "used_gb": 420.0,
@@ -514,7 +524,7 @@ def test_get_disk_metrics_isolates_per_drive_oserror(
             "warn_gb": 100.0,
             "recover_gb": 120.0,
             "low": True,
-        }
+        },
     ]
     assert any("D:\\" in rec.message for rec in caplog.records)
 

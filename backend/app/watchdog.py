@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import shutil
+import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -19,7 +20,8 @@ from sqlmodel import Session, col, desc, select
 
 from app import push
 from app.config import settings
-from app.db import engine, prune_old_rate_limit_events
+from app.db import engine, prune_old_rate_limit_events, run_db
+from app.supervisor import run_forever, task_health
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
     CircuitBreakerOpenError,
@@ -82,7 +84,9 @@ _LOCAL_HTTP_SERVICES: tuple[tuple[str, str], ...] = (
 
 
 def parse_disk_thresholds(raw: str | None) -> tuple[tuple[str, float, float], ...]:
-    """Parse `path:warn_gb:recover_gb,...` (supports Windows drive letters like `C:\\:10:12`)."""
+    """Parse `path:warn_gb:recover_gb,...` (supports Windows drive letters like `C:\\:10:12`
+    as well as plain paths like `/mnt/media` which default to 10/12 GB thresholds).
+    """
     if not raw or not raw.strip():
         return _DISK_THRESHOLDS_GB
     parsed: list[tuple[str, float, float]] = []
@@ -91,23 +95,55 @@ def parse_disk_thresholds(raw: str | None) -> tuple[tuple[str, float, float], ..
         if not item:
             continue
         parts = item.rsplit(":", 2)
-        if len(parts) != 3:
-            continue
-        path, warn_raw, recover_raw = parts
-        path = path.strip()
-        if not path:
-            continue
-        try:
-            warn_gb = float(warn_raw)
-            recover_gb = float(recover_raw)
-        except ValueError:
-            continue
-        parsed.append((path, warn_gb, recover_gb))
+        if len(parts) == 3:
+            path, warn_raw, recover_raw = parts
+            path = path.strip()
+            if not path:
+                continue
+            try:
+                warn_gb = float(warn_raw)
+                recover_gb = float(recover_raw)
+            except ValueError:
+                continue
+            parsed.append((path, warn_gb, recover_gb))
+        else:
+            parsed.append((item, 10.0, 12.0))
     return tuple(parsed) if parsed else _DISK_THRESHOLDS_GB
 
 
 def get_disk_thresholds() -> tuple[tuple[str, float, float], ...]:
+    override = getattr(settings, "watchdog_disk_paths", None)
+    if override and str(override).strip():
+        return parse_disk_thresholds(str(override))
     return parse_disk_thresholds(getattr(settings, "watchdog_disk_thresholds", None))
+
+
+def get_local_http_services() -> tuple[tuple[str, str], ...]:
+    """Return optional extra local HTTP services to probe.
+
+    On Windows, defaults to `_LOCAL_HTTP_SERVICES` unless overridden via
+    `WATCHDOG_LOCAL_SERVICES` (`name=url,...`, or empty string to disable).
+    On non-Windows / Docker hosts, defaults to empty unless explicitly configured
+    so `127.0.0.1` container probes never emit false outages.
+    """
+    raw = getattr(settings, "watchdog_local_services", None)
+    if raw is not None:
+        if not raw.strip():
+            return ()
+        parsed: list[tuple[str, str]] = []
+        for entry in raw.split(","):
+            item = entry.strip()
+            if not item or "=" not in item:
+                continue
+            name, url = item.split("=", 1)
+            name = name.strip().lower()
+            url = url.strip()
+            if name and url:
+                parsed.append((name, url))
+        return tuple(parsed)
+    if sys.platform == "win32":
+        return _LOCAL_HTTP_SERVICES
+    return ()
 
 
 @dataclass
@@ -321,7 +357,7 @@ async def _probe_services() -> dict[str, bool]:
         for name, client in clients.items()
         if client.configured and not is_service_in_maintenance(name)
     }
-    for name, url in _LOCAL_HTTP_SERVICES:
+    for name, url in get_local_http_services():
         if not is_service_in_maintenance(name):
             probes[name] = _ping_http(url)
 
@@ -471,7 +507,7 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
                 state.notified_user_stuck.clear()
             return sent
 
-        with Session(engine) as session:
+        def _load_eligible_users(session: Session) -> list[User]:
             regular_users = session.exec(select(User).where(User.role != Role.ADMIN)).all()
             regular_user_ids = [u.id for u in regular_users if u.id is not None]
             subscribed_ids = (
@@ -485,9 +521,11 @@ async def _check_stuck_downloads_notifications(state: WatchdogState) -> int:
                 if regular_user_ids
                 else set()
             )
-        eligible_users = [
-            u for u in regular_users if u.id is not None and u.id in subscribed_ids
-        ]
+            return [u for u in regular_users if u.id is not None and u.id in subscribed_ids]
+
+        eligible_users = await run_db(
+            _load_eligible_users, session_factory=lambda: Session(engine)
+        )
         arr_configured = radarr.configured or sonarr.configured
         if arr_configured:
             candidate_downloads: list[tuple[dict[str, Any], set[int] | None]] = []
@@ -728,23 +766,31 @@ async def _check_leaving_soon_notifications(state: WatchdogState) -> int:
             return 0
 
         audit_cutoff = utcnow() - timedelta(days=LEAVING_SOON_AUDIT_LOOKBACK_DAYS)
-        with Session(engine) as session:
-            user_rows = [
+
+        def _load_users_and_audits(session: Session) -> tuple[list[tuple[int, str | None]], list[tuple[int | None, str | None]]]:
+            u_rows = [
                 (uid, pulsarr_uid)
                 for uid, pulsarr_uid in session.exec(
                     select(User.id, User.pulsarr_user_id)
                 ).all()
                 if uid is not None
             ]
-            audit_rows = session.exec(
-                select(RequestAudit.user_id, RequestAudit.title)
-                .where(
-                    RequestAudit.result != "cancelled",
-                    RequestAudit.created_at >= audit_cutoff,
-                )
-                .order_by(desc(RequestAudit.created_at))
-                .limit(LEAVING_SOON_AUDIT_LIMIT)
-            ).all()
+            a_rows = list(
+                session.exec(
+                    select(RequestAudit.user_id, RequestAudit.title)
+                    .where(
+                        RequestAudit.result != "cancelled",
+                        RequestAudit.created_at >= audit_cutoff,
+                    )
+                    .order_by(desc(RequestAudit.created_at))
+                    .limit(LEAVING_SOON_AUDIT_LIMIT)
+                ).all()
+            )
+            return u_rows, a_rows
+
+        user_rows, audit_rows = await run_db(
+            _load_users_and_audits, session_factory=lambda: Session(engine)
+        )
 
         titles_by_user: dict[int, set[str]] = {}
         for user_id, title in audit_rows:
@@ -900,14 +946,19 @@ async def watchdog_check_once(
     low_disks: list[tuple[str, float, float]] = []
     recovered_disks: list[tuple[str, float]] = []
 
-    for drive, warn_gb, recover_gb in get_disk_thresholds():
-        try:
-            usage = await asyncio.to_thread(disk_reader, drive)
-        except OSError as exc:
+    thresholds = get_disk_thresholds()
+    disk_results = await asyncio.gather(
+        *(asyncio.to_thread(disk_reader, drive) for drive, _, _ in thresholds),
+        return_exceptions=True,
+    )
+    for (drive, warn_gb, recover_gb), usage in zip(thresholds, disk_results, strict=True):
+        if isinstance(usage, BaseException):
+            if not isinstance(usage, Exception):
+                raise usage
             log.warning(
                 "Watchdog disk probe failed for drive %s: %s",
                 drive,
-                sanitize_error_message(exc),
+                sanitize_error_message(usage),
             )
             continue
         if usage is None:
@@ -924,74 +975,99 @@ async def watchdog_check_once(
             del state.disk_alerted_at[drive]
             recovered_disks.append((drive, free_gb))
 
+    alert_coros: list[Any] = []
     if newly_down:
-        await _send_discord_watchdog_alert(
-            state,
-            "Watchdog down alert",
-            title=f"Service(s) unreachable: {', '.join(newly_down)}",
-            description=(
-                "Failed 2 consecutive health checks (every 5 minutes)."
-            ),
-            fields=[
-                {"name": s.capitalize(), "value": "Unreachable", "inline": True}
-                for s in newly_down
-            ],
-            severity="problem",
+        alert_coros.append(
+            _send_discord_watchdog_alert(
+                state,
+                "Watchdog down alert",
+                title=f"Service(s) unreachable: {', '.join(newly_down)}",
+                description=(
+                    "Failed 2 consecutive health checks (every 5 minutes)."
+                ),
+                fields=[
+                    {"name": s.capitalize(), "value": "Unreachable", "inline": True}
+                    for s in newly_down
+                ],
+                severity="problem",
+            )
         )
 
     if recovered:
-        await _send_discord_watchdog_alert(
-            state,
-            "Watchdog recovery alert",
-            title=f"Service(s) recovered: {', '.join(recovered)}",
-            description="Responding normally again.",
-            fields=[
-                {"name": s.capitalize(), "value": "Online", "inline": True}
-                for s in recovered
-            ],
-            severity="ok",
+        alert_coros.append(
+            _send_discord_watchdog_alert(
+                state,
+                "Watchdog recovery alert",
+                title=f"Service(s) recovered: {', '.join(recovered)}",
+                description="Responding normally again.",
+                fields=[
+                    {"name": s.capitalize(), "value": "Online", "inline": True}
+                    for s in recovered
+                ],
+                severity="ok",
+            )
         )
 
     if low_disks:
-        await _send_discord_watchdog_alert(
-            state,
-            "Watchdog disk alert",
-            title="Low disk space warning",
-            description="Free space dropped below watchdog threshold.",
-            fields=[
-                {
-                    "name": f"Drive {drv}",
-                    "value": f"**{fgb:.2f} GB** free (threshold {wgb:.0f} GB)",
-                    "inline": True,
-                }
-                for drv, fgb, wgb in low_disks
-            ],
-            severity="degraded",
+        alert_coros.append(
+            _send_discord_watchdog_alert(
+                state,
+                "Watchdog disk alert",
+                title="Low disk space warning",
+                description="Free space dropped below watchdog threshold.",
+                fields=[
+                    {
+                        "name": f"Drive {drv}",
+                        "value": f"**{fgb:.2f} GB** free (threshold {wgb:.0f} GB)",
+                        "inline": True,
+                    }
+                    for drv, fgb, wgb in low_disks
+                ],
+                severity="degraded",
+            )
         )
 
     if recovered_disks:
-        await _send_discord_watchdog_alert(
-            state,
-            "Watchdog disk recovery alert",
-            title="Disk space recovered",
-            description="Free space is back above threshold.",
-            fields=[
-                {"name": f"Drive {drv}", "value": f"{fgb:.2f} GB free", "inline": True}
-                for drv, fgb in recovered_disks
-            ],
-            severity="ok",
+        alert_coros.append(
+            _send_discord_watchdog_alert(
+                state,
+                "Watchdog disk recovery alert",
+                title="Disk space recovered",
+                description="Free space is back above threshold.",
+                fields=[
+                    {"name": f"Drive {drv}", "value": f"{fgb:.2f} GB free", "inline": True}
+                    for drv, fgb in recovered_disks
+                ],
+                severity="ok",
+            )
         )
 
-    stuck_sent = await _check_stuck_downloads_notifications(state)
-    approvals_sent = await _check_pending_approvals_notifications(state)
-    leaving_sent = await _check_leaving_soon_notifications(state)
+    if alert_coros:
+        await asyncio.gather(*alert_coros, return_exceptions=True)
+
+    proactive_results = await asyncio.gather(
+        _check_stuck_downloads_notifications(state),
+        _check_pending_approvals_notifications(state),
+        _check_leaving_soon_notifications(state),
+        return_exceptions=True,
+    )
+    proactive_total = 0
+    for label, res in zip(
+        ("stuck_downloads", "pending_approvals", "leaving_soon"),
+        proactive_results,
+        strict=True,
+    ):
+        if isinstance(res, Exception):
+            log.warning("Watchdog %s sweep failed: %s", label, res)
+        else:
+            proactive_total += int(res)
 
     return {
         "newly_down": newly_down,
         "recovered": recovered,
         "low_disks": low_disks,
         "recovered_disks": recovered_disks,
-        "proactive_pushes": stuck_sent + approvals_sent + leaving_sent,
+        "proactive_pushes": proactive_total,
     }
 
 
@@ -1241,38 +1317,46 @@ async def check_quality_coach_once(
     cooldown_cutoff = now - timedelta(days=QUALITY_COACH_COOLDOWN_DAYS)
     history_cutoff_ts = (now - timedelta(days=30)).timestamp()
 
-    with Session(engine) as session:
+    def _load_coach_candidates(
+        session: Session,
+    ) -> tuple[list[tuple[int, str, str]], set[int], dict[str, str]]:
         user_rows = session.exec(
             select(User.id, User.username, User.tautulli_user_id).where(
                 User.tautulli_user_id != None
             )
         ).all()
-        candidate_users = [
+        candidates = [
             (uid, uname, str(tid))
             for uid, uname, tid in user_rows
             if uid is not None and tid
         ]
-        if not candidate_users:
-            return 0
+        if not candidates:
+            return [], set(), {}
 
-        candidate_ids = [uid for uid, _, _ in candidate_users]
-        subscribed_ids = set(
+        candidate_ids = [uid for uid, _, _ in candidates]
+        sub_ids = set(
             session.exec(
                 select(PushSubscription.user_id)
                 .where(col(PushSubscription.user_id).in_(candidate_ids))
                 .distinct()
             ).all()
         )
-        if not subscribed_ids:
-            return 0
+        if not sub_ids:
+            return candidates, set(), {}
 
-        kv_keys = [f"quality_coach:{uid}" for uid in subscribed_ids]
+        kv_keys = [f"quality_coach:{uid}" for uid in sub_ids]
         cooldown_rows = session.exec(
             select(WatchdogStateEntry.key, WatchdogStateEntry.value).where(
                 col(WatchdogStateEntry.key).in_(kv_keys)
             )
         ).all()
-        cooldown_by_key = {key: value for key, value in cooldown_rows}
+        return candidates, sub_ids, {key: value for key, value in cooldown_rows}
+
+    candidate_users, subscribed_ids, cooldown_by_key = await run_db(
+        _load_coach_candidates, session_factory=lambda: Session(engine)
+    )
+    if not candidate_users or not subscribed_ids:
+        return 0
 
     eligible: list[tuple[int, str, str, str]] = []
     for uid, uname, tid in candidate_users:
@@ -1342,7 +1426,7 @@ async def check_quality_coach_once(
     notified_keys = [val for val in outcome.values if isinstance(val, str)]
 
     if notified_keys:
-        _set_kv_many({key: now.isoformat() for key in notified_keys})
+        await asyncio.to_thread(_set_kv_many, {key: now.isoformat() for key in notified_keys})
     return len(notified_keys)
 
 
@@ -1399,27 +1483,41 @@ async def ensure_arr_searchable_tags_once(state: WatchdogState | None = None) ->
 async def throttle_loop() -> None:
     """Dedicated 60s background loop for Plex-aware qBit throttling and VPN LUID rebinding."""
     state = WatchdogState()
-    if THROTTLE_INITIAL_DELAY_SECONDS > 0:
-        await asyncio.sleep(THROTTLE_INITIAL_DELAY_SECONDS)
-    while True:
-        try:
-            await sync_plex_qbit_throttle(state)
-            await sync_qbit_vpn_interface(state)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            log.warning("Throttle/VPN loop iteration failed: %s", exc)
-        await asyncio.sleep(THROTTLE_POLL_SECONDS)
+
+    async def _tick() -> None:
+        results = await asyncio.gather(
+            sync_plex_qbit_throttle(state),
+            sync_qbit_vpn_interface(state),
+            return_exceptions=True,
+        )
+        for label, res in zip(("throttle", "vpn"), results, strict=True):
+            if isinstance(res, Exception):
+                log.warning("Throttle/VPN %s step failed: %s", label, res)
+
+    await run_forever(
+        "watchdog_throttle",
+        _tick,
+        interval=THROTTLE_POLL_SECONDS,
+        timeout=max(30.0, float(THROTTLE_POLL_SECONDS) * 2.0),
+        health=task_health,
+        initial_delay=THROTTLE_INITIAL_DELAY_SECONDS,
+    )
 
 
 async def housekeeping_loop() -> None:
     """Background housekeeping loop: 5m health/disk/backup alerts, 1h Arr tag sync & pruning, 24h quality coach."""
     state = WatchdogState()
-    load_persisted_state(state)
+    await asyncio.to_thread(load_persisted_state, state)
+    task_health.register(
+        "watchdog_housekeeping",
+        interval_s=WATCHDOG_INTERVAL_SECONDS,
+        timeout_s=max(60.0, float(WATCHDOG_INTERVAL_SECONDS)),
+    )
     boot = time.monotonic()
     next_health_at = boot + HEALTH_INITIAL_DELAY_SECONDS
     next_tag_sync_at = boot + ARR_TAG_SYNC_INITIAL_DELAY_SECONDS
     next_coach_at = boot + QUALITY_COACH_INITIAL_DELAY_SECONDS
+    failures = 0
 
     while True:
         next_due = min(next_health_at, next_tag_sync_at, next_coach_at)
@@ -1429,33 +1527,48 @@ async def housekeeping_loop() -> None:
 
         now = time.monotonic()
         if now >= next_health_at:
+            step_errors: list[str] = []
             try:
-                await watchdog_check_once(state)
+                async with asyncio.timeout(max(60.0, float(WATCHDOG_INTERVAL_SECONDS))):
+                    try:
+                        await watchdog_check_once(state)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        sanitized = sanitize_error_message(exc)
+                        step_errors.append(f"health: {sanitized}")
+                        log.warning("Watchdog health pass failed: %s", sanitized)
+
+                    try:
+                        await check_backup_freshness(state)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        sanitized = sanitize_error_message(exc)
+                        step_errors.append(f"backup: {sanitized}")
+                        log.warning("Watchdog backup freshness pass failed: %s", sanitized)
+
+                    try:
+                        await asyncio.to_thread(save_persisted_state, state)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        sanitized = sanitize_error_message(exc)
+                        step_errors.append(f"persist: {sanitized}")
+                        log.warning("Watchdog state persistence failed: %s", sanitized)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
-                log.warning("Watchdog health pass failed: %s", sanitize_error_message(exc))
+                sanitized = sanitize_error_message(exc)
+                step_errors.append(sanitized)
+                log.warning("Watchdog health/backup pass failed: %s", sanitized)
 
-            try:
-                await check_backup_freshness(state)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                log.warning(
-                    "Watchdog backup freshness pass failed: %s",
-                    sanitize_error_message(exc),
-                )
-
-            try:
-                save_persisted_state(state)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                log.warning(
-                    "Watchdog state persistence failed: %s",
-                    sanitize_error_message(exc),
-                )
-
+            if step_errors:
+                failures += 1
+                task_health.failed("watchdog_housekeeping", failures, "; ".join(step_errors))
+            else:
+                failures = 0
+                task_health.ok("watchdog_housekeeping")
             next_health_at = time.monotonic() + WATCHDOG_INTERVAL_SECONDS
 
         now = time.monotonic()

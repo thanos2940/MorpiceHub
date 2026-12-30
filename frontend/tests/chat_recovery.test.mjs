@@ -186,7 +186,10 @@ describe("chat stream EOF detection and cooldown helpers", () => {
 
   it("parses cooldown seconds and formats EN and EL countdown durations", () => {
     assert.equal(isCooldownErrorCode("rate_limited:90"), true);
+    assert.equal(isCooldownErrorCode("rate_limited:0"), false);
+    assert.equal(isCooldownErrorCode("rate_limited"), false);
     assert.equal(isCooldownErrorCode("assistant_unavailable:30"), true);
+    assert.equal(isCooldownErrorCode("assistant_unavailable:0"), false);
     assert.equal(isCooldownErrorCode("assistant_unreachable"), false);
 
     assert.equal(parseCooldownSeconds("rate_limited:90"), 90);

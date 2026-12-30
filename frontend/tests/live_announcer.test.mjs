@@ -661,15 +661,18 @@ describe("Root LiveAnnouncer provider & status surfaces", () => {
           1,
         );
 
-        // Transition to mid-session 401 -> announces sessionExpired assertively
+        // Transition to mid-session 401 -> lazy-loads SessionExpiredBanner and announces sessionExpired assertively
         mode = "401";
         await act(async () => {
           await observedAuth.refresh();
           await flushMicrotasks();
         });
-        await act(async () => {
-          await delay(10);
-        });
+        for (let attempt = 0; attempt < 20 && assertiveNode.textContent === ""; attempt += 1) {
+          await act(async () => {
+            await delay(25);
+            await flushMicrotasks();
+          });
+        }
         assert.equal(assertiveNode.textContent, i18nMod.en.common.sessionExpiredBanner);
 
         // Still only the 2 root live regions exist (no duplicate role/aria-live on StatusBannerCard)
