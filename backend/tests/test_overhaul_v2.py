@@ -577,6 +577,7 @@ async def test_run_turn_multimodal_image_failover_round_0_and_round_1(
     assert img_parts_0[0]["data"] == img_b64
     assert any(e.get("type") == "text" and "error code" in e.get("text", "") for e in events0)
     respx.clear()
+    loop_module.gemini.clear_rate_limit_cooldowns()
 
     # Round 1 failover after tool execution with attached image
     async def fake_check_media(ctx, **kwargs):

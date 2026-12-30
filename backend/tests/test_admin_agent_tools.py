@@ -398,15 +398,27 @@ async def test_prepare_admin_review_pulsarr_approval_guards_and_paths(
     assert prep_reject["confirmation"]["title"] == "The Bear"
     assert prep_reject["confirmation"]["requester"] == "7"
 
-    # Lookup raises IntegrationError -> still prepares fallback title
+    # Missing approval ID -> fails closed without fabricating a confirmation card
+    prep_missing = await prepare_admin_review_pulsarr_approval(
+        ToolContext(user=owner, session=db), "99999", "approve"
+    )
+    assert "confirmation" not in prep_missing
+    assert prep_missing["ok"] is False
+    assert prep_missing["retryable"] is False
+    assert "99999" in prep_missing["error"]
+
+    # Lookup raises IntegrationError -> fails closed without fabricating a confirmation card
     async def fail_lookup():
         raise IntegrationError("pulsarr", "timeout")
 
     monkeypatch.setattr(handlers.pulsarr, "get_all_pending_approvals", fail_lookup)
-    prep_fallback = await prepare_admin_review_pulsarr_approval(
+    prep_failed = await prepare_admin_review_pulsarr_approval(
         ToolContext(user=owner, session=db), "77", "approve"
     )
-    assert prep_fallback["confirmation"]["title"] == "Request #77"
+    assert "confirmation" not in prep_failed
+    assert prep_failed["ok"] is False
+    assert prep_failed["retryable"] is True
+    assert "error" in prep_failed
 
 
 @pytest.mark.asyncio
