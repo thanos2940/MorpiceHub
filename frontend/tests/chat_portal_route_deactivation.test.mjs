@@ -58,7 +58,7 @@ test("useModalDialog falls back to #main-content when restore target sits inside
 
   assert.match(
     modalSrc,
-    /const restoreTarget = restoreFocusRef\.current;\s*const canRestore =\s*Boolean\(restoreTarget\?\.isConnected\) &&\s*!restoreTarget\?\.closest\?\.\("\[inert\], \[hidden\]"\);/,
+    /restoreFocusRef\.current\?\.isConnected &&\s*!restoreFocusRef\.current\.closest\?\.\("\[inert\], \[hidden\]"\)/,
     "useModalDialog must avoid restoring focus to an element inside an [inert] or [hidden] subtree",
   );
 });

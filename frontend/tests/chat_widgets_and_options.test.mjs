@@ -24,6 +24,10 @@ const chatMediaStatusWidgetsSrc = fs.readFileSync(
   path.resolve(__dirname, "../src/components/chat/ChatMediaStatusWidgets.tsx"),
   "utf8",
 );
+const chatListWidgetsSrc = fs.readFileSync(
+  path.resolve(__dirname, "../src/components/chat/ChatListWidgets.tsx"),
+  "utf8",
+);
 
 // Load the TS sources through Vite so plain `node --test` can run this file.
 const server = await createServer({
@@ -631,10 +635,10 @@ test("MediaStatusWidget and DownloadsWidget wrap download ETA and speed metadata
 });
 
 test("PlaybackWidget stacks status badge below title on mobile and wraps long badges in EN and EL", async () => {
-  const playbackStart = chatWidgetsSrc.indexOf("function PlaybackWidget(");
-  const playbackEnd = chatWidgetsSrc.indexOf("function SubtitlesStatusWidget(");
+  const playbackStart = chatListWidgetsSrc.indexOf("export function PlaybackWidget(");
+  const playbackEnd = chatListWidgetsSrc.indexOf("export function WhatsNewWidget(");
   assert.ok(playbackStart !== -1 && playbackEnd > playbackStart, "PlaybackWidget block must exist");
-  const playbackSrc = chatWidgetsSrc.slice(playbackStart, playbackEnd);
+  const playbackSrc = chatListWidgetsSrc.slice(playbackStart, playbackEnd);
 
   assert.match(
     playbackSrc,
