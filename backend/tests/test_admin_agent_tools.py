@@ -411,26 +411,30 @@ async def test_prepare_admin_review_pulsarr_approval_guards_and_paths(
     assert prep_untitled["confirmation"]["media_type"] == "movie"
     assert prep_untitled["confirmation"]["requester"] == "maria"
 
-    # Unmatched request ID fails closed in EN and EL without a confirmation card
+    # Unmatched request ID fails closed in EN and EL without fabricating a confirmation card
     monkeypatch.setattr(handlers.pulsarr, "get_all_pending_approvals", fake_pending)
     monkeypatch.setattr(handlers.pulsarr, "get_approval_requests", fake_all)
     owner.locale = "en"
     not_found_en = await prepare_admin_review_pulsarr_approval(
-        ToolContext(user=owner, session=db), "404", "approve"
+        ToolContext(user=owner, session=db), "99999", "approve"
     )
     assert "confirmation" not in not_found_en
-    assert "404" in not_found_en["error"]
-    assert "not found" in not_found_en["error"].lower()
+    assert not_found_en["ok"] is False
+    assert not_found_en["retryable"] is False
+    assert "99999" in not_found_en["error"]
+    assert "no approval request found" in not_found_en["error"].lower()
 
     owner.locale = "el"
     not_found_el = await prepare_admin_review_pulsarr_approval(
-        ToolContext(user=owner, session=db), "404", "approve"
+        ToolContext(user=owner, session=db), "99999", "approve"
     )
     assert "confirmation" not in not_found_el
-    assert "404" in not_found_el["error"]
-    assert "δεν βρέθηκε" in not_found_el["error"]
+    assert not_found_el["ok"] is False
+    assert not_found_el["retryable"] is False
+    assert "99999" in not_found_el["error"]
+    assert "Δεν βρέθηκε" in not_found_el["error"]
 
-    # Lookup raises IntegrationError -> fails closed in EN and EL without a confirmation card
+    # Lookup raises IntegrationError -> fails closed in EN and EL without fabricating a confirmation card
     async def fail_lookup():
         raise IntegrationError("pulsarr", "timeout")
 
@@ -440,16 +444,20 @@ async def test_prepare_admin_review_pulsarr_approval_guards_and_paths(
         ToolContext(user=owner, session=db), "77", "approve"
     )
     assert "confirmation" not in err_en
-    assert "Could not load Pulsarr approvals" in err_en["error"]
+    assert err_en["ok"] is False
+    assert err_en["retryable"] is True
+    assert "Could not load approval requests from Pulsarr" in err_en["error"]
 
     owner.locale = "el"
     err_el = await prepare_admin_review_pulsarr_approval(
         ToolContext(user=owner, session=db), "77", "approve"
     )
     assert "confirmation" not in err_el
-    assert "Αδυναμία φόρτωσης αιτημάτων έγκρισης Pulsarr" in err_el["error"]
+    assert err_el["ok"] is False
+    assert err_el["retryable"] is True
+    assert "Pulsarr" in err_el["error"]
 
-    # Pending lookup misses and secondary lookup raises IntegrationError -> returns lookup error
+    # Pending lookup misses and secondary lookup raises IntegrationError -> returns retryable lookup error
     monkeypatch.setattr(handlers.pulsarr, "get_all_pending_approvals", fake_pending)
     monkeypatch.setattr(handlers.pulsarr, "get_approval_requests", fail_lookup)
     owner.locale = "en"
@@ -457,8 +465,10 @@ async def test_prepare_admin_review_pulsarr_approval_guards_and_paths(
         ToolContext(user=owner, session=db), "77", "approve"
     )
     assert "confirmation" not in err_secondary
-    assert "Could not load Pulsarr approvals" in err_secondary["error"]
-    assert "not found" not in err_secondary["error"].lower()
+    assert err_secondary["ok"] is False
+    assert err_secondary["retryable"] is True
+    assert "Could not load approval requests from Pulsarr" in err_secondary["error"]
+    assert "no approval request found" not in err_secondary["error"].lower()
 
 
 @pytest.mark.asyncio

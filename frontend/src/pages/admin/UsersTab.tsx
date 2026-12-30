@@ -3,10 +3,14 @@ import { useTranslation } from "react-i18next";
 
 import { api, type AdminUser, type PlexLibrarySection } from "../../api";
 import { CheckIcon, SendIcon, Spinner, XIcon } from "../../components/Icons";
+import { InlineErrorBanner } from "../../components/InlineErrorBanner";
 import { Switch } from "../../components/Switch";
 import type { ToastData } from "../../components/Toast";
+import type { OfflineActionGuard } from "../../hooks/useOfflineActionGuard";
+import { usePerKeyBusy } from "./adminFormatters";
 import { resolveAdminError, type ResolvedAdminError } from "../../utils/adminLocalization";
 import { formatDateOnly } from "./adminFormatters";
+import { guardedActionProps } from "./adminFormatters";
 
 export interface UsersTabProps {
   users: AdminUser[];
@@ -16,6 +20,7 @@ export interface UsersTabProps {
   retryingLibraries: boolean;
   emailConfigured: boolean;
   lang: "el" | "en";
+  offlineGuard?: OfflineActionGuard;
   onToggleLibrary: (id: number) => void;
   onRetryLibraries: () => void;
   onUserUpdated: (user: AdminUser) => void;
@@ -30,43 +35,42 @@ export default function UsersTab({
   retryingLibraries,
   emailConfigured,
   lang,
+  offlineGuard,
   onToggleLibrary,
   onRetryLibraries,
   onUserUpdated,
   onToast,
 }: UsersTabProps) {
   const { t } = useTranslation();
-  const [updatingUserId, setUpdatingUserId] = useState<number | null>(null);
+  const { isBusy, runWithKey } = usePerKeyBusy();
 
   const handleToggleCanRequest = useCallback(
-    async (target: AdminUser, next: boolean) => {
-      setUpdatingUserId(target.id);
-      onToast(null);
-      try {
-        const res = await api.updateAdminUser(target.id, { can_request: next });
-        onUserUpdated(res.user);
-        onToast({
-          id: `user-${Date.now()}-${target.id}`,
-          type: "success",
-          title: target.username,
-          message: next
-            ? t("admin.ops.canRequestEnabled")
-            : t("admin.ops.canRequestDisabled"),
-        });
-      } catch (err) {
-        const resolved = resolveAdminError(err, t, t("admin.ops.userUpdateFailed"));
-        onToast({
-          id: `user-err-${Date.now()}-${target.id}`,
-          type: "error",
-          title: t("common.error"),
-          message: resolved.message,
-          diagnostic: resolved.diagnostic,
-        });
-      } finally {
-        setUpdatingUserId(null);
-      }
-    },
-    [t, onUserUpdated, onToast],
+    (target: AdminUser, next: boolean) =>
+      runWithKey(target.id, async () => {
+        onToast(null);
+        try {
+          const res = await api.updateAdminUser(target.id, { can_request: next });
+          onUserUpdated(res.user);
+          onToast({
+            id: `user-${Date.now()}-${target.id}`,
+            type: "success",
+            title: target.username,
+            message: next
+              ? t("admin.ops.canRequestEnabled")
+              : t("admin.ops.canRequestDisabled"),
+          });
+        } catch (err) {
+          const resolved = resolveAdminError(err, t, t("admin.ops.userUpdateFailed"));
+          onToast({
+            id: `user-err-${Date.now()}-${target.id}`,
+            type: "error",
+            title: t("common.error"),
+            message: resolved.message,
+            diagnostic: resolved.diagnostic,
+          });
+        }
+      }),
+    [t, runWithKey, onUserUpdated, onToast],
   );
 
   return (
@@ -78,6 +82,7 @@ export default function UsersTab({
         retryingLibraries={retryingLibraries}
         emailConfigured={emailConfigured}
         lang={lang}
+        offlineGuard={offlineGuard}
         onToggleLibrary={onToggleLibrary}
         onRetryLibraries={onRetryLibraries}
       />
@@ -88,7 +93,8 @@ export default function UsersTab({
             key={item.id}
             item={item}
             lang={lang}
-            updating={updatingUserId === item.id}
+            updating={isBusy(item.id)}
+            offline={offlineGuard?.offline ?? false}
             onToggleCanRequest={handleToggleCanRequest}
           />
         ))}
@@ -104,6 +110,7 @@ const UserInviteForm = memo(function UserInviteForm({
   retryingLibraries,
   emailConfigured,
   lang,
+  offlineGuard,
   onToggleLibrary,
   onRetryLibraries,
 }: {
@@ -113,6 +120,7 @@ const UserInviteForm = memo(function UserInviteForm({
   retryingLibraries: boolean;
   emailConfigured: boolean;
   lang: "el" | "en";
+  offlineGuard?: OfflineActionGuard;
   onToggleLibrary: (id: number) => void;
   onRetryLibraries: () => void;
 }) {
@@ -235,22 +243,11 @@ const UserInviteForm = memo(function UserInviteForm({
               {t("admin.invite.librariesLabel")}
             </p>
             {librariesError && (
-              <div
-                role="alert"
-                className="flex items-center justify-between gap-2.5 rounded-[12px] border border-warning/25 bg-warning/[0.1] px-3 py-2"
-              >
-                <span className="min-w-0 break-words text-footnote text-warning">
-                  {librariesError.message}
-                </span>
-                <button
-                  type="button"
-                  disabled={retryingLibraries}
-                  onClick={onRetryLibraries}
-                  className="hit-44 inline-flex shrink-0 items-center justify-center rounded-[8px] border border-warning/60 px-2.5 py-1 text-caption font-medium text-warning transition-colors hover:bg-warning/15 active:bg-warning/20 disabled:pointer-events-none disabled:opacity-50"
-                >
-                  {retryingLibraries ? <Spinner className="h-3.5 w-3.5" /> : t("common.retry")}
-                </button>
-              </div>
+              <InlineErrorBanner
+                message={librariesError.message}
+                onRetry={onRetryLibraries}
+                retrying={retryingLibraries}
+              />
             )}
             {libraries.length > 0 && (
               <div className={`flex flex-wrap gap-2${librariesError ? " mt-2" : ""}`}>
@@ -335,7 +332,7 @@ const UserInviteForm = memo(function UserInviteForm({
         <div className="flex flex-wrap items-center gap-3 pt-1">
           <button
             type="submit"
-            disabled={inviting || !inviteIdentifier.trim()}
+            {...guardedActionProps(offlineGuard, inviting || !inviteIdentifier.trim())}
             className="btn btn-sm btn-filled gap-1.5"
           >
             {inviting ? (
@@ -353,7 +350,7 @@ const UserInviteForm = memo(function UserInviteForm({
               inviteIdentifier.trim().includes("@")) && (
               <button
                 type="button"
-                disabled={inviting}
+                {...guardedActionProps(offlineGuard, inviting)}
                 onClick={() => void submitInvite("emailOnly")}
                 className="btn btn-sm btn-gray"
               >
@@ -370,11 +367,13 @@ const UserRow = memo(function UserRow({
   item,
   lang,
   updating,
+  offline,
   onToggleCanRequest,
 }: {
   item: AdminUser;
   lang: "el" | "en";
   updating: boolean;
+  offline: boolean;
   onToggleCanRequest: (target: AdminUser, next: boolean) => void;
 }) {
   const { t } = useTranslation();
@@ -428,7 +427,7 @@ const UserRow = memo(function UserRow({
         </span>
         <Switch
           checked={item.can_request}
-          disabled={updating || item.role === "admin"}
+          disabled={updating || offline || item.role === "admin"}
           onChange={(next) => void onToggleCanRequest(item, next)}
           label={`${t("admin.ops.canRequestLabel")} — ${item.username}`}
         />
