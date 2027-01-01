@@ -1275,6 +1275,18 @@ function isDegradedErrorPayload(path: string, data: unknown): boolean {
       }
     }
   }
+  if (
+    pathname === "/admin/overview" &&
+    record.services &&
+    typeof record.services === "object" &&
+    !Array.isArray(record.services) &&
+    isDegradedErrorPayload("/status/integrations", record.services)
+  ) {
+    return true;
+  }
+  if (pathname === "/admin/quotas" && record.maintenance === true) {
+    return true;
+  }
   if (hasNonEmptyRecord(record.degraded)) {
     return true;
   }
@@ -1300,6 +1312,23 @@ function isDegradedErrorPayload(path: string, data: unknown): boolean {
   return false;
 }
 
+function evictDegradedCacheEntry(cacheKey: string, data: unknown): void {
+  responseCache.delete(cacheKey);
+  const queryIndex = cacheKey.indexOf("?");
+  const pathname = queryIndex === -1 ? cacheKey : cacheKey.slice(0, queryIndex);
+  if (pathname === "/admin/overview" && data && typeof data === "object" && !Array.isArray(data)) {
+    const services = (data as Record<string, unknown>).services;
+    if (
+      services &&
+      typeof services === "object" &&
+      !Array.isArray(services) &&
+      isDegradedErrorPayload("/status/integrations", services)
+    ) {
+      responseCache.delete("/status/integrations");
+    }
+  }
+}
+
 /**
  * Directly update a cached GET entry and notify subscribers.
  * Used e.g. to clear `/subtitles/unseen` to `{ unseen: 0 }` when visiting `/subtitles`.
@@ -1308,7 +1337,7 @@ export function setApiCache<T>(path: string, data: T): void {
   const policy = getCachePolicy(path);
   if (!policy) return;
   if (isDegradedErrorPayload(path, data)) {
-    responseCache.delete(path);
+    evictDegradedCacheEntry(path, data);
     return;
   }
   writeCacheEntry(path, data, policy);
@@ -1951,7 +1980,7 @@ function fetchAndCache<T>(
         let changed = true;
         if (policy) {
           if (degraded) {
-            responseCache.delete(cacheKey);
+            evictDegradedCacheEntry(cacheKey, data);
             changed = false;
           } else {
             const written = writeCacheEntry(cacheKey, data, policy, fingerprint);
@@ -1980,7 +2009,7 @@ function fetchAndCache<T>(
       let changed = true;
       if (policy) {
         if (degraded) {
-          responseCache.delete(cacheKey);
+          evictDegradedCacheEntry(cacheKey, data);
           changed = false;
         } else {
           const written = writeCacheEntry(cacheKey, data, policy);
