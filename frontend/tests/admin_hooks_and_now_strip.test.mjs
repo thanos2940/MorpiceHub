@@ -5,11 +5,6 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import {
-  UNSAFE_LocationContext,
-  UNSAFE_NavigationContext,
-  UNSAFE_RouteContext,
-} from "react-router-dom";
 import { StaticRouter } from "react-router-dom/server.js";
 import { createServer } from "vite";
 
@@ -322,6 +317,8 @@ describe("StreamsTab health hero", () => {
   it("announces transitions once, stays silent on polls, and leaves outages to role=alert", async () => {
     const { default: StreamsTab } = await load("pages/admin/StreamsTab.tsx");
     const { LiveAnnouncerProvider } = await load("components/LiveAnnouncer.tsx");
+    const { UNSAFE_NavigationContext, UNSAFE_LocationContext, UNSAFE_RouteContext } =
+      await import("react-router-dom");
     // Drive the component directly: contexts are read through _currentValue.
     const spoken = [];
     const announcer = { announce: (text) => spoken.push(text) };

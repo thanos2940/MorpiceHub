@@ -94,8 +94,10 @@ async def test_radarr_put_failure_reports_monitored_false_and_warning(
     assert resp.status_code == 200
     data = resp.json()
     assert data["monitored"] is False
-    assert data.get("warning")
-    assert data.get("diagnostic")
+    assert data.get("warning_code") == "monitored_state_update_failed"
+    assert "warning" not in data
+    assert "diagnostic" not in data
+    assert "Radarr DB locked" not in data["message"]
 
 
 @pytest.mark.asyncio
@@ -152,8 +154,10 @@ async def test_sonarr_series_put_failure_reports_monitored_false(
     assert resp.status_code == 200
     data = resp.json()
     assert data["monitored"] is False
-    assert data.get("warning")
-    assert data.get("diagnostic")
+    assert data.get("warning_code") == "monitored_state_update_failed"
+    assert "warning" not in data
+    assert "diagnostic" not in data
+    assert "Sonarr write failure" not in data["message"]
 
 
 @pytest.mark.asyncio

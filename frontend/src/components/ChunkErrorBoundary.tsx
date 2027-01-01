@@ -116,7 +116,13 @@ function ChunkErrorOverlayDialog({
   if (typeof document === "undefined") return null;
 
   return createPortal(
-    <div className="pointer-events-none fixed inset-x-0 bottom-0 z-[75] flex justify-center px-4 pb-[calc(max(var(--tabbar-space),var(--safe-bottom))_+_16px)] pt-4">
+    <div className="fixed inset-0 z-[75] flex items-end justify-center px-4 pb-[calc(max(var(--tabbar-space),var(--safe-bottom))_+_16px)] pt-4">
+      {/* #root is inert behind this card, so dim it rather than leave it looking usable. */}
+      <div
+        aria-hidden="true"
+        className="absolute inset-0 animate-fade-in bg-black/55"
+        onClick={onDismiss}
+      />
       <div
         ref={panelRef}
         role="alertdialog"
@@ -124,7 +130,7 @@ function ChunkErrorOverlayDialog({
         aria-labelledby={titleId}
         aria-describedby={descId}
         tabIndex={-1}
-        className="material-thick pointer-events-auto w-full max-w-md rounded-card p-4 shadow-[0_16px_40px_-12px_rgb(0_0_0/0.75)] ring-1 ring-inset ring-white/[0.1] outline-none"
+        className="material-thick relative w-full max-w-md rounded-card p-4 shadow-[0_16px_40px_-12px_rgb(0_0_0/0.75)] ring-1 ring-inset ring-white/[0.1] outline-none"
       >
         <div className="flex items-start gap-3">
           <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-warning/[0.12] text-warning">

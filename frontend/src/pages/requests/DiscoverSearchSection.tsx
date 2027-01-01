@@ -11,7 +11,7 @@ import {
 } from "../../components/Icons";
 import { EmptyState } from "../../components/EmptyState";
 import { Poster } from "../../components/Poster";
-import { ServiceStatusNotice } from "../../components/ServiceStatusNotice";
+import { ServiceStatusNotice, resolveStatusBanner } from "../../components/ServiceStatusNotice";
 import { SearchRowsSkeleton } from "../../components/MediaSkeletons";
 import { haptic } from "../../utils/haptics";
 import {
@@ -19,9 +19,11 @@ import {
   buildDiscoverStatusIndex,
   matchDiscoverCandidateStatus,
   normalizeRequestMediaType,
+  resolveDiscoverCandidateStatus,
   type DiscoverRequestStatus,
   type RequestItemWithKey,
   type RequestedSessionEntry,
+  type RequestedSessionOutcome,
 } from "../Requests";
 
 export type DiscoverSearchType = "all" | "movie" | "show";
@@ -36,6 +38,7 @@ export interface DiscoverSearchSectionProps {
   committedQuery: string;
   candidates: RequestSearchCandidate[];
   visibleRequests: RequestItemWithKey[];
+  watchlistHeldItems?: RequestItemWithKey[];
   requestingKeys: Record<string, boolean>;
   requestedKeys: Record<string, RequestedSessionEntry>;
   hiddenWatchlistKeys: ReadonlySet<string>;
@@ -49,25 +52,36 @@ const DiscoverCandidateRow = memo(function DiscoverCandidateRow({
   candidate,
   existingStatus,
   isRequesting,
-  isSessionRequested,
+  sessionOutcome,
   canRequest = true,
   onRequest,
 }: {
   candidate: RequestSearchCandidate;
   existingStatus: DiscoverRequestStatus | null;
   isRequesting: boolean;
-  isSessionRequested: boolean;
+  sessionOutcome: RequestedSessionOutcome | null;
   canRequest?: boolean;
   onRequest: (candidate: RequestSearchCandidate) => void;
 }) {
   const { t } = useTranslation();
-  const isRequested = Boolean(existingStatus || isSessionRequested);
+  const effectiveStatus: DiscoverRequestStatus | null =
+    sessionOutcome === "quota_exceeded" && (!existingStatus || existingStatus === "queued")
+      ? "held"
+      : existingStatus ?? (sessionOutcome === "already_available" ? "completed" : null);
+  const isSessionRequested = !effectiveStatus && sessionOutcome === "watchlist_submitted";
+  const isRequested = Boolean(effectiveStatus || isSessionRequested);
   const isDisabledByPermission = !canRequest && !isRequested;
   const mediaTypeLabel =
     normalizeRequestMediaType(candidate.media_type) === "movie"
       ? t("subtitles.movie")
       : t("subtitles.show");
-  const badgeConfig = existingStatus ? DISCOVER_STATUS_BADGE[existingStatus] : null;
+  const badgeConfig = effectiveStatus ? DISCOVER_STATUS_BADGE[effectiveStatus] : null;
+  const badgeLabel =
+    effectiveStatus === "held" && candidate.held_reason === "pending_approval"
+      ? t("requests.heldPendingApprovalTag")
+      : badgeConfig
+        ? t(badgeConfig.labelKey)
+        : "";
   const statusToneClass = badgeConfig
     ? badgeConfig.toneClass
     : isSessionRequested
@@ -126,7 +140,7 @@ const DiscoverCandidateRow = memo(function DiscoverCandidateRow({
               ) : (
                 <ClockIcon className="h-4 w-4 [stroke-width:2.2]" />
               )}
-              <span>{t(badgeConfig.labelKey)}</span>
+              <span>{badgeLabel}</span>
             </>
           ) : isSessionRequested ? (
             <>
@@ -144,6 +158,8 @@ const DiscoverCandidateRow = memo(function DiscoverCandidateRow({
   );
 });
 
+const EMPTY_HELD_ITEMS: RequestItemWithKey[] = [];
+
 export default function DiscoverSearchSection({
   searchType,
   onSearchTypeChange,
@@ -154,6 +170,7 @@ export default function DiscoverSearchSection({
   committedQuery,
   candidates,
   visibleRequests,
+  watchlistHeldItems = EMPTY_HELD_ITEMS,
   requestingKeys,
   requestedKeys,
   hiddenWatchlistKeys,
@@ -165,13 +182,29 @@ export default function DiscoverSearchSection({
   const { t } = useTranslation();
 
   const discoverStatusIndex = useMemo(
-    () => buildDiscoverStatusIndex(visibleRequests),
-    [visibleRequests],
+    () =>
+      buildDiscoverStatusIndex(
+        watchlistHeldItems.length > 0
+          ? [...visibleRequests, ...watchlistHeldItems]
+          : visibleRequests,
+        hiddenWatchlistKeys,
+      ),
+    [visibleRequests, watchlistHeldItems, hiddenWatchlistKeys],
   );
   const candidateStatuses = useMemo(
-    () => candidates.map((c) => matchDiscoverCandidateStatus(c, discoverStatusIndex)),
-    [candidates, discoverStatusIndex],
+    () =>
+      candidates.map((c) => {
+        const clientStatus = matchDiscoverCandidateStatus(c, discoverStatusIndex);
+        return resolveDiscoverCandidateStatus(c, clientStatus, hiddenWatchlistKeys);
+      }),
+    [candidates, discoverStatusIndex, hiddenWatchlistKeys],
   );
+  const searchBanner = resolveStatusBanner({
+    hasError: searchError,
+    errorMessage: t("requests.searchFailed"),
+    hasMaintenance: searchMaintenance,
+    maintenanceMessage: t("requests.searchMaintenanceBlurb"),
+  });
 
   return (
     /* Search results replace the list while a query is typed, as in any
@@ -206,20 +239,12 @@ export default function DiscoverSearchSection({
 
       {candidates.length > 0 ? (
         <div className="space-y-3">
-          {searchMaintenance && (
+          {searchBanner && (
             <ServiceStatusNotice
-              kind="maintenance"
+              kind={searchBanner.kind}
               variant="banner"
-              message={t("requests.searchMaintenanceBlurb")}
-              onRetry={onRetrySearch}
-              retrying={searching}
-            />
-          )}
-          {searchError && (
-            <ServiceStatusNotice
-              kind="degraded"
-              variant="banner"
-              message={t("requests.searchFailed")}
+              message={searchBanner.message}
+              submessage={searchBanner.submessage}
               onRetry={onRetrySearch}
               retrying={searching}
             />
@@ -235,8 +260,10 @@ export default function DiscoverSearchSection({
                 candidate={c}
                 existingStatus={candidateStatuses[idx] ?? null}
                 isRequesting={Boolean(requestingKeys[c.rating_key])}
-                isSessionRequested={
-                  Boolean(requestedKeys[c.rating_key]) && !hiddenWatchlistKeys.has(c.rating_key)
+                sessionOutcome={
+                  !hiddenWatchlistKeys.has(c.rating_key) && requestedKeys[c.rating_key]
+                    ? requestedKeys[c.rating_key].outcome ?? "watchlist_submitted"
+                    : null
                 }
                 canRequest={canRequest}
                 onRequest={onRequest}
@@ -261,28 +288,19 @@ export default function DiscoverSearchSection({
             }
           />
         ) : searchError ? (
-          <div role="alert" className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
-            <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
-              <AlertIcon className="h-6 w-6" />
-            </span>
-            <p className="mt-3 text-body font-semibold text-label">{t("requests.searchFailed")}</p>
-            <div className="mt-4 flex flex-wrap items-center justify-center gap-x-2 gap-y-3">
-              <button
-                type="button"
-                onClick={onRetrySearch}
-                className="btn btn-sm btn-gray"
-              >
-                {t("common.retry")}
-              </button>
-              <button
-                type="button"
-                onClick={onClearSearch}
-                className="btn btn-sm btn-plain"
-              >
+          <ServiceStatusNotice
+            kind="error"
+            variant="empty"
+            framed
+            message={t("requests.searchFailed")}
+            onRetry={onRetrySearch}
+            retrying={searching}
+            secondaryAction={
+              <button type="button" onClick={onClearSearch} className="btn btn-plain">
                 {t("requests.clearSearch")}
               </button>
-            </div>
-          </div>
+            }
+          />
         ) : (
           <EmptyState
             framed

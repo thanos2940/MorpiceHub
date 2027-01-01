@@ -93,7 +93,7 @@ test("index.css tops up .btn-sm::after to 44px without vertical bleed on tall va
   );
 });
 
-test("all six wrapping plain .btn-sm containers enforce gap-x-2 gap-y-3 (12px vertical row gap)", () => {
+test("all five wrapping plain .btn-sm containers enforce gap-x-2 gap-y-3 (12px vertical row gap)", () => {
   const cases = [
     {
       file: "components/chat/ChatMediaStatusWidgets.tsx",
@@ -122,12 +122,6 @@ test("all six wrapping plain .btn-sm containers enforce gap-x-2 gap-y-3 (12px ve
       label: "LeavingSoonTab rescue/watch row",
       pattern:
         /<div className="([^"]+)">\s*<button\s+type="button"\s+disabled=\{rescuing \|\| offline\}/,
-    },
-    {
-      file: "pages/requests/DiscoverSearchSection.tsx",
-      label: "DiscoverSearchSection retry/clear row",
-      pattern:
-        /<div className="([^"]+)">\s*<button\s+type="button"\s+onClick=\{onRetrySearch\}/,
     },
   ];
 
