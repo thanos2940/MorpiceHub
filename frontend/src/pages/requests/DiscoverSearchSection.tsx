@@ -11,7 +11,7 @@ import {
 } from "../../components/Icons";
 import { EmptyState } from "../../components/EmptyState";
 import { Poster } from "../../components/Poster";
-import { ServiceStatusNotice } from "../../components/ServiceStatusNotice";
+import { ServiceStatusNotice, resolveStatusBanner } from "../../components/ServiceStatusNotice";
 import { SearchRowsSkeleton } from "../../components/MediaSkeletons";
 import { haptic } from "../../utils/haptics";
 import {
@@ -199,6 +199,12 @@ export default function DiscoverSearchSection({
       }),
     [candidates, discoverStatusIndex, hiddenWatchlistKeys],
   );
+  const searchBanner = resolveStatusBanner({
+    hasError: searchError,
+    errorMessage: t("requests.searchFailed"),
+    hasMaintenance: searchMaintenance,
+    maintenanceMessage: t("requests.searchMaintenanceBlurb"),
+  });
 
   return (
     /* Search results replace the list while a query is typed, as in any
@@ -233,20 +239,12 @@ export default function DiscoverSearchSection({
 
       {candidates.length > 0 ? (
         <div className="space-y-3">
-          {searchMaintenance && (
+          {searchBanner && (
             <ServiceStatusNotice
-              kind="maintenance"
+              kind={searchBanner.kind}
               variant="banner"
-              message={t("requests.searchMaintenanceBlurb")}
-              onRetry={onRetrySearch}
-              retrying={searching}
-            />
-          )}
-          {searchError && (
-            <ServiceStatusNotice
-              kind="degraded"
-              variant="banner"
-              message={t("requests.searchFailed")}
+              message={searchBanner.message}
+              submessage={searchBanner.submessage}
               onRetry={onRetrySearch}
               retrying={searching}
             />
@@ -290,28 +288,19 @@ export default function DiscoverSearchSection({
             }
           />
         ) : searchError ? (
-          <div role="alert" className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
-            <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
-              <AlertIcon className="h-6 w-6" />
-            </span>
-            <p className="mt-3 text-body font-semibold text-label">{t("requests.searchFailed")}</p>
-            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-              <button
-                type="button"
-                onClick={onRetrySearch}
-                className="btn btn-sm btn-gray"
-              >
-                {t("common.retry")}
-              </button>
-              <button
-                type="button"
-                onClick={onClearSearch}
-                className="btn btn-sm btn-plain"
-              >
+          <ServiceStatusNotice
+            kind="error"
+            variant="empty"
+            framed
+            message={t("requests.searchFailed")}
+            onRetry={onRetrySearch}
+            retrying={searching}
+            secondaryAction={
+              <button type="button" onClick={onClearSearch} className="btn btn-plain">
                 {t("requests.clearSearch")}
               </button>
-            </div>
-          </div>
+            }
+          />
         ) : (
           <EmptyState
             framed

@@ -1978,6 +1978,7 @@ export default function RequestsPage() {
     const force = forceOrSignal === true;
     const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
     const seq = ++requestsSeqRef.current;
+    if (force) setRequestsRetrying(true);
     const targetLimit = force ? loadedLimitRef.current : REQUESTS_PAGE_SIZE;
     const shouldUseLivePoll =
       !force &&
@@ -2117,6 +2118,7 @@ export default function RequestsPage() {
       setLoadFailed(true);
     } finally {
       if (!signal?.aborted && seq === requestsSeqRef.current) setLoading(false);
+      if (force && seq === requestsSeqRef.current) setRequestsRetrying(false);
     }
   }, []);
 
@@ -2312,7 +2314,11 @@ export default function RequestsPage() {
     const controller = new AbortController();
     const seq = ++searchSeqRef.current;
     if (cached) {
-      const searchDegraded = Boolean(cached.degraded && Object.keys(cached.degraded).length > 0);
+      const effectiveSearchDegraded = excludeMaintenanceFromDegraded(
+        cached.degraded,
+        cached.maintenance,
+      );
+      const searchDegraded = Object.keys(effectiveSearchDegraded).length > 0;
       const searchInMaintenance = Boolean(cached.maintenance && cached.maintenance.length > 0);
       setCandidates(cached.candidates);
       setSearchMaintenance(searchInMaintenance);
@@ -2335,7 +2341,11 @@ export default function RequestsPage() {
       })
       .then((res) => {
         if (seq !== searchSeqRef.current || controller.signal.aborted) return; // a newer search has started
-        const searchDegraded = Boolean(res.degraded && Object.keys(res.degraded).length > 0);
+        const effectiveSearchDegraded = excludeMaintenanceFromDegraded(
+          res.degraded,
+          res.maintenance,
+        );
+        const searchDegraded = Object.keys(effectiveSearchDegraded).length > 0;
         const searchInMaintenance = Boolean(res.maintenance && res.maintenance.length > 0);
         setCandidates(res.candidates);
         setSearchMaintenance(searchInMaintenance);
@@ -3412,21 +3422,14 @@ export default function RequestsPage() {
                     </>
                   ) : !offline && requests.length === 0 && requestsEmptyState === "error" ? (
                     /* A failed load is not an empty list — say which one it is. */
-                    <EmptyState
-                      tone="amber"
-                      role="alert"
-                      icon={<AlertIcon className="h-7 w-7" />}
+                    <ServiceStatusNotice
+                      kind="error"
+                      variant="empty"
+                      framed={false}
                       title={t("requests.loadFailed")}
-                      blurb={t("requests.loadFailedBlurb")}
-                      action={
-                        <button
-                          type="button"
-                          onClick={() => void fetchMyRequests(true)}
-                          className="btn btn-gray"
-                        >
-                          {t("common.retry")}
-                        </button>
-                      }
+                      message={t("requests.loadFailedBlurb")}
+                      retrying={requestsRetrying}
+                      onRetry={() => void fetchMyRequests(true)}
                     />
                   ) : !offline && requests.length === 0 && requestsEmptyState === "maintenance" ? (
                     <ServiceStatusNotice
@@ -3437,6 +3440,7 @@ export default function RequestsPage() {
                       message={t("requests.maintenanceWarning", {
                         services: requestsMaintenanceServices,
                       })}
+                      retrying={requestsRetrying}
                       onRetry={() => void fetchMyRequests(true)}
                     />
                   ) : !offline && requests.length === 0 && requestsEmptyState === "degraded" ? (
@@ -3448,6 +3452,7 @@ export default function RequestsPage() {
                       message={t("requests.degradedWarning", {
                         services: requestsDegradedServices,
                       })}
+                      retrying={requestsRetrying}
                       onRetry={() => void fetchMyRequests(true)}
                     />
                   ) : offline && requests.length === 0 ? (

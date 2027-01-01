@@ -57,8 +57,11 @@ import {
   type DebouncedSearchInputHandle,
 } from "../components/DebouncedSearchInput";
 import { EmptyState } from "../components/EmptyState";
-import { InlineErrorBanner } from "../components/InlineErrorBanner";
-import { ServiceStatusNotice, resolveStatusBanner } from "../components/ServiceStatusNotice";
+import {
+  ServiceStatusNotice,
+  resolveEmptyStatePrecedence,
+  resolveStatusBanner,
+} from "../components/ServiceStatusNotice";
 import { SnapshotFreshnessNotice } from "../components/SnapshotFreshnessNotice";
 import { excludeMaintenanceFromDegraded, formatServiceNames } from "../utils/maintenanceDegraded";
 import { useReportIssue } from "../components/Layout";
@@ -462,6 +465,8 @@ export default function SubtitlesPage() {
   );
   const [recentLoading, setRecentLoading] = useState(() => initialCache.recent === null);
   const [recentRetrying, setRecentRetrying] = useState(false);
+  const [mineRetrying, setMineRetrying] = useState(false);
+  const mineRetrySeqRef = useRef(0);
 
   const [cancelTarget, setCancelTarget] = useState<SubtitleRequestItem | null>(null);
   const [hasOpenedCancel, setHasOpenedCancel] = useState(false);
@@ -521,6 +526,8 @@ export default function SubtitlesPage() {
   const fetchMine = useCallback(async (forceOrSignal?: boolean | AbortSignal) => {
     const force = forceOrSignal === true;
     const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
+    const retrySeq = force ? ++mineRetrySeqRef.current : 0;
+    if (force) setMineRetrying(true);
     try {
       const res = await api.mySubtitles(
         force ? { force: true } : signal ? { signal, revalidate: "await" } : undefined,
@@ -535,6 +542,10 @@ export default function SubtitlesPage() {
       if (isAbortError(err)) return;
       lastMineRef.current = null;
       setMineError(resolveSubtitleErrorMessage(err, t, t("subtitles.loadFailed")));
+    } finally {
+      if (force && retrySeq === mineRetrySeqRef.current) {
+        setMineRetrying(false);
+      }
     }
   }, [t, noteMineSnapshot]);
 
@@ -1399,6 +1410,37 @@ export default function SubtitlesPage() {
     () => formatServiceNames(mineDegraded, isAdmin, t),
     [mineDegraded, isAdmin, t],
   );
+  const mineDegradedMessage =
+    mineRetryAfter !== null
+      ? t("subtitles.requestsDegradedRetryBanner", {
+          services: mineDegradedServices,
+          seconds: mineRetryAfter,
+        })
+      : t("subtitles.requestsDegradedBanner", {
+          services: mineDegradedServices,
+        });
+  const mineBanner = resolveStatusBanner({
+    hasError: Boolean(mineError),
+    errorMessage: mineError,
+    hasMaintenance: hasMineMaintenance,
+    hasDegraded: hasMineDegraded,
+    maintenanceServices: mineMaintenanceServices,
+    degradedServices: mineDegradedServices,
+    maintenanceMessage: t("subtitles.requestsMaintenanceBanner", {
+      services: mineMaintenanceServices,
+    }),
+    degradedMessage: mineDegradedMessage,
+    mixedMessage: t("requests.statusBanner.mixed", {
+      maintenance: mineMaintenanceServices,
+      degraded: mineDegradedServices,
+    }),
+    mixedSubmessage: t("requests.statusBanner.showingAvailable"),
+  });
+  const mineEmptyState = resolveEmptyStatePrecedence({
+    hasError: Boolean(mineError),
+    maintenance: mineMaintenance,
+    degraded: mineDegraded,
+  });
   const effectiveSearchDegraded = useMemo(
     () => excludeMaintenanceFromDegraded(searchDegraded, searchMaintenance),
     [searchDegraded, searchMaintenance],
@@ -1781,40 +1823,13 @@ export default function SubtitlesPage() {
             </ChunkErrorBoundary>
           )}
 
-          {!offline && mine !== null && mineError && (
-            <InlineErrorBanner
-              message={mineError}
-              onRetry={() => void fetchMine(true)}
-              className="mb-4"
-            />
-          )}
-
-          {!offline && mine !== null && !mineError && hasMineMaintenance && (
+          {!offline && mine !== null && allRequests.length > 0 && mineBanner && (
             <ServiceStatusNotice
-              kind="maintenance"
+              kind={mineBanner.kind}
               variant="banner"
-              message={t("subtitles.requestsMaintenanceBanner", {
-                services: mineMaintenanceServices,
-              })}
-              onRetry={() => void fetchMine(true)}
-              className="mb-4"
-            />
-          )}
-
-          {!offline && mine !== null && !mineError && !hasMineMaintenance && hasMineDegraded && (
-            <ServiceStatusNotice
-              kind="degraded"
-              variant="banner"
-              message={
-                mineRetryAfter !== null
-                  ? t("subtitles.requestsDegradedRetryBanner", {
-                      services: mineDegradedServices,
-                      seconds: mineRetryAfter,
-                    })
-                  : t("subtitles.requestsDegradedBanner", {
-                      services: mineDegradedServices,
-                    })
-              }
+              message={mineBanner.message}
+              submessage={mineBanner.submessage}
+              retrying={mineRetrying}
               onRetry={() => void fetchMine(true)}
               className="mb-4"
             />
@@ -1861,50 +1876,81 @@ export default function SubtitlesPage() {
                 blurb={t("subtitles.offlineEmptyBlurb")}
               />
             ) : mineError ? (
-              <EmptyState
+              <ServiceStatusNotice
+                kind="error"
+                variant="empty"
                 framed
-                tone="amber"
-                icon={<AlertIcon className="h-7 w-7" />}
                 title={t("subtitles.loadFailed")}
-                blurb={
+                message={
                   mineError === t("subtitles.loadFailed")
                     ? t("subtitles.loadFailedBlurb")
                     : mineError
                 }
-                action={
-                  <button
-                    type="button"
-                    onClick={() => void fetchMine(true)}
-                    className="btn btn-sm btn-gray"
-                  >
-                    {t("common.retry")}
-                  </button>
-                }
+                retrying={mineRetrying}
+                onRetry={() => void fetchMine(true)}
               />
             ) : (
               <RequestCardSkeleton count={2} showProgress showFooter={false} />
             )
           ) : allRequests.length === 0 ? (
-            <EmptyState
-              framed
-              icon={<SubtitlesIcon className="h-7 w-7 text-accent-text" />}
-              title={t("subtitles.emptyTitle")}
-              blurb={t("subtitles.emptyBlurb")}
-              action={
-                configured && !offline ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      searchInputRef.current?.focusAndScroll();
-                    }}
-                    className="btn btn-filled"
-                  >
-                    <SearchIcon className="h-[18px] w-[18px]" />
-                    <span>{t("subtitles.searchPlaceholder")}</span>
-                  </button>
-                ) : undefined
-              }
-            />
+            !offline && mineEmptyState === "error" ? (
+              <ServiceStatusNotice
+                kind="error"
+                variant="empty"
+                framed
+                title={t("subtitles.loadFailed")}
+                message={
+                  !mineError || mineError === t("subtitles.loadFailed")
+                    ? t("subtitles.loadFailedBlurb")
+                    : mineError
+                }
+                retrying={mineRetrying}
+                onRetry={() => void fetchMine(true)}
+              />
+            ) : !offline && mineEmptyState === "maintenance" ? (
+              <ServiceStatusNotice
+                kind="maintenance"
+                variant="empty"
+                framed
+                title={t("requests.maintenanceTitle")}
+                message={t("subtitles.requestsMaintenanceBanner", {
+                  services: mineMaintenanceServices,
+                })}
+                retrying={mineRetrying}
+                onRetry={() => void fetchMine(true)}
+              />
+            ) : !offline && mineEmptyState === "degraded" ? (
+              <ServiceStatusNotice
+                kind="degraded"
+                variant="empty"
+                framed
+                title={t("requests.degradedTitle")}
+                message={mineDegradedMessage}
+                retrying={mineRetrying}
+                onRetry={() => void fetchMine(true)}
+              />
+            ) : (
+              <EmptyState
+                framed
+                icon={<SubtitlesIcon className="h-7 w-7 text-accent-text" />}
+                title={t("subtitles.emptyTitle")}
+                blurb={t("subtitles.emptyBlurb")}
+                action={
+                  configured && !offline ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        searchInputRef.current?.focusAndScroll();
+                      }}
+                      className="btn btn-filled"
+                    >
+                      <SearchIcon className="h-[18px] w-[18px]" />
+                      <span>{t("subtitles.searchPlaceholder")}</span>
+                    </button>
+                  ) : undefined
+                }
+              />
+            )
           ) : filteredRequests.length === 0 ? (
             <EmptyState
               framed

@@ -3,7 +3,6 @@ import { useTranslation } from "react-i18next";
 
 import type { LeavingSoonItem } from "../../api";
 import {
-  AlertIcon,
   ClockIcon,
   ExternalLinkIcon,
   HeartIcon,
@@ -231,6 +230,7 @@ export default function LeavingSoonTab({
         title={t("requests.leavingMaintenanceTitle")}
         message={t("requests.leavingMaintenanceWarning", { services: maintenanceServices })}
         onRetry={onRetry}
+        retrying={retrying}
         secondaryAction={
           <button type="button" onClick={onShowAll} className="btn btn-plain">
             {t("requests.tabs.all")}
@@ -242,31 +242,20 @@ export default function LeavingSoonTab({
 
   if (loadFailed || hasDegraded) {
     return (
-      <EmptyState
-        tone="amber"
-        role="alert"
-        icon={<AlertIcon className="h-7 w-7" />}
-        title={loadFailed ? t("requests.leavingLoadFailed") : t("requests.tabs.leaving")}
-        blurb={
+      <ServiceStatusNotice
+        kind={loadFailed ? "error" : "degraded"}
+        variant="empty"
+        framed={false}
+        title={loadFailed ? t("requests.leavingLoadFailed") : t("requests.leavingDegradedTitle")}
+        message={
           loadFailed ? t("requests.leavingLoadFailedBlurb") : t("requests.leavingDegradedWarning")
         }
-        action={
-          <div className="flex flex-wrap items-center justify-center gap-2">
-            <button
-              type="button"
-              onClick={onRetry}
-              className="btn btn-gray"
-            >
-              {t("common.retry")}
-            </button>
-            <button
-              type="button"
-              onClick={onShowAll}
-              className="btn btn-plain"
-            >
-              {t("requests.tabs.all")}
-            </button>
-          </div>
+        onRetry={onRetry}
+        retrying={retrying}
+        secondaryAction={
+          <button type="button" onClick={onShowAll} className="btn btn-plain">
+            {t("requests.tabs.all")}
+          </button>
         }
       />
     );

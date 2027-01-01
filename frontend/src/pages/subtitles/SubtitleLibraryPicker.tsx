@@ -7,7 +7,6 @@ import type {
   SubtitleLookup,
 } from "../../api";
 import {
-  AlertIcon,
   CheckIcon,
   ChevronRight,
   SearchIcon,
@@ -357,19 +356,19 @@ export default function SubtitleLibraryPicker({
               </ul>
             </div>
           ) : hasSearched && !searching && searchError ? (
-            <div role="alert" className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
-              <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
-                <AlertIcon className="h-6 w-6" />
-              </span>
-              <p className="mt-3 text-body font-semibold text-label">{searchError}</p>
-              <button
-                type="button"
-                onClick={onRetrySearch}
-                className="btn btn-sm btn-gray mt-4"
-              >
-                {t("common.retry")}
-              </button>
-            </div>
+            <ServiceStatusNotice
+              kind="error"
+              variant="empty"
+              framed
+              message={searchError}
+              onRetry={onRetrySearch}
+              retrying={searching}
+              secondaryAction={
+                <button type="button" onClick={onClearSearch} className="btn btn-plain">
+                  {t("subtitles.clearSearch")}
+                </button>
+              }
+            />
           ) : hasSearched && !searching && maintenanceServices !== null ? (
             <ServiceStatusNotice
               kind="maintenance"
@@ -378,6 +377,7 @@ export default function SubtitleLibraryPicker({
               title={t("subtitles.searchMaintenanceTitle")}
               message={t("subtitles.searchMaintenanceBlurb", { services: maintenanceServices })}
               onRetry={onRetrySearch}
+              retrying={searching}
               secondaryAction={
                 <button type="button" onClick={onClearSearch} className="btn btn-plain">
                   {t("subtitles.clearSearch")}
@@ -392,6 +392,7 @@ export default function SubtitleLibraryPicker({
               title={t("subtitles.searchDegradedTitle")}
               message={t("subtitles.searchDegradedBlurb", { services: degradedServices })}
               onRetry={onRetrySearch}
+              retrying={searching}
               secondaryAction={
                 <button type="button" onClick={onClearSearch} className="btn btn-plain">
                   {t("subtitles.clearSearch")}
