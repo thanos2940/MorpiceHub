@@ -175,6 +175,24 @@ async def run_db(
     return await asyncio.to_thread(_runner)
 
 
+async def run_with_session(
+    session: Session | None,
+    fn: Callable[[Session], T],
+    *,
+    session_factory: Callable[[], AbstractContextManager[Session]] | None = None,
+) -> T:
+    """Run ``fn(session)`` inline when a caller ``Session`` is injected, else offload via ``run_db``.
+
+    Preserves caller-owned sessions (such as unit-test fixtures) on their
+    originating thread without closing them, while ensuring production
+    ``session=None`` calls open and close a short-lived SQLite session on a
+    worker thread so SQLite I/O and lock waits never block the event loop.
+    """
+    if session is not None:
+        return fn(session)
+    return await run_db(fn, session_factory=session_factory)
+
+
 def begin_immediate(session: Session) -> None:
     """Acquire a SQLite RESERVED write lock immediately before check-then-write paths.
 

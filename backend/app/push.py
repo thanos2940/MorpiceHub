@@ -567,8 +567,10 @@ def has_subscriptions(user_id: int) -> bool:
 
 
 async def notify_test(user_id: int) -> int:
-    with Session(engine) as session:
-        copy = _copy(session, user_id)
+    copy = await run_db(
+        lambda session: _copy(session, user_id),
+        session_factory=lambda: Session(engine, expire_on_commit=False),
+    )
     with scoped_request_deadline(INTERACTIVE_TEST_DEADLINE_SECONDS):
         return await notify_user(
             user_id,
@@ -613,13 +615,22 @@ async def notify_subtitles(
         if locale is not None:
             copy = _copy_for_locale(locale)
         else:
-            with Session(engine) as session:
-                copy = _copy(session, user_id)
+            copy = await run_db(
+                lambda session: _copy(session, user_id),
+                session_factory=lambda: Session(engine, expire_on_commit=False),
+            )
     else:
-        with Session(engine) as session:
+        def _load_subtitle_copy(session: Session) -> dict[str, str] | None:
             if not _has_subscriptions(session, user_id):
-                return
-            copy = _copy_for_locale(locale) if locale is not None else _copy(session, user_id)
+                return None
+            return _copy_for_locale(locale) if locale is not None else _copy(session, user_id)
+
+        copy = await run_db(
+            _load_subtitle_copy,
+            session_factory=lambda: Session(engine, expire_on_commit=False),
+        )
+        if copy is None:
+            return
     title_key = f"{key}_title" if f"{key}_title" in copy else "subs_title"
     body = _fmt(copy[f"{key}_body"], title=title, scope=scope, done=str(done), total=str(total))
     await notify_user(
@@ -642,12 +653,22 @@ async def notify_escalation(
     escalation_id: int,
     reply: str | None = None,
 ) -> None:
-    if not has_subscriptions(user_id):
-        return
     clean_reply = (reply or "").strip()
+    if not clean_reply and status not in {"acknowledged", "resolved"}:
+        return
+
+    def _load_escalation_copy(session: Session) -> dict[str, str] | None:
+        if not _has_subscriptions(session, user_id):
+            return None
+        return _copy(session, user_id)
+
+    copy = await run_db(
+        _load_escalation_copy,
+        session_factory=lambda: Session(engine, expire_on_commit=False),
+    )
+    if copy is None:
+        return
     if clean_reply:
-        with Session(engine) as session:
-            copy = _copy(session, user_id)
         await notify_user(
             user_id,
             _fmt(copy["reply_title"]),
@@ -656,10 +677,6 @@ async def notify_escalation(
             f"escalation-{escalation_id}",
         )
         return
-    if status not in {"acknowledged", "resolved"}:
-        return
-    with Session(engine) as session:
-        copy = _copy(session, user_id)
     key = "ack" if status == "acknowledged" else "resolved"
     await notify_user(
         user_id,
@@ -690,12 +707,17 @@ async def notify_admins(
     delivered = 0
     try:
         fmt_values: dict[str, Any] = {**(template_args or {}), **fmt_kwargs}
-        with Session(engine) as session:
-            admin_rows = list(
+        def _load_admin_rows(session: Session) -> list[tuple[int | None, str | None]]:
+            return list(
                 session.exec(
                     select(User.id, User.locale).where(User.role == Role.ADMIN)
                 ).all()
             )
+
+        admin_rows = await run_db(
+            _load_admin_rows,
+            session_factory=lambda: Session(engine, expire_on_commit=False),
+        )
         payloads: list[tuple[int, str, str]] = []
         for admin_id, admin_locale in admin_rows:
             if admin_id is None:
@@ -756,9 +778,14 @@ async def notify_user_stuck_download(
     """Notify a user via Web Push when one of their tracked downloads becomes stuck."""
     try:
         if locale is None:
-            with Session(engine) as session:
+            def _load_user_locale(session: Session) -> str:
                 user = session.get(User, user_id)
-                resolved_locale = (user.locale if user else None) or settings.default_locale
+                return (user.locale if user else None) or settings.default_locale
+
+            resolved_locale = await run_db(
+                _load_user_locale,
+                session_factory=lambda: Session(engine, expire_on_commit=False),
+            )
         else:
             resolved_locale = locale or settings.default_locale
         copy = _copy_for_locale(resolved_locale)
@@ -788,8 +815,10 @@ async def notify_user_leaving_soon(
 ) -> int:
     """Notify a user via Web Push when a requested/watchlisted item is leaving Plex soon."""
     try:
-        with Session(engine) as session:
-            copy = _copy(session, user_id)
+        copy = await run_db(
+            lambda session: _copy(session, user_id),
+            session_factory=lambda: Session(engine, expire_on_commit=False),
+        )
         days = max(0, int(days_left))
         if days <= 0:
             body = _fmt(copy["leaving_soon_body_today"], title=title)
@@ -815,8 +844,10 @@ async def notify_user_quality_coach(
 ) -> int:
     """Send a friendly, one-time playback quality optimization tip linking to /guides/playback-quality."""
     try:
-        with Session(engine) as session:
-            copy = _copy(session, user_id)
+        copy = await run_db(
+            lambda session: _copy(session, user_id),
+            session_factory=lambda: Session(engine, expire_on_commit=False),
+        )
         body_key = "quality_coach_body_sub" if reason == "subtitle_burn" else "quality_coach_body_cap"
         return await notify_user(
             user_id,

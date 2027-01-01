@@ -11,14 +11,13 @@ import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable
-from contextlib import nullcontext
 from typing import Any, Literal
 
 from sqlmodel import Session, col, func, select
 
 from app import push, subtitles
 from app.async_utils import empty_dict
-from app.db import engine, open_session
+from app.db import engine, run_db, run_with_session
 from app.integrations import downloads as downloads_mod
 from app.integrations import onboarding
 from app.integrations.arr import ARR_BLOCKLIST_DEADLINE_SECONDS, radarr, sonarr
@@ -170,13 +169,16 @@ async def get_attention_counts(session: Session | None) -> dict[str, Any]:
     ``COUNT`` query (and maintenance-state preload) and closes it before
     awaiting Pulsarr I/O.
     """
-    if session is None:
-        with Session(engine) as db:
-            open_escalations = _count_open_escalations(db)
-            ensure_maintenance_state_loaded(session=db)
-    else:
-        open_escalations = _count_open_escalations(session)
-        ensure_maintenance_state_loaded(session=session)
+    def _load_counts(db: Session) -> int:
+        open_count = _count_open_escalations(db)
+        ensure_maintenance_state_loaded(session=db)
+        return open_count
+
+    open_escalations = await run_with_session(
+        session,
+        _load_counts,
+        session_factory=lambda: Session(engine, expire_on_commit=False),
+    )
 
     pending_approvals = 0
     degraded: dict[str, str] = {}
@@ -313,13 +315,16 @@ async def get_admin_summary(session: Session | None) -> dict[str, Any]:
     ``unresolved_escalations`` SQL count. With ``session`` None, opens a
     short-lived SQLite session and closes it before awaiting upstream I/O.
     """
-    if session is None:
-        with Session(engine) as db:
-            open_escalations = _count_open_escalations(db)
-            ensure_maintenance_state_loaded(session=db)
-    else:
-        open_escalations = _count_open_escalations(session)
-        ensure_maintenance_state_loaded(session=session)
+    def _load_summary_counts(db: Session) -> int:
+        open_count = _count_open_escalations(db)
+        ensure_maintenance_state_loaded(session=db)
+        return open_count
+
+    open_escalations = await run_with_session(
+        session,
+        _load_summary_counts,
+        session_factory=lambda: Session(engine, expire_on_commit=False),
+    )
 
     maintenance: dict[str, bool] = {
         name: is_service_in_maintenance(status_router.resolve_maintenance_key(name))
@@ -380,11 +385,11 @@ async def get_server_health(
     endpoint, stuck downloads via the lightweight counter. With ``session``
     None, a short-lived session is used so none is held across upstream calls.
     """
-    if session is None:
-        with Session(engine) as db:
-            open_escalations, unresolved_escalations = _count_escalations(db)
-    else:
-        open_escalations, unresolved_escalations = _count_escalations(session)
+    open_escalations, unresolved_escalations = await run_with_session(
+        session,
+        _count_escalations,
+        session_factory=lambda: Session(engine, expire_on_commit=False),
+    )
 
     probe_fn = probe_integrations_fn or status_router._probe_integrations
     arr_fn = arr_health_fn or status_router.get_arr_health_summary
@@ -1089,7 +1094,18 @@ async def reply_to_escalation(
 ) -> dict[str, Any]:
     """Update an escalation's status/reply, commit, and dispatch conditional push notification."""
     clean_reply = (reply or "").strip()
-    with (nullcontext(session) if session is not None else open_session()) as db_session:
+
+    def _update_escalation(
+        db_session: Session,
+    ) -> tuple[
+        EscalationStatus,
+        EscalationStatus,
+        bool,
+        int | None,
+        int,
+        str | None,
+        str | None,
+    ]:
         escalation = db_session.get(Escalation, int(escalation_id))
         if escalation is None:
             raise AdminOpsError(
@@ -1101,34 +1117,45 @@ async def reply_to_escalation(
             )
 
         if isinstance(status, EscalationStatus):
-            new_status = status
+            resolved_status = status
         else:
             try:
-                new_status = EscalationStatus(str(status or "").strip().lower())
+                resolved_status = EscalationStatus(str(status or "").strip().lower())
             except ValueError as exc:
                 raise AdminOpsError(
                     "bad_request", "Invalid escalation status.",
                     error_code="invalid_escalation_status",
                 ) from exc
 
-        previous = escalation.status
-        new_reply = bool(clean_reply and clean_reply != (escalation.admin_reply or ""))
+        prev_status = escalation.status
+        is_new_reply = bool(clean_reply and clean_reply != (escalation.admin_reply or ""))
 
-        escalation.status = new_status
+        escalation.status = resolved_status
         if clean_reply:
             escalation.admin_reply = clean_reply
             escalation.replied_at = utcnow()
         db_session.add(escalation)
         db_session.commit()
 
-        esc_id = escalation.id
-        esc_user_id = escalation.user_id
-        esc_admin_reply = escalation.admin_reply
-        esc_replied_at = (
-            ensure_utc(escalation.replied_at).isoformat()
-            if escalation.replied_at
-            else None
+        return (
+            prev_status,
+            resolved_status,
+            is_new_reply,
+            escalation.id,
+            escalation.user_id,
+            escalation.admin_reply,
+            ensure_utc(escalation.replied_at).isoformat() if escalation.replied_at else None,
         )
+
+    (
+        previous,
+        new_status,
+        new_reply,
+        esc_id,
+        esc_user_id,
+        esc_admin_reply,
+        esc_replied_at,
+    ) = await run_with_session(session, _update_escalation)
 
     status_value = str(getattr(new_status, "value", new_status))
     if new_reply:
@@ -1262,7 +1289,7 @@ async def revert_subtitle_timing(
     override_episode: int | None = None,
 ) -> dict[str, Any]:
     """Validate, negate subtitle timing shift via Omnisub, and stamp the audit record."""
-    with (nullcontext(session) if session is not None else open_session()) as read_session:
+    def _read_and_validate(read_session: Session) -> tuple[int, dict[str, Any], Any, Any]:
         validated = validate_subtitle_timing_revert(
             read_session,
             audit_id,
@@ -1273,16 +1300,19 @@ async def revert_subtitle_timing(
             if override_orig_offset is not None
             else int(validated["orig_offset"])
         )
-        revert_offset = -orig_offset
+        revert_offset_val = -orig_offset
 
-        item = dict(validated["item"])
+        item_val = dict(validated["item"])
         if isinstance(override_item, dict):
             for key in ("media_type", "title", "year", "tmdb_id", "tvdb_id"):
                 if override_item.get(key) is not None:
-                    item[key] = override_item[key]
+                    item_val[key] = override_item[key]
 
-        season = override_season if override_season is not None else validated["season"]
-        episode = override_episode if override_episode is not None else validated["episode"]
+        season_val = override_season if override_season is not None else validated["season"]
+        episode_val = override_episode if override_episode is not None else validated["episode"]
+        return revert_offset_val, item_val, season_val, episode_val
+
+    revert_offset, item, season, episode = await run_with_session(session, _read_and_validate)
 
     try:
         result = await subtitles.shift_timing(item, season, episode, revert_offset)
@@ -1297,7 +1327,9 @@ async def revert_subtitle_timing(
             error_code="subtitle_revert_failed",
         ) from exc
 
-    with (nullcontext(session) if session is not None else open_session()) as write_session:
+    admin_id = admin.id
+
+    def _stamp_reverted(write_session: Session) -> tuple[int | None, str, int | None]:
         audit = write_session.get(SharedMutationAudit, int(audit_id))
         if audit is None:
             raise AdminOpsError(
@@ -1307,13 +1339,19 @@ async def revert_subtitle_timing(
                 error_code="mutation_not_found",
             )
         audit.reverted_at = utcnow()
-        audit.reverted_by_user_id = admin.id
+        audit.reverted_by_user_id = admin_id
         write_session.add(audit)
         write_session.commit()
         write_session.refresh(audit)
-        persisted_audit_id = audit.id
-        reverted_at_iso = ensure_utc(audit.reverted_at).isoformat()
-        reverted_by_user_id = audit.reverted_by_user_id
+        return (
+            audit.id,
+            ensure_utc(audit.reverted_at).isoformat(),
+            audit.reverted_by_user_id,
+        )
+
+    persisted_audit_id, reverted_at_iso, reverted_by_user_id = await run_with_session(
+        session, _stamp_reverted
+    )
 
     return {
         "ok": True,
@@ -1341,20 +1379,24 @@ async def get_quotas() -> dict[str, Any]:
     Pulsarr ids are written back in another, so no SQLite session is held open
     across the Pulsarr calls.
     """
-    with Session(engine, expire_on_commit=False) as db:
+    def _load_user_snapshots(db: Session) -> list[dict[str, Any]]:
         db_users = list(db.exec(select(User).order_by(col(User.username))).all())
+        return [
+            {
+                "id": u.id,
+                "username": u.username,
+                "role": u.role,
+                "plex_uuid": u.plex_uuid,
+                "pulsarr_user_id": u.pulsarr_user_id,
+                "can_request": bool(getattr(u, "can_request", True)),
+            }
+            for u in db_users
+        ]
 
-    user_snapshots = [
-        {
-            "id": u.id,
-            "username": u.username,
-            "role": u.role,
-            "plex_uuid": u.plex_uuid,
-            "pulsarr_user_id": u.pulsarr_user_id,
-            "can_request": bool(getattr(u, "can_request", True)),
-        }
-        for u in db_users
-    ]
+    user_snapshots = await run_db(
+        _load_user_snapshots,
+        session_factory=lambda: Session(engine, expire_on_commit=False),
+    )
 
     if not pulsarr.configured:
         return {
@@ -1430,13 +1472,18 @@ async def get_quotas() -> dict[str, Any]:
                         if u["id"] is not None:
                             updates[u["id"]] = matched_id
                 if updates:
-                    with Session(engine, expire_on_commit=False) as db:
+                    def _persist_pulsarr_ids(db: Session) -> None:
                         for uid, matched_id in updates.items():
                             db_user = db.get(User, uid)
                             if db_user is not None:
                                 db_user.pulsarr_user_id = matched_id
                                 db.add(db_user)
                         db.commit()
+
+                    await run_db(
+                        _persist_pulsarr_ids,
+                        session_factory=lambda: Session(engine, expire_on_commit=False),
+                    )
             except ServiceMaintenanceError:
                 log.debug("Admin quotas skipped Pulsarr user mapping (maintenance mode)")
                 raise
