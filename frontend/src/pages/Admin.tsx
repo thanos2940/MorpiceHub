@@ -80,6 +80,7 @@ import {
   useOfflineActionGuard,
   type OfflineActionGuard,
 } from "../hooks/useOfflineActionGuard";
+import { useMediaQuery } from "../hooks/useMediaQuery";
 import { usePolling } from "../hooks/usePolling";
 import { useSnapshotSavedAt } from "../hooks/useSnapshotSavedAt";
 import {
@@ -231,25 +232,6 @@ export class AdminTabErrorBoundary extends Component<AdminTabErrorBoundaryProps>
       </ChunkErrorBoundary>
     );
   }
-}
-
-function useIsDesktop(): boolean {
-  const [isDesktop, setIsDesktop] = useState(() =>
-    typeof window !== "undefined" && typeof window.matchMedia === "function"
-      ? window.matchMedia("(min-width: 1024px)").matches
-      : true,
-  );
-
-  useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-    const mq = window.matchMedia("(min-width: 1024px)");
-    setIsDesktop(mq.matches);
-    const onChange = (event: MediaQueryListEvent) => setIsDesktop(event.matches);
-    mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
-  }, []);
-
-  return isDesktop;
 }
 
 function AdminPanelContainer({
@@ -1236,7 +1218,7 @@ export default function AdminPage() {
     return escalations.filter((e) => e.status === "resolved");
   }, [escalations, escalationFilter]);
 
-  const isDesktop = useIsDesktop();
+  const isDesktop = useMediaQuery("(min-width: 1024px)", true);
   const [sectionSheetOpen, setSectionSheetOpen] = useState(false);
   const [hasOpenedSectionSheet, setHasOpenedSectionSheet] = useState(false);
   useEffect(() => {

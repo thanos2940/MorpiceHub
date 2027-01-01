@@ -371,27 +371,19 @@ test("Admin.tsx stacks Users and Requests rows on mobile and wraps metadata line
   );
 });
 
-test("Admin.tsx useIsDesktop registers MediaQueryList change listeners directly without deprecated fallbacks", () => {
-  const admin = readSrc("pages/Admin.tsx");
-  const hookMatch = admin.match(/function useIsDesktop\(\): boolean \{[\s\S]*?\n\}/);
-  assert.ok(hookMatch, "Admin.tsx must define useIsDesktop");
-  const hook = hookMatch[0];
+test("Admin.tsx and Chat.tsx share useMediaQuery, which listens without deprecated fallbacks", () => {
+  const hook = readSrc("hooks/useMediaQuery.ts");
+  assert.match(hook, /mq\.addEventListener\("change",\s*onChange\)/);
+  assert.match(hook, /mq\.removeEventListener\("change",\s*onChange\)/);
+  assert.match(hook, /\}, \[query\]\);/, "a changed query must resubscribe");
 
-  assert.match(
-    hook,
-    /mq\.addEventListener\("change",\s*onChange\)/,
-    "useIsDesktop must register MediaQueryList change listeners with mq.addEventListener",
-  );
-  assert.match(
-    hook,
-    /mq\.removeEventListener\("change",\s*onChange\)/,
-    "useIsDesktop must clean up MediaQueryList change listeners with mq.removeEventListener",
-  );
-  assert.doesNotMatch(
-    admin,
-    /\b(?:addListener|removeListener)\b/,
-    "Admin.tsx must not call deprecated MediaQueryList addListener/removeListener methods",
-  );
+  for (const page of ["pages/Admin.tsx", "pages/Chat.tsx"]) {
+    const src = readSrc(page);
+    assert.match(src, /useMediaQuery\("\(min-width: 1024px\)",\s*true\)/);
+    assert.doesNotMatch(src, /function useIs(?:Desktop|SmUp)\b/, `${page} must use the shared hook`);
+    assert.doesNotMatch(src, /\b(?:addListener|removeListener)\b/);
+  }
+  assert.match(readSrc("pages/Chat.tsx"), /useMediaQuery\("\(min-width: 640px\)",\s*false\)/);
 });
 
 test("Admin.tsx escalations tab distinguishes global empty state from filtered-empty state with a Show all reset action", () => {
