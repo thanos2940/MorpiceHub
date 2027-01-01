@@ -10,7 +10,7 @@
     "check:i18n": "node scripts/verify-i18n.mjs",
     "check:tokens": "node scripts/check-tokens.mjs",
     "preview": "vite preview",
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test --test-force-exit tests/*.test.mjs"
   },
   "dependencies": {
     "i18next": "^23.15.1",
