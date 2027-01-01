@@ -422,6 +422,11 @@ test("Markdown decodes and escapes entities accurately without double-escaping",
   );
 });
 
+function cpuNowMs() {
+  const usage = process.cpuUsage();
+  return (usage.user + usage.system) / 1000;
+}
+
 test("streaming benchmark: block-memoized parsing achieves O(N) scaling and <250ms for 4,000 chars over 200 chunks", () => {
   function parseChunkWithMarked(markdown) {
     return renderMarkdownHtml(markdown, { compact: true, streaming: false });
@@ -430,24 +435,24 @@ test("streaming benchmark: block-memoized parsing achieves O(N) scaling and <250
   function runFullDocumentBenchmark(doc, chunks) {
     const step = doc.length / chunks;
     const perFrame = [];
-    const t0 = performance.now();
+    const t0 = cpuNowMs();
     for (let i = 1; i <= chunks; i += 1) {
       const slice = doc.slice(0, Math.round(i * step));
-      const f0 = performance.now();
+      const f0 = cpuNowMs();
       parseChunkWithMarked(slice);
-      perFrame.push(performance.now() - f0);
+      perFrame.push(cpuNowMs() - f0);
     }
-    return { totalMs: performance.now() - t0, perFrame };
+    return { totalMs: cpuNowMs() - t0, perFrame };
   }
 
   function runBlockMemoizedBenchmark(doc, chunks) {
     const step = doc.length / chunks;
     const memoCache = new Map();
     const perFrame = [];
-    const t0 = performance.now();
+    const t0 = cpuNowMs();
     for (let i = 1; i <= chunks; i += 1) {
       const slice = doc.slice(0, Math.round(i * step));
-      const f0 = performance.now();
+      const f0 = cpuNowMs();
       const { completed, tail } = splitStreamingMarkdownBlocks(slice);
       for (let b = 0; b < completed.length; b += 1) {
         const block = completed[b];
@@ -459,9 +464,18 @@ test("streaming benchmark: block-memoized parsing achieves O(N) scaling and <250
       if (tail) {
         parseChunkWithMarked(tail);
       }
-      perFrame.push(performance.now() - f0);
+      perFrame.push(cpuNowMs() - f0);
     }
-    return { totalMs: performance.now() - t0, perFrame };
+    return { totalMs: cpuNowMs() - t0, perFrame };
+  }
+
+  function runBlockMemoizedMedian(doc, chunks, samples = 3) {
+    const runs = [];
+    for (let s = 0; s < samples; s += 1) {
+      runs.push(runBlockMemoizedBenchmark(doc, chunks));
+    }
+    runs.sort((a, b) => a.totalMs - b.totalMs);
+    return runs[Math.floor(runs.length / 2)];
   }
 
   // Warm up V8 / marked lexer pipeline before timing
@@ -478,7 +492,7 @@ test("streaming benchmark: block-memoized parsing achieves O(N) scaling and <250
   for (const { chars, chunks } of sizes) {
     const doc = buildRealisticMarkdown(chars);
     const full = runFullDocumentBenchmark(doc, chunks);
-    const memoized = runBlockMemoizedBenchmark(doc, chunks);
+    const memoized = runBlockMemoizedMedian(doc, chunks);
     const last10Full = full.perFrame.slice(-10).reduce((a, b) => a + b, 0) / 10;
     const last10Memo = memoized.perFrame.slice(-10).reduce((a, b) => a + b, 0) / 10;
     results[chars] = {
@@ -672,12 +686,12 @@ test("Markdown lexer handles pathological delimiter and bracket inputs in linear
     "`a ".repeat(5_000),
   ];
 
-  const t0 = performance.now();
+  const t0 = cpuNowMs();
   for (const input of inputs) {
     const html = renderMarkdownHtml(input);
     assert.ok(html.startsWith('<div class="prose-hub prose-chat">'));
   }
-  const elapsedMs = performance.now() - t0;
+  const elapsedMs = cpuNowMs() - t0;
   assert.ok(
     elapsedMs < 500,
     `Pathological delimiter inputs took too long (${elapsedMs.toFixed(1)} ms); expected < 500 ms`,

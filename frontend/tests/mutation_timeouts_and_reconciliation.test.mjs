@@ -620,14 +620,15 @@ describe("mutation timeout budgets, RequestTimeoutError, and confirmation reconc
     ]);
   });
 
-  it("detects stale confirmation context on thread switch, epoch change, or unmount", () => {
-    // Active thread unchanged
+  it("detects stale confirmation context on thread switch, thread epoch change, or unmount while allowing same-thread follow-ups", () => {
+    // Active thread unchanged (including after same-thread follow-up stream request)
     assert.equal(
       chatConfirmMod.isConfirmationContextStale({
         mounted: true,
         snapshotConversationId: 42,
         currentConversationId: 42,
-        isEpochCurrent: true,
+        snapshotThreadEpoch: 3,
+        currentThreadEpoch: 3,
       }),
       false,
     );
@@ -638,29 +639,32 @@ describe("mutation timeout budgets, RequestTimeoutError, and confirmation reconc
         mounted: true,
         snapshotConversationId: 42,
         currentConversationId: 99,
-        isEpochCurrent: true,
+        snapshotThreadEpoch: 3,
+        currentThreadEpoch: 3,
       }),
       true,
     );
 
-    // Switched away and back to the same thread (epoch advanced)
+    // Switched away and back to the same thread (thread epoch advanced)
     assert.equal(
       chatConfirmMod.isConfirmationContextStale({
         mounted: true,
         snapshotConversationId: 42,
         currentConversationId: 42,
-        isEpochCurrent: false,
+        snapshotThreadEpoch: 3,
+        currentThreadEpoch: 5,
       }),
       true,
     );
 
-    // Started a new chat when snapshot was null (epoch advanced)
+    // Started a new chat or forceNew reset when snapshot was null (thread epoch advanced)
     assert.equal(
       chatConfirmMod.isConfirmationContextStale({
         mounted: true,
         snapshotConversationId: null,
         currentConversationId: null,
-        isEpochCurrent: false,
+        snapshotThreadEpoch: 1,
+        currentThreadEpoch: 2,
       }),
       true,
     );
@@ -671,7 +675,8 @@ describe("mutation timeout budgets, RequestTimeoutError, and confirmation reconc
         mounted: false,
         snapshotConversationId: 42,
         currentConversationId: 42,
-        isEpochCurrent: true,
+        snapshotThreadEpoch: 3,
+        currentThreadEpoch: 3,
       }),
       true,
     );
@@ -751,12 +756,15 @@ describe("mutation timeout budgets, RequestTimeoutError, and confirmation reconc
     assert.match(earlierBlock, /collectReconcilingConfirmations\(earlierMessages\)/);
     assert.match(earlierBlock, /reconcileConfirmation\(targetConvId,\s*messageId,\s*token\)/);
 
-    // 4. resolveConfirmation snapshots conversationId & epoch before api.confirm and never re-reads conversationIdRef for polling
+    // 4. resolveConfirmation & cancelConfirmation snapshot conversationId & threadEpochRef (not stream request epoch)
     const resolveStart = chatSrc.indexOf("const resolveConfirmation = useCallback(");
     const resolveEnd = chatSrc.indexOf("const checkConfirmationStatus = useCallback(", resolveStart);
     const resolveBlock = chatSrc.slice(resolveStart, resolveEnd);
     assert.match(resolveBlock, /const snapshotConversationId = conversationIdRef\.current;/);
     assert.match(resolveBlock, /const snapshotThreadEpoch = threadEpochRef\.current;/);
+    assert.match(resolveBlock, /snapshotThreadEpoch,/);
+    assert.match(resolveBlock, /currentThreadEpoch:\s*threadEpochRef\.current,/);
+    assert.doesNotMatch(resolveBlock, /getRequestEpoch|isCurrentRequest/);
     assert.match(resolveBlock, /if \(isStaleContext\(\)\) return;/);
     assert.match(resolveBlock, /getReconcilingConfirmationUpdate\(/);
     assert.match(resolveBlock, /reconcileConfirmation\(snapshotConversationId,\s*messageId,\s*token\)/);
@@ -765,6 +773,53 @@ describe("mutation timeout budgets, RequestTimeoutError, and confirmation reconc
       /const convId = conversationIdRef\.current/,
       "resolveConfirmation must not re-read conversationIdRef.current after awaiting api.confirm",
     );
+
+    const cancelStart = chatSrc.indexOf("const cancelConfirmation = useCallback(");
+    const cancelEnd = chatSrc.indexOf("const isLandingVisible =", cancelStart);
+    const cancelBlock = chatSrc.slice(cancelStart, cancelEnd);
+    assert.match(cancelBlock, /const snapshotConversationId = conversationIdRef\.current;/);
+    assert.match(cancelBlock, /const snapshotThreadEpoch = threadEpochRef\.current;/);
+    assert.match(cancelBlock, /snapshotThreadEpoch,/);
+    assert.match(cancelBlock, /currentThreadEpoch:\s*threadEpochRef\.current,/);
+    assert.doesNotMatch(cancelBlock, /getRequestEpoch|isCurrentRequest/);
+
+    // 4b. threadEpochRef advances only on thread switches/resets, never on same-thread send or stopGenerating
+    assert.match(chatSrc, /const threadEpochRef = useRef\(0\);/);
+    assert.doesNotMatch(chatSrc, /getEpoch:\s*getRequestEpoch/);
+
+    const resetStart = chatSrc.indexOf("const resetChatLocal = useCallback(");
+    const resetEnd = chatSrc.indexOf("const syncChatUrl = useCallback(", resetStart);
+    assert.match(chatSrc.slice(resetStart, resetEnd), /threadEpochRef\.current \+= 1;/);
+
+    assert.match(openBlock, /threadEpochRef\.current \+= 1;/);
+
+    const sendStart = chatSrc.indexOf("const send = useCallback(");
+    const sendEnd = chatSrc.indexOf("const stopGenerating = useCallback(", sendStart);
+    const sendBlock = chatSrc.slice(sendStart, sendEnd);
+    const forceNewStart = sendBlock.indexOf("if (forceNew) {");
+    assert.ok(forceNewStart >= 0, "send should have a forceNew branch");
+    assert.doesNotMatch(
+      sendBlock.slice(0, forceNewStart),
+      /threadEpochRef\.current/,
+      "same-thread send() must not advance threadEpochRef before forceNew",
+    );
+    assert.match(
+      sendBlock.slice(forceNewStart, forceNewStart + 300),
+      /threadEpochRef\.current \+= 1;/,
+      "forceNew send() must advance threadEpochRef",
+    );
+
+    const stopStart = chatSrc.indexOf("const stopGenerating = useCallback(");
+    const stopEnd = chatSrc.indexOf("const reconcilingConfirmationsRef = useRef", stopStart);
+    assert.doesNotMatch(
+      chatSrc.slice(stopStart, stopEnd),
+      /threadEpochRef\.current/,
+      "stopGenerating() must not advance threadEpochRef",
+    );
+
+    const restoreStart = chatSrc.indexOf("const restoreDeletedConversation = useCallback(");
+    const restoreEnd = chatSrc.indexOf("const handleConversationDeleteError = useCallback(", restoreStart);
+    assert.match(chatSrc.slice(restoreStart, restoreEnd), /threadEpochRef\.current \+= 1;/);
 
     // 5. checkConfirmationStatus transitions to exhausted recovery state when conversationIdRef.current is null
     const checkStart = chatSrc.indexOf("const checkConfirmationStatus = useCallback(");
