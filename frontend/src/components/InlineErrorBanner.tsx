@@ -22,12 +22,12 @@ export function InlineErrorBanner({
   return (
     <div
       role="alert"
-      className={`flex flex-col items-stretch gap-3 rounded-card bg-warning/[0.1] px-4 py-3 ring-1 ring-inset ring-warning/25 sm:flex-row sm:items-center sm:justify-between${
+      className={`banner-stack rounded-card bg-warning/[0.1] px-4 py-3 ring-1 ring-inset ring-warning/25${
         className ? ` ${className}` : ""
       }`}
     >
-      <div className="flex min-w-0 items-start gap-2.5 text-subhead text-label sm:items-center">
-        <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning sm:mt-0" />
+      <div className="banner-stack-body">
+        <AlertIcon className="banner-stack-icon" />
         <span className="min-w-0 break-words">{message}</span>
       </div>
       <button
@@ -35,7 +35,7 @@ export function InlineErrorBanner({
         disabled={retrying}
         aria-busy={retrying || undefined}
         onClick={onRetry}
-        className="btn btn-sm btn-gray shrink-0 w-full sm:w-auto min-h-[44px] sm:min-h-[34px]"
+        className="btn btn-sm btn-gray banner-stack-action"
       >
         {retrying && <Spinner className="h-3.5 w-3.5 shrink-0" />}
         {retryLabel ?? t("common.retry")}

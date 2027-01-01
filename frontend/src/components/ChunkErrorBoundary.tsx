@@ -286,18 +286,15 @@ export class ChunkErrorBoundary extends Component<
 
     if (variant === "compact") {
       return (
-        <div className="flex flex-col items-stretch gap-3 rounded-card bg-warning/[0.1] px-4 py-3 ring-1 ring-inset ring-warning/25 sm:flex-row sm:items-center sm:justify-between">
-          <div
-            role="alert"
-            className="flex min-w-0 items-start gap-2.5 text-subhead text-label sm:items-center"
-          >
-            <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning sm:mt-0" />
+        <div className="banner-stack rounded-card bg-warning/[0.1] px-4 py-3 ring-1 ring-inset ring-warning/25">
+          <div role="alert" className="banner-stack-body">
+            <AlertIcon className="banner-stack-icon" />
             <span className="min-w-0 break-words">{resolvedMessage}</span>
           </div>
           <button
             type="button"
             onClick={this.handleRetry}
-            className="btn btn-sm btn-gray w-full shrink-0 min-h-[44px] sm:min-h-[34px] sm:w-auto"
+            className="btn btn-sm btn-gray banner-stack-action"
           >
             {resolvedRetry}
           </button>

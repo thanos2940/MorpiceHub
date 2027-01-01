@@ -271,6 +271,24 @@ test("ServiceStatusNotice renders distinct maintenance and degraded banners and 
 });
 
 test("InlineErrorBanner and ServiceStatusNotice banners stack vertically on mobile in EN and EL", async () => {
+  const indexCss = fs.readFileSync(path.join(SRC_DIR, "index.css"), "utf8");
+  assert.match(
+    indexCss,
+    /\.banner-stack\s*\{[^}]*@apply[^;]*flex flex-col items-stretch gap-3 sm:flex-row sm:items-center sm:justify-between/,
+  );
+  assert.match(
+    indexCss,
+    /\.banner-stack-body\s*\{[^}]*@apply[^;]*flex min-w-0 items-start gap-2\.5 text-subhead text-label sm:items-center/,
+  );
+  assert.match(
+    indexCss,
+    /\.banner-stack-icon\s*\{[^}]*@apply[^;]*mt-0\.5 h-5 w-5 shrink-0 text-warning sm:mt-0/,
+  );
+  assert.match(
+    indexCss,
+    /\.banner-stack-action\s*\{[^}]*@apply[^;]*w-full shrink-0[^;]*sm:w-auto/,
+  );
+
   for (const lang of ["en", "el"]) {
     const tFixed = i18n.getFixedT(lang);
 
@@ -283,11 +301,10 @@ test("InlineErrorBanner and ServiceStatusNotice banners stack vertically on mobi
       }),
     );
     assert.match(inlineBanner, /role="alert"/);
-    assert.match(inlineBanner, /flex-col items-stretch gap-3/);
-    assert.match(inlineBanner, /sm:flex-row sm:items-center sm:justify-between/);
-    assert.match(inlineBanner, /items-start gap-2\.5[^"]*sm:items-center/);
-    assert.match(inlineBanner, /mt-0\.5[^"]*sm:mt-0/);
-    assert.match(inlineBanner, /btn btn-sm btn-gray shrink-0 w-full sm:w-auto/);
+    assert.match(inlineBanner, /class="banner-stack /);
+    assert.match(inlineBanner, /class="banner-stack-body"/);
+    assert.match(inlineBanner, /class="banner-stack-icon"/);
+    assert.match(inlineBanner, /btn btn-sm btn-gray banner-stack-action/);
     assert.match(inlineBanner, new RegExp(tFixed("common.retry")));
 
     // InlineErrorBanner with a longer custom retry label preserves full-width wrapping pill
@@ -301,7 +318,7 @@ test("InlineErrorBanner and ServiceStatusNotice banners stack vertically on mobi
         retryLabel: customLabel,
       }),
     );
-    assert.match(customRetryBanner, /btn btn-sm btn-gray shrink-0 w-full sm:w-auto/);
+    assert.match(customRetryBanner, /btn btn-sm btn-gray banner-stack-action/);
     assert.match(customRetryBanner, new RegExp(customLabel));
 
     // ServiceStatusNotice (maintenance banner with retry) renders compact horizontal strip
