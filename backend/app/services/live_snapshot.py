@@ -113,7 +113,15 @@ class LiveStateCollector:
         self._qbit_rid: int = 0
         self._qbit_raw_by_hash: dict[str, dict[str, Any]] = {}
         self._warm: bool = False
-        self._lock = asyncio.Lock()
+        self._lock: asyncio.Lock | None = None
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        return self._lock
 
     def note_viewer_activity(self) -> None:
         """Record that an authenticated client recently polled live state."""
@@ -146,6 +154,8 @@ class LiveStateCollector:
         self._qbit_rid = 0
         self._qbit_raw_by_hash.clear()
         self._warm = False
+        self._lock = None
+        self._lock_loop = None
 
     async def _fetch_torrents_delta_or_full(self) -> tuple[dict[str, Any], ...]:
         """Fetch torrents via qBittorrent `sync/maindata?rid=` with fallback to full list."""
@@ -243,7 +253,7 @@ class LiveStateCollector:
 
     async def refresh_once(self, *, force: bool = False) -> LiveStateSnapshot:
         """Refresh any due sources concurrently and swap in a new immutable snapshot."""
-        async with self._lock:
+        async with self._get_lock():
             now = time.monotonic()
             active = self.has_active_viewer(now=now)
             torrent_iv = TORRENT_ACTIVE_INTERVAL_S if active else IDLE_FLOOR_INTERVAL_S
