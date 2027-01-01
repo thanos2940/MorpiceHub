@@ -785,15 +785,18 @@ async def test_execute_admin_fix_stuck_download_torrent_and_arr_paths(
     )["ok"] is False
 
     monkeypatch.setattr(type(handlers.sonarr), "configured", property(lambda self: True))
-    deleted_extras = []
+    seen_queue_ids: list[list[int] | None] = []
 
-    async def fake_delete_queue(qid, *, remove_from_client=True, blocklist=True):
-        deleted_extras.append((qid, remove_from_client, blocklist))
+    async def fake_blocklist(qid, *, queue_ids=None, item_id=None, episode_ids=None):
+        seen_queue_ids.append(queue_ids)
+        return {
+            "ok": True,
+            "queue_id": qid,
+            "queue_ids": queue_ids,
+            "item_id": item_id,
+            "episode_ids": episode_ids,
+        }
 
-    async def fake_blocklist(qid, *, item_id=None, episode_ids=None):
-        return {"ok": True, "queue_id": qid, "item_id": item_id, "episode_ids": episode_ids}
-
-    monkeypatch.setattr(handlers.sonarr, "delete_queue_item", fake_delete_queue)
     monkeypatch.setattr(handlers.sonarr, "blocklist_and_research", fake_blocklist)
 
     owner.locale = "en"
@@ -810,11 +813,11 @@ async def test_execute_admin_fix_stuck_download_torrent_and_arr_paths(
         },
     )
     assert res_bl["ok"] is True
-    assert deleted_extras == [(502, True, True)]
+    assert seen_queue_ids == [[501, 502]]
     assert "Blocklisted" in res_bl["message"]
 
     # Partial outcome: blocklist succeeded, but replacement search did not start (EN & EL).
-    async def fake_blocklist_not_searched(qid, *, item_id=None, episode_ids=None):
+    async def fake_blocklist_not_searched(qid, *, queue_ids=None, item_id=None, episode_ids=None):
         return {
             "ok": True,
             "deleted": True,

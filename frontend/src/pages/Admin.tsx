@@ -58,6 +58,7 @@ import { PullToRefresh } from "../components/PullToRefresh";
 import { useLiveAnnouncer } from "../components/LiveAnnouncer";
 import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { SidebarSlot } from "../components/SidebarSlot";
+import { SnapshotFreshnessNotice } from "../components/SnapshotFreshnessNotice";
 import { RowsSkeleton } from "../components/RowsSkeleton";
 import {
   AdminCardSkeleton,
@@ -75,8 +76,14 @@ const ConfirmSheet = retryableLazy(() =>
 const Sheet = retryableLazy(() =>
   import("../components/Sheet").then((m) => ({ default: m.Sheet })),
 );
+import {
+  useOfflineActionGuard,
+  type OfflineActionGuard,
+} from "../hooks/useOfflineActionGuard";
+import { useMediaQuery } from "../hooks/useMediaQuery";
 import { usePolling } from "../hooks/usePolling";
 import { useSnapshotSavedAt } from "../hooks/useSnapshotSavedAt";
+import { findNeighborCard, useTransitionFocus } from "../hooks/useTransitionFocus";
 import {
   resolveAdminError,
   resolvePlexLibrariesError,
@@ -87,9 +94,17 @@ import {
   formatDegradedSourceName,
   isCompositeDegradedKeyInMaintenance,
 } from "../utils/maintenanceDegraded";
-import { formatDateOnly, formatDateTime } from "./admin/adminFormatters";
+import {
+  formatDateOnly,
+  formatDateTime,
+  guardedActionProps,
+  usePerKeyBusy,
+} from "./admin/adminFormatters";
 import type { IntegrationActionCoordinator } from "./admin/IntegrationsTab";
+import { NowStrip } from "./admin/NowStrip";
+import { shareStructure } from "./admin/structuralShare";
 import type { LazyTab, PendingAdminConfirm, Tab } from "./admin/types";
+import { useAdminSnapshots } from "./admin/useAdminSnapshots";
 
 export { formatDateOnly, formatDateTime };
 
@@ -220,25 +235,6 @@ export class AdminTabErrorBoundary extends Component<AdminTabErrorBoundaryProps>
   }
 }
 
-function useIsDesktop(): boolean {
-  const [isDesktop, setIsDesktop] = useState(() =>
-    typeof window !== "undefined" && typeof window.matchMedia === "function"
-      ? window.matchMedia("(min-width: 1024px)").matches
-      : true,
-  );
-
-  useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-    const mq = window.matchMedia("(min-width: 1024px)");
-    setIsDesktop(mq.matches);
-    const onChange = (event: MediaQueryListEvent) => setIsDesktop(event.matches);
-    mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
-  }, []);
-
-  return isDesktop;
-}
-
 function AdminPanelContainer({
   isDesktop,
   tab,
@@ -293,6 +289,7 @@ export function hasUnhealthyIntegration(
 export default function AdminPage() {
   const { t, i18n } = useTranslation();
   const { sessionExpired, offline } = useAuth();
+  const offlineGuard = useOfflineActionGuard({ offline });
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const lang = (i18n.language === "el" ? "el" : "en") as "el" | "en";
@@ -345,21 +342,38 @@ export default function AdminPage() {
     prefetchAdminTab(tab);
   }, [tab]);
 
-  const selectTab = (next: Tab) => {
-    userPickedTabRef.current = true;
-    autoRoutedRef.current = true;
-    prefetchAdminTab(next);
-    setPendingConfirm(null);
-    setConfirmError(null);
-    setTab(next);
-    setSearchParams({ tab: next }, { replace: true });
-  };
+  const selectTab = useCallback(
+    (next: Tab) => {
+      userPickedTabRef.current = true;
+      autoRoutedRef.current = true;
+      prefetchAdminTab(next);
+      setPendingConfirm(null);
+      setConfirmError(null);
+      setTab(next);
+      setSearchParams({ tab: next }, { replace: true });
+    },
+    [setSearchParams],
+  );
 
   const [summary, setSummary] = useState<AdminSummary | null>(() => initialCache.summary ?? null);
   const [overview, setOverview] = useState<AdminOverview | null>(() => initialCache.overview ?? null);
   const shellSummary = summary ?? overview;
-  const [downloadsSavedAt, noteDownloadsSnapshot] = useSnapshotSavedAt(() =>
+  const downloadsSnapshot = useSnapshotSavedAt(() =>
     initialCache.downloads ? Date.now() : null,
+  );
+  const [downloadsSavedAt, noteDownloadsSnapshot] = downloadsSnapshot;
+  const snapshots = useAdminSnapshots(
+    {
+      escalations: initialCache.escalations,
+      approvals: initialCache.approvals,
+      requests: initialCache.requests,
+      streams: initialCache.sessions,
+      integrations: initialCache.integrations ?? initialCache.overview,
+      users: initialCache.users,
+      quotas: initialCache.quotas,
+      mutations: initialCache.mutations,
+    },
+    downloadsSnapshot,
   );
 
   useEffect(() => {
@@ -423,6 +437,30 @@ export default function AdminPage() {
   const integrationsRef = useRef(integrations);
   integrationsRef.current = integrations;
 
+  // Polls mostly return what is already on screen. Keeping the old references
+  // for unchanged branches lets React skip those renders entirely.
+  const applySummary = useCallback((next: AdminSummary) => {
+    setSummary((prev) => shareStructure(prev, next));
+  }, []);
+  const applyIntegrations = useCallback((next: Record<string, IntegrationDiagnostic>) => {
+    const shared = shareStructure(integrationsRef.current, next);
+    integrationsRef.current = shared;
+    setIntegrations(shared);
+    return shared;
+  }, []);
+  /** Returns whether the overview carried a usable services map. */
+  const applyOverview = useCallback(
+    (ov: AdminOverview): boolean => {
+      setOverview((prev) => shareStructure(prev, ov));
+      if (!ov.services || typeof ov.services !== "object" || Array.isArray(ov.services)) {
+        return false;
+      }
+      applyIntegrations(ov.services);
+      return true;
+    },
+    [applyIntegrations],
+  );
+
   const [loadedTabs, setLoadedTabs] = useState<Set<Tab>>(() => {
     const initial = new Set<Tab>();
     if (initialCache.escalations) initial.add("escalations");
@@ -440,10 +478,12 @@ export default function AdminPage() {
   loadedTabsRef.current = loadedTabs;
   const [tabLoading, setTabLoading] = useState(false);
   const [tabErrors, setTabErrors] = useState<Partial<Record<Tab, ResolvedAdminError>>>({});
+  const tabErrorsRef = useRef(tabErrors);
+  tabErrorsRef.current = tabErrors;
   const [refreshing, setRefreshing] = useState(false);
 
   const replyDraftsRef = useRef<Record<number, string>>({});
-  const [savingId, setSavingId] = useState<number | null>(null);
+  const { isBusy: isEscalationBusy, runWithKey: runEscalationAction } = usePerKeyBusy();
   const { showToast, dismissToast } = useToast();
   const { announce } = useLiveAnnouncer();
   const handleTabToast = useCallback(
@@ -522,20 +562,19 @@ export default function AdminPage() {
 
     const unsubscribers = [
       subscribeApiCache<AdminSummary>("/admin/summary", (s) => {
-        if (s) setSummary(s);
+        if (s) applySummary(s);
       }),
       subscribeApiCache<AdminOverview>("/admin/overview", (ov) => {
         if (!ov) return;
-        setOverview(ov);
-        if (ov.services && typeof ov.services === "object" && !Array.isArray(ov.services)) {
-          integrationsRef.current = ov.services;
-          setIntegrations(ov.services);
+        if (applyOverview(ov)) {
+          snapshots.note("integrations", ov);
           markTabRevalidated("integrations");
         }
       }),
       subscribeApiCache<{ escalations: AdminEscalation[] }>("/admin/escalations", (data) => {
         if (!data) return;
         setEscalations(data.escalations);
+        snapshots.note("escalations", data);
         markTabRevalidated("escalations");
       }),
       subscribeApiCache<AdminApprovalsResponse>("/admin/approvals", (data) => {
@@ -543,6 +582,7 @@ export default function AdminPage() {
         setApprovalsConfigured(data.configured);
         setApprovalsMaintenance(Boolean(data.maintenance));
         setApprovals(data.approvals ?? []);
+        snapshots.note("approvals", data);
         markTabRevalidated("approvals");
       }),
       subscribeApiCache<AdminQuotasResponse>("/admin/quotas", (data) => {
@@ -551,21 +591,25 @@ export default function AdminPage() {
         setQuotasMaintenance(Boolean(data.maintenance));
         setQuotas(data.users ?? []);
         setQuotasDegraded(data.maintenance ? {} : (data.degraded ?? {}));
+        snapshots.note("quotas", data);
         markTabRevalidated("quotas");
       }),
       subscribeApiCache<{ mutations: SharedMutationItem[] }>("/admin/shared-mutations", (data) => {
         if (!data) return;
         setMutations(data.mutations ?? []);
+        snapshots.note("mutations", data);
         markTabRevalidated("mutations");
       }),
       subscribeApiCache<{ requests: AdminRequest[] }>("/admin/requests", (data) => {
         if (!data) return;
         setRequests(data.requests);
+        snapshots.note("requests", data);
         markTabRevalidated("requests");
       }),
       subscribeApiCache<{ users: AdminUser[] }>("/admin/users", (data) => {
         if (!data) return;
         setUsers(data.users);
+        snapshots.note("users", data);
         markTabRevalidated("users");
       }),
       subscribeApiCache<PlexLibrariesResponse>("/admin/plex/libraries", (data) => {
@@ -579,7 +623,7 @@ export default function AdminPage() {
         unsub();
       }
     };
-  }, [applyLibrariesResponse]);
+  }, [applyLibrariesResponse, applyOverview, applySummary, snapshots]);
 
   const loadSummary = useCallback(
     async (
@@ -597,12 +641,12 @@ export default function AdminPage() {
               }
             : undefined;
         const s = await api.adminSummary(opts);
-        if (!signal?.aborted) setSummary(s);
+        if (!signal?.aborted) applySummary(s);
       } catch {
         /* Summary bar is supplementary; tab requests surface explicit errors. */
       }
     },
-    [],
+    [applySummary],
   );
 
   const loadOverview = useCallback(
@@ -622,10 +666,8 @@ export default function AdminPage() {
             : undefined;
         const ov = await api.adminOverview(opts);
         if (!signal?.aborted) {
-          setOverview(ov);
-          if (ov.services && typeof ov.services === "object" && !Array.isArray(ov.services)) {
-            integrationsRef.current = ov.services;
-            setIntegrations(ov.services);
+          if (applyOverview(ov)) {
+            snapshots.note("integrations", ov);
             setLoadedTabs((prev) =>
               prev.has("integrations") ? prev : new Set([...prev, "integrations"]),
             );
@@ -641,7 +683,7 @@ export default function AdminPage() {
         /* Overview diagnostics are supplementary; StreamsTab surfaces session errors. */
       }
     },
-    [],
+    [applyOverview, snapshots],
   );
 
   const tabAbortRef = useRef<AbortController | null>(null);
@@ -688,7 +730,11 @@ export default function AdminPage() {
         controller.signal.aborted ||
         (integrationGen !== null && integrationGen !== integrationGenRef.current);
 
-      if (!silent) {
+      // A background poll retrying a tab that already shows its error keeps that
+      // error up; swapping it for a skeleton would flash and re-announce it.
+      const quiet =
+        silent || (revalidate === "await" && Boolean(tabErrorsRef.current[targetTab]));
+      if (!quiet) {
         setTabLoading(true);
         if (!loadedTabsRef.current.has(targetTab)) {
           setTabErrors((prev) => {
@@ -704,12 +750,14 @@ export default function AdminPage() {
           const e = await api.escalations(opts);
           if (isStale()) return;
           setEscalations(e.escalations);
+          snapshots.note("escalations", e);
         } else if (targetTab === "approvals") {
           const a = await api.adminApprovals(opts);
           if (isStale()) return;
           setApprovalsConfigured(a.configured);
           setApprovalsMaintenance(Boolean(a.maintenance));
           setApprovals(a.approvals ?? []);
+          snapshots.note("approvals", a);
         } else if (targetTab === "downloads") {
           const d = await api.adminDownloads(opts);
           if (isStale()) return;
@@ -719,6 +767,7 @@ export default function AdminPage() {
           const s = await api.adminSessions(opts);
           if (isStale()) return;
           setSessionsData(s);
+          snapshots.note("streams", s);
         } else if (targetTab === "quotas") {
           const q = await api.adminQuotas(opts);
           if (isStale()) return;
@@ -726,14 +775,17 @@ export default function AdminPage() {
           setQuotasMaintenance(Boolean(q.maintenance));
           setQuotas(q.users ?? []);
           setQuotasDegraded(q.maintenance ? {} : (q.degraded ?? {}));
+          snapshots.note("quotas", q);
         } else if (targetTab === "mutations") {
           const m = await api.adminSharedMutations(opts);
           if (isStale()) return;
           setMutations(m.mutations ?? []);
+          snapshots.note("mutations", m);
         } else if (targetTab === "requests") {
           const r = await api.requestAudit(opts);
           if (isStale()) return;
           setRequests(r.requests);
+          snapshots.note("requests", r);
         } else if (targetTab === "users") {
           const libReqId = ++librariesReqIdRef.current;
           const [uRes, lRes] = await Promise.allSettled([
@@ -743,6 +795,7 @@ export default function AdminPage() {
           if (isStale()) return;
           if (uRes.status === "fulfilled") {
             setUsers(uRes.value.users);
+            snapshots.note("users", uRes.value);
           } else {
             throw uRes.reason;
           }
@@ -756,14 +809,17 @@ export default function AdminPage() {
             }
           }
         } else if (targetTab === "integrations") {
-          const i = await api.integrations(force, {
+          const fresh = await api.integrations(force, {
             signal: controller.signal,
             ...(revalidate ? { revalidate } : {}),
           });
           if (isStale()) return;
-          integrationsRef.current = i;
-          setIntegrations(i);
-          setOverview((prev) => (prev ? { ...prev, services: i } : prev));
+          const known = integrationsRef.current;
+          const i = applyIntegrations(fresh);
+          if (i !== known) {
+            setOverview((prev) => (prev ? { ...prev, services: i } : prev));
+          }
+          snapshots.note("integrations", fresh);
         }
         if (isStale()) return;
         setLoadedTabs((prev) => (prev.has(targetTab) ? prev : new Set([...prev, targetTab])));
@@ -791,14 +847,21 @@ export default function AdminPage() {
         if (tabAbortRef.current === controller) {
           tabAbortRef.current = null;
         }
-        if (!silent) {
+        if (!quiet) {
           if (reqId === tabReqIdRef.current && !controller.signal.aborted) {
             setTabLoading(false);
           }
         }
       }
     },
-    [applyLibrariesResponse, showToast, t],
+    [
+      applyIntegrations,
+      applyLibrariesResponse,
+      noteDownloadsSnapshot,
+      showToast,
+      snapshots,
+      t,
+    ],
   );
 
   const isLiveTab = LIVE_TABS.has(tab);
@@ -984,56 +1047,70 @@ export default function AdminPage() {
   const updateEscalation = useCallback(
     async (id: number, status: string, reply: string): Promise<boolean> => {
       const replyText = reply.trim();
-      setSavingId(id);
-      dismissToast();
-      try {
-        const res = await api.updateEscalation(id, status, replyText || undefined);
-        setEscalations((prev) =>
-          prev.map((e) =>
-            e.id === id
-              ? {
-                  ...e,
-                  status,
-                  admin_reply: res.admin_reply ?? (replyText || e.admin_reply),
-                  replied_at: res.replied_at ?? e.replied_at,
-                }
-              : e,
-          ),
-        );
-        delete replyDraftsRef.current[id];
-        showToast({
-          id: `esc-${Date.now()}-${id}`,
-          type: "success",
-          title:
-            status === "resolved"
-              ? t("admin.escalationResolvedToast")
-              : t("admin.escalationAcknowledgedToast"),
-          message: replyText || `#${id}`,
-        });
-        void loadSummary();
-        return true;
-      } catch (err) {
-        const resolved = resolveAdminError(err, t, t("admin.escalationUpdateFailed"));
-        showToast({
-          id: `esc-err-${Date.now()}-${id}`,
-          type: "error",
-          title: t("common.error"),
-          message: resolved.message,
-          diagnostic: resolved.diagnostic,
-        });
-        return false;
-      } finally {
-        setSavingId((cur) => (cur === id ? null : cur));
-      }
+      const saved = await runEscalationAction(id, async () => {
+        dismissToast();
+        try {
+          const res = await api.updateEscalation(id, status, replyText || undefined);
+          setEscalations((prev) =>
+            prev.map((e) =>
+              e.id === id
+                ? {
+                    ...e,
+                    status,
+                    admin_reply: res.admin_reply ?? (replyText || e.admin_reply),
+                    replied_at: res.replied_at ?? e.replied_at,
+                  }
+                : e,
+            ),
+          );
+          delete replyDraftsRef.current[id];
+          showToast({
+            id: `esc-${Date.now()}-${id}`,
+            type: "success",
+            title:
+              status === "resolved"
+                ? t("admin.escalationResolvedToast")
+                : t("admin.escalationAcknowledgedToast"),
+            message: replyText || `#${id}`,
+          });
+          void loadSummary();
+          return true;
+        } catch (err) {
+          const resolved = resolveAdminError(err, t, t("admin.escalationUpdateFailed"));
+          showToast({
+            id: `esc-err-${Date.now()}-${id}`,
+            type: "error",
+            title: t("common.error"),
+            message: resolved.message,
+            diagnostic: resolved.diagnostic,
+          });
+          return false;
+        }
+      });
+      return saved ?? false;
     },
-    [t, loadSummary, showToast, dismissToast],
+    [t, loadSummary, runEscalationAction, showToast, dismissToast],
   );
 
+  const escalationsRef = useRef<HTMLDivElement>(null);
+  const { captureTrigger, scheduleFocus } = useTransitionFocus();
   const handleUpdateEscalation = useCallback(
-    (id: number, status: string, reply: string): Promise<boolean> => {
-      return updateEscalation(id, status, reply);
+    async (
+      id: number,
+      status: string,
+      reply: string,
+      button: HTMLElement,
+    ): Promise<boolean> => {
+      const card = button.closest("article");
+      const neighbor = findNeighborCard(button);
+      const resolveButton = button.parentElement?.querySelector<HTMLElement>("button") ?? null;
+      const saved = await updateEscalation(id, status, reply);
+      captureTrigger(button);
+      // The filter may hide the card, and its buttons go once it is resolved.
+      scheduleFocus([button, resolveButton, card, neighbor, escalationsRef]);
+      return saved;
     },
-    [updateEscalation],
+    [captureTrigger, scheduleFocus, updateEscalation],
   );
 
   const handleRequestConfirm = useCallback((confirm: PendingAdminConfirm) => {
@@ -1043,6 +1120,11 @@ export default function AdminPage() {
 
   const handleConfirmAdminAction = async () => {
     if (!pendingConfirm || confirmBusy) return;
+    // The sheet can already be open when the connection drops.
+    if (offlineGuard.offline) {
+      setConfirmError(offlineGuard.hintText);
+      return;
+    }
     setConfirmBusy(true);
     setConfirmError(null);
     try {
@@ -1095,15 +1177,14 @@ export default function AdminPage() {
     Dispatch<SetStateAction<Record<string, IntegrationDiagnostic>>>
   >(
     (nextOrUpdater) => {
-      const next =
+      const next = applyIntegrations(
         typeof nextOrUpdater === "function"
           ? nextOrUpdater(integrationsRef.current)
-          : nextOrUpdater;
-      integrationsRef.current = next;
-      setIntegrations(next);
+          : nextOrUpdater,
+      );
       setOverview((prev) => (prev ? { ...prev, services: next } : prev));
     },
-    [],
+    [applyIntegrations],
   );
 
   const handleMarkIntegrationsLoaded = useCallback(() => {
@@ -1152,7 +1233,7 @@ export default function AdminPage() {
     return escalations.filter((e) => e.status === "resolved");
   }, [escalations, escalationFilter]);
 
-  const isDesktop = useIsDesktop();
+  const isDesktop = useMediaQuery("(min-width: 1024px)", true);
   const [sectionSheetOpen, setSectionSheetOpen] = useState(false);
   const [hasOpenedSectionSheet, setHasOpenedSectionSheet] = useState(false);
   useEffect(() => {
@@ -1250,6 +1331,18 @@ export default function AdminPage() {
       return {
         message,
         action: "refresh_downloads" as const,
+      };
+    }
+
+    if (tab === "streams") {
+      // The Server Health hero reports Tautulli itself, with its own retry.
+      const otherKeys = degradedKeys.filter((k) => k !== "tautulli");
+      if (otherKeys.length === 0) return null;
+      return {
+        message: t("admin.degradedBannerTitle", {
+          services: otherKeys.map((k) => formatDegradedSourceName(k, t)).join(", "),
+        }),
+        action: null,
       };
     }
 
@@ -1356,6 +1449,11 @@ export default function AdminPage() {
   };
 
   const currentTabError = tabErrors[tab];
+  // Downloads prints its own snapshot line above its cards.
+  const showSnapshotNotice =
+    loadedTabs.has(tab) &&
+    (offline || (tab === "streams" && Boolean(currentTabError))) &&
+    !(tab === "downloads" && (downloads?.downloads.length ?? 0) > 0);
   const getSectionBadgeToneClass = (
     selected: boolean,
     tone?: SectionItem["tone"],
@@ -1411,7 +1509,7 @@ export default function AdminPage() {
                           onKeyDown={handleTabKeyDown(index)}
                           className={`flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-left text-footnote font-medium transition-[background-color,border-color,color,box-shadow] ${
                             selected
-                              ? "border-accent/25 bg-accent/[0.12] text-accent-text shadow-[inset_0_1px_0_color-mix(in_srgb,var(--accent)_25%,transparent)]"
+                              ? "border-accent/25 bg-accent/[0.12] text-accent-text shadow-[inset_0_1px_0_color-mix(in_srgb,var(--color-accent)_25%,transparent)]"
                               : "border-transparent text-label-2 hover:bg-fill hover:text-label"
                           }`}
                         >
@@ -1542,7 +1640,29 @@ export default function AdminPage() {
         )}
       </NavBar>
 
+      <NowStrip
+        escalations={shellSummary?.open_escalations}
+        approvals={shellSummary?.pending_approvals}
+        streams={shellSummary?.active_streams}
+        stuckDownloads={shellSummary?.stuck_downloads}
+        approvalsUnavailable={approvalsDegraded}
+        streamsUnavailable={streamsDegraded}
+        downloadsUnavailable={downloadsDegraded}
+        activeTab={tab}
+        onSelect={selectTab}
+      />
+
       <AdminPanelContainer isDesktop={isDesktop} tab={tab}>
+        {(showSnapshotNotice || offline) && (
+          <div className="mb-3 space-y-1 px-1">
+            {showSnapshotNotice && <SnapshotFreshnessNotice savedAt={snapshots.savedAt(tab)} />}
+            {offline && (
+              <p id={offlineGuard.hintId} className="text-footnote text-label-2">
+                {offlineGuard.hintText}
+              </p>
+            )}
+          </div>
+        )}
         {tabLoading && !loadedTabs.has(tab) ? (
           renderTabSkeleton(tab)
         ) : tab !== "streams" && currentTabError && !loadedTabs.has(tab) ? (
@@ -1575,7 +1695,7 @@ export default function AdminPage() {
             onRetryChunk={handleRetryChunk}
           >
             <div key={tab} className="animate-tab-content-in">
-              {currentTabError && loadedTabs.has(tab) && (
+              {tab !== "streams" && currentTabError && loadedTabs.has(tab) && (
                 <InlineErrorBanner
                   message={currentTabError.message}
                   onRetry={() => void loadTab(tab, true)}
@@ -1584,7 +1704,7 @@ export default function AdminPage() {
                 />
               )}
               {tab === "escalations" ? (
-                <div className="space-y-4">
+                <div ref={escalationsRef} tabIndex={-1} className="space-y-4 outline-none">
                   <ScrollFadeStrip scrollClassName="pb-1">
                     {(
                       [
@@ -1647,7 +1767,8 @@ export default function AdminPage() {
                           item={item}
                           lang={lang}
                           draftsRef={replyDraftsRef}
-                          saving={savingId === item.id}
+                          saving={isEscalationBusy(item.id)}
+                          offlineGuard={offlineGuard}
                           onUpdateStatus={handleUpdateEscalation}
                         />
                       ))}
@@ -1664,6 +1785,7 @@ export default function AdminPage() {
                       retrying={refreshing || tabLoading}
                       onRetry={handleRetryApprovals}
                       lang={lang}
+                      offlineGuard={offlineGuard}
                       onRemoveApproval={handleRemoveApproval}
                       onRequestConfirm={handleRequestConfirm}
                       onToast={handleTabToast}
@@ -1688,6 +1810,8 @@ export default function AdminPage() {
                       overview={overview}
                       sessionsData={sessionsData}
                       hasStreamsError={Boolean(tabErrors.streams)}
+                      streamsErrorMessage={tabErrors.streams?.message}
+                      offline={offline}
                       retrying={refreshing || tabLoading}
                       onRetry={handleRetryStreams}
                     />
@@ -1707,6 +1831,7 @@ export default function AdminPage() {
                     <MutationsTab
                       mutations={mutations}
                       lang={lang}
+                      offlineGuard={offlineGuard}
                       onRequestConfirm={handleRequestConfirm}
                       onToast={handleTabToast}
                       onReloadMutations={handleReloadMutations}
@@ -1726,6 +1851,7 @@ export default function AdminPage() {
                       retryingLibraries={retryingLibraries}
                       emailConfigured={emailConfigured}
                       lang={lang}
+                      offlineGuard={offlineGuard}
                       onToggleLibrary={toggleLibrary}
                       onRetryLibraries={handleRetryLibraries}
                       onUserUpdated={handleUserUpdated}
@@ -1737,6 +1863,7 @@ export default function AdminPage() {
                     <IntegrationsTab
                       integrations={integrations}
                       lang={lang}
+                      offlineGuard={offlineGuard}
                       onSetIntegrations={handleSetIntegrations}
                       onMarkLoaded={handleMarkIntegrationsLoaded}
                       onReloadOverview={handleReloadOverview}
@@ -1870,13 +1997,20 @@ export const EscalationCard = memo(function EscalationCard({
   lang,
   draftsRef,
   saving,
+  offlineGuard,
   onUpdateStatus,
 }: {
   item: AdminEscalation;
   lang: "el" | "en";
   draftsRef: MutableRefObject<Record<number, string>>;
   saving: boolean;
-  onUpdateStatus: (id: number, status: string, reply: string) => Promise<boolean>;
+  offlineGuard?: OfflineActionGuard;
+  onUpdateStatus: (
+    id: number,
+    status: string,
+    reply: string,
+    button: HTMLElement,
+  ) => Promise<boolean>;
 }) {
   const { t } = useTranslation();
   const [reply, setReply] = useState(() => draftsRef.current[item.id] ?? "");
@@ -1890,15 +2024,18 @@ export const EscalationCard = memo(function EscalationCard({
     }
   };
 
-  const handleStatusSubmit = async (status: "resolved" | "acknowledged") => {
-    const ok = await onUpdateStatus(item.id, status, reply);
+  const handleStatusSubmit = async (
+    status: "resolved" | "acknowledged",
+    button: HTMLElement,
+  ) => {
+    const ok = await onUpdateStatus(item.id, status, reply, button);
     if (ok) {
       setReply("");
     }
   };
 
   return (
-    <article className="rounded-card bg-surface p-4 sm:p-5">
+    <article tabIndex={-1} className="rounded-card bg-surface p-4 sm:p-5">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <p className="min-w-0 whitespace-normal break-words text-body font-semibold text-label">
@@ -1966,8 +2103,8 @@ export const EscalationCard = memo(function EscalationCard({
           <div className="flex flex-wrap gap-3">
             <button
               type="button"
-              disabled={saving}
-              onClick={() => void handleStatusSubmit("resolved")}
+              {...guardedActionProps(offlineGuard, saving)}
+              onClick={(event) => void handleStatusSubmit("resolved", event.currentTarget)}
               className="btn btn-sm btn-filled"
             >
               {saving ? (
@@ -1984,8 +2121,8 @@ export const EscalationCard = memo(function EscalationCard({
             {item.status === "open" && (
               <button
                 type="button"
-                disabled={saving}
-                onClick={() => void handleStatusSubmit("acknowledged")}
+                {...guardedActionProps(offlineGuard, saving)}
+                onClick={(event) => void handleStatusSubmit("acknowledged", event.currentTarget)}
                 className="btn btn-sm btn-gray"
               >
                 {t("admin.acknowledge")}

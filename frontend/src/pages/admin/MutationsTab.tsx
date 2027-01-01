@@ -1,17 +1,20 @@
-import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { api, type SharedMutationItem } from "../../api";
 import { EmptyState } from "../../components/EmptyState";
 import { HistoryIcon, Spinner } from "../../components/Icons";
 import type { ToastData } from "../../components/Toast";
+import type { OfflineActionGuard } from "../../hooks/useOfflineActionGuard";
+import { usePerKeyBusy } from "./adminFormatters";
 import { formatMutationTitle, resolveAdminError } from "../../utils/adminLocalization";
 import { formatDateTime } from "./adminFormatters";
+import { guardedActionProps } from "./adminFormatters";
 import type { PendingAdminConfirm } from "./types";
 
 export interface MutationsTabProps {
   mutations: SharedMutationItem[];
   lang: "el" | "en";
+  offlineGuard?: OfflineActionGuard;
   onRequestConfirm: (confirm: PendingAdminConfirm) => void;
   onToast: (toast: ToastData | null) => void;
   onReloadMutations: () => Promise<void>;
@@ -20,46 +23,47 @@ export interface MutationsTabProps {
 export default function MutationsTab({
   mutations,
   lang,
+  offlineGuard,
   onRequestConfirm,
   onToast,
   onReloadMutations,
 }: MutationsTabProps) {
   const { t } = useTranslation();
-  const [revertingId, setRevertingId] = useState<number | null>(null);
+  const { isBusy, runWithKey } = usePerKeyBusy();
 
   const handleRevertMutation = async (
     item: SharedMutationItem,
     onError?: (message: string) => void,
   ): Promise<boolean> => {
-    setRevertingId(item.id);
-    onToast(null);
-    try {
-      await api.revertSharedMutation(item.id);
-      onToast({
-        id: `rev-${Date.now()}-${item.id}`,
-        type: "success",
-        title: t("admin.ops.revertedToast"),
-        message: item.title,
-      });
-      await onReloadMutations();
-      return true;
-    } catch (err) {
-      const resolved = resolveAdminError(err, t, t("admin.ops.revertFailed"));
-      if (onError) {
-        onError(resolved.message);
-      } else {
+    const reverted = await runWithKey(item.id, async () => {
+      onToast(null);
+      try {
+        await api.revertSharedMutation(item.id);
         onToast({
-          id: `rev-err-${Date.now()}-${item.id}`,
-          type: "error",
-          title: t("common.error"),
-          message: resolved.message,
-          diagnostic: resolved.diagnostic,
+          id: `rev-${Date.now()}-${item.id}`,
+          type: "success",
+          title: t("admin.ops.revertedToast"),
+          message: item.title,
         });
+        await onReloadMutations();
+        return true;
+      } catch (err) {
+        const resolved = resolveAdminError(err, t, t("admin.ops.revertFailed"));
+        if (onError) {
+          onError(resolved.message);
+        } else {
+          onToast({
+            id: `rev-err-${Date.now()}-${item.id}`,
+            type: "error",
+            title: t("common.error"),
+            message: resolved.message,
+            diagnostic: resolved.diagnostic,
+          });
+        }
+        return false;
       }
-      return false;
-    } finally {
-      setRevertingId(null);
-    }
+    });
+    return reverted ?? false;
   };
 
   return (
@@ -127,7 +131,7 @@ export default function MutationsTab({
                   <div className="mt-3 border-t border-sep pt-3">
                     <button
                       type="button"
-                      disabled={revertingId === item.id}
+                      {...guardedActionProps(offlineGuard, isBusy(item.id))}
                       onClick={() => {
                         onRequestConfirm({
                           kind: "revert_mutation",
@@ -138,7 +142,7 @@ export default function MutationsTab({
                       aria-label={`${t("admin.ops.revertTiming")} — ${mutationTitle}`}
                       className="btn btn-sm btn-tinted gap-1.5"
                     >
-                      {revertingId === item.id && <Spinner className="h-3.5 w-3.5" />}
+                      {isBusy(item.id) && <Spinner className="h-3.5 w-3.5" />}
                       <span>{t("admin.ops.revertTiming")}</span>
                     </button>
                   </div>
