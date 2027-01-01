@@ -8,10 +8,6 @@ import {
 export const ChatBusyContext = createContext<boolean>(false);
 ChatBusyContext.displayName = "ChatBusyContext";
 
-export function useChatBusy(): boolean {
-  return useContext(ChatBusyContext);
-}
-
 export type ChatActionButtonProps = ButtonHTMLAttributes<HTMLButtonElement>;
 
 export const ChatActionButton = forwardRef<HTMLButtonElement, ChatActionButtonProps>(
