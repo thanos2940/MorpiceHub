@@ -1,4 +1,4 @@
-import { memo, useCallback, useState } from "react";
+import { memo, useCallback, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { api, type AdminApprovalItem } from "../../api";
@@ -8,6 +8,7 @@ import { Poster } from "../../components/Poster";
 import { ServiceStatusNotice } from "../../components/ServiceStatusNotice";
 import type { ToastData } from "../../components/Toast";
 import type { OfflineActionGuard } from "../../hooks/useOfflineActionGuard";
+import { findNeighborCard, useTransitionFocus } from "../../hooks/useTransitionFocus";
 import { usePerKeyBusy } from "./adminFormatters";
 import { resolveAdminError } from "../../utils/adminLocalization";
 import { formatDateTime } from "./adminFormatters";
@@ -43,6 +44,8 @@ export default function ApprovalsTab({
 }: ApprovalsTabProps) {
   const { t } = useTranslation();
   const { isBusy, runWithKey } = usePerKeyBusy();
+  const listRef = useRef<HTMLDivElement>(null);
+  const { captureTrigger, scheduleFocus } = useTransitionFocus();
 
   const handleApprovalDecision = useCallback(
     async (
@@ -94,10 +97,13 @@ export default function ApprovalsTab({
   );
 
   const handleApproveItem = useCallback(
-    (item: AdminApprovalItem, note: string) => {
-      void handleApprovalDecision(item, "approve", note);
+    async (item: AdminApprovalItem, note: string, button: HTMLElement) => {
+      const neighbor = findNeighborCard(button);
+      const approved = await handleApprovalDecision(item, "approve", note);
+      captureTrigger(button);
+      scheduleFocus(approved ? [neighbor, listRef] : button);
     },
-    [handleApprovalDecision],
+    [captureTrigger, handleApprovalDecision, scheduleFocus],
   );
 
   const handleRequestRejectApproval = useCallback(
@@ -113,7 +119,7 @@ export default function ApprovalsTab({
   );
 
   return (
-    <div className="space-y-3">
+    <div ref={listRef} tabIndex={-1} className="space-y-3 outline-none">
       {!approvalsConfigured ? (
         <EmptyState
           framed
@@ -168,7 +174,7 @@ const ApprovalCard = memo(function ApprovalCard({
   lang: "el" | "en";
   busy: boolean;
   offlineGuard?: OfflineActionGuard;
-  onApprove: (item: AdminApprovalItem, note: string) => void;
+  onApprove: (item: AdminApprovalItem, note: string, button: HTMLElement) => void;
   onRequestReject: (item: AdminApprovalItem, note: string) => void;
 }) {
   const { t } = useTranslation();
@@ -176,7 +182,7 @@ const ApprovalCard = memo(function ApprovalCard({
   const requester = item.username || item.requester || item.user_id || "—";
 
   return (
-    <article className="rounded-card bg-surface p-4 sm:p-5">
+    <article tabIndex={-1} className="rounded-card bg-surface p-4 sm:p-5">
       <div className="flex gap-3.5">
         <Poster
           src={item.thumb}
@@ -216,7 +222,7 @@ const ApprovalCard = memo(function ApprovalCard({
           <button
             type="button"
             {...guardedActionProps(offlineGuard, busy)}
-            onClick={() => onApprove(item, note)}
+            onClick={(event) => onApprove(item, note, event.currentTarget)}
             aria-label={`${t("admin.ops.approve")} — ${item.title}`}
             className="btn btn-sm btn-filled gap-1.5"
           >

@@ -137,7 +137,7 @@ test("handleResetBreaker routes probe failures through resolveProbeError and err
     "utf8",
   );
   const handlerMatch = integrationsSrc.match(
-    /const handleResetBreaker = async \(service: string\) => \{([\s\S]*?)^\s*\};/m,
+    /const handleResetBreaker = async \(service: string, button: HTMLElement\) => \{([\s\S]*?)^\s*\};/m,
   );
   assert.ok(handlerMatch, "handleResetBreaker must exist in IntegrationsTab.tsx");
   const body = handlerMatch[1];
