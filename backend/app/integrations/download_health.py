@@ -497,8 +497,10 @@ def diagnose(
     `identity` must be stable across polls for the same download — the grace
     period is measured against it.
 
-    The *arr record wins when both have something to say: "not enough space" is
-    a more useful answer than "the torrent is seeding".
+    When both sources report a problem, the more severe verdict (lower
+    `reason_severity()`) wins so an immediate hard client failure is never
+    shadowed by a grace-buffered soft *arr state. Ties go to *arr because its
+    operator messages are more specific.
     """
     arr_verdict = diagnose_arr_record(arr_record)
     torrent_verdict = diagnose_torrent(torrent)

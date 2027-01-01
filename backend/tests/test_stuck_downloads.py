@@ -2105,4 +2105,176 @@ async def test_get_download_status_omits_zero_speed_and_keeps_eta_for_arr_fallba
     assert direct["eta"] == "15m 30s"
 
 
+# ---------------------------------------------------------------------------
+# Arr vs. torrent severity-based verdict merging
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("arr_record", "expected_arr_reason"),
+    [
+        (
+            {
+                "status": "completed",
+                "trackedDownloadStatus": "ok",
+                "trackedDownloadState": "importPending",
+            },
+            health.IMPORT_STUCK,
+        ),
+        (
+            {
+                "status": "paused",
+                "trackedDownloadStatus": "ok",
+                "trackedDownloadState": "downloading",
+            },
+            health.PAUSED,
+        ),
+        (
+            {
+                "status": "downloading",
+                "trackedDownloadStatus": "warning",
+                "trackedDownloadState": "downloading",
+                "statusMessages": [
+                    {"title": "x", "messages": ["The download is stalled with no connections"]}
+                ],
+            },
+            health.NO_SEEDS,
+        ),
+    ],
+)
+@pytest.mark.parametrize("raw_qb_state", ["error", "missingFiles"])
+def test_diagnose_torrent_download_error_outranks_softer_arr_verdicts(
+    arr_record: dict, expected_arr_reason: str, raw_qb_state: str
+):
+    """Hard torrent DOWNLOAD_ERROR surfaces immediately over grace-buffered soft Arr verdicts."""
+    assert health.diagnose_arr_record(arr_record)[0] == expected_arr_reason
+
+    torrent = qbittorrent._parse_torrent(
+        {
+            **TORRENT_DUNE_SEEDING,
+            "state": raw_qb_state,
+        }
+    )
+    identity = f"merge-soft-{expected_arr_reason}-{raw_qb_state}"
+    verdict = health.diagnose(identity=identity, torrent=torrent, arr_record=arr_record)
+
+    assert verdict is not None
+    assert verdict["reason"] == health.DOWNLOAD_ERROR
+    assert verdict["needs_owner"] is True
+    assert verdict["detail"] == raw_qb_state
+    assert health._tracker._sources[identity] == health._SOURCE_TORRENT
+
+
+@pytest.mark.parametrize(
+    ("arr_record", "expected_reason", "expected_detail"),
+    [
+        (
+            radarr_record(messages=["Not enough free space to import Dune"]),
+            health.NO_SPACE,
+            "Not enough free space to import Dune",
+        ),
+        (
+            radarr_record(messages=["Access to the path '/media/movies' is denied"]),
+            health.PERMISSIONS,
+            "Access to the path '/media/movies' is denied",
+        ),
+        (
+            radarr_record(messages=["Unable to communicate with qBittorrent"]),
+            health.CLIENT_OFFLINE,
+            "Unable to communicate with qBittorrent",
+        ),
+        (
+            radarr_record(messages=["No files found are eligible for import"]),
+            health.IMPORT_FAILED,
+            "No files found are eligible for import",
+        ),
+        (
+            radarr_record(messages=["qBittorrent is reporting an error: disk I/O failure"]),
+            health.DOWNLOAD_ERROR,
+            "qBittorrent is reporting an error: disk I/O failure",
+        ),
+    ],
+)
+def test_diagnose_preserves_arr_verdict_when_arr_severity_is_equal_or_higher(
+    arr_record: dict, expected_reason: str, expected_detail: str
+):
+    """Arr wins when its severity rank is better than or equal to torrent DOWNLOAD_ERROR."""
+    torrent = qbittorrent._parse_torrent({**TORRENT_DUNE_SEEDING, "state": "missingFiles"})
+    identity = f"merge-hard-{expected_reason}"
+    verdict = health.diagnose(identity=identity, torrent=torrent, arr_record=arr_record)
+
+    assert verdict is not None
+    assert verdict["reason"] == expected_reason
+    assert verdict["detail"] == expected_detail
+    assert health._tracker._sources[identity] == health._SOURCE_ARR
+
+
+@pytest.mark.parametrize("tracked_state", ["importPending", "importing"])
+@pytest.mark.asyncio
+@respx.mock
+async def test_telemetry_surfaces_missing_files_immediately_without_importing_state(
+    viewer: User, owner: User, tracked_state: str
+):
+    """A 100% missingFiles torrent with an importing Arr record surfaces immediately as error."""
+    missing_torrent = {**TORRENT_DUNE_SEEDING, "state": "missingFiles"}
+    record = radarr_record(tracked_state=tracked_state, status="completed")
+    record["trackedDownloadStatus"] = "ok"
+    record["statusMessages"] = []
+
+    mock_upstreams(torrents=[missing_torrent], radarr_queue=[record])
+
+    viewer_telemetry = await get_filtered_download_telemetry(viewer)
+    assert viewer_telemetry["stuck_count"] == 1
+    assert viewer_telemetry["needs_owner_count"] == 1
+    assert len(viewer_telemetry["downloads"]) == 1
+    viewer_item = viewer_telemetry["downloads"][0]
+    assert viewer_item["stuck"] is True
+    assert viewer_item["stuck_reason"] == health.DOWNLOAD_ERROR
+    assert viewer_item["needs_owner"] is True
+    assert viewer_item["state"] == "error"
+    assert "stuck_detail" not in viewer_item
+
+    owner_telemetry = await get_filtered_download_telemetry(owner)
+    assert owner_telemetry["downloads"][0]["stuck_detail"] == "missingFiles"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_telemetry_does_not_overwrite_state_to_importing_on_arr_download_error(viewer: User):
+    """An Arr DOWNLOAD_ERROR on an importing record must not overwrite torrent state to 'importing'."""
+    record = radarr_record(
+        tracked_state="importPending",
+        status="completed",
+        messages=["qBittorrent is reporting an error"],
+    )
+    mock_upstreams(torrents=[TORRENT_DUNE_SEEDING], radarr_queue=[record])
+
+    telemetry = await get_filtered_download_telemetry(viewer)
+    assert telemetry["stuck_count"] == 1
+    item = telemetry["downloads"][0]
+    assert item["stuck"] is True
+    assert item["stuck_reason"] == health.DOWNLOAD_ERROR
+    assert item["state"] != "importing"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_admin_stuck_summary_counts_missing_files_with_import_pending_on_first_poll():
+    """get_admin_stuck_downloads_summary counts 100% missingFiles + importPending immediately."""
+    from app.integrations.downloads import get_admin_stuck_downloads_summary
+
+    missing_torrent = {**TORRENT_DUNE_SEEDING, "state": "missingFiles"}
+    record = radarr_record(tracked_state="importPending", status="completed")
+    record["trackedDownloadStatus"] = "ok"
+    record["statusMessages"] = []
+
+    mock_upstreams(torrents=[missing_torrent], radarr_queue=[record])
+
+    summary = await get_admin_stuck_downloads_summary()
+    assert summary["stuck_count"] == 1
+    assert summary["needs_owner_count"] == 1
+    assert summary["degraded"] == {}
+
+
+
 

@@ -31,6 +31,7 @@ from app.integrations.base import (
     log_integration_failure,
 )
 from app.integrations.download_health import (
+    DOWNLOAD_ERROR,
     diagnose,
     queue_record_identity,
     select_worst_arr_record,
@@ -934,8 +935,13 @@ async def get_filtered_download_telemetry(
             item["has_live_speed"] = True
         else:
             item = _item_from_record(representative)
-        if is_arr_record_importing(representative) and (
-            not torrent or not _is_active_download(torrent)
+        torrent_in_error = bool(torrent and torrent.get("state") == "error")
+        has_download_error = bool(health and health.get("reason") == DOWNLOAD_ERROR)
+        if (
+            is_arr_record_importing(representative)
+            and not torrent_in_error
+            and not has_download_error
+            and (not torrent or not _is_active_download(torrent))
         ):
             item["state"] = "importing"
         media_type = group["media_type"]
