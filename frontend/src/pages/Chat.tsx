@@ -178,6 +178,7 @@ import { useChatRequestLifecycle } from "../hooks/useChatRequestLifecycle";
 import { useChatStagePhase } from "../hooks/useChatStagePhase";
 import { useSmoothReveal } from "../hooks/useSmoothReveal";
 import { usePresence } from "../hooks/usePresence";
+import { useMediaQuery } from "../hooks/useMediaQuery";
 import { usePolling } from "../hooks/usePolling";
 import { useSnapshotSavedAt } from "../hooks/useSnapshotSavedAt";
 import { useTabReselect } from "../hooks/useTabReselect";
@@ -964,44 +965,6 @@ export function useChatTelemetry({
   return { activeSession, activeDownloads, streamMaintenance, snapshotSavedAt, checkTelemetry };
 }
 
-function useIsDesktop(): boolean {
-  const [isDesktop, setIsDesktop] = useState(() =>
-    typeof window !== "undefined" && typeof window.matchMedia === "function"
-      ? window.matchMedia("(min-width: 1024px)").matches
-      : true,
-  );
-
-  useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-    const mq = window.matchMedia("(min-width: 1024px)");
-    setIsDesktop(mq.matches);
-    const onChange = (event: MediaQueryListEvent) => setIsDesktop(event.matches);
-    mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
-  }, []);
-
-  return isDesktop;
-}
-
-function useIsSmUp(): boolean {
-  const [isSmUp, setIsSmUp] = useState(() =>
-    typeof window !== "undefined" && typeof window.matchMedia === "function"
-      ? window.matchMedia("(min-width: 640px)").matches
-      : false,
-  );
-
-  useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-    const mq = window.matchMedia("(min-width: 640px)");
-    setIsSmUp(mq.matches);
-    const onChange = (event: MediaQueryListEvent) => setIsSmUp(event.matches);
-    mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
-  }, []);
-
-  return isSmUp;
-}
-
 export interface ChatPageProps {
   active?: boolean;
   location: Location;
@@ -1053,8 +1016,8 @@ const ChatPage = memo(function ChatPage({
     isCurrent: isCurrentRequest,
     finish: finishRequest,
   } = useChatRequestLifecycle();
-  const isDesktop = useIsDesktop();
-  const isSmUp = useIsSmUp();
+  const isDesktop = useMediaQuery("(min-width: 1024px)", true);
+  const isSmUp = useMediaQuery("(min-width: 640px)", false);
   const [conversationId, setConversationId] = useState<number | null>(null);
   const [history, setHistory] = useState<ChatHistoryItem[]>(
     () => peekApiCache<{ conversations: ChatHistoryItem[] }>("/chat/conversations")?.conversations ?? [],
@@ -5766,6 +5729,7 @@ export function ErrorNotice({
     !rawMessage &&
     (base === "assistant_unreachable" ||
       base === "assistant_not_configured" ||
+      base === "assistant_maintenance" ||
       base === "assistant_rate_limited" ||
       base === "assistant_unavailable" ||
       base === "assistant_error" ||

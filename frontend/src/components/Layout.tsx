@@ -406,19 +406,11 @@ function LayoutShell({ children, prefetchRoute }: LayoutProps) {
     if (narrow.matches) {
       loadAndAttach();
     }
-    if (typeof narrow.addEventListener === "function") {
-      narrow.addEventListener("change", onMediaChange);
-    } else if (typeof narrow.addListener === "function") {
-      narrow.addListener(onMediaChange);
-    }
+    narrow.addEventListener("change", onMediaChange);
 
     return () => {
       cancelled = true;
-      if (typeof narrow.removeEventListener === "function") {
-        narrow.removeEventListener("change", onMediaChange);
-      } else if (typeof narrow.removeListener === "function") {
-        narrow.removeListener(onMediaChange);
-      }
+      narrow.removeEventListener("change", onMediaChange);
       detach?.();
       detach = null;
     };
