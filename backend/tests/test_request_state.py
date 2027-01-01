@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-
 from app.services.request_state import (
     compute_has_live_speed,
     derive_request_state,

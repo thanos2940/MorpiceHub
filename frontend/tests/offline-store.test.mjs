@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { after, before, beforeEach, describe, it } from "node:test";
+import { after, afterEach, before, beforeEach, describe, it } from "node:test";
 import { createServer } from "vite";
 
 // ---------------------------------------------------------------------------
@@ -135,7 +135,7 @@ describe("offlineStore unit behavior", () => {
 
     storeMod.saveOfflineUser(alice);
     storage.setItem(apiKey, JSON.stringify({ v: 99, data: {} }));
-    assert.equal(storeMod.readOfflineApiResponse("/requests/me"), null);
+    assert.equal(storeMod.readOfflineApiSnapshot("/requests/me")?.data ?? null, null);
     assert.equal(storage.getItem(apiKey), null);
 
     storage.setItem(convKey, "truncated");
@@ -146,7 +146,10 @@ describe("offlineStore unit behavior", () => {
   it("degrades gracefully when localStorage throws quota or access errors", () => {
     storage._setThrowOnSet(true);
     assert.equal(storeMod.saveOfflineUser(alice), false);
-    assert.equal(storeMod.saveOfflineApiResponse("/config", { app_name: "Hub" }), false);
+    // Writes are queued, so a full disk only shows once they are flushed.
+    storeMod.saveOfflineApiResponse("/config", { app_name: "Hub" });
+    storeMod.flushPendingOfflineWrites();
+    assert.equal(storeMod.readOfflineApiSnapshot("/config"), null);
     assert.equal(storeMod.saveOfflineConversations({ conversations: [] }), false);
     assert.equal(storeMod.saveOfflineConversation(1, { id: 1, title: "t", messages: [] }), false);
     assert.equal(storeMod.readOfflineUser(), null);
@@ -156,7 +159,7 @@ describe("offlineStore unit behavior", () => {
     storeMod.saveOfflineUser(alice);
     const huge = "x".repeat(storeMod.MAX_OFFLINE_ENTRY_BYTES + 1024);
     assert.equal(storeMod.saveOfflineApiResponse("/requests/me", { blob: huge }), false);
-    assert.equal(storeMod.readOfflineApiResponse("/requests/me"), null);
+    assert.equal(storeMod.readOfflineApiSnapshot("/requests/me")?.data ?? null, null);
   });
 
   it("enforces path allowlist and excludes /auth/* and force=true URLs", () => {
@@ -173,7 +176,7 @@ describe("offlineStore unit behavior", () => {
     assert.equal(storeMod.isOfflineEligiblePath("/status/playback-checkup"), true);
 
     assert.equal(storeMod.saveOfflineApiResponse("/auth/me", alice), false);
-    assert.equal(storeMod.readOfflineApiResponse("/auth/me"), null);
+    assert.equal(storeMod.readOfflineApiSnapshot("/auth/me")?.data ?? null, null);
   });
 
   it("scopes cached API and conversation snapshots by user ID and clears on user switch", () => {
@@ -185,8 +188,8 @@ describe("offlineStore unit behavior", () => {
 
     // Switching to Bob clears Alice's user-scoped snapshots but preserves public /config.
     storeMod.saveOfflineUser(bob);
-    assert.deepEqual(storeMod.readOfflineApiResponse("/config"), { app_name: "MorpiceHub" });
-    assert.equal(storeMod.readOfflineApiResponse("/requests/me"), null);
+    assert.deepEqual(storeMod.readOfflineApiSnapshot("/config")?.data ?? null, { app_name: "MorpiceHub" });
+    assert.equal(storeMod.readOfflineApiSnapshot("/requests/me")?.data ?? null, null);
     assert.equal(storeMod.readOfflineConversations(), null);
     assert.equal(storeMod.readOfflineConversation(10), null);
 
@@ -195,7 +198,7 @@ describe("offlineStore unit behavior", () => {
       `${storeMod.OFFLINE_STORE_PREFIX}api:/subtitles/me`,
       JSON.stringify({ v: 1, ownerId: alice.id, savedAt: Date.now(), data: { requests: [] } }),
     );
-    assert.equal(storeMod.readOfflineApiResponse("/subtitles/me"), null);
+    assert.equal(storeMod.readOfflineApiSnapshot("/subtitles/me")?.data ?? null, null);
   });
 
   it("enforces LRU cap on cached conversations and refreshes recency on read", async () => {
@@ -271,7 +274,7 @@ describe("offlineStore unit behavior", () => {
       const snap2 = storeMod.readOfflineApiSnapshot("/requests/me");
       assert.strictEqual(snap2, snap1);
       assert.strictEqual(snap2.data, snap1.data);
-      assert.strictEqual(storeMod.readOfflineApiResponse("/requests/me"), snap1.data);
+      assert.strictEqual(storeMod.readOfflineApiSnapshot("/requests/me")?.data ?? null, snap1.data);
 
       // Saving a newer snapshot invalidates the memoized reference and updates savedAt.
       clock += 60_000;
@@ -286,7 +289,7 @@ describe("offlineStore unit behavior", () => {
       // Advancing past MAX_OFFLINE_API_AGE_MS rejects and removes the expired entry.
       clock = updatedTime + storeMod.MAX_OFFLINE_API_AGE_MS + 1;
       assert.equal(storeMod.readOfflineApiSnapshot("/requests/me"), null);
-      assert.equal(storeMod.readOfflineApiResponse("/requests/me"), null);
+      assert.equal(storeMod.readOfflineApiSnapshot("/requests/me")?.data ?? null, null);
       assert.equal(storage.getItem(`${storeMod.OFFLINE_STORE_PREFIX}api:/requests/me`), null);
     } finally {
       Date.now = originalNow;
@@ -353,7 +356,6 @@ describe("api.ts offline fallback integration", () => {
       const reqMeta = apiMod.getOfflineSnapshotMeta(reqFallback);
       assert.ok(reqMeta && reqMeta.offline === true && typeof reqMeta.savedAt === "number");
       assert.equal(reqMeta.path, "/requests/me");
-      assert.equal(apiMod.getLastOfflineSnapshotAt("/requests/me"), reqMeta.savedAt);
 
       // Repeated offline fallback returns the same object reference (memoized).
       const reqFallback2 = await apiMod.api.myRequests({ force: true });
@@ -373,11 +375,10 @@ describe("api.ts offline fallback integration", () => {
       globalThis.fetch = async () => jsonResponse({ detail: "Unauthorized" }, 401);
       await assert.rejects(() => apiMod.api.me(), apiMod.ApiError);
       assert.equal(apiMod.isTransportOffline(), false);
-      assert.equal(apiMod.getLastOfflineSnapshotAt("/requests/me"), null);
       assert.equal(storeMod.readOfflineUser(), null);
       assert.equal(storeMod.readOfflineConversations(), null);
       assert.equal(storeMod.readOfflineConversation(7), null);
-      assert.equal(storeMod.readOfflineApiResponse("/requests/me"), null);
+      assert.equal(storeMod.readOfflineApiSnapshot("/requests/me")?.data ?? null, null);
     } finally {
       unsubscribe();
     }
@@ -712,7 +713,7 @@ describe("api.ts offline fallback integration", () => {
 });
 
 describe("offlineStore owner memoization, deferred LRU, and quota guardrails", () => {
-  it("memoizes currentOwnerId across repeated operations and invalidates on account switch, clearOfflineUser, clearOfflineStore, and storage events", () => {
+  it("memoizes currentOwnerId across repeated operations and invalidates on account switch, clearOfflineStore, and storage events", () => {
     const origWindow = globalThis.window;
     const origJsonParse = JSON.parse;
     const windowListeners = new Map();
@@ -745,7 +746,7 @@ describe("offlineStore owner memoization, deferred LRU, and quota guardrails", (
       // Repeated snapshot writes and reads with unchanged USER_KEY perform zero USER_KEY JSON.parse calls.
       for (let i = 0; i < 5; i++) {
         storeMod.saveOfflineApiResponse("/requests/me", { requests: [{ id: `r${i}` }] });
-        storeMod.readOfflineApiResponse("/requests/me");
+        storeMod.readOfflineApiSnapshot("/requests/me");
         storeMod.saveOfflineConversation(1, { id: 1, title: `t${i}`, messages: [] });
         storeMod.readOfflineConversation(1);
       }
@@ -762,8 +763,8 @@ describe("offlineStore owner memoization, deferred LRU, and quota guardrails", (
       storeMod.flushPendingChatWrites();
       assert.equal(storeMod.readOfflineConversation(2)?.id, 2);
 
-      // clearOfflineUser invalidates memoized owner immediately.
-      storeMod.clearOfflineUser();
+      // clearOfflineStore invalidates memoized owner immediately.
+      storeMod.clearOfflineStore();
       assert.equal(storeMod.readOfflineConversation(2), null);
       assert.equal(storeMod.saveOfflineConversations({ conversations: [] }), false);
 
@@ -877,5 +878,161 @@ describe("offlineStore owner memoization, deferred LRU, and quota guardrails", (
       Date.now = origDateNow;
       globalThis.window = origWindow;
     }
+  });
+});
+
+describe("offlineStore queued API snapshot writes", () => {
+  const P = () => storeMod.OFFLINE_STORE_PREFIX;
+  const realNow = Date.now;
+  let clock;
+  let writes;
+  let parses;
+  const realParse = JSON.parse;
+
+  beforeEach(() => {
+    clock = 1_700_000_000_000;
+    Date.now = () => clock;
+    storeMod.saveOfflineUser(alice);
+    writes = [];
+    const setItem = storage.setItem;
+    storage.setItem = (k, v) => {
+      setItem(k, v);
+      writes.push(k.slice(P().length));
+    };
+    parses = 0;
+    JSON.parse = (...args) => {
+      parses += 1;
+      return realParse(...args);
+    };
+  });
+  afterEach(() => {
+    storeMod.clearOfflineStore();
+    Date.now = realNow;
+    JSON.parse = realParse;
+  });
+
+  it("batches writes, updates the index once, and reads queued data back", () => {
+    storeMod.saveOfflineApiResponse("/requests/me", { n: 1 });
+    storeMod.saveOfflineApiResponse("/requests/me", { n: 2 });
+    storeMod.saveOfflineApiResponse("/status/me", { s: 1 }, '{"s":1}');
+    assert.deepEqual(writes, [], "nothing is written while the page is busy");
+
+    const queued = storeMod.readOfflineApiSnapshot("/requests/me");
+    assert.deepEqual(queued, { data: { n: 2 }, savedAt: clock });
+
+    storeMod.flushPendingOfflineWrites();
+    assert.deepEqual(writes, ["api:/requests/me", "api:/status/me", "api_index"]);
+    assert.strictEqual(storeMod.readOfflineApiSnapshot("/requests/me"), queued);
+    assert.deepEqual(realParse(storage.getItem(`${P()}api:/status/me`)), {
+      v: 1,
+      ownerId: alice.id,
+      savedAt: clock,
+      data: { s: 1 },
+    });
+  });
+
+  it("moves an unchanged snapshot forward by writing only the index", () => {
+    const data = { n: 1 };
+    storeMod.saveOfflineApiResponse("/requests/me", data);
+    storeMod.flushPendingOfflineWrites();
+    const before = storeMod.readOfflineApiSnapshot("/requests/me");
+
+    clock += 61_000;
+    writes.length = 0;
+    storeMod.touchOfflineApiResponse("/requests/me", data);
+    assert.equal(storeMod.readOfflineApiSavedAt("/requests/me"), clock, "before the flush");
+    storeMod.flushPendingOfflineWrites();
+    assert.deepEqual(writes, ["api_index"]);
+
+    parses = 0;
+    assert.equal(storeMod.readOfflineApiSavedAt("/requests/me"), clock);
+    const after = storeMod.readOfflineApiSnapshot("/requests/me");
+    assert.equal(after.savedAt, clock);
+    assert.strictEqual(after.data, before.data);
+    assert.strictEqual(storeMod.readOfflineApiSnapshot("/requests/me"), after);
+    assert.equal(parses, 0, "neither read parses the payload again");
+
+    // The 24 hours count from the last confirmation, not the first write.
+    clock += storeMod.MAX_OFFLINE_API_AGE_MS - 1_000;
+    assert.ok(storeMod.readOfflineApiSnapshot("/requests/me"));
+    clock += 2_000;
+    assert.equal(storeMod.readOfflineApiSavedAt("/requests/me"), null);
+    assert.equal(storage.getItem(`${P()}api:/requests/me`), null);
+  });
+
+  it("rewrites the payload when another tab replaced it since", () => {
+    const key = `${P()}api:/requests/me`;
+    storeMod.saveOfflineApiResponse("/requests/me", { n: 1 });
+    storeMod.flushPendingOfflineWrites();
+    storage.setItem(
+      key,
+      JSON.stringify({ v: 1, ownerId: alice.id, savedAt: clock + 5, data: { n: "other tab" } }),
+    );
+    clock += 61_000;
+    storeMod.touchOfflineApiResponse("/requests/me", { n: 1 });
+    storeMod.flushPendingOfflineWrites();
+    assert.deepEqual(storeMod.readOfflineApiSnapshot("/requests/me"), { data: { n: 1 }, savedAt: clock });
+  });
+
+  it("reads snapshots and index entries written by older versions", () => {
+    const savedAt = clock - 1_000;
+    storage.setItem(
+      `${P()}api:/requests/me`,
+      JSON.stringify({ v: 1, ownerId: alice.id, savedAt, data: { n: 1 } }),
+    );
+    storage.setItem(`${P()}api_index`, JSON.stringify([{ path: "/requests/me", accessedAt: savedAt }]));
+    assert.equal(storeMod.readOfflineApiSavedAt("/requests/me"), savedAt);
+    assert.equal(storeMod.readOfflineApiSnapshot("/requests/me").savedAt, savedAt);
+  });
+
+  it("drops queued writes of the previous account but keeps /config", () => {
+    storeMod.saveOfflineApiResponse("/config", { app_name: "Hub" });
+    storeMod.saveOfflineApiResponse("/requests/me", { secret: "alice" });
+    storeMod.saveOfflineUser(bob);
+    assert.equal(storeMod.readOfflineApiSnapshot("/requests/me"), null);
+    storeMod.flushPendingOfflineWrites();
+    assert.equal(storage.getItem(`${P()}api:/requests/me`), null);
+    assert.deepEqual(storeMod.readOfflineApiSnapshot("/config").data, { app_name: "Hub" });
+
+    storeMod.saveOfflineApiResponse("/requests/me", { n: 1 });
+    storeMod.clearOfflineStore();
+    storeMod.flushPendingOfflineWrites();
+    assert.equal(storage.length, 0, "a cleared store stays empty");
+  });
+
+  it("keeps at most 40 entries and evicts the oldest when storage is full", () => {
+    for (let i = 0; i < storeMod.MAX_OFFLINE_API_ENTRIES; i++) {
+      clock += 1;
+      storeMod.saveOfflineApiResponse(`/requests/me?limit=${i}`, { i });
+    }
+    storeMod.flushPendingOfflineWrites();
+    clock += 1;
+    storeMod.saveOfflineApiResponse("/requests/me", { n: 1 });
+    storeMod.flushPendingOfflineWrites();
+    assert.equal(realParse(storage.getItem(`${P()}api_index`)).length, storeMod.MAX_OFFLINE_API_ENTRIES);
+    assert.equal(storage.getItem(`${P()}api:/requests/me?limit=0`), null);
+
+    const setItem = storage.setItem;
+    let failures = 1;
+    storage.setItem = (k, v) => {
+      if (k.endsWith("api:/status/me") && failures-- > 0) throw new Error("QuotaExceededError");
+      setItem(k, v);
+    };
+    clock += 1;
+    storeMod.saveOfflineApiResponse("/status/me", { s: 1 });
+    storeMod.flushPendingOfflineWrites();
+    assert.deepEqual(storeMod.readOfflineApiSnapshot("/status/me").data, { s: 1 });
+    assert.equal(storage.getItem(`${P()}api:/requests/me?limit=2`), null, "made room by evicting");
+  });
+
+  it("doesn't mark the live response as offline when a queued write is served", async () => {
+    globalThis.fetch = async () => jsonResponse({ requests: [] });
+    const live = await apiMod.api.myRequests();
+    globalThis.fetch = async () => {
+      throw new TypeError("Failed to fetch");
+    };
+    const served = await apiMod.api.myRequests({ force: true });
+    assert.ok(apiMod.getOfflineSnapshotMeta(served));
+    assert.equal(apiMod.getOfflineSnapshotMeta(live), null);
   });
 });
