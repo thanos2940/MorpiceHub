@@ -72,6 +72,7 @@ const LAZY_FOCUS_MODULES = new Set([
 const LAZY_DIALOG_MODULES = new Set([
   "src/hooks/useModalDialog.ts",
   "src/hooks/usePresence.ts",
+  "src/hooks/useMediaQuery.ts",
   "src/utils/dragFrame.ts",
   "src/utils/gestureLock.ts",
 ]);
