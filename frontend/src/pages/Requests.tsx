@@ -918,7 +918,7 @@ const ACTIVE_SUB_STATES = new Set([
 const DONE_SUB_STATES = new Set(["available", "completed", "complete"]);
 
 export type SubtitleIndex = Map<string, SubtitleRequestItem[]>;
-export type DiscoverRequestStatus = Exclude<UserRequestItem["status"], "cancelled">;
+export type DiscoverRequestStatus = Exclude<UserRequestItem["status"], "cancelled"> | "held";
 export interface DiscoverStatusIndex {
   byRatingKey: Map<string, DiscoverRequestStatus>;
   byKindTitle: Map<
@@ -926,19 +926,34 @@ export interface DiscoverStatusIndex {
     Array<{ year: number | null; status: DiscoverRequestStatus; ratingKey: string | null }>
   >;
 }
+export type RequestedSessionOutcome =
+  | "watchlist_submitted"
+  | "quota_exceeded"
+  | "already_available";
 export interface RequestedSessionEntry {
   title: string;
   media_type: string;
   year: number | null;
+  outcome?: RequestedSessionOutcome;
 }
 
 const DISCOVER_STATUS_PRIORITY: Record<DiscoverRequestStatus, number> = {
-  stuck: 5,
-  importing: 4,
-  downloading: 3,
+  stuck: 6,
+  importing: 5,
+  downloading: 4,
+  held: 3,
   queued: 2,
   completed: 1,
 };
+
+const VALID_DISCOVER_STATUSES: ReadonlySet<string> = new Set<DiscoverRequestStatus>([
+  "completed",
+  "downloading",
+  "importing",
+  "queued",
+  "stuck",
+  "held",
+]);
 
 export interface DiscoverStatusBadgeConfig {
   toneClass: string;
@@ -960,6 +975,11 @@ export const DISCOVER_STATUS_BADGE: Record<DiscoverRequestStatus, DiscoverStatus
   importing: {
     toneClass: "bg-info/[0.14] text-info",
     labelKey: "requests.status.importing",
+    icon: "clock",
+  },
+  held: {
+    toneClass: "bg-warning/[0.14] text-warning",
+    labelKey: "requests.status.held",
     icon: "clock",
   },
   queued: {
@@ -1189,7 +1209,7 @@ export function buildDiscoverStatusIndex(
 
   for (const r of requests) {
     if (r.status === "cancelled") continue;
-    const status: DiscoverRequestStatus = r.status;
+    const status: DiscoverRequestStatus = r.held_reason ? "held" : r.status;
     const ratingKey = extractRequestRatingKey(r);
     if (ratingKey && hiddenWatchlistKeys.has(ratingKey)) continue;
     if (ratingKey) {
@@ -1237,6 +1257,35 @@ export function matchDiscoverCandidateStatus(
     best = pickHigherDiscoverStatus(best, entry.status);
   }
   return best;
+}
+
+export function resolveDiscoverCandidateStatus(
+  candidate: Pick<
+    RequestSearchCandidate,
+    "rating_key" | "existing_status" | "held_reason" | "available_on_server"
+  >,
+  clientStatus: DiscoverRequestStatus | null,
+  hiddenWatchlistKeys: ReadonlySet<string> = new Set(),
+): DiscoverRequestStatus | null {
+  const rk = candidate.rating_key?.trim() || "";
+  if (rk && hiddenWatchlistKeys.has(rk)) {
+    return null;
+  }
+  let serverStatus: DiscoverRequestStatus | null = null;
+  if (candidate.available_on_server) {
+    serverStatus = "completed";
+  } else if (
+    candidate.existing_status &&
+    VALID_DISCOVER_STATUSES.has(candidate.existing_status)
+  ) {
+    serverStatus = candidate.existing_status;
+  } else if (candidate.held_reason) {
+    serverStatus = "held";
+  }
+  if (clientStatus && serverStatus) {
+    return pickHigherDiscoverStatus(serverStatus, clientStatus);
+  }
+  return clientStatus ?? serverStatus;
 }
 
 export function clearMatchingRequestedKeys(
@@ -2470,15 +2519,24 @@ export default function RequestsPage() {
         cancelledRequestsRef.current = cancelledRequestsRef.current.filter(
           ({ item }) => `${normalizeMediaKind(item.media_type)}:${normalizeTitleKey(item.title)}` !== wanted,
         );
+        const isQuotaExceeded = Boolean(
+          res.quota_exceeded || res.reason_code === "quota_exceeded",
+        );
+        const sessionOutcome: RequestedSessionOutcome = isQuotaExceeded
+          ? "quota_exceeded"
+          : res.reason_code === "already_available"
+            ? "already_available"
+            : "watchlist_submitted";
         setRequestedKeys((prev) => ({
           ...prev,
           [candidate.rating_key]: {
             title: candidate.title,
             media_type: candidate.media_type,
             year: candidate.year ?? null,
+            outcome: sessionOutcome,
           },
         }));
-        if (res.quota_exceeded || res.reason_code === "quota_exceeded") {
+        if (isQuotaExceeded) {
           showToast({
             id: `${Date.now()}-${candidate.rating_key}`,
             type: "warning",
@@ -3156,6 +3214,7 @@ export default function RequestsPage() {
                 committedQuery={committedQuery}
                 candidates={candidates}
                 visibleRequests={visibleRequests}
+                watchlistHeldItems={watchlistHeldItems}
                 requestingKeys={requestingKeys}
                 requestedKeys={requestedKeys}
                 hiddenWatchlistKeys={hiddenWatchlistKeys}
