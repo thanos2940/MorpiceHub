@@ -8,7 +8,9 @@ check in `authorise` closes that gap.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from typing import Any
 from urllib.parse import urlencode
 
@@ -21,6 +23,7 @@ from app.integrations.base import (
     IntegrationError,
     ServiceClient,
     ServiceMaintenanceError,
+    _request_deadline_var,
     format_transport_error,
 )
 from app.integrations.plex import PLEX_TV, client_identifier, plex_client_headers
@@ -28,6 +31,10 @@ from app.integrations.tautulli import tautulli
 from app.redaction import sanitize_error_message
 
 log = logging.getLogger(__name__)
+
+# When plex.tv confirms server access first, wait briefly for Tautulli to
+# return tautulli_user_id so healthy logins still populate it.
+TAUTULLI_GRACE_WINDOW_SECONDS = 0.5
 
 
 class PlexTvClient(ServiceClient):
@@ -162,6 +169,39 @@ def _select_primary_integration_error(
     return errors[0]
 
 
+def _remaining_deadline() -> float | None:
+    deadline = _request_deadline_var.get()
+    if deadline is None:
+        return None
+    return max(0.0, deadline - time.monotonic())
+
+
+async def _cancel_task(task: asyncio.Task[Any] | None) -> None:
+    if task is None:
+        return
+    if not task.done():
+        task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        if not task.cancelled():
+            raise
+    except Exception:  # noqa: BLE001 - losing task's error is irrelevant once access is decided
+        pass
+
+
+def _allowed_decision(*, tautulli_user_id: str | None, reason: str) -> dict:
+    return {
+        "allowed": True,
+        "is_admin": False,
+        "tautulli_user_id": tautulli_user_id,
+        "reason": reason,
+        "upstream_error": None,
+        "upstream_exception": None,
+        "upstream_errors": [],
+    }
+
+
 async def authorise(account: dict, token: str) -> dict:
     """Decide whether this Plex account may use the hub, and with what role.
 
@@ -184,52 +224,127 @@ async def authorise(account: dict, token: str) -> dict:
             "reason": "server owner",
         }
 
-    checks_attempted = 0
+    async def _check_tautulli() -> str | None:
+        user = await tautulli.find_user(plex_user_id)
+        if user:
+            return str(user.get("user_id"))
+        return None
+
+    async def _check_plex() -> bool:
+        for resource in await plex_tv.get_resources(token):
+            if resource.get("clientIdentifier") == settings.plex_machine_id:
+                return True
+        return False
+
+    tautulli_task: asyncio.Task[str | None] | None = (
+        asyncio.create_task(_check_tautulli()) if tautulli.configured else None
+    )
+    plex_task: asyncio.Task[bool] | None = (
+        asyncio.create_task(_check_plex()) if settings.plex_machine_id else None
+    )
+    checks_attempted = int(tautulli_task is not None) + int(plex_task is not None)
+    errors_by_backend: dict[str, tuple[str, IntegrationError | None]] = {}
+
+    pending: set[asyncio.Task[Any]] = {
+        task for task in (tautulli_task, plex_task) if task is not None
+    }
+
+    try:
+        while pending:
+            timeout = _remaining_deadline()
+            if timeout is not None and timeout <= 0:
+                break
+            done, pending = await asyncio.wait(
+                pending,
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                break
+
+            # Prefer Tautulli first when both finish in the same tick so we keep
+            # tautulli_user_id immediately.
+            if tautulli_task is not None and tautulli_task in done:
+                exc = tautulli_task.exception()
+                if exc is None:
+                    tautulli_user_id = tautulli_task.result()
+                    if tautulli_user_id:
+                        await _cancel_task(plex_task)
+                        return _allowed_decision(
+                            tautulli_user_id=tautulli_user_id,
+                            reason="known to Tautulli",
+                        )
+                else:
+                    _log_authorisation_error("Tautulli", exc)
+                    errors_by_backend["tautulli"] = (
+                        _public_error(exc),
+                        exc if isinstance(exc, IntegrationError) else None,
+                    )
+
+            if plex_task is not None and plex_task in done:
+                exc = plex_task.exception()
+                if exc is None:
+                    if plex_task.result():
+                        if tautulli_task is not None and tautulli_task in pending:
+                            grace = TAUTULLI_GRACE_WINDOW_SECONDS
+                            rem = _remaining_deadline()
+                            if rem is not None:
+                                grace = min(grace, rem)
+                            if grace > 0:
+                                grace_done, _ = await asyncio.wait(
+                                    {tautulli_task}, timeout=grace
+                                )
+                                if tautulli_task in grace_done:
+                                    t_exc = tautulli_task.exception()
+                                    if t_exc is None:
+                                        tautulli_user_id = tautulli_task.result()
+                                        if tautulli_user_id:
+                                            return _allowed_decision(
+                                                tautulli_user_id=tautulli_user_id,
+                                                reason="known to Tautulli",
+                                            )
+                                    else:
+                                        _log_authorisation_error("Tautulli", t_exc)
+                            await _cancel_task(tautulli_task)
+                        return _allowed_decision(
+                            tautulli_user_id=None,
+                            reason="shared server access",
+                        )
+                else:
+                    _log_authorisation_error("Plex resources", exc)
+                    errors_by_backend["plex.tv"] = (
+                        _public_error(exc),
+                        exc if isinstance(exc, IntegrationError) else None,
+                    )
+
+        # Any task still pending here hit the shared request deadline.
+        for task in list(pending):
+            await _cancel_task(task)
+            if task is tautulli_task:
+                timeout_exc = IntegrationError(
+                    "tautulli", "timed out: request deadline exceeded"
+                )
+                _log_authorisation_error("Tautulli", timeout_exc)
+                errors_by_backend["tautulli"] = (_public_error(timeout_exc), timeout_exc)
+            elif task is plex_task:
+                timeout_exc = IntegrationError(
+                    "plex.tv", "timed out: request deadline exceeded"
+                )
+                _log_authorisation_error("Plex resources", timeout_exc)
+                errors_by_backend["plex.tv"] = (_public_error(timeout_exc), timeout_exc)
+    finally:
+        for task in (tautulli_task, plex_task):
+            if task is not None and not task.done():
+                await _cancel_task(task)
+
     errors: list[str] = []
     integration_errors: list[IntegrationError] = []
-
-    # Primary check: Tautulli knows every account that has streamed here, and
-    # gives us the id needed for per-user session lookups in one step.
-    if tautulli.configured:
-        checks_attempted += 1
-        try:
-            if user := await tautulli.find_user(plex_user_id):
-                return {
-                    "allowed": True,
-                    "is_admin": False,
-                    "tautulli_user_id": str(user.get("user_id")),
-                    "reason": "known to Tautulli",
-                    "upstream_error": None,
-                    "upstream_exception": None,
-                    "upstream_errors": [],
-                }
-        except Exception as exc:  # noqa: BLE001 - fall through to the backup check
-            _log_authorisation_error("Tautulli", exc)
-            errors.append(_public_error(exc))
-            if isinstance(exc, IntegrationError):
-                integration_errors.append(exc)
-
-    # Fallback: a user with access who has never streamed won't be in Tautulli
-    # yet, but the server will appear among their Plex resources.
-    if settings.plex_machine_id:
-        checks_attempted += 1
-        try:
-            for resource in await plex_tv.get_resources(token):
-                if resource.get("clientIdentifier") == settings.plex_machine_id:
-                    return {
-                        "allowed": True,
-                        "is_admin": False,
-                        "tautulli_user_id": None,
-                        "reason": "shared server access",
-                        "upstream_error": None,
-                        "upstream_exception": None,
-                        "upstream_errors": [],
-                    }
-        except Exception as exc:  # noqa: BLE001
-            _log_authorisation_error("Plex resources", exc)
-            errors.append(_public_error(exc))
-            if isinstance(exc, IntegrationError):
-                integration_errors.append(exc)
+    for backend_key in ("tautulli", "plex.tv"):
+        if backend_key in errors_by_backend:
+            msg, int_exc = errors_by_backend[backend_key]
+            errors.append(msg)
+            if int_exc is not None:
+                integration_errors.append(int_exc)
 
     if checks_attempted > 0 and len(errors) == checks_attempted:
         return {
