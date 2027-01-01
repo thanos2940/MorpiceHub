@@ -133,11 +133,11 @@ export function WhatsNewWidget({
   return (
     <section className="rounded-card bg-surface p-4 animate-fade-up">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5">
+        <div className="flex min-w-0 items-center gap-2.5">
           <span className="icon-tile tile-orange">
             <SparklesIcon className="h-[18px] w-[18px]" />
           </span>
-          <h2 className="text-body font-semibold text-label">
+          <h2 className="min-w-0 break-words text-body font-semibold text-label">
             {t("chat.widgets.whatsNewTitle", { defaultValue: "New & coming soon" })}
           </h2>
         </div>
@@ -168,10 +168,10 @@ export function WhatsNewWidget({
                   return (
                     <li
                       key={`recent-${title}-${idx}`}
-                      className="flex items-center justify-between gap-3 px-3.5 py-2.5"
+                      className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5"
                     >
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate text-subhead font-semibold text-label" title={title}>
+                      <div className="min-w-0 flex-1 basis-40">
+                        <p className="line-clamp-2 break-words text-subhead font-semibold text-label" title={title}>
                           {title}
                           {item.year ? (
                             <span className="ml-1.5 font-normal text-label-3">({item.year})</span>
@@ -255,10 +255,10 @@ export function WhatsNewWidget({
                   return (
                     <li
                       key={`upcoming-${title}-${epCode ?? idx}-${idx}`}
-                      className="flex items-center justify-between gap-3 px-3.5 py-2.5"
+                      className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3.5 py-2.5"
                     >
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate text-subhead font-semibold text-label" title={title}>
+                      <div className="min-w-0 flex-1 basis-40">
+                        <p className="line-clamp-2 break-words text-subhead font-semibold text-label" title={title}>
                           {title}
                           {epCode ? (
                             <span className="ml-1.5 font-mono text-footnote font-normal text-label-2">
@@ -269,7 +269,7 @@ export function WhatsNewWidget({
                           ) : null}
                         </p>
                         {item.episode_title && (
-                          <p className="truncate text-footnote text-label-2">
+                          <p className="line-clamp-2 break-words text-footnote text-label-2">
                             {item.episode_title}
                           </p>
                         )}
@@ -369,11 +369,11 @@ export function PlaybackHistoryWidget({
   return (
     <section className="rounded-card bg-surface p-4 animate-fade-up">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5">
+        <div className="flex min-w-0 items-center gap-2.5">
           <span className="icon-tile tile-blue">
             <HistoryIcon className="h-[18px] w-[18px]" />
           </span>
-          <h2 className="text-body font-semibold text-label">
+          <h2 className="min-w-0 break-words text-body font-semibold text-label">
             {t("chat.widgets.playbackHistoryTitle", { defaultValue: "Recent playback history" })}
           </h2>
         </div>
@@ -443,18 +443,18 @@ export function PlaybackHistoryWidget({
                   : null;
               return (
                 <li key={`${item.title}-${idx}`} className="px-3.5 py-2.5">
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <p className="min-w-0 flex-1 truncate text-subhead font-semibold text-label" title={item.title}>
+                  <div className="flex flex-col items-start gap-1.5 sm:flex-row sm:justify-between sm:gap-2">
+                    <p className="min-w-0 max-w-full sm:flex-1 line-clamp-2 break-words text-subhead font-semibold text-label" title={item.title}>
                       {item.title}
                     </p>
-                    <span className={`tag shrink-0 ${item.is_transcoding ? "tag-amber" : "tag-green"}`}>
+                    <span className={`tag tag-wrap sm:shrink-0 ${item.is_transcoding ? "tag-amber" : "tag-green"}`}>
                       {item.is_transcoding
                         ? t("chat.widgets.transcoding")
                         : t("chat.widgets.directPlay")}
                     </span>
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-caption text-label-3">
-                    {item.player && <span className="text-label-2">{item.player}</span>}
+                    {item.player && <span className="min-w-0 break-words text-label-2">{item.player}</span>}
                     {pct != null && (
                       <span>
                         {t("chat.widgets.watchedProgress", {
