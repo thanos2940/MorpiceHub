@@ -80,7 +80,6 @@ import {
   RequestRow,
   canKickstart,
   formatRequestDate,
-  isIdleDownload,
   type CardSubtitleState,
   type RequestItemWithKey,
 } from "../components/RequestRow";
@@ -1459,7 +1458,6 @@ export {
   RequestRow as RequestCard,
   canKickstart,
   formatRequestDate,
-  isIdleDownload,
 };
 export type { RequestItemWithKey };
 export { formatDegradedServices };

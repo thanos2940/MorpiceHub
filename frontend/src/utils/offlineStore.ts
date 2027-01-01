@@ -334,14 +334,6 @@ export function readOfflineUser(): User | null {
   return safe;
 }
 
-export function clearOfflineUser(): void {
-  cancelPendingChatWrites();
-  invalidateOwnerIdCache();
-  const storage = getStorage();
-  if (!storage) return;
-  safeRemove(storage, USER_KEY);
-}
-
 /** Narrow unknown input to one of the two supported hub locales (`el` or `en`). */
 export function isSupportedLocale(value: unknown): value is SupportedLocale {
   return value === "en" || value === "el";
@@ -623,17 +615,6 @@ export function readOfflineApiSnapshot<T>(
     snapshot,
   });
   return snapshot;
-}
-
-export function readOfflineApiResponse<T>(
-  path: string,
-  maxAgeMs: number = MAX_OFFLINE_API_AGE_MS,
-): T | null {
-  return readOfflineApiSnapshot<T>(path, maxAgeMs)?.data ?? null;
-}
-
-export function hasOfflineSnapshot(path: string): boolean {
-  return readOfflineApiSnapshot(path) !== null;
 }
 
 // ---------------------------------------------------------------------------

@@ -1409,7 +1409,6 @@ export interface OfflineSnapshotMeta {
 }
 
 const offlinePayloadMeta = new WeakMap<object, OfflineSnapshotMeta>();
-const lastOfflineSnapshotAtByPath = new Map<string, number>();
 
 /** Returns whether the API transport currently considers the hub unreachable. */
 export function isTransportOffline(): boolean {
@@ -1423,14 +1422,6 @@ export function isTransportOffline(): boolean {
 export function getOfflineSnapshotMeta(payload: unknown): OfflineSnapshotMeta | null {
   if (!payload || typeof payload !== "object") return null;
   return offlinePayloadMeta.get(payload as object) ?? null;
-}
-
-/**
- * Returns the `savedAt` timestamp for the most recent offline fallback served
- * for `path` (or `null` once a live response succeeds or cache is cleared).
- */
-export function getLastOfflineSnapshotAt(path: string): number | null {
-  return lastOfflineSnapshotAtByPath.get(path) ?? null;
 }
 
 /** Subscribe to transport-level API events (offline, online, reconnect, HTTP 401). */
@@ -1467,7 +1458,6 @@ export function clearApiCache(): void {
   const previouslyCached = Array.from(responseCache.keys());
   responseCache.clear();
   inFlight.clear();
-  lastOfflineSnapshotAtByPath.clear();
   clearOfflineStore();
   for (const key of previouslyCached) {
     notifyCacheListeners(key, undefined);
@@ -1963,7 +1953,6 @@ function fetchAndCache<T>(
             // matching fingerprint guarantees the response is non-degraded and
             // identical — skip JSON.parse, listener notifications, and
             // redundant offline localStorage writes.
-            lastOfflineSnapshotAtByPath.delete(path);
             if (isOfflineEligiblePath(cacheKey)) {
               touchOfflineApiResponse(cacheKey, existing.data);
             }
@@ -1996,7 +1985,6 @@ function fetchAndCache<T>(
             persistOfflineChatSnapshot(cacheKey, result);
           }
         }
-        lastOfflineSnapshotAtByPath.delete(path);
         return result;
       }
 
@@ -2025,7 +2013,6 @@ function fetchAndCache<T>(
           persistOfflineChatSnapshot(cacheKey, result);
         }
       }
-      lastOfflineSnapshotAtByPath.delete(path);
       return result;
     })
     .finally(() => {
@@ -2103,7 +2090,6 @@ async function request<T>(
         if (error instanceof NetworkError) {
           const fallback = readOfflineApiSnapshot<T>(path);
           if (fallback !== null) {
-            lastOfflineSnapshotAtByPath.set(path, fallback.savedAt);
             if (fallback.data && typeof fallback.data === "object") {
               offlinePayloadMeta.set(fallback.data as object, {
                 offline: true,

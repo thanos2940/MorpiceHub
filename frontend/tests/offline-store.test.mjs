@@ -135,7 +135,7 @@ describe("offlineStore unit behavior", () => {
 
     storeMod.saveOfflineUser(alice);
     storage.setItem(apiKey, JSON.stringify({ v: 99, data: {} }));
-    assert.equal(storeMod.readOfflineApiResponse("/requests/me"), null);
+    assert.equal(storeMod.readOfflineApiSnapshot("/requests/me")?.data ?? null, null);
     assert.equal(storage.getItem(apiKey), null);
 
     storage.setItem(convKey, "truncated");
@@ -156,7 +156,7 @@ describe("offlineStore unit behavior", () => {
     storeMod.saveOfflineUser(alice);
     const huge = "x".repeat(storeMod.MAX_OFFLINE_ENTRY_BYTES + 1024);
     assert.equal(storeMod.saveOfflineApiResponse("/requests/me", { blob: huge }), false);
-    assert.equal(storeMod.readOfflineApiResponse("/requests/me"), null);
+    assert.equal(storeMod.readOfflineApiSnapshot("/requests/me")?.data ?? null, null);
   });
 
   it("enforces path allowlist and excludes /auth/* and force=true URLs", () => {
@@ -173,7 +173,7 @@ describe("offlineStore unit behavior", () => {
     assert.equal(storeMod.isOfflineEligiblePath("/status/playback-checkup"), true);
 
     assert.equal(storeMod.saveOfflineApiResponse("/auth/me", alice), false);
-    assert.equal(storeMod.readOfflineApiResponse("/auth/me"), null);
+    assert.equal(storeMod.readOfflineApiSnapshot("/auth/me")?.data ?? null, null);
   });
 
   it("scopes cached API and conversation snapshots by user ID and clears on user switch", () => {
@@ -185,8 +185,8 @@ describe("offlineStore unit behavior", () => {
 
     // Switching to Bob clears Alice's user-scoped snapshots but preserves public /config.
     storeMod.saveOfflineUser(bob);
-    assert.deepEqual(storeMod.readOfflineApiResponse("/config"), { app_name: "MorpiceHub" });
-    assert.equal(storeMod.readOfflineApiResponse("/requests/me"), null);
+    assert.deepEqual(storeMod.readOfflineApiSnapshot("/config")?.data ?? null, { app_name: "MorpiceHub" });
+    assert.equal(storeMod.readOfflineApiSnapshot("/requests/me")?.data ?? null, null);
     assert.equal(storeMod.readOfflineConversations(), null);
     assert.equal(storeMod.readOfflineConversation(10), null);
 
@@ -195,7 +195,7 @@ describe("offlineStore unit behavior", () => {
       `${storeMod.OFFLINE_STORE_PREFIX}api:/subtitles/me`,
       JSON.stringify({ v: 1, ownerId: alice.id, savedAt: Date.now(), data: { requests: [] } }),
     );
-    assert.equal(storeMod.readOfflineApiResponse("/subtitles/me"), null);
+    assert.equal(storeMod.readOfflineApiSnapshot("/subtitles/me")?.data ?? null, null);
   });
 
   it("enforces LRU cap on cached conversations and refreshes recency on read", async () => {
@@ -271,7 +271,7 @@ describe("offlineStore unit behavior", () => {
       const snap2 = storeMod.readOfflineApiSnapshot("/requests/me");
       assert.strictEqual(snap2, snap1);
       assert.strictEqual(snap2.data, snap1.data);
-      assert.strictEqual(storeMod.readOfflineApiResponse("/requests/me"), snap1.data);
+      assert.strictEqual(storeMod.readOfflineApiSnapshot("/requests/me")?.data ?? null, snap1.data);
 
       // Saving a newer snapshot invalidates the memoized reference and updates savedAt.
       clock += 60_000;
@@ -286,7 +286,7 @@ describe("offlineStore unit behavior", () => {
       // Advancing past MAX_OFFLINE_API_AGE_MS rejects and removes the expired entry.
       clock = updatedTime + storeMod.MAX_OFFLINE_API_AGE_MS + 1;
       assert.equal(storeMod.readOfflineApiSnapshot("/requests/me"), null);
-      assert.equal(storeMod.readOfflineApiResponse("/requests/me"), null);
+      assert.equal(storeMod.readOfflineApiSnapshot("/requests/me")?.data ?? null, null);
       assert.equal(storage.getItem(`${storeMod.OFFLINE_STORE_PREFIX}api:/requests/me`), null);
     } finally {
       Date.now = originalNow;
@@ -353,7 +353,6 @@ describe("api.ts offline fallback integration", () => {
       const reqMeta = apiMod.getOfflineSnapshotMeta(reqFallback);
       assert.ok(reqMeta && reqMeta.offline === true && typeof reqMeta.savedAt === "number");
       assert.equal(reqMeta.path, "/requests/me");
-      assert.equal(apiMod.getLastOfflineSnapshotAt("/requests/me"), reqMeta.savedAt);
 
       // Repeated offline fallback returns the same object reference (memoized).
       const reqFallback2 = await apiMod.api.myRequests({ force: true });
@@ -373,11 +372,10 @@ describe("api.ts offline fallback integration", () => {
       globalThis.fetch = async () => jsonResponse({ detail: "Unauthorized" }, 401);
       await assert.rejects(() => apiMod.api.me(), apiMod.ApiError);
       assert.equal(apiMod.isTransportOffline(), false);
-      assert.equal(apiMod.getLastOfflineSnapshotAt("/requests/me"), null);
       assert.equal(storeMod.readOfflineUser(), null);
       assert.equal(storeMod.readOfflineConversations(), null);
       assert.equal(storeMod.readOfflineConversation(7), null);
-      assert.equal(storeMod.readOfflineApiResponse("/requests/me"), null);
+      assert.equal(storeMod.readOfflineApiSnapshot("/requests/me")?.data ?? null, null);
     } finally {
       unsubscribe();
     }
@@ -712,7 +710,7 @@ describe("api.ts offline fallback integration", () => {
 });
 
 describe("offlineStore owner memoization, deferred LRU, and quota guardrails", () => {
-  it("memoizes currentOwnerId across repeated operations and invalidates on account switch, clearOfflineUser, clearOfflineStore, and storage events", () => {
+  it("memoizes currentOwnerId across repeated operations and invalidates on account switch, clearOfflineStore, and storage events", () => {
     const origWindow = globalThis.window;
     const origJsonParse = JSON.parse;
     const windowListeners = new Map();
@@ -745,7 +743,7 @@ describe("offlineStore owner memoization, deferred LRU, and quota guardrails", (
       // Repeated snapshot writes and reads with unchanged USER_KEY perform zero USER_KEY JSON.parse calls.
       for (let i = 0; i < 5; i++) {
         storeMod.saveOfflineApiResponse("/requests/me", { requests: [{ id: `r${i}` }] });
-        storeMod.readOfflineApiResponse("/requests/me");
+        storeMod.readOfflineApiSnapshot("/requests/me");
         storeMod.saveOfflineConversation(1, { id: 1, title: `t${i}`, messages: [] });
         storeMod.readOfflineConversation(1);
       }
@@ -762,8 +760,8 @@ describe("offlineStore owner memoization, deferred LRU, and quota guardrails", (
       storeMod.flushPendingChatWrites();
       assert.equal(storeMod.readOfflineConversation(2)?.id, 2);
 
-      // clearOfflineUser invalidates memoized owner immediately.
-      storeMod.clearOfflineUser();
+      // clearOfflineStore invalidates memoized owner immediately.
+      storeMod.clearOfflineStore();
       assert.equal(storeMod.readOfflineConversation(2), null);
       assert.equal(storeMod.saveOfflineConversations({ conversations: [] }), false);
 
