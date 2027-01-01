@@ -357,6 +357,14 @@ class QBittorrentClient(ServiceClient):
         self._failed_relogin_error = None
         self._auth_credential_fingerprint = self._credential_fingerprint()
 
+    def has_active_recovery_state(self) -> bool:
+        """Return True when circuit breaker or auth-failure backoff state is active."""
+        return (
+            super().has_active_recovery_state()
+            or self._auth_failures > 0
+            or self._auth_cooldown_until is not None
+        )
+
     def reset_recovery_state(self) -> None:
         """Reset both circuit breaker and auth-failure cooldown before recovery probing."""
         super().reset_recovery_state()
