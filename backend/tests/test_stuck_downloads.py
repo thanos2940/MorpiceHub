@@ -1085,6 +1085,8 @@ async def test_admin_stuck_summary_qbittorrent_only_counts_paused_error_and_miss
                 "dlspeed": 0,
             },
         ],
+        "moving": [],
+        "checking": [],
     }
     queried_filters: list[str] = []
 
@@ -1099,7 +1101,7 @@ async def test_admin_stuck_summary_qbittorrent_only_counts_paused_error_and_miss
     summary = await get_admin_stuck_downloads_summary()
 
     assert summary == {"stuck_count": 3, "needs_owner_count": 3, "degraded": {}}
-    assert set(queried_filters) == {"downloading", "paused", "errored"}
+    assert set(queried_filters) == {"downloading", "paused", "errored", "moving", "checking"}
 
 
 @pytest.mark.asyncio
@@ -1155,6 +1157,8 @@ async def test_admin_stuck_summary_hashless_arr_mode_diagnoses_paused_and_errore
                 "dlspeed": 0,
             }
         ],
+        "moving": [],
+        "checking": [],
     }
     queried_filters: list[str] = []
 
@@ -1179,7 +1183,7 @@ async def test_admin_stuck_summary_hashless_arr_mode_diagnoses_paused_and_errore
     summary = await get_admin_stuck_downloads_summary()
 
     assert summary == {"stuck_count": 2, "needs_owner_count": 2, "degraded": {}}
-    assert set(queried_filters) == {"downloading", "paused", "errored"}
+    assert set(queried_filters) == {"downloading", "paused", "errored", "moving", "checking"}
 
 
 @pytest.mark.asyncio
@@ -1232,7 +1236,9 @@ async def test_filtered_telemetry_hash_miss_resolves_torrent_by_title_from_non_s
             # Only hash-severance exists under its Arr downloadId; stale-hash-999 misses.
             return httpx.Response(200, json=[TORRENT_HEALTHY])
         filt = params.get("filter")
-        assert filt in {"downloading", "paused", "errored"}, f"Unexpected params: {params}"
+        assert filt in {"downloading", "paused", "errored", "moving", "checking"}, (
+            f"Unexpected params: {params}"
+        )
         queried_filters.append(filt)
         if filt == "downloading":
             return httpx.Response(200, json=[TORRENT_HEALTHY, dune_downloading])
@@ -1255,7 +1261,7 @@ async def test_filtered_telemetry_hash_miss_resolves_torrent_by_title_from_non_s
     telemetry = await get_filtered_download_telemetry(viewer)
 
     assert unfiltered_spy.await_count == 0
-    assert set(queried_filters) == {"downloading", "paused", "errored"}
+    assert set(queried_filters) == {"downloading", "paused", "errored", "moving", "checking"}
     assert telemetry["available"] is True
     assert telemetry["active_count"] == 2
     by_title = {d["title"]: d for d in telemetry["downloads"]}
@@ -1332,6 +1338,86 @@ async def test_filtered_telemetry_skips_non_seeding_and_seeding_fetches_when_all
     assert unfiltered_spy.await_count == 0
     assert non_seeding_spy.await_count == 0
     assert seen_params == [{"hashes": "hash-severance"}]
+
+
+@pytest.mark.parametrize(
+    ("raw_state", "expected"),
+    [
+        ("moving", True),
+        ("checkingUP", True),
+        ("checkingResumeData", True),
+        ("uploading", False),
+        ("stalledUP", False),
+        ("forcedUP", False),
+        ("pausedUP", False),
+        ("stoppedUP", False),
+    ],
+)
+def test_is_active_download_at_100_percent_retains_moving_and_checking_excludes_seeding(
+    raw_state: str, expected: bool
+):
+    """At 100%, moving/checkingUP/checkingResumeData stay active while finished/seeding states stay excluded."""
+    from app.integrations.downloads import _is_active_download
+
+    parsed = qbittorrent._parse_torrent(
+        {
+            "hash": f"hash-{raw_state}",
+            "name": "Dune.Part.Two.2024.2160p",
+            "progress": 1.0,
+            "state": raw_state,
+        }
+    )
+    assert parsed["progress"] == 100.0
+    assert _is_active_download(parsed) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_state", "expected_state"),
+    [
+        ("moving", "moving"),
+        ("checkingUP", "checking"),
+        ("checkingResumeData", "checking"),
+    ],
+)
+@respx.mock
+async def test_filtered_telemetry_retains_100_percent_moving_and_checking_torrents(
+    viewer: User, raw_state: str, expected_state: str
+):
+    """A 100% download group stays visible when Arr reports downloading and qBittorrent is moving/checking."""
+    radarr_rec = {
+        "id": 601,
+        "title": "Dune.Part.Two.2024.2160p.UHD.Remux-GROUP",
+        "downloadId": "HASH-DUNE-100",
+        "size": 50000000000,
+        "sizeleft": 0,
+        "status": "downloading",
+        "trackedDownloadStatus": "ok",
+        "trackedDownloadState": "downloading",
+        "statusMessages": [],
+        "movie": {"id": 55, "title": "Dune: Part Two", "year": 2024, "tags": [VIEWER_TAG_ID]},
+    }
+    torrent = {
+        **TORRENT_DUNE_SEEDING,
+        "hash": "hash-dune-100",
+        "state": raw_state,
+        "progress": 1.0,
+        "dlspeed": 0,
+        "upspeed": 0,
+    }
+    mock_upstreams(torrents=[torrent], radarr_queue=[radarr_rec])
+
+    telemetry = await get_filtered_download_telemetry(viewer)
+
+    assert telemetry["available"] is True
+    assert telemetry["active_count"] == 1
+    assert telemetry["stuck_count"] == 0
+    item = telemetry["downloads"][0]
+    assert item["title"] == "Dune: Part Two (2024)"
+    assert item["progress"] == 100.0
+    assert item["state"] == expected_state
+    assert item["raw_state"] == raw_state
+    assert item["stuck"] is False
 
 
 # ---------------------------------------------------------------------------

@@ -117,7 +117,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const userRef = useRef<User | null>(user);
   userRef.current = user;
   const pendingLocaleRef = useRef<{ userId: number; locale: SupportedLocale } | null>(null);
+  /** Bumped by every language pick, so slower responses can tell they are stale. */
   const localeReqRef = useRef(0);
+  const refreshesInFlightRef = useRef(0);
+  const replayingLocaleRef = useRef(false);
 
   useEffect(() => {
     if (!user) return;
@@ -133,8 +136,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const refresh = useCallback(async () => {
     const recoveringFromOffline = offlineRef.current;
     const recoveringFromSessionExpiry = sessionExpiredRef.current;
+    const startReqId = localeReqRef.current;
+    refreshesInFlightRef.current += 1;
     try {
-      const me = await api.me();
+      let me = await api.me();
+      const current = userRef.current;
+      // A language picked while /auth/me was in flight is newer than its answer.
+      const pickedDuringRefresh = localeReqRef.current !== startReqId;
+      if (pickedDuringRefresh && current?.id === me.id) {
+        me = { ...me, locale: current.locale };
+      }
       setSignedInHint(true);
       sessionExpiredRef.current = false;
       saveOfflineUser(me);
@@ -150,7 +161,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const pendingLocale = storedPending ?? memoryPending;
 
       let activeUser = me;
-      let desiredLocale: string | null = me.locale;
+      let desiredLocale: string | null = pickedDuringRefresh ? null : me.locale;
+      let superseded = false;
 
       if (pendingLocale) {
         if (pendingLocale === me.locale) {
@@ -160,36 +172,43 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           setLocaleSyncFailed(false);
         } else {
           const replayReqId = localeReqRef.current;
+          replayingLocaleRef.current = true;
           try {
             const updated = await api.setLocale(pendingLocale);
-            activeUser = updated;
-            saveOfflineUser(updated);
-            if (localeReqRef.current === replayReqId) {
+            superseded = localeReqRef.current !== replayReqId;
+            if (!superseded) {
+              activeUser = updated;
+              desiredLocale = updated.locale;
+              saveOfflineUser(updated);
               clearPendingLocale();
               pendingLocaleRef.current = null;
               setPendingLocaleSync(false);
               setLocaleSyncFailed(false);
             }
-            desiredLocale = updated.locale;
           } catch (syncError) {
             if (syncError instanceof ApiError && syncError.status === 401) {
               throw syncError;
             }
+            superseded = localeReqRef.current !== replayReqId;
             // Keep the user's chosen language active locally instead of reverting to me.locale.
             desiredLocale = pendingLocale;
             if (syncError instanceof NetworkError) {
               offlineRef.current = true;
               setOffline(true);
-              savePendingLocale(me.id, pendingLocale);
-              pendingLocaleRef.current = { userId: me.id, locale: pendingLocale };
-              setPendingLocaleSync(true);
-              setLocaleSyncFailed(false);
-            } else {
+              if (!superseded) {
+                savePendingLocale(me.id, pendingLocale);
+                pendingLocaleRef.current = { userId: me.id, locale: pendingLocale };
+                setPendingLocaleSync(true);
+                setLocaleSyncFailed(false);
+              }
+            } else if (!superseded) {
               clearPendingLocale();
               pendingLocaleRef.current = null;
               setPendingLocaleSync(false);
               setLocaleSyncFailed(true);
             }
+          } finally {
+            replayingLocaleRef.current = false;
           }
         }
       } else {
@@ -197,7 +216,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setPendingLocaleSync(false);
       }
 
-      setUser((prev) => (isSameUser(prev, activeUser) ? prev : activeUser));
+      // A language picked during the replay owns the user, the cached copy and
+      // the UI language from here on.
+      if (superseded) desiredLocale = null;
+      else setUser((prev) => (isSameUser(prev, activeUser) ? prev : activeUser));
       if (!offlineRef.current) {
         if (recoveringFromOffline || recoveringFromSessionExpiry) {
           emitConnectivityRecovery();
@@ -276,6 +298,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (recoveringFromOffline) emitConnectivityRecovery();
       }
     } finally {
+      refreshesInFlightRef.current -= 1;
       setLoading(false);
     }
   }, [i18n]);
@@ -301,6 +324,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         offlineRef.current = true;
         setOffline(true);
       } else if (event.type === "online") {
+        // Any answered call proves the hub is back, so send a queued language
+        // now: the browser "online" event never fires when only the hub was
+        // down. The refresh's own calls also land here, hence the guard. It
+        // starts before the flag clears so it still announces the recovery.
+        if (pendingLocaleRef.current && refreshesInFlightRef.current === 0) {
+          void refresh();
+        }
         offlineRef.current = false;
         setOffline(false);
       } else if (event.type === "unauthorized") {
@@ -375,8 +405,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const reqId = ++localeReqRef.current;
       setLocaleSyncFailed(false);
 
-      // Switching back to the server-saved locale resolves any pending change.
-      if (locale === user.locale) {
+      // Switching back to the server-saved locale resolves any pending change,
+      // unless that change is already on its way to the server.
+      if (locale === user.locale && !replayingLocaleRef.current) {
         clearPendingLocale();
         pendingLocaleRef.current = null;
         setPendingLocaleSync(false);
@@ -394,6 +425,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         return false;
       }
 
+      // This pick replaces any queued one; don't let the response replay it.
+      clearPendingLocale();
+      pendingLocaleRef.current = null;
+
       try {
         const updated = await api.setLocale(locale);
         if (reqId !== localeReqRef.current) return true;
@@ -401,6 +436,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         pendingLocaleRef.current = null;
         setPendingLocaleSync(false);
         setLocaleSyncFailed(false);
+        userRef.current = updated;
         setUser(updated);
         saveOfflineUser(updated);
         return true;
