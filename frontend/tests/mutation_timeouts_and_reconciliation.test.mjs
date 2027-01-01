@@ -366,11 +366,135 @@ describe("mutation timeout budgets, RequestTimeoutError, and confirmation reconc
     assert.equal(recoveredIdle.messages[0].confirmations[0].state, "pending");
     assert.equal(recoveredIdle.messages[0].confirmations[0].outcome, undefined);
     assert.equal(recoveredIdle.messages[0].confirmations[0].reconcileExhausted, false);
-    assert.equal(recoveredIdle.messages[0].errorText, undefined);
+    assert.equal(recoveredIdle.messages[0].confirmations[0].errorCode, undefined);
     assert.equal(
       recoveredIdle.messages[0].confirmations[0].errorText,
       tEn("chat.confirm.reconcilingIdle"),
     );
+    assert.equal(recoveredIdle.messages[0].errorText, undefined);
+
+    // Preserves an existing message-level error/errorText and scopes idleNotice only to the matched card.
+    const multiCardWithMsgError = [
+      {
+        id: "m1",
+        role: "assistant",
+        content: "Ready to request subtitles.",
+        tools: [],
+        error: "assistant_error",
+        errorText: "Existing stream error.",
+        confirmations: [
+          {
+            token: "tok-reconcile",
+            kind: "request_subtitles",
+            state: "reconciling",
+            outcome: "Still processing…",
+          },
+          {
+            token: "tok-other",
+            kind: "request_media",
+            state: "pending",
+            outcome: undefined,
+          },
+        ],
+      },
+    ];
+    const recoveredIdleWithMsgError = chatConfirmMod.reconcileConfirmationMessages(
+      multiCardWithMsgError,
+      "tok-reconcile",
+      [
+        {
+          confirmations: [
+            {
+              token: "tok-reconcile",
+              kind: "request_subtitles",
+              payload: {},
+              state: "pending",
+              outcome: null,
+              live_status: "idle",
+            },
+          ],
+        },
+      ],
+      {
+        idleNotice: tEn("chat.confirm.reconcilingIdle"),
+      },
+    );
+    assert.equal(recoveredIdleWithMsgError.reconciled, true);
+    assert.equal(recoveredIdleWithMsgError.messages[0].error, "assistant_error");
+    assert.equal(recoveredIdleWithMsgError.messages[0].errorText, "Existing stream error.");
+    assert.equal(
+      recoveredIdleWithMsgError.messages[0].confirmations[0].errorText,
+      tEn("chat.confirm.reconcilingIdle"),
+    );
+    assert.equal(recoveredIdleWithMsgError.messages[0].confirmations[1].errorText, undefined);
+
+    // When idleNotice is omitted, card errorText is cleared to undefined and message errorText stays untouched.
+    const recoveredIdleNoNotice = chatConfirmMod.reconcileConfirmationMessages(
+      recoveredIdleWithMsgError.messages,
+      "tok-reconcile",
+      [
+        {
+          confirmations: [
+            {
+              token: "tok-reconcile",
+              kind: "request_subtitles",
+              payload: {},
+              state: "pending",
+              outcome: null,
+              live_status: "idle",
+            },
+          ],
+        },
+      ],
+    );
+    assert.equal(recoveredIdleNoNotice.reconciled, true);
+    assert.equal(recoveredIdleNoNotice.messages[0].errorText, "Existing stream error.");
+    assert.equal(recoveredIdleNoNotice.messages[0].confirmations[0].errorText, undefined);
+
+    // Subsequent resolved or cancelled transitions after idle recovery leave no stale errorText.
+    const resolvedAfterIdle = chatConfirmMod.reconcileConfirmationMessages(
+      recoveredIdle.messages,
+      "tok-reconcile",
+      [
+        {
+          confirmations: [
+            {
+              token: "tok-reconcile",
+              kind: "request_subtitles",
+              payload: {},
+              state: "resolved",
+              outcome: "Greek subtitles requested for Andor.",
+            },
+          ],
+        },
+      ],
+    );
+    assert.equal(resolvedAfterIdle.reconciled, true);
+    assert.equal(resolvedAfterIdle.messages[0].errorText, undefined);
+    assert.equal(resolvedAfterIdle.messages[0].confirmations[0].state, "resolved");
+    assert.equal(resolvedAfterIdle.messages[0].confirmations[0].errorText, undefined);
+
+    const cancelledAfterIdle = chatConfirmMod.reconcileConfirmationMessages(
+      recoveredIdle.messages,
+      "tok-reconcile",
+      [
+        {
+          confirmations: [
+            {
+              token: "tok-reconcile",
+              kind: "request_subtitles",
+              payload: {},
+              state: "cancelled",
+              outcome: "Cancelled.",
+            },
+          ],
+        },
+      ],
+    );
+    assert.equal(cancelledAfterIdle.reconciled, true);
+    assert.equal(cancelledAfterIdle.messages[0].errorText, undefined);
+    assert.equal(cancelledAfterIdle.messages[0].confirmations[0].state, "cancelled");
+    assert.equal(cancelledAfterIdle.messages[0].confirmations[0].errorText, undefined);
 
     // When backend reports live_status === "expired", close the card as cancelled with expiry notice.
     const closedExpired = chatConfirmMod.reconcileConfirmationMessages(

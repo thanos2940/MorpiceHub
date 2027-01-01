@@ -229,8 +229,6 @@ export function reconcileConfirmationMessages<
       if (liveStatus === "idle") {
         return {
           ...m,
-          error: undefined,
-          errorText: undefined,
           confirmations: m.confirmations.map((c) =>
             c.token === token
               ? {
@@ -239,7 +237,7 @@ export function reconcileConfirmationMessages<
                   outcome: undefined,
                   reconcileExhausted: false,
                   errorCode: undefined,
-                  errorText: notices?.idleNotice ?? c.errorText,
+                  errorText: notices?.idleNotice,
                 }
               : c,
           ),
