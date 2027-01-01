@@ -72,6 +72,14 @@ HEALTHY_INTERACTION_STATUSES = frozenset({"completed", "requires_action"})
 FAILURE_INTERACTION_STATUSES = frozenset(
     {"failed", "cancelled", "incomplete", "budget_exceeded"}
 )
+_FALLBACK_REASONS = frozenset(
+    {
+        "assistant_rate_limited",
+        "assistant_retryable_model_error",
+        "assistant_retryable_timeout",
+        "assistant_retryable_transport",
+    }
+)
 
 
 class StreamingThoughtFilter:
@@ -947,12 +955,15 @@ class GeminiClient:
 
         Tries the owning model first when ``previous_interaction_id`` is
         present and that model is configured (treating legacy ``None`` as
-        ``self.models[0]``), then falls over across remaining configured models
-        on HTTP 429, 500, 503, or model-not-found 404 before any ``text`` token
-        is emitted. Passes ``previous_interaction_id`` only to the owning
-        model; when switching models (or when the stored owning model is no
-        longer configured), drops ``previous_interaction_id`` and lazily
-        invokes ``fallback_input_builder`` to rebuild context.
+        ``self.models[0]``). Pre-text transport errors are retried once on the
+        same candidate model after a short bounded backoff (preserving
+        ``previous_interaction_id`` and ``user_input``) before falling over
+        across remaining configured models alongside HTTP 429, 500, 503,
+        timeouts, or model-not-found 404 before any ``text`` token is emitted.
+        Passes ``previous_interaction_id`` only to the owning model; when
+        switching models (or when the stored owning model is no longer
+        configured), drops ``previous_interaction_id`` and lazily invokes
+        ``fallback_input_builder`` to rebuild context.
 
         Always finishes with exactly one ``complete`` or ``error`` event.
         """
@@ -1026,9 +1037,7 @@ class GeminiClient:
                         continue
                     break
 
-                emitted = False
                 should_fallback = False
-                transport_attempt = 0
                 active_prev_id = (
                     previous_interaction_id
                     if previous_interaction_id and model == owner_model
@@ -1047,8 +1056,10 @@ class GeminiClient:
                         fallback_input = built_fallback
                     active_input = fallback_input
 
-                while True:
-                    retry_same_model = False
+                for attempt in range(TRANSPORT_SAME_MODEL_RETRIES + 1):
+                    emitted = False
+                    should_retry_same_model = False
+
                     async for event in self._stream_once(
                         model=model,
                         user_input=active_input,
@@ -1059,13 +1070,7 @@ class GeminiClient:
                     ):
                         if event.kind == "error":
                             err_base, _, err_arg = event.text.partition(":")
-                            fallback_reasons = {
-                                "assistant_rate_limited",
-                                "assistant_retryable_model_error",
-                                "assistant_retryable_timeout",
-                                "assistant_retryable_transport",
-                            }
-                            if err_base in fallback_reasons:
+                            if err_base in _FALLBACK_REASONS:
                                 last_fallback_reason = err_base
                                 if err_base == "assistant_rate_limited":
                                     parsed_wait: float | None = None
@@ -1087,10 +1092,10 @@ class GeminiClient:
                                     ):
                                         rate_limited_with_search.append(model)
                                     mapped_error = f"assistant_rate_limited:{max(1, math.ceil(wait_s))}"
-                                elif err_base in {
+                                elif err_base in (
                                     "assistant_retryable_timeout",
                                     "assistant_retryable_transport",
-                                }:
+                                ):
                                     mapped_error = "assistant_unreachable"
                                 else:
                                     mapped_error = "assistant_error"
@@ -1099,20 +1104,18 @@ class GeminiClient:
                                     text=mapped_error,
                                 )
                                 if (
-                                    err_base == "assistant_retryable_transport"
-                                    and not emitted
-                                    and transport_attempt < TRANSPORT_SAME_MODEL_RETRIES
+                                    not emitted
+                                    and err_base == "assistant_retryable_transport"
+                                    and attempt < TRANSPORT_SAME_MODEL_RETRIES
                                 ):
-                                    transport_attempt += 1
-                                    retry_same_model = True
+                                    should_retry_same_model = True
                                     log.warning(
-                                        "Gemini transport error on %s (attempt %d/%d); retrying same model",
+                                        "Gemini model %s hit transport error before text; retrying same model after %.2fs (retry %d/%d)",
                                         model,
-                                        transport_attempt,
+                                        TRANSPORT_RETRY_BACKOFF_S,
+                                        attempt + 1,
                                         TRANSPORT_SAME_MODEL_RETRIES,
                                     )
-                                    if TRANSPORT_RETRY_BACKOFF_S > 0:
-                                        await asyncio.sleep(TRANSPORT_RETRY_BACKOFF_S)
                                     break
                                 if not emitted and position + 1 < len(candidate_models):
                                     should_fallback = True
@@ -1153,8 +1156,11 @@ class GeminiClient:
                         if event.kind == "complete":
                             return
 
-                    if not retry_same_model:
-                        break
+                    if should_retry_same_model:
+                        if TRANSPORT_RETRY_BACKOFF_S > 0:
+                            await asyncio.sleep(TRANSPORT_RETRY_BACKOFF_S)
+                        continue
+                    break
 
                 if not should_fallback:
                     break
@@ -1221,11 +1227,9 @@ class GeminiClient:
                 )
                 return
 
-            if last_fallback_reason in {
-                "assistant_retryable_model_error",
-                "assistant_retryable_timeout",
-                "assistant_retryable_transport",
-            }:
+            if last_fallback_reason in (
+                _FALLBACK_REASONS - {"assistant_rate_limited"}
+            ):
                 breaker.record_failure()
             yield last_error or Event(kind="error", text="assistant_error")
         finally:

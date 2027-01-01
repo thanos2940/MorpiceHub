@@ -1863,4 +1863,544 @@ async def test_transport_error_after_text_emitted_does_not_retry_or_failover(
     assert breaker.failures == 1
 
 
+@respx.mock
+@pytest.mark.parametrize(
+    "transport_kind",
+    ["remote_protocol_error", "read_error", "api_connection_error"],
+)
+async def test_pre_text_transport_error_retries_same_model_preserving_interaction_and_pool(
+    gemini_client, monkeypatch, transport_kind
+):
+    """Pre-text transport errors retry once on the same model, preserving previous_interaction_id, pool, and breaker."""
+    import json
+
+    from google.genai import _interactions_errors as interactions_errors
+
+    import app.agent.gemini as gemini_mod
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    breaker.reset()
+
+    sleep_delays: list[float] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        sleep_delays.append(delay)
+
+    monkeypatch.setattr(gemini_mod.asyncio, "sleep", _fake_sleep)
+
+    fallback_builder_calls = 0
+
+    def _fallback_builder() -> str:
+        nonlocal fallback_builder_calls
+        fallback_builder_calls += 1
+        return "rebuilt context"
+
+    if transport_kind in ("remote_protocol_error", "read_error"):
+        exc = (
+            httpx.RemoteProtocolError("Server disconnected without sending a response.")
+            if transport_kind == "remote_protocol_error"
+            else httpx.ReadError("Connection reset by peer")
+        )
+        # Prime the shared httpx client so we can verify it is not closed or replaced on retry.
+        await gemini_client._get_sdk_client()
+        original_pool = gemini_client._httpx_client
+        assert original_pool is not None
+
+        route = respx.post(ENDPOINT).mock(
+            side_effect=[
+                exc,
+                httpx.Response(
+                    200,
+                    content=sse(
+                        '{"event_type":"interaction.created","id":"int_retry_ok"}',
+                        '{"event_type":"step.delta","index":0,"delta":{"text":"Recovered on primary"}}',
+                        '{"event_type":"interaction.completed","interaction":'
+                        '{"id":"int_retry_ok","status":"completed","steps":[]}}',
+                    ),
+                    headers={"content-type": "text/event-stream"},
+                ),
+            ]
+        )
+
+        events = await collect(
+            gemini_client,
+            user_input="follow-up message",
+            previous_interaction_id="int_prev_123",
+            fallback_input_builder=_fallback_builder,
+        )
+
+        assert route.call_count == 2
+        first_body = json.loads(route.calls[0].request.content)
+        second_body = json.loads(route.calls[1].request.content)
+        assert first_body["model"] == "gemini-primary"
+        assert second_body["model"] == "gemini-primary"
+        assert first_body["previous_interaction_id"] == "int_prev_123"
+        assert second_body["previous_interaction_id"] == "int_prev_123"
+        assert second_body["input"] == "follow-up message"
+        assert gemini_client._httpx_client is original_pool
+        assert not original_pool.is_closed
+    else:
+        seen_calls: list[dict] = []
+
+        async def _fake_stream():
+            yield {"event_type": "interaction.created", "id": "int_retry_sdk_ok"}
+            yield {"event_type": "step.delta", "index": 0, "delta": {"text": "Recovered on primary"}}
+            yield {
+                "event_type": "interaction.completed",
+                "interaction": {"id": "int_retry_sdk_ok", "status": "completed", "steps": []},
+            }
+
+        class _FakeInteractions:
+            async def create(self, **kwargs):
+                seen_calls.append(dict(kwargs))
+                if len(seen_calls) == 1:
+                    raise interactions_errors.APIConnectionError(
+                        request=httpx.Request("POST", ENDPOINT)
+                    )
+                return _fake_stream()
+
+        class _FakeSDK:
+            class aio:
+                interactions = _FakeInteractions()
+
+        async def _get_fake_sdk():
+            return _FakeSDK()
+
+        monkeypatch.setattr(gemini_client, "_get_sdk_client", _get_fake_sdk)
+
+        events = await collect(
+            gemini_client,
+            user_input="follow-up message",
+            previous_interaction_id="int_prev_123",
+            fallback_input_builder=_fallback_builder,
+        )
+
+        assert len(seen_calls) == 2
+        assert [c["model"] for c in seen_calls] == ["gemini-primary", "gemini-primary"]
+        assert [c["previous_interaction_id"] for c in seen_calls] == [
+            "int_prev_123",
+            "int_prev_123",
+        ]
+        assert [c["input"] for c in seen_calls] == [
+            "follow-up message",
+            "follow-up message",
+        ]
+
+    assert sleep_delays == [gemini_mod.TRANSPORT_RETRY_BACKOFF_S]
+    assert 0.15 <= gemini_mod.TRANSPORT_RETRY_BACKOFF_S <= 0.3
+    assert fallback_builder_calls == 0
+    assert events[-1].kind == "complete"
+    assert events[-1].result.text == "Recovered on primary"
+    assert breaker.failures == 0
+    assert breaker.state == "closed"
+
+
+@respx.mock
+@pytest.mark.parametrize("transport_kind", ["remote_protocol_error", "api_connection_error"])
+async def test_pre_text_transport_error_fails_over_after_same_model_retry_exhausted(
+    gemini_client, monkeypatch, transport_kind
+):
+    """After primary fails initial + 1 retry before text, stream falls over to secondary and rebuilds context."""
+    import json
+
+    from google.genai import _interactions_errors as interactions_errors
+
+    import app.agent.gemini as gemini_mod
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    breaker.reset()
+
+    sleep_delays: list[float] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        sleep_delays.append(delay)
+
+    monkeypatch.setattr(gemini_mod.asyncio, "sleep", _fake_sleep)
+
+    fallback_builder_calls = 0
+
+    def _fallback_builder() -> str:
+        nonlocal fallback_builder_calls
+        fallback_builder_calls += 1
+        return "rebuilt fallback context"
+
+    if transport_kind == "remote_protocol_error":
+        route = respx.post(ENDPOINT).mock(
+            side_effect=[
+                httpx.RemoteProtocolError("stale socket #1"),
+                httpx.RemoteProtocolError("stale socket #2"),
+                httpx.Response(
+                    200,
+                    content=sse(
+                        '{"event_type":"interaction.created","id":"int_fb_transport"}',
+                        '{"event_type":"step.delta","index":0,"delta":{"text":"Recovered on secondary"}}',
+                        '{"event_type":"interaction.completed","interaction":'
+                        '{"id":"int_fb_transport","status":"completed","steps":[]}}',
+                    ),
+                    headers={"content-type": "text/event-stream"},
+                ),
+            ]
+        )
+
+        events = await collect(
+            gemini_client,
+            user_input="hello primary",
+            previous_interaction_id="int_prev_primary",
+            fallback_input_builder=_fallback_builder,
+        )
+
+        assert route.call_count == 3
+        bodies = [json.loads(call.request.content) for call in route.calls]
+        assert [b["model"] for b in bodies] == [
+            "gemini-primary",
+            "gemini-primary",
+            "gemini-fallback",
+        ]
+        assert bodies[0]["previous_interaction_id"] == "int_prev_primary"
+        assert bodies[1]["previous_interaction_id"] == "int_prev_primary"
+        assert "previous_interaction_id" not in bodies[2]
+        assert bodies[2]["input"] == "rebuilt fallback context"
+    else:
+        seen_calls: list[dict] = []
+
+        async def _fake_stream():
+            yield {"event_type": "interaction.created", "id": "int_fb_sdk_transport"}
+            yield {"event_type": "step.delta", "index": 0, "delta": {"text": "Recovered on secondary"}}
+            yield {
+                "event_type": "interaction.completed",
+                "interaction": {"id": "int_fb_sdk_transport", "status": "completed", "steps": []},
+            }
+
+        class _FakeInteractions:
+            async def create(self, **kwargs):
+                seen_calls.append(dict(kwargs))
+                if len(seen_calls) <= 2:
+                    raise interactions_errors.APIConnectionError(
+                        request=httpx.Request("POST", ENDPOINT)
+                    )
+                return _fake_stream()
+
+        class _FakeSDK:
+            class aio:
+                interactions = _FakeInteractions()
+
+        async def _get_fake_sdk():
+            return _FakeSDK()
+
+        monkeypatch.setattr(gemini_client, "_get_sdk_client", _get_fake_sdk)
+
+        events = await collect(
+            gemini_client,
+            user_input="hello primary",
+            previous_interaction_id="int_prev_primary",
+            fallback_input_builder=_fallback_builder,
+        )
+
+        assert [c["model"] for c in seen_calls] == [
+            "gemini-primary",
+            "gemini-primary",
+            "gemini-fallback",
+        ]
+        assert seen_calls[0]["previous_interaction_id"] == "int_prev_primary"
+        assert seen_calls[1]["previous_interaction_id"] == "int_prev_primary"
+        assert "previous_interaction_id" not in seen_calls[2]
+        assert seen_calls[2]["input"] == "rebuilt fallback context"
+
+    assert sleep_delays == [gemini_mod.TRANSPORT_RETRY_BACKOFF_S]
+    assert fallback_builder_calls == 1
+    assert events[-1].kind == "complete"
+    assert events[-1].result.text == "Recovered on secondary"
+    assert breaker.failures == 0
+    assert breaker.state == "closed"
+
+
+@respx.mock
+async def test_single_model_deployment_retries_once_on_pre_text_transport_error(
+    gemini_client, monkeypatch
+):
+    """Single-model deployments without a fallback model still get one bounded same-model retry."""
+    import json
+
+    import app.agent.gemini as gemini_mod
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-only"])
+    breaker.reset()
+
+    sleep_delays: list[float] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        sleep_delays.append(delay)
+
+    monkeypatch.setattr(gemini_mod.asyncio, "sleep", _fake_sleep)
+
+    route = respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.ReadError("reset"),
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_single_ok"}',
+                    '{"event_type":"step.delta","index":0,"delta":{"text":"Single model recovered"}}',
+                    '{"event_type":"interaction.completed","interaction":'
+                    '{"id":"int_single_ok","status":"completed","steps":[]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    events = await collect(
+        gemini_client,
+        user_input="ping",
+        previous_interaction_id="int_prev_only",
+    )
+
+    assert route.call_count == 2
+    bodies = [json.loads(call.request.content) for call in route.calls]
+    assert [b["model"] for b in bodies] == ["gemini-only", "gemini-only"]
+    assert [b["previous_interaction_id"] for b in bodies] == [
+        "int_prev_only",
+        "int_prev_only",
+    ]
+    assert sleep_delays == [gemini_mod.TRANSPORT_RETRY_BACKOFF_S]
+    assert events[-1].kind == "complete"
+    assert events[-1].result.text == "Single model recovered"
+    assert breaker.failures == 0
+    assert breaker.state == "closed"
+
+
+@respx.mock
+@pytest.mark.parametrize("transport_kind", ["httpx_transport", "api_connection"])
+async def test_transport_exhaustion_across_all_models_records_single_breaker_failure(
+    gemini_client, monkeypatch, transport_kind
+):
+    """Exhausting all transport attempts across all models yields assistant_unreachable and records 1 failure."""
+    import json
+
+    from google.genai import _interactions_errors as interactions_errors
+
+    import app.agent.gemini as gemini_mod
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    monkeypatch.setattr(breaker, "threshold", 5)
+    breaker.reset()
+
+    sleep_delays: list[float] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        sleep_delays.append(delay)
+
+    monkeypatch.setattr(gemini_mod.asyncio, "sleep", _fake_sleep)
+
+    if transport_kind == "httpx_transport":
+        route = respx.post(ENDPOINT).mock(
+            side_effect=httpx.RemoteProtocolError("upstream disconnected")
+        )
+        events = await collect(gemini_client, user_input="hello")
+        assert route.call_count == 4
+        models = [json.loads(call.request.content)["model"] for call in route.calls]
+        assert models == [
+            "gemini-primary",
+            "gemini-primary",
+            "gemini-fallback",
+            "gemini-fallback",
+        ]
+    else:
+        seen_models: list[str] = []
+
+        class _FakeInteractions:
+            async def create(self, **kwargs):
+                seen_models.append(kwargs["model"])
+                raise interactions_errors.APIConnectionError(
+                    request=httpx.Request("POST", ENDPOINT)
+                )
+
+        class _FakeSDK:
+            class aio:
+                interactions = _FakeInteractions()
+
+        async def _get_fake_sdk():
+            return _FakeSDK()
+
+        monkeypatch.setattr(gemini_client, "_get_sdk_client", _get_fake_sdk)
+        events = await collect(gemini_client, user_input="hello")
+        assert seen_models == [
+            "gemini-primary",
+            "gemini-primary",
+            "gemini-fallback",
+            "gemini-fallback",
+        ]
+
+    assert sleep_delays == [
+        gemini_mod.TRANSPORT_RETRY_BACKOFF_S,
+        gemini_mod.TRANSPORT_RETRY_BACKOFF_S,
+    ]
+    assert events[-1].kind == "error"
+    assert events[-1].text == "assistant_unreachable"
+    assert breaker.failures == 1
+
+
+@respx.mock
+async def test_half_open_probe_transport_exhaustion_reopens_breaker_with_fresh_cooldown(
+    gemini_client, monkeypatch
+):
+    """A half-open probe that exhausts all transport attempts re-opens breaker with a fresh cooldown."""
+    import time
+
+    import app.agent.gemini as gemini_mod
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    monkeypatch.setattr(breaker, "threshold", 1)
+    monkeypatch.setattr(breaker, "cooldown", 120)
+    breaker.reset()
+
+    async def _fake_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(gemini_mod.asyncio, "sleep", _fake_sleep)
+
+    breaker.record_failure()
+    assert breaker.state == "open"
+    stale_opened_at = time.monotonic() - 125.0
+    breaker.opened_at = stale_opened_at
+    assert breaker.is_open is False
+
+    route = respx.post(ENDPOINT).mock(
+        side_effect=httpx.RemoteProtocolError("still disconnected")
+    )
+
+    events = await collect(gemini_client, user_input="probe")
+    assert route.call_count == 4
+    assert events[-1].kind == "error"
+    assert events[-1].text == "assistant_unreachable"
+
+    assert breaker.state == "open"
+    assert breaker.opened_at is not None
+    assert breaker.opened_at > stale_opened_at + 100.0
+    assert breaker.is_open is True
+    assert breaker.retry_after() > 0
+
+    follow_up = await collect(gemini_client, user_input="after probe")
+    assert route.call_count == 4
+    assert follow_up[-1].kind == "error"
+    assert follow_up[-1].text.startswith("assistant_unavailable:")
+
+
+@respx.mock
+async def test_half_open_probe_recovers_on_same_model_transport_retry(
+    gemini_client, monkeypatch
+):
+    """A half-open probe that recovers on its same-model transport retry closes the breaker."""
+    import time
+
+    import app.agent.gemini as gemini_mod
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    monkeypatch.setattr(breaker, "threshold", 1)
+    monkeypatch.setattr(breaker, "cooldown", 120)
+    breaker.reset()
+
+    async def _fake_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(gemini_mod.asyncio, "sleep", _fake_sleep)
+
+    breaker.record_failure()
+    breaker.opened_at = time.monotonic() - 125.0
+    assert breaker.is_open is False
+
+    route = respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.RemoteProtocolError("stale pooled socket"),
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_probe_ok"}',
+                    '{"event_type":"step.delta","index":0,"delta":{"text":"Probe recovered"}}',
+                    '{"event_type":"interaction.completed","interaction":'
+                    '{"id":"int_probe_ok","status":"completed","steps":[]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    events = await collect(gemini_client, user_input="probe")
+    assert route.call_count == 2
+    assert events[-1].kind == "complete"
+    assert events[-1].result.text == "Probe recovered"
+    assert breaker.state == "closed"
+    assert breaker.failures == 0
+    assert breaker.opened_at is None
+
+
+@pytest.mark.parametrize(
+    "transport_kind",
+    ["remote_protocol_error", "read_error", "api_connection_error"],
+)
+async def test_transport_error_after_text_streamed_does_not_retry_or_fallback(
+    gemini_client, monkeypatch, transport_kind
+):
+    """Transport errors after text has started streaming perform zero retries/failover and record 1 failure."""
+    from google.genai import _interactions_errors as interactions_errors
+
+    import app.agent.gemini as gemini_mod
+    from app.agent.gemini import breaker
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    monkeypatch.setattr(breaker, "threshold", 5)
+    breaker.reset()
+
+    sleep_calls = 0
+
+    async def _fake_sleep(_delay: float) -> None:
+        nonlocal sleep_calls
+        sleep_calls += 1
+
+    monkeypatch.setattr(gemini_mod.asyncio, "sleep", _fake_sleep)
+
+    seen_models: list[str] = []
+
+    def _build_exc() -> Exception:
+        req = httpx.Request("POST", ENDPOINT)
+        if transport_kind == "remote_protocol_error":
+            return httpx.RemoteProtocolError("mid-stream disconnect", request=req)
+        if transport_kind == "read_error":
+            return httpx.ReadError("mid-stream reset", request=req)
+        return interactions_errors.APIConnectionError(request=req)
+
+    async def _partial_then_fail():
+        yield {"event_type": "interaction.created", "id": "int_mid_transport"}
+        yield {"event_type": "step.delta", "index": 0, "delta": {"text": "Partial reply"}}
+        raise _build_exc()
+
+    class _FakeInteractions:
+        async def create(self, **kwargs):
+            seen_models.append(kwargs["model"])
+            return _partial_then_fail()
+
+    class _FakeSDK:
+        class aio:
+            interactions = _FakeInteractions()
+
+    async def _get_fake_sdk():
+        return _FakeSDK()
+
+    monkeypatch.setattr(gemini_client, "_get_sdk_client", _get_fake_sdk)
+
+    events = await collect(gemini_client, user_input="hello")
+    assert seen_models == ["gemini-primary"]
+    assert sleep_calls == 0
+    assert [e.text for e in events if e.kind == "text"] == ["Partial reply"]
+    assert events[-1].kind == "error"
+    assert events[-1].text == "assistant_unreachable"
+    assert breaker.failures == 1
+
+
 
