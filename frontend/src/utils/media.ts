@@ -94,6 +94,15 @@ function isOptionBlockHeader(header: string): boolean {
   return OPTION_BLOCK_HEADERS.has(stripDiacritics(header).trim().toLowerCase());
 }
 
+function isOptionBlockHeaderPrefix(fragment: string): boolean {
+  const normalized = stripDiacritics(fragment).trim().toLowerCase();
+  if (!normalized) return true;
+  for (const header of OPTION_BLOCK_HEADERS) {
+    if (header.startsWith(normalized)) return true;
+  }
+  return false;
+}
+
 /**
  * Parses options out of assistant responses formatted as:
  * [Options: Item 1 | Item 2 | Item 3]
@@ -122,6 +131,11 @@ export function parseOptions(content: string): {
   // Also strip any partial trailing [Options: ... that is still streaming
   cleanContent = cleanContent.replace(/\[([^:\]]+):[^\]]*$/, (full, header: string) =>
     isOptionBlockHeader(header) ? "" : full,
+  );
+
+  // Strip trailing incomplete option prefixes before the colon arrives (e.g. "[", "[Opt", "[Options", "[Επιλ")
+  cleanContent = cleanContent.replace(/\[([^:\]]*)$/, (full, fragment: string) =>
+    isOptionBlockHeaderPrefix(fragment) ? "" : full,
   );
 
   // Models sometimes wrap the block ("[[Options: ...]]" or "**[Options: ...]**"),

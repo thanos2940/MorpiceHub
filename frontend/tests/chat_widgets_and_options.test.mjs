@@ -102,6 +102,30 @@ test("parseOptions strips accented and unaccented Greek option blocks cleanly", 
   assert.deepEqual(unrelatedBrackets.options, ["Retry", "Other"]);
 });
 
+test("parseOptions strips trailing incomplete option prefixes before colon while keeping non-option brackets", () => {
+  // Trailing partial option prefixes (English and Greek, accented and unaccented)
+  assert.deepEqual(parseOptions("Try Dune. ["), { cleanContent: "Try Dune.", options: [] });
+  assert.deepEqual(parseOptions("Try Dune. [Opt"), { cleanContent: "Try Dune.", options: [] });
+  assert.deepEqual(parseOptions("Try Dune. [Options"), { cleanContent: "Try Dune.", options: [] });
+  assert.deepEqual(parseOptions("Try Dune. [  Choice"), { cleanContent: "Try Dune.", options: [] });
+  assert.deepEqual(parseOptions("Δοκίμασε αυτό. [Επιλ"), { cleanContent: "Δοκίμασε αυτό.", options: [] });
+  assert.deepEqual(parseOptions("Δοκίμασε αυτό. [Επιλογέ"), { cleanContent: "Δοκίμασε αυτό.", options: [] });
+  assert.deepEqual(parseOptions("Δοκίμασε αυτό. [Επιλογή"), { cleanContent: "Δοκίμασε αυτό.", options: [] });
+
+  // Non-option unclosed brackets and closed brackets stay intact
+  assert.deepEqual(parseOptions("Check [Info"), { cleanContent: "Check [Info", options: [] });
+  assert.deepEqual(parseOptions("Check [Info: 1080p"), { cleanContent: "Check [Info: 1080p", options: [] });
+  assert.deepEqual(parseOptions("Open [Title](/guides/request-content)"), {
+    cleanContent: "Open [Title](/guides/request-content)",
+    options: [],
+  });
+  assert.deepEqual(parseOptions("See [Options] here"), {
+    cleanContent: "See [Options] here",
+    options: [],
+  });
+  assert.deepEqual(parseOptions("Array [0]"), { cleanContent: "Array [0]", options: [] });
+});
+
 test("classifyOptionIntent handles unaccented Greek, English contractions, and combined labels", () => {
   // Unaccented Greek
   assert.equal(classifyOptionIntent("Λυθηκε", "Θάνος"), "solved");

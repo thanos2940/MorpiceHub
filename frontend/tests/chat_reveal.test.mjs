@@ -333,6 +333,60 @@ test("useSmoothReveal resets reveal state on in-place retry via resetKey or text
   }
 });
 
+test("useSmoothReveal clamps shown on prefix-preserving suffix strip without blanking", () => {
+  const env = installFakeBrowserTimers();
+  try {
+    const hook = renderHook(
+      ({ text, streaming, options }) => useSmoothReveal(text, streaming, options),
+      { text: "", streaming: true, options: { stopped: false, resetKey: 0 } },
+    );
+
+    // Reply streams with a trailing option block before mediaHelpers strips it.
+    const withOptions = "Try Dune or Arrival. [Options: Request Dune | Request Arrival]";
+    const stripped = "Try Dune or Arrival.";
+    hook.rerender({ text: withOptions, streaming: true, options: { stopped: false, resetKey: 0 } });
+    for (let t = 50; t <= 600; t += 50) {
+      env.stepFrame(t);
+      hook.rerender({ text: withOptions, streaming: true, options: { stopped: false, resetKey: 0 } });
+    }
+    assert.equal(hook.current.shown, withOptions);
+
+    // Stripping the trailing suffix must clamp shown to the prefix rather than resetting to "".
+    hook.rerender({ text: stripped, streaming: true, options: { stopped: false, resetKey: 0 } });
+    assert.equal(hook.current.shown, stripped);
+    assert.equal(hook.current.revealing, true);
+
+    // Stream finishes: normal linger timer still runs and completes cleanly.
+    hook.rerender({ text: stripped, streaming: false, options: { stopped: false, resetKey: 0 } });
+    assert.equal(env.timers.size, 1, "expected linger timeout after prefix-clamped stream finishes");
+    hook.rerender({ text: stripped, streaming: false, options: { stopped: false, resetKey: 0 } });
+    assert.equal(hook.current.shown, stripped);
+    assert.equal(hook.current.revealing, true);
+    env.flushTimers();
+    hook.rerender({ text: stripped, streaming: false, options: { stopped: false, resetKey: 0 } });
+    assert.equal(hook.current.revealing, false);
+
+    // Incrementing resetKey still resets to 0 even if new text is a prefix of the previous text.
+    hook.rerender({ text: "Try Dune", streaming: true, options: { stopped: false, resetKey: 1 } });
+    assert.equal(hook.current.shown, "");
+    assert.equal(hook.current.revealing, true);
+
+    // Reveal the new text, then replace with shorter unrelated text: must still reset to 0.
+    for (let t = 650; t <= 1000; t += 50) {
+      env.stepFrame(t);
+      hook.rerender({ text: "Try Dune", streaming: true, options: { stopped: false, resetKey: 1 } });
+    }
+    assert.equal(hook.current.shown, "Try Dune");
+    hook.rerender({ text: "Other", streaming: true, options: { stopped: false, resetKey: 1 } });
+    assert.equal(hook.current.shown, "");
+    assert.equal(hook.current.revealing, true);
+
+    hook.unmount();
+  } finally {
+    env.restore();
+  }
+});
+
 test("useSmoothReveal halts immediately on stop and preserves drain + linger on normal completion", () => {
   const env = installFakeBrowserTimers();
   try {
