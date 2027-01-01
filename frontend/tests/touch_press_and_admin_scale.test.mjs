@@ -190,12 +190,12 @@ test("MutationsTab and AdminSessionsWidget wrap long status badges without colla
   const mutationsSrc = readSrc("pages/admin/MutationsTab.tsx");
   assert.match(
     mutationsSrc,
-    /<div className="flex flex-wrap items-start justify-between gap-3">\s*<div className="min-w-0 flex-1 basis-(?:[1-9]\d*|\[[^\]]+\])">/,
-    "MutationsTab header row must use flex-wrap and a non-zero flex basis on the title column",
+    /<div className="flex flex-col items-start gap-2 sm:flex-row sm:items-start sm:justify-between sm:gap-3">\s*<div className="w-full min-w-0 flex-1 sm:w-auto">/,
+    "MutationsTab header row must stack vertically on mobile and use side-by-side layout on sm+",
   );
   assert.match(
     mutationsSrc,
-    /<h2 className="[^"]*\bbreak-words\b[^"]*">\{mutationTitle\}<\/h2>/,
+    /<h2 className="[^"]*\bbreak-words\b[^"]*">\s*\{mutationTitle\}\s*<\/h2>/,
     "MutationsTab title must apply break-words",
   );
   assert.match(
@@ -205,8 +205,8 @@ test("MutationsTab and AdminSessionsWidget wrap long status badges without colla
   );
   assert.match(
     mutationsSrc,
-    /className=\{`tag tag-wrap \$\{[\s\S]{0,360}admin\.ops\.mutationKind\./,
-    "MutationsTab status badge must apply tag-wrap",
+    /className=\{`tag tag-wrap shrink-0 \$\{[\s\S]{0,360}admin\.ops\.mutationKind\./,
+    "MutationsTab status badge must apply tag-wrap and shrink-0",
   );
 
   const widgetsSrc = readSrc("components/chat/AdminStatusWidgets.tsx");

@@ -91,15 +91,17 @@ export default function MutationsTab({
           const mutationTitle = formatMutationTitle(item, t);
           return (
             <article key={item.id} className="rounded-card bg-surface p-4 sm:p-5">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0 flex-1 basis-44">
-                  <h2 className="break-words text-body font-semibold text-label">{mutationTitle}</h2>
-                  <p className="mt-0.5 break-words text-footnote text-label-2">
+              <div className="flex flex-col items-start gap-2 sm:flex-row sm:items-start sm:justify-between sm:gap-3">
+                <div className="w-full min-w-0 flex-1 sm:w-auto">
+                  <h2 className="whitespace-normal break-words text-body font-semibold text-label">
+                    {mutationTitle}
+                  </h2>
+                  <p className="mt-0.5 whitespace-normal break-words text-footnote text-label-2">
                     {item.username} · {formatDateTime(item.created_at, lang)}
                   </p>
                 </div>
                 <span
-                  className={`tag tag-wrap ${
+                  className={`tag tag-wrap shrink-0 ${
                     item.reverted_at
                       ? "tag-gray"
                       : isTiming
