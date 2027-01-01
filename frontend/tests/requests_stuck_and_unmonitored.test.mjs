@@ -103,7 +103,7 @@ test("hard-stuck card (needs_owner: true) renders owner escalation primary CTA a
   });
 
   const reportText = i18n.t("status.stuck.reportInApp", { owner: "Thanos" });
-  assert.match(html, /class="btn btn-filled btn-wrap min-w-\[180px\] flex-1 px-4"/);
+  assert.match(html, /class="btn[^"]*\bbtn-filled\b[^"]*"/);
   assert.ok(html.includes(reportText), "Expected owner escalation primary CTA for needs_owner: true");
   assert.ok(!html.includes(i18n.t("requests.searchNow")), "Must not render Search Now when needs_owner is true");
   assert.ok(html.includes(i18n.t("common.moreActions")), "Expected More actions button");
@@ -120,7 +120,7 @@ test("soft-stuck card (needs_owner: false or undefined) promotes Search Now to f
 
     assert.match(
       html,
-      /aria-label="Search Now — Dune: Part Two" class="btn btn-filled btn-wrap min-w-\[180px\] flex-1 px-4"/,
+      /aria-label="Search Now — Dune: Part Two" class="btn[^"]*\bbtn-filled\b[^"]*"/,
       `Expected promoted filled Search Now CTA for needs_owner=${String(needsOwnerVal)}`,
     );
     assert.ok(html.includes(">Search Now<"), "Expected Search Now label");
@@ -160,61 +160,34 @@ test("soft-stuck card without canSearchNow omits both primary CTAs but keeps Mor
   }
 });
 
-test("Unmonitored badge is hidden on completed and cancelled items and shown on active items", async () => {
-  const completedHtml = await renderCard({ status: "completed", monitored: false });
-  assert.ok(!completedHtml.includes(i18n.t("requests.unmonitored")), "Completed card must hide Unmonitored badge");
-  assert.ok(!completedHtml.includes(i18n.t("requests.unmonitoredNote")), "Completed card must hide Unmonitored note");
-
-  const cancelledHtml = await renderCard({ status: "cancelled", monitored: false });
-  assert.ok(!cancelledHtml.includes(i18n.t("requests.unmonitored")), "Cancelled card must hide Unmonitored badge");
-  assert.ok(!cancelledHtml.includes(i18n.t("requests.unmonitoredNote")), "Cancelled card must hide Unmonitored note");
-
-  const queuedHtml = await renderCard({ status: "queued", monitored: false });
-  assert.ok(queuedHtml.includes(i18n.t("requests.unmonitored")), "Queued unmonitored card must show Unmonitored badge");
-  assert.ok(queuedHtml.includes(i18n.t("requests.unmonitoredNote")), "Queued unmonitored card must show Unmonitored note");
-
-  const stuckHtml = await renderCard({ status: "stuck", monitored: false, needs_owner: false });
-  assert.ok(stuckHtml.includes(i18n.t("requests.unmonitored")), "Stuck unmonitored card must show Unmonitored badge");
+test("rows explain a paused search in friendly copy and never show the word Unmonitored", async () => {
+  for (const lang of ["en", "el"]) {
+    const t = i18n.getFixedT(lang);
+    for (const status of ["completed", "cancelled", "queued", "stuck"]) {
+      const html = await renderCard({ status, monitored: false }, { lang });
+      assert.ok(!html.includes(`>${t("requests.unmonitored")}<`), `${status} row (${lang}) must not leak jargon`);
+      assert.equal(
+        html.includes(t("requests.unmonitoredNote")),
+        status === "queued" || status === "stuck",
+        `${status} row (${lang}) paused-search note`,
+      );
+    }
+    // The note says to tap Search Now, so it only appears next to that button.
+    const blocked = await renderCard({ status: "queued", monitored: false }, { lang, props: { canRequest: false } });
+    assert.ok(!blocked.includes(t("requests.unmonitoredNote")));
+  }
 });
 
-test("Requests.tsx deduplicates Search Now from overflow Sheet and guards empty stuck footer", () => {
-  const src = fs.readFileSync("./src/pages/Requests.tsx", "utf-8").replace(/\r\n/g, "\n");
-  const cardStart = src.indexOf("export const RequestCard = memo(function RequestCard(");
-  assert.ok(cardStart !== -1, "Must find RequestCard");
-  const cardSrc = src.slice(cardStart);
+test("RequestsPage renders the shared RequestRow and keeps one lifted overflow Sheet without Search Now", () => {
+  const pageSrc = fs.readFileSync("./src/pages/Requests.tsx", "utf-8");
+  const rowSrc = fs.readFileSync("./src/components/RequestRow.tsx", "utf-8");
 
-  // Unmonitored badge uses showUnmonitoredNote rather than raw item.monitored === false
-  assert.ok(
-    !cardSrc.includes('{item.monitored === false && (\n              <span className="tag tag-gray">{t("requests.unmonitored")}</span>'),
-    "Unmonitored badge must not bypass showUnmonitoredNote",
-  );
-  assert.ok(
-    cardSrc.includes('{showUnmonitoredNote && (\n              <span className="tag tag-gray">{t("requests.unmonitored")}</span>'),
-    "Unmonitored badge must be guarded by showUnmonitoredNote",
-  );
-
-  // hasStuckOverflow excludes canSearchNow
-  const overflowMatch = cardSrc.match(/const hasStuckOverflow =([\s\S]*?);/);
-  assert.ok(overflowMatch, "Must define hasStuckOverflow");
-  assert.ok(!overflowMatch[1].includes("canSearchNow"), "hasStuckOverflow must not include canSearchNow");
-
-  // Stuck action row is guarded by hasStuckActions
-  assert.ok(
-    cardSrc.includes("const hasStuckActions = needsOwner || canSearchNow || hasStuckOverflow;"),
-    "Must compute hasStuckActions from needsOwner || canSearchNow || hasStuckOverflow",
-  );
-  assert.ok(
-    cardSrc.includes("{hasStuckActions && ("),
-    "Stuck action footer must only render when hasStuckActions is true",
-  );
-
-  // RequestCard renders zero per-card <Sheet> instances; overflow Sheet is lifted to RequestsPage
-  assert.doesNotMatch(cardSrc, /<Sheet\b/, "RequestCard must not mount a per-card <Sheet>");
-  const pageSrc = src.slice(0, cardStart);
-  const sheetMatch = pageSrc.match(/<Sheet[\s\S]*?<\/Sheet>/);
-  assert.ok(sheetMatch, "Must find lifted page-level stuck overflow Sheet");
-  assert.ok(!sheetMatch[0].includes("canSearchNow"), "Overflow Sheet must not duplicate canSearchNow");
-  assert.ok(!sheetMatch[0].includes("requests.searchNow"), "Overflow Sheet must not duplicate Search Now label");
+  assert.match(rowSrc, /export const RequestRow = memo\(function RequestRow\(/);
+  assert.match(pageSrc, /<RequestRow\b/);
+  assert.doesNotMatch(rowSrc, /<Sheet\b/, "RequestRow must not mount a per-row <Sheet>");
+  const sheets = pageSrc.match(/<Sheet\b[\s\S]*?<\/Sheet>/g) ?? [];
+  assert.equal(sheets.length, 1, "Must find a single page-level overflow Sheet");
+  assert.ok(!sheets[0].includes("requests.searchNow"), "Overflow Sheet must not duplicate Search Now");
 });
 
 test("canKickstart returns false for importing items and RequestCard renders calm blue Importing UI without Search Now", async () => {
@@ -258,7 +231,7 @@ test("canKickstart returns false for importing items and RequestCard renders cal
     stuck_message: null,
     stuck_for_seconds: null,
   });
-  assert.match(enHtml, /class="tag tag-blue">Importing<\/span>/);
+  assert.match(enHtml, /text-info">[\s\S]*?>Importing<\/span>/);
   assert.ok(!enHtml.includes("dot-live"), "Importing badge must not render a pulsing transfer dot");
   assert.ok(enHtml.includes("Importing into library…"), "Expected localized EN library import copy");
   assert.ok(enHtml.includes("100%"), "Expected 100% progress text");
@@ -279,7 +252,7 @@ test("canKickstart returns false for importing items and RequestCard renders cal
     },
     { lang: "el" },
   );
-  assert.match(elHtml, /class="tag tag-blue">Εισαγωγή<\/span>/);
+  assert.match(elHtml, /text-info">[\s\S]*?>Εισαγωγή<\/span>/);
   assert.ok(elHtml.includes("Εισαγωγή στη βιβλιοθήκη…"), "Expected localized EL library import copy");
   assert.ok(!elHtml.includes("Αναζήτηση τώρα"), "Must not render EL Search Now during healthy import");
 });
@@ -300,62 +273,23 @@ test("EN and EL i18n dictionaries define stuck escalation, search, and unmonitor
   }
 });
 
-test("Requests progress status labels omit truncate and allow wrapping on mobile", async () => {
+test("Row status labels wrap instead of truncating and keep the percentage intact", async () => {
   const cases = [
-    {
-      name: "downloading",
-      item: {
-        status: "downloading",
-        progress: 42,
-        eta: "14m",
-        download_speed: "12.4 MB/s",
-        stuck_reason: null,
-        stuck_message: null,
-      },
-      expectedText: "μένουν ",
-      toneClass: "text-label-2",
-    },
-    {
-      name: "importing",
-      item: {
-        status: "importing",
-        progress: 100,
-        eta: null,
-        download_speed: "0 B/s",
-        stuck_reason: null,
-        stuck_message: null,
-      },
-      expectedText: "Εισαγωγή στη βιβλιοθήκη…",
-      toneClass: "text-label-2",
-    },
-    {
-      name: "stuck",
-      item: {
-        status: "stuck",
-        progress: 42,
-        needs_owner: false,
-      },
-      expectedText: "Σταμάτησε στο 42%",
-      toneClass: "text-warning",
-    },
+    { status: "downloading", progress: 42, download_speed: "12.4 MB/s", expected: "requests.status.downloading", tone: "text-accent-text" },
+    { status: "importing", progress: 100, expected: "requests.status.importing", tone: "text-info" },
+    { status: "stuck", progress: 42, expected: "requests.status.stuck", tone: "text-danger-text" },
   ];
-
-  for (const { name, item, expectedText, toneClass } of cases) {
-    const html = await renderCard(item, { lang: "el" });
-    const labelMatch = html.match(
-      new RegExp(`<span class="([^"]*${toneClass}[^"]*)">${expectedText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`),
+  for (const { expected, tone, ...item } of cases) {
+    const html = await renderCard({ stuck_reason: null, stuck_message: null, ...item }, { lang: "el" });
+    const line = html.match(/<p data-state="[^"]*" class="([^"]*)">([\s\S]*?)<\/p>/);
+    assert.ok(line, `${item.status} row must render one status line`);
+    assert.ok(line[1].includes(tone), `${item.status} tone`);
+    assert.ok(
+      line[2].includes(`<span class="min-w-0 break-words leading-snug">${i18n.getFixedT("el")(expected)}`),
+      `${item.status} label must wrap`,
     );
-    assert.ok(labelMatch, `Expected ${name} progress status label containing "${expectedText}"`);
-    const classList = labelMatch[1].split(/\s+/);
-    assert.ok(!classList.includes("truncate"), `${name} status label must not use truncate`);
-    assert.ok(classList.includes("min-w-0"), `${name} status label must keep min-w-0`);
-    assert.ok(classList.includes("break-words"), `${name} status label must include break-words`);
-    assert.ok(classList.includes("leading-snug"), `${name} status label must include leading-snug`);
-    assert.match(
-      html,
-      /<span class="shrink-0 font-semibold tabular-nums [^"]*">\d+%<\/span>/,
-      `${name} percentage span must stay shrink-0`,
-    );
+    assert.match(line[2], /<span class="ml-auto shrink-0 [^"]*">\d+%<\/span>/);
+    assert.ok(!line[0].includes("truncate"));
   }
 });
 

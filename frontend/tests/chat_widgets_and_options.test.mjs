@@ -20,8 +20,12 @@ const chatPageSrc = fs.readFileSync(
   path.resolve(__dirname, "../src/pages/Chat.tsx"),
   "utf8",
 );
-const chatWidgetsSrc = fs.readFileSync(
-  path.resolve(__dirname, "../src/components/ChatWidgets.tsx"),
+const chatMediaStatusWidgetsSrc = fs.readFileSync(
+  path.resolve(__dirname, "../src/components/chat/ChatMediaStatusWidgets.tsx"),
+  "utf8",
+);
+const chatListWidgetsSrc = fs.readFileSync(
+  path.resolve(__dirname, "../src/components/chat/ChatListWidgets.tsx"),
   "utf8",
 );
 
@@ -42,7 +46,8 @@ const {
   stripDiacritics,
 } = await server.ssrLoadModule("./src/utils/media.ts");
 const { default: i18n } = await server.ssrLoadModule("./src/i18n.ts");
-const { ChatWidgets } = await server.ssrLoadModule("./src/components/ChatWidgets.tsx");
+const { ChatWidgets, preloadAllUserChatWidgets } = await server.ssrLoadModule("./src/components/ChatWidgets.tsx");
+await preloadAllUserChatWidgets();
 const { classifyOptionIntent, isOtherOption, matchesOwnerOption, resolveEscalationPrompt } =
   await server.ssrLoadModule("./src/utils/chatOptions.ts");
 const {
@@ -588,10 +593,10 @@ test("appendUniqueWidget suppresses exact duplicates across key orders and prese
 });
 
 test("MediaStatusWidget and DownloadsWidget wrap download ETA and speed metadata without truncating", () => {
-  const mediaStatusStart = chatWidgetsSrc.indexOf("function MediaStatusWidget(");
-  const mediaStatusEnd = chatWidgetsSrc.indexOf("function QuotaWatchlistWidget(");
-  assert.ok(mediaStatusStart !== -1 && mediaStatusEnd > mediaStatusStart, "MediaStatusWidget block must exist");
-  const mediaStatusSrc = chatWidgetsSrc.slice(mediaStatusStart, mediaStatusEnd);
+  const mediaStatusStart = chatMediaStatusWidgetsSrc.indexOf("function MediaStatusWidget(");
+  const downloadsStart = chatMediaStatusWidgetsSrc.indexOf("function DownloadsWidget(");
+  assert.ok(mediaStatusStart !== -1 && downloadsStart > mediaStatusStart, "MediaStatusWidget block must exist");
+  const mediaStatusSrc = chatMediaStatusWidgetsSrc.slice(mediaStatusStart, downloadsStart);
 
   assert.match(
     mediaStatusSrc,
@@ -609,10 +614,8 @@ test("MediaStatusWidget and DownloadsWidget wrap download ETA and speed metadata
     "MediaStatusWidget percentage readout should remain shrink-0",
   );
 
-  const downloadsStart = chatWidgetsSrc.indexOf("function DownloadsWidget(");
-  const downloadsEnd = chatWidgetsSrc.indexOf("function PlaybackWidget(");
-  assert.ok(downloadsStart !== -1 && downloadsEnd > downloadsStart, "DownloadsWidget block must exist");
-  const downloadsSrc = chatWidgetsSrc.slice(downloadsStart, downloadsEnd);
+  assert.ok(downloadsStart !== -1, "DownloadsWidget block must exist");
+  const downloadsSrc = chatMediaStatusWidgetsSrc.slice(downloadsStart);
 
   assert.match(
     downloadsSrc,
@@ -632,10 +635,10 @@ test("MediaStatusWidget and DownloadsWidget wrap download ETA and speed metadata
 });
 
 test("PlaybackWidget stacks status badge below title on mobile and wraps long badges in EN and EL", async () => {
-  const playbackStart = chatWidgetsSrc.indexOf("function PlaybackWidget(");
-  const playbackEnd = chatWidgetsSrc.indexOf("function SubtitlesStatusWidget(");
+  const playbackStart = chatListWidgetsSrc.indexOf("export function PlaybackWidget(");
+  const playbackEnd = chatListWidgetsSrc.indexOf("export function WhatsNewWidget(");
   assert.ok(playbackStart !== -1 && playbackEnd > playbackStart, "PlaybackWidget block must exist");
-  const playbackSrc = chatWidgetsSrc.slice(playbackStart, playbackEnd);
+  const playbackSrc = chatListWidgetsSrc.slice(playbackStart, playbackEnd);
 
   assert.match(
     playbackSrc,
@@ -1098,7 +1101,7 @@ test("DownloadsWidget and MediaStatusWidget render unified idle copy and 0% bar 
   for (const lang of ["en", "el"]) {
     const t = i18n.getFixedT(lang);
     const downloadsHtml = await renderWidgets(lang, [downloadsWidget]);
-    assert.match(downloadsHtml, /tag shrink-0 tag-gray/);
+    assert.match(downloadsHtml, /tag tag-wrap sm:shrink-0 tag-gray/);
     assert.ok(downloadsHtml.includes(t("requests.waitingToStart")));
     assert.ok(downloadsHtml.includes(t("requests.waitingForDownload")));
     assert.ok(!downloadsHtml.includes(`>${t("status.stateDownloading")}<`));
@@ -1109,6 +1112,115 @@ test("DownloadsWidget and MediaStatusWidget render unified idle copy and 0% bar 
     assert.ok(mediaHtml.includes(t("requests.waitingToStart")));
     assert.ok(mediaHtml.includes(t("requests.waitingForDownload")));
     assert.match(mediaHtml, /aria-valuenow="0"/);
+  }
+  await i18n.changeLanguage("en");
+});
+
+test("QuotaWatchlistWidget routes idle 0%, null-progress importing, and stuck rows through shared download presentation in EN and EL", async () => {
+  const renderWidgets = async (lang, widgets) => {
+    await i18n.changeLanguage(lang);
+    return renderToStaticMarkup(
+      React.createElement(
+        StaticRouter,
+        { location: "/" },
+        React.createElement(
+          I18nextProvider,
+          { i18n },
+          React.createElement(ChatWidgets, { widgets }),
+        ),
+      ),
+    );
+  };
+
+  const watchlistWidget = {
+    kind: "quota_watchlist",
+    limited: false,
+    media_type_limited: null,
+    movie_quota: null,
+    show_quota: null,
+    items: [
+      {
+        title: "Idle Zero Speed Show",
+        year: 2022,
+        media_type: "show",
+        rating_key: "rk-idle-1",
+        status: "downloading",
+        thumb: null,
+        on_server: false,
+        progress: 0,
+        download_speed: "0 B/s",
+        eta: null,
+      },
+      {
+        title: "Idle Null Speed Movie",
+        year: 2024,
+        media_type: "movie",
+        rating_key: "rk-idle-2",
+        status: "downloading",
+        thumb: null,
+        on_server: false,
+        progress: 0,
+        download_speed: null,
+        eta: null,
+      },
+      {
+        title: "Null Progress Importing Show",
+        year: 2022,
+        media_type: "show",
+        rating_key: "rk-imp-null",
+        status: "importing",
+        thumb: null,
+        on_server: false,
+        progress: null,
+        download_speed: null,
+        eta: null,
+      },
+      {
+        title: "Stuck With Residual Telemetry",
+        year: 2024,
+        media_type: "movie",
+        rating_key: "rk-stuck-res",
+        status: "stuck",
+        thumb: null,
+        on_server: false,
+        progress: 64,
+        download_speed: "24 KB/s",
+        eta: "12m",
+        stuck_reason: "no_seeders",
+      },
+    ],
+  };
+
+  for (const lang of ["en", "el"]) {
+    const t = i18n.getFixedT(lang);
+    const html = await renderWidgets(lang, [watchlistWidget]);
+
+    assert.match(
+      html,
+      new RegExp(`Idle Zero Speed Show[\\s\\S]*?tag tag-wrap tag-gray[^>]*>${t("requests.waitingToStart")}<`),
+    );
+    assert.match(
+      html,
+      new RegExp(`Idle Null Speed Movie[\\s\\S]*?tag tag-wrap tag-gray[^>]*>${t("requests.waitingToStart")}<`),
+    );
+    assert.ok(html.includes(t("requests.waitingForDownload")));
+    assert.match(html, /Idle Zero Speed Show[\s\S]*?aria-valuenow="0"/);
+    assert.match(html, /Idle Null Speed Movie[\s\S]*?aria-valuenow="0"/);
+
+    assert.match(
+      html,
+      new RegExp(`Null Progress Importing Show[\\s\\S]*?tag tag-wrap tag-blue[^>]*>${t("status.stateImporting")}<`),
+    );
+    assert.ok(html.includes(t("requests.importingToLibrary")));
+    assert.match(html, /Null Progress Importing Show[\s\S]*?100%[\s\S]*?aria-valuenow="100"[\s\S]*?hub-progress-info/);
+
+    assert.match(
+      html,
+      new RegExp(`Stuck With Residual Telemetry[\\s\\S]*?tag tag-wrap tag-amber[^>]*>${t("chat.widgets.stuckLabel")}<`),
+    );
+    assert.ok(html.includes(t("requests.stoppedAt", { progress: 64 })));
+    assert.match(html, /Stuck With Residual Telemetry[\s\S]*?aria-valuenow="64"[\s\S]*?hub-progress-warn/);
+    assert.doesNotMatch(html, /24 KB\/s|12 min|12 λεπτ/);
   }
   await i18n.changeLanguage("en");
 });

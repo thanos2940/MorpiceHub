@@ -36,7 +36,7 @@ test("frontend pages and types propagate degraded state consistently", () => {
   const streamsSrc = readFileSync(path.join(SRC_DIR, "pages/admin/StreamsTab.tsx"), "utf8");
   const downloadsSrc = readFileSync(path.join(SRC_DIR, "pages/admin/DownloadsTab.tsx"), "utf8");
   const requestsSrc = readFileSync(path.join(SRC_DIR, "pages/Requests.tsx"), "utf8");
-  const widgetsSrc = readFileSync(path.join(SRC_DIR, "components/AdminChatWidgets.tsx"), "utf8");
+  const widgetsSrc = readFileSync(path.join(SRC_DIR, "components/chat/AdminStatusWidgets.tsx"), "utf8");
 
   // API contracts include optional degraded map
   assert.match(apiSrc, /export interface DownloadTelemetry[\s\S]*?degraded\?: Record<string, string>;/);
@@ -146,11 +146,11 @@ test("Requests gates top banners on rendered items and renders degraded ServiceS
   assert.notEqual(tEn("requests.degradedTitle"), "requests.degradedTitle");
   assert.notEqual(tEl("requests.degradedTitle"), "requests.degradedTitle");
 
-  // Degraded empty Leaving Soon branch renders an amber EmptyState with retry and All tab recovery actions
+  // Degraded empty Leaving Soon branch renders ServiceStatusNotice with retry lockout and All tab recovery actions
   const leavingSoonSrc = readFileSync(path.join(SRC_DIR, "pages/requests/LeavingSoonTab.tsx"), "utf8");
   assert.match(
     leavingSoonSrc,
-    /if \(loadFailed \|\| hasDegraded\)\s*\{\s*return \(\s*<EmptyState\s+tone="amber"[\s\S]*?<AlertIcon[\s\S]*?requests\.leavingDegradedWarning[\s\S]*?onClick=\{onRetry\}[\s\S]*?onClick=\{onShowAll\}[\s\S]*?\/>/,
+    /if \(loadFailed \|\| hasDegraded\)\s*\{\s*return \(\s*<ServiceStatusNotice[\s\S]*?kind=\{loadFailed \? "error" : "degraded"\}[\s\S]*?variant="empty"[\s\S]*?framed=\{false\}[\s\S]*?requests\.leavingDegradedTitle[\s\S]*?requests\.leavingDegradedWarning[\s\S]*?onRetry=\{onRetry\}[\s\S]*?retrying=\{retrying\}[\s\S]*?onClick=\{onShowAll\}[\s\S]*?\/>/,
   );
   assert.doesNotMatch(
     leavingSoonSrc,
@@ -224,10 +224,10 @@ test("Requests tracks leavingLoadFailed with error banner, amber EmptyState, and
     /\{leavingBanner && \(\s*<ServiceStatusNotice[\s\S]*?kind=\{leavingBanner\.kind\}[\s\S]*?variant="banner"[\s\S]*?retrying=\{retrying\}[\s\S]*?onRetry=\{onRetry\}[\s\S]*?\/>\s*\)\}/,
   );
 
-  // An empty list checks the failed load first and offers Retry and All
+  // An empty list checks the failed load first and offers Retry (with lockout) and All
   assert.match(
     leavingSrc,
-    /if \(loadFailed \|\| hasDegraded\) \{\s*return \(\s*<EmptyState\s+tone="amber"[\s\S]*?<AlertIcon[\s\S]*?loadFailed \? t\("requests\.leavingLoadFailed"\)[\s\S]*?loadFailed \? t\("requests\.leavingLoadFailedBlurb"\)[\s\S]*?onClick=\{onRetry\}[\s\S]*?t\("common\.retry"\)[\s\S]*?onClick=\{onShowAll\}[\s\S]*?t\("requests\.tabs\.all"\)/,
+    /if \(loadFailed \|\| hasDegraded\) \{\s*return \(\s*<ServiceStatusNotice[\s\S]*?kind=\{loadFailed \? "error" : "degraded"\}[\s\S]*?variant="empty"[\s\S]*?loadFailed \? t\("requests\.leavingLoadFailed"\) : t\("requests\.leavingDegradedTitle"\)[\s\S]*?loadFailed \? t\("requests\.leavingLoadFailedBlurb"\) : t\("requests\.leavingDegradedWarning"\)[\s\S]*?onRetry=\{onRetry\}[\s\S]*?retrying=\{retrying\}[\s\S]*?onClick=\{onShowAll\}[\s\S]*?t\("requests\.tabs\.all"\)/,
   );
 
   // Keeps Leaving Soon tab pill visible on activeTab === "leaving" (including cold loads) and tracks leavingLoadFailed in tabs & showFilters

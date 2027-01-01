@@ -70,7 +70,11 @@ if (!globalThis.localStorage) {
 const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
 const i18n = i18nMod.default;
 const { MobileRequestsAlertStrip } = await server.ssrLoadModule("./src/pages/requests/QuotaAlerts.tsx");
-const { MobileChatNoticeSlot } = await server.ssrLoadModule("./src/pages/Chat.tsx");
+const {
+  OwnerReplyNoticeCard,
+  PlaybackCheckupNoticeCard,
+  buildCheckupTranslationParams,
+} = await server.ssrLoadModule("./src/components/ChatNoticeCards.tsx");
 
 test.after(() => server.close());
 
@@ -247,181 +251,6 @@ test("MobileRequestsAlertStrip renders compact quota-only strip when no download
   assert.match(html, /aria-expanded="false"/, "Quota-only strip should be collapsible");
 });
 
-test("MobileChatNoticeSlot prioritizes ownerReply over checkup and promotes checkup when ownerReply is dismissed", async () => {
-  for (const lang of ["en", "el"]) {
-    const bothHtml = await renderEl(
-      React.createElement(MobileChatNoticeSlot, {
-        ownerReply: sampleOwnerReply,
-        checkup: sampleCheckup,
-        ownerName: "Thanos",
-        onDismissReply: () => {},
-        onDismissCheckup: () => {},
-      }),
-      lang,
-    );
-
-    assert.match(bothHtml, /class="[^"]*\bsm:hidden\b/, "MobileChatNoticeSlot must only show below sm");
-    assert.ok(
-      bothHtml.includes(sampleOwnerReply.admin_reply),
-      `Expected ownerReply content first in ${lang}`,
-    );
-    assert.ok(
-      bothHtml.includes(i18n.getFixedT(lang)("home.checkup.badge")),
-      `Expected secondary checkup switcher label in ${lang}`,
-    );
-    assert.match(bothHtml, /aria-expanded="false"/, "Switcher should expose aria-expanded");
-    assert.match(bothHtml, /h-11 w-11/, "Dismiss button must be at least 44x44px");
-  }
-
-  // When ownerReply is null (dismissed), checkup is immediately promoted.
-  const promotedHtml = await renderEl(
-    React.createElement(MobileChatNoticeSlot, {
-      ownerReply: null,
-      checkup: sampleCheckup,
-      ownerName: "Thanos",
-      onDismissReply: () => {},
-      onDismissCheckup: () => {},
-    }),
-    "en",
-  );
-
-  assert.ok(promotedHtml.includes("Living Room TV"), "Dismissing ownerReply must immediately promote checkup");
-  assert.ok(promotedHtml.includes('href="/guides/remote-quality"'), "Promoted checkup must include guide CTA");
-  assert.ok(!promotedHtml.includes("+1 notice"), "Single remaining notice should not render switcher row");
-});
-
-test("MobileChatNoticeSlot omits inline expand toggle for short one-line ownerReply", async () => {
-  for (const lang of ["en", "el"]) {
-    const html = await renderEl(
-      React.createElement(MobileChatNoticeSlot, {
-        ownerReply: sampleOwnerReply,
-        checkup: null,
-        ownerName: "Thanos",
-        onDismissReply: () => {},
-        onDismissCheckup: () => {},
-      }),
-      lang,
-    );
-
-    const t = i18n.getFixedT(lang);
-    assert.ok(!html.includes(t("home.mobileNotice.showMore")), `Short reply should not render showMore in ${lang}`);
-    assert.ok(!html.includes(t("home.mobileNotice.showLess")), `Short reply should not render showLess in ${lang}`);
-  }
-});
-
-test("MobileChatNoticeSlot toggles line-clamp-3 for long ownerReply in EN and EL", async () => {
-  const longOwnerReply = {
-    ...sampleOwnerReply,
-    id: 99,
-    admin_reply:
-      "I checked the server queue and replaced the stalled release with a verified 4K HDR rip.\n\nIt should finish importing into Plex within 15 minutes, and Greek SRT subtitles have been queued automatically.",
-  };
-
-  for (const lang of ["en", "el"]) {
-    const t = i18n.getFixedT(lang);
-
-    const collapsedHtml = await renderEl(
-      React.createElement(MobileChatNoticeSlot, {
-        ownerReply: longOwnerReply,
-        checkup: null,
-        ownerName: "Thanos",
-        onDismissReply: () => {},
-        onDismissCheckup: () => {},
-      }),
-      lang,
-    );
-
-    assert.match(collapsedHtml, /\bline-clamp-3\b/, `Collapsed long ownerReply must apply line-clamp-3 in ${lang}`);
-    assert.match(collapsedHtml, /\bwhitespace-pre-line\b/, `Long ownerReply must preserve newlines in ${lang}`);
-    assert.match(collapsedHtml, /aria-expanded="false"/, `Collapsed toggle must expose aria-expanded=false in ${lang}`);
-    assert.match(collapsedHtml, /min-h-\[44px\]/, `Expand toggle must meet 44px touch height in ${lang}`);
-    assert.ok(
-      collapsedHtml.includes(t("home.mobileNotice.showMore")),
-      `Collapsed long ownerReply must show localized showMore label in ${lang}`,
-    );
-    const collapsedBodyId = collapsedHtml.match(/<p id="([^"]+)"[^>]*line-clamp-3/)?.[1];
-    assert.ok(collapsedBodyId, `Expected body paragraph id on collapsed ownerReply in ${lang}`);
-    assert.ok(
-      collapsedHtml.includes(`aria-controls="${collapsedBodyId}"`),
-      `Expand toggle aria-controls must match ownerReply body id in ${lang}`,
-    );
-
-    const expandedHtml = await renderEl(
-      React.createElement(MobileChatNoticeSlot, {
-        ownerReply: longOwnerReply,
-        checkup: null,
-        ownerName: "Thanos",
-        onDismissReply: () => {},
-        onDismissCheckup: () => {},
-        initialExpanded: true,
-      }),
-      lang,
-    );
-
-    assert.doesNotMatch(expandedHtml, /\bline-clamp-3\b/, `Expanded ownerReply must remove line-clamp-3 in ${lang}`);
-    assert.match(expandedHtml, /\bwhitespace-pre-line\b/, `Expanded ownerReply must preserve newlines in ${lang}`);
-    assert.match(expandedHtml, /aria-expanded="true"/, `Expanded toggle must expose aria-expanded=true in ${lang}`);
-    assert.ok(
-      expandedHtml.includes(t("home.mobileNotice.showLess")),
-      `Expanded ownerReply must show localized showLess label in ${lang}`,
-    );
-    assert.ok(
-      expandedHtml.includes("Greek SRT subtitles have been queued automatically."),
-      `Expanded ownerReply must render full reply text in ${lang}`,
-    );
-  }
-});
-
-test("MobileChatNoticeSlot toggles line-clamp-2 for checkup blurbs in EN and EL", async () => {
-  for (const lang of ["en", "el"]) {
-    const t = i18n.getFixedT(lang);
-
-    const collapsedHtml = await renderEl(
-      React.createElement(MobileChatNoticeSlot, {
-        ownerReply: null,
-        checkup: sampleCheckup,
-        ownerName: "Thanos",
-        onDismissReply: () => {},
-        onDismissCheckup: () => {},
-      }),
-      lang,
-    );
-
-    assert.match(collapsedHtml, /\bline-clamp-2\b/, `Collapsed checkup blurb must apply line-clamp-2 in ${lang}`);
-    assert.match(collapsedHtml, /aria-expanded="false"/, `Collapsed checkup toggle must expose aria-expanded=false in ${lang}`);
-    assert.match(collapsedHtml, /min-h-\[44px\]/, `Checkup expand toggle must meet 44px touch height in ${lang}`);
-    assert.ok(
-      collapsedHtml.includes(t("home.mobileNotice.showMore")),
-      `Collapsed checkup must show localized showMore label in ${lang}`,
-    );
-    const collapsedBodyId = collapsedHtml.match(/<p id="([^"]+)"[^>]*line-clamp-2/)?.[1];
-    assert.ok(collapsedBodyId, `Expected body paragraph id on collapsed checkup blurb in ${lang}`);
-    assert.ok(
-      collapsedHtml.includes(`aria-controls="${collapsedBodyId}"`),
-      `Expand toggle aria-controls must match checkup blurb id in ${lang}`,
-    );
-
-    const expandedHtml = await renderEl(
-      React.createElement(MobileChatNoticeSlot, {
-        ownerReply: null,
-        checkup: sampleCheckup,
-        ownerName: "Thanos",
-        onDismissReply: () => {},
-        onDismissCheckup: () => {},
-        initialExpanded: true,
-      }),
-      lang,
-    );
-
-    assert.doesNotMatch(expandedHtml, /\bline-clamp-2\b/, `Expanded checkup blurb must remove line-clamp-2 in ${lang}`);
-    assert.match(expandedHtml, /aria-expanded="true"/, `Expanded checkup toggle must expose aria-expanded=true in ${lang}`);
-    assert.ok(
-      expandedHtml.includes(t("home.mobileNotice.showLess")),
-      `Expanded checkup must show localized showLess label in ${lang}`,
-    );
-  }
-});
-
 test("Desktop sm+ expanded alert layouts remain preserved in Requests.tsx, QuotaAlerts.tsx, and Chat.tsx", () => {
   const requestsSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Requests.tsx"), "utf8");
   const quotaAlertsSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/requests/QuotaAlerts.tsx"), "utf8");
@@ -444,7 +273,7 @@ test("Desktop sm+ expanded alert layouts remain preserved in Requests.tsx, Quota
   );
 });
 
-test("MobileRequestsAlertStrip and MobileChatNoticeSlot wrap disclosure and switcher labels without truncate", async () => {
+test("MobileRequestsAlertStrip wraps disclosure labels without truncate", async () => {
   for (const lang of ["en", "el"]) {
     const stuckHtml = await renderEl(
       React.createElement(MobileRequestsAlertStrip, {
@@ -484,26 +313,114 @@ test("MobileRequestsAlertStrip and MobileChatNoticeSlot wrap disclosure and swit
       /\btruncate\b/,
       `MobileRequestsAlertStrip quota-only strip must not use truncate in ${lang}`,
     );
+  }
+});
 
-    const chatNoticeHtml = await renderEl(
-      React.createElement(MobileChatNoticeSlot, {
-        ownerReply: sampleOwnerReply,
-        checkup: sampleCheckup,
+test("buildCheckupTranslationParams populates defaults and preserves explicit values", () => {
+  assert.deepEqual(
+    buildCheckupTranslationParams({
+      kind: "audio_transcode",
+      device: "Apple TV",
+      count: 2,
+      guide_id: "audio-passthrough",
+    }),
+    {
+      device: "Apple TV",
+      count: 2,
+      from_res: "",
+      to_res: "",
+      codec: "DTS",
+    },
+  );
+
+  assert.deepEqual(
+    buildCheckupTranslationParams({
+      kind: "quality_downscale",
+      device: "Living Room TV",
+      count: 4,
+      from_res: "4K",
+      to_res: "720p",
+      codec: "TrueHD",
+      guide_id: "remote-quality",
+    }),
+    {
+      device: "Living Room TV",
+      count: 4,
+      from_res: "4K",
+      to_res: "720p",
+      codec: "TrueHD",
+    },
+  );
+});
+
+test("Desktop OwnerReplyNoticeCard preserves whitespace-pre-line, break-words, and desktop typography in EN and EL", async () => {
+  const multiLineReply = {
+    ...sampleOwnerReply,
+    admin_reply: "Line one of reply.\n\nSecond line with superlongtokenwithoutspaces1234567890.",
+  };
+
+  for (const lang of ["en", "el"]) {
+    const t = i18n.getFixedT(lang);
+    const html = await renderEl(
+      React.createElement(OwnerReplyNoticeCard, {
+        ownerReply: multiLineReply,
         ownerName: "Thanos",
-        onDismissReply: () => {},
-        onDismissCheckup: () => {},
+        onDismiss: () => {},
       }),
       lang,
     );
-    assert.doesNotMatch(
-      chatNoticeHtml,
-      /\btruncate\b/,
-      `MobileChatNoticeSlot switcher label must not use truncate in ${lang}`,
+
+    assert.match(html, /class="rounded-card bg-surface p-3\.5 sm:p-4"/, `Desktop card wrapper expected in ${lang}`);
+    assert.match(html, /\bgap-3\b/, `Desktop ownerReply card must use gap-3 in ${lang}`);
+    assert.ok(
+      html.includes(t("home.ownerReplyTitle", { owner: "Thanos" })),
+      `Desktop ownerReply card must render localized title in ${lang}`,
     );
+    assert.ok(html.includes(multiLineReply.summary), `Desktop ownerReply card must render summary in ${lang}`);
+    assert.ok(html.includes(multiLineReply.admin_reply), `Desktop ownerReply card must render reply body in ${lang}`);
     assert.match(
-      chatNoticeHtml,
-      /whitespace-normal break-words leading-snug|whitespace-normal break-words text-caption font-medium leading-snug/,
-      `MobileChatNoticeSlot switcher label must wrap cleanly in ${lang}`,
+      html,
+      /class="mt-1\.5 whitespace-pre-line break-words text-subhead text-label-2"/,
+      `Desktop ownerReply body must apply whitespace-pre-line break-words and text-subhead in ${lang}`,
     );
+    assert.doesNotMatch(html, /\bline-clamp-3\b/, `Desktop ownerReply card must not clamp reply body in ${lang}`);
+    assert.doesNotMatch(html, /aria-expanded=/, `Desktop ownerReply card must not render mobile expand toggle in ${lang}`);
+    assert.ok(html.includes(`aria-label="${t("home.dismiss")}"`), `Desktop ownerReply card must render dismiss button in ${lang}`);
+  }
+});
+
+test("Desktop PlaybackCheckupNoticeCard renders localized copy with leading-[1.4] and desktop CTA in EN and EL", async () => {
+  for (const lang of ["en", "el"]) {
+    const t = i18n.getFixedT(lang);
+    const params = buildCheckupTranslationParams(sampleCheckup);
+    const html = await renderEl(
+      React.createElement(PlaybackCheckupNoticeCard, {
+        checkup: sampleCheckup,
+        onDismiss: () => {},
+      }),
+      lang,
+    );
+
+    assert.match(html, /class="rounded-card bg-surface p-3\.5 sm:p-4"/, `Desktop checkup card wrapper expected in ${lang}`);
+    assert.ok(html.includes(t("home.checkup.badge")), `Desktop checkup card must render badge in ${lang}`);
+    assert.ok(
+      html.includes(t(`home.checkup.${sampleCheckup.kind}Title`, params)),
+      `Desktop checkup card must render localized title in ${lang}`,
+    );
+    assert.ok(
+      html.includes(t(`home.checkup.${sampleCheckup.kind}Blurb`, params)),
+      `Desktop checkup card must render localized blurb in ${lang}`,
+    );
+    assert.ok(html.includes("leading-[1.4]"), `Desktop checkup blurb must use leading-[1.4] in ${lang}`);
+    assert.ok(!html.includes("leading-[1.42]"), `Desktop checkup blurb must not use drifted leading-[1.42] in ${lang}`);
+    assert.doesNotMatch(html, /\bline-clamp-2\b/, `Desktop checkup blurb must not clamp in ${lang}`);
+    assert.doesNotMatch(html, /aria-expanded=/, `Desktop checkup card must not render mobile expand toggle in ${lang}`);
+    assert.match(
+      html,
+      /sm:mt-3 sm:inline-flex sm:w-auto sm:text-subhead/,
+      `Desktop checkup guide CTA must preserve responsive desktop classes in ${lang}`,
+    );
+    assert.ok(html.includes('href="/guides/remote-quality"'), `Desktop checkup guide CTA must link to guide in ${lang}`);
+    assert.ok(html.includes(t("home.checkup.openGuide")), `Desktop checkup guide CTA must render localized label in ${lang}`);
   }
 });

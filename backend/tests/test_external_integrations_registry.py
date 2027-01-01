@@ -376,3 +376,57 @@ async def test_plex_discover_healthcheck_fails_on_5xx_and_timeout():
     assert res_timeout["reachable"] is False
     assert res_timeout["status_code"] is None
     assert res_timeout["error_code"] == "unreachable"
+
+
+@respx.mock
+def test_admin_test_audits_gemini_rate_limit_cooldown_reset(
+    as_owner: TestClient,
+    db: Session,
+    monkeypatch,
+):
+    model = "gemini-3.5-flash-lite"
+    monkeypatch.setattr(gemini, "api_key", "gem-live-key")
+    monkeypatch.setattr(gemini, "base_url", "https://generativelanguage.googleapis.com/v1")
+    monkeypatch.setattr(gemini, "models", [model])
+    respx.get(f"https://generativelanguage.googleapis.com/v1/models/{model}").mock(
+        return_value=httpx.Response(200, json={"name": f"models/{model}"})
+    )
+
+    gemini._set_rate_limit_cooldown(model, 60)
+    for _ in range(2):  # the second run has nothing left to reset or audit
+        assert as_owner.post("/api/admin/integrations/gemini/test").status_code == 200
+        assert gemini.rate_limit_retry_after(model) == 0
+
+    audits = db.exec(
+        select(SharedMutationAudit).where(
+            SharedMutationAudit.kind == "integration_breaker_reset"
+        )
+    ).all()
+    assert len(audits) == 1
+    assert json.loads(audits[0].detail_json)["source"] == "integration_test"
+
+
+@respx.mock
+def test_admin_test_preserves_breaker_for_aliased_service_in_maintenance(
+    as_owner: TestClient,
+    db: Session,
+):
+    r_maint = as_owner.patch(
+        "/api/admin/integrations/plex_discover", json={"maintenance": True}
+    )
+    assert r_maint.status_code == 200
+    for _ in range(plex_discover.breaker.threshold):
+        plex_discover.breaker.record_failure()
+
+    r_test = as_owner.post("/api/admin/integrations/plex_discover/test")
+    assert r_test.status_code == 200
+    assert r_test.json()["maintenance"] is True
+    assert plex_discover.breaker.state == "open"
+    assert (
+        db.exec(
+            select(SharedMutationAudit).where(
+                SharedMutationAudit.kind == "integration_breaker_reset"
+            )
+        ).first()
+        is None
+    )

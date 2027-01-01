@@ -20,12 +20,11 @@ from typing import Any
 from app.config import settings
 from app.integrations.base import (
     TTL_LIVE,
-    CircuitBreakerOpenError,
     IntegrationError,
     ServiceClient,
-    ServiceMaintenanceError,
     async_ttl_cache,
     format_transport_error,
+    get_active_deadline,
 )
 from app.redaction import redact_secrets, sanitize_error_message
 from app.resilience import run_bounded_batch
@@ -40,14 +39,17 @@ ACTIVE_DOWNLOAD_STATES = {
     "stalledDL",
     "queuedDL",
     "checkingDL",
+    "checkingUP",
+    "checkingResumeData",
     "forcedDL",
     "metaDL",
     "forcedMetaDL",
     "allocating",
+    "moving",
 }
 
 TORRENT_HASH_CHUNK_SIZE = 50
-NON_SEEDING_TORRENT_FILTERS = ("downloading", "paused", "errored")
+NON_SEEDING_TORRENT_FILTERS = ("downloading", "paused", "errored", "moving", "checking")
 _PARSED_SCOPED_CACHE_MAXSIZE = 64
 
 # Auth-failure guard: pause login attempts strictly below qBittorrent's default
@@ -70,12 +72,15 @@ _qb_login_max_attempts_var: contextvars.ContextVar[int | None] = contextvars.Con
 
 @contextmanager
 def _scoped_qb_deadline(seconds: float = QB_REQUEST_DEADLINE_SECONDS) -> Iterator[float]:
-    """Scope a shared monotonic deadline in `_qb_deadline_var`, inheriting any outer deadline."""
+    """Scope a shared monotonic deadline in `_qb_deadline_var`, honoring any outer deadline."""
+    proposed = time.monotonic() + seconds
     existing = _qb_deadline_var.get()
-    if existing is not None:
+    ambient = get_active_deadline()
+    candidates = [d for d in (existing, ambient, proposed) if d is not None]
+    deadline = min(candidates)
+    if existing is not None and deadline == existing:
         yield existing
         return
-    deadline = time.monotonic() + seconds
     token = _qb_deadline_var.set(deadline)
     try:
         yield deadline
@@ -351,6 +356,14 @@ class QBittorrentClient(ServiceClient):
         self._failed_relogin_sid = None
         self._failed_relogin_error = None
         self._auth_credential_fingerprint = self._credential_fingerprint()
+
+    def has_active_recovery_state(self) -> bool:
+        """Return True when circuit breaker or auth-failure backoff state is active."""
+        return (
+            super().has_active_recovery_state()
+            or self._auth_failures > 0
+            or self._auth_cooldown_until is not None
+        )
 
     def reset_recovery_state(self) -> None:
         """Reset both circuit breaker and auth-failure cooldown before recovery probing."""
@@ -699,8 +712,14 @@ class QBittorrentClient(ServiceClient):
 
         size = _safe_int(torrent.get("total_size") or torrent.get("size"))
         downloaded = _safe_int(torrent.get("downloaded") or torrent.get("completed"))
-        seeds = _safe_int(torrent.get("num_seeds") or torrent.get("num_complete"))
-        peers = _safe_int(torrent.get("num_leechs") or torrent.get("num_incomplete"))
+        raw_seeds = torrent.get("num_seeds")
+        if raw_seeds is None:
+            raw_seeds = torrent.get("num_complete")
+        seeds = _safe_int(raw_seeds)
+        raw_peers = torrent.get("num_leechs")
+        if raw_peers is None:
+            raw_peers = torrent.get("num_incomplete")
+        peers = _safe_int(raw_peers)
 
         return {
             "hash": str(torrent.get("hash") or ""),
@@ -736,7 +755,7 @@ class QBittorrentClient(ServiceClient):
         dl_speed = _safe_int(transfer.get("dl_info_speed"))
         up_speed = _safe_int(transfer.get("up_info_speed"))
 
-        # Active downloads are torrents that are currently downloading, stalled, queued, checking, or pausedDL
+        # Active downloads are torrents that are currently downloading, stalled, queued, checking, moving, or pausedDL
         # Torrents that are 100% complete and seeding/pausedUP are excluded.
         active_downloads = [
             t
@@ -768,7 +787,7 @@ class QBittorrentClient(ServiceClient):
         }
 
     async def get_non_seeding_torrents_summary(self) -> list[dict[str, Any]]:
-        """Return parsed summaries for non-seeding torrents (downloading, paused, errored).
+        """Return parsed summaries for non-seeding torrents (downloading, paused, errored, moving, checking).
 
         Queries ``NON_SEEDING_TORRENT_FILTERS`` in parallel and deduplicates
         torrents by lowercased hash. Callers must not mutate the returned dicts
@@ -873,7 +892,7 @@ class QBittorrentClient(ServiceClient):
             if ratio < 0.5:
                 continue
 
-            # Prioritize: downloading (4) > stalled/queued/checking (3) > paused (2) > seeding/completed (1)
+            # Prioritize: downloading (4) > stalled/queued/checking/moving (3) > paused (2) > seeding/completed (1)
             is_dl = item["state"] == "downloading"
             is_active = item["raw_state"] in ACTIVE_DOWNLOAD_STATES
             is_paused = item["state"] == "paused"
@@ -1001,7 +1020,7 @@ class QBittorrentClient(ServiceClient):
                         raise
             self._clear_torrent_caches()
             return True
-        except (ServiceMaintenanceError, CircuitBreakerOpenError):
+        except IntegrationError:
             raise
         except Exception as exc:  # noqa: BLE001
             log.warning(
@@ -1021,7 +1040,7 @@ class QBittorrentClient(ServiceClient):
             await self.request_qb("POST", "/api/v2/torrents/reannounce", data={"hashes": clean_hash})
             self._clear_torrent_caches()
             return True
-        except (ServiceMaintenanceError, CircuitBreakerOpenError):
+        except IntegrationError:
             raise
         except Exception as exc:  # noqa: BLE001
             log.warning(

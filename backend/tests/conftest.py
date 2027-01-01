@@ -185,6 +185,7 @@ def fresh_upstream_caches():
     def clear() -> None:
         from app import media_requests, push, subtitles, watchdog
         from app.agent.gemini import breaker as gemini_breaker
+        from app.services.live_snapshot import live_collector
 
         for entry in cached:
             entry.cache_clear()
@@ -211,6 +212,7 @@ def fresh_upstream_caches():
         gemini_client.reset_rate_limits()
         gemini_breaker.reset()
         _tracker.reset()
+        live_collector.reset()
 
     clear()
     yield

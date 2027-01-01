@@ -32,6 +32,11 @@ from app.config import settings
 
 log = logging.getLogger(__name__)
 
+# Bounded same-model retry for transient transport errors (e.g. ConnectError,
+# RemoteProtocolError, APIConnectionError) before failing over to a secondary model.
+TRANSPORT_SAME_MODEL_RETRIES = 1
+TRANSPORT_RETRY_BACKOFF_S = 0.2
+
 _THOUGHT_KINDS = frozenset(
     {"thought", "thinking", "thought_summary", "thought_signature"}
 )
@@ -669,9 +674,18 @@ class GeminiClient:
     def configured(self) -> bool:
         return bool(self.api_key)
 
+    def has_active_recovery_state(self) -> bool:
+        """Return True when circuit-breaker failures or a per-model 429 cooldown are active."""
+        return (
+            self.breaker.state != "closed"
+            or self.breaker.failures > 0
+            or any(self.rate_limit_retry_after(model) > 0 for model in self.models)
+        )
+
     def reset_recovery_state(self) -> None:
         """Reset transient failure/backoff state before an operator-triggered recovery probe."""
         self.breaker.reset()
+        self.clear_rate_limit_cooldowns()
         self.clear_google_search_capability_cache()
 
     async def _ensure_http_client(self) -> httpx.AsyncClient:
@@ -964,7 +978,15 @@ class GeminiClient:
             last_fallback_reason: str | None = None
             fallback_input: str | list[dict] | None = None
             rate_limited_waits: list[float] = []
+            rate_limited_with_search: list[str] = []
             rate_limit_attempt = 0
+            has_custom_functions = bool(
+                tools
+                and any(
+                    isinstance(t, dict) and t.get("type") == "function"
+                    for t in tools
+                )
+            )
 
             owner_model: str | None = None
             if previous_interaction_id:
@@ -1006,6 +1028,7 @@ class GeminiClient:
 
                 emitted = False
                 should_fallback = False
+                transport_attempt = 0
                 active_prev_id = (
                     previous_interaction_id
                     if previous_interaction_id and model == owner_model
@@ -1024,87 +1047,173 @@ class GeminiClient:
                         fallback_input = built_fallback
                     active_input = fallback_input
 
-                async for event in self._stream_once(
-                    model=model,
-                    user_input=active_input,
-                    system_instruction=system_instruction,
-                    tools=tools,
-                    previous_interaction_id=active_prev_id,
-                    thinking_level=effective_thinking,
-                ):
-                    if event.kind == "error":
-                        err_base, _, err_arg = event.text.partition(":")
-                        fallback_reasons = {
-                            "assistant_rate_limited",
-                            "assistant_retryable_model_error",
-                            "assistant_retryable_timeout",
-                        }
-                        if err_base in fallback_reasons:
-                            last_fallback_reason = err_base
-                            if err_base == "assistant_rate_limited":
-                                parsed_wait: float | None = None
-                                if err_arg:
-                                    try:
-                                        parsed_wait = float(err_arg)
-                                    except ValueError:
-                                        parsed_wait = None
-                                wait_s = (
-                                    parsed_wait
-                                    if parsed_wait is not None and parsed_wait > 0
-                                    else float(settings.gemini_rate_limit_cooldown)
-                                )
-                                rate_limited_waits.append(wait_s)
-                                mapped_error = f"assistant_rate_limited:{max(1, math.ceil(wait_s))}"
-                            elif err_base == "assistant_retryable_timeout":
-                                mapped_error = "assistant_unreachable"
-                            else:
-                                mapped_error = "assistant_error"
-                            last_error = Event(
-                                kind="error",
-                                text=mapped_error,
-                            )
-                            if not emitted and position + 1 < len(candidate_models):
-                                should_fallback = True
+                while True:
+                    retry_same_model = False
+                    async for event in self._stream_once(
+                        model=model,
+                        user_input=active_input,
+                        system_instruction=system_instruction,
+                        tools=tools,
+                        previous_interaction_id=active_prev_id,
+                        thinking_level=effective_thinking,
+                    ):
+                        if event.kind == "error":
+                            err_base, _, err_arg = event.text.partition(":")
+                            fallback_reasons = {
+                                "assistant_rate_limited",
+                                "assistant_retryable_model_error",
+                                "assistant_retryable_timeout",
+                                "assistant_retryable_transport",
+                            }
+                            if err_base in fallback_reasons:
+                                last_fallback_reason = err_base
                                 if err_base == "assistant_rate_limited":
-                                    backoff = _compute_backoff_delay(
-                                        rate_limit_attempt,
-                                        retry_after=None,
+                                    parsed_wait: float | None = None
+                                    if err_arg:
+                                        try:
+                                            parsed_wait = float(err_arg)
+                                        except ValueError:
+                                            parsed_wait = None
+                                    wait_s = (
+                                        parsed_wait
+                                        if parsed_wait is not None and parsed_wait > 0
+                                        else float(settings.gemini_rate_limit_cooldown)
                                     )
-                                    rate_limit_attempt += 1
-                                    if backoff > 0:
+                                    rate_limited_waits.append(wait_s)
+                                    if (
+                                        has_custom_functions
+                                        and self.is_google_search_enabled(model)
+                                        and model not in rate_limited_with_search
+                                    ):
+                                        rate_limited_with_search.append(model)
+                                    mapped_error = f"assistant_rate_limited:{max(1, math.ceil(wait_s))}"
+                                elif err_base in {
+                                    "assistant_retryable_timeout",
+                                    "assistant_retryable_transport",
+                                }:
+                                    mapped_error = "assistant_unreachable"
+                                else:
+                                    mapped_error = "assistant_error"
+                                last_error = Event(
+                                    kind="error",
+                                    text=mapped_error,
+                                )
+                                if (
+                                    err_base == "assistant_retryable_transport"
+                                    and not emitted
+                                    and transport_attempt < TRANSPORT_SAME_MODEL_RETRIES
+                                ):
+                                    transport_attempt += 1
+                                    retry_same_model = True
+                                    log.warning(
+                                        "Gemini transport error on %s (attempt %d/%d); retrying same model",
+                                        model,
+                                        transport_attempt,
+                                        TRANSPORT_SAME_MODEL_RETRIES,
+                                    )
+                                    if TRANSPORT_RETRY_BACKOFF_S > 0:
+                                        await asyncio.sleep(TRANSPORT_RETRY_BACKOFF_S)
+                                    break
+                                if not emitted and position + 1 < len(candidate_models):
+                                    should_fallback = True
+                                    if err_base == "assistant_rate_limited":
+                                        backoff = _compute_backoff_delay(
+                                            rate_limit_attempt,
+                                            retry_after=None,
+                                        )
+                                        rate_limit_attempt += 1
+                                        if backoff > 0:
+                                            log.warning(
+                                                "Gemini model %s rate-limited; backing off %.2fs before falling back to %s",
+                                                model,
+                                                backoff,
+                                                candidate_models[position + 1],
+                                            )
+                                            await asyncio.sleep(backoff)
+                                    else:
                                         log.warning(
-                                            "Gemini model %s rate-limited; backing off %.2fs before falling back to %s",
+                                            "Gemini model %s failed (%s); falling back to %s",
                                             model,
-                                            backoff,
+                                            err_base,
                                             candidate_models[position + 1],
                                         )
-                                        await asyncio.sleep(backoff)
-                                else:
-                                    log.warning(
-                                        "Gemini model %s failed (%s); falling back to %s",
-                                        model,
-                                        err_base,
-                                        candidate_models[position + 1],
-                                    )
-                                break
-                            # 429 uses its own per-model cooldown and must not trip the circuit breaker.
-                            if err_base != "assistant_rate_limited":
+                                    break
+                                # 429 uses its own per-model cooldown and must not trip the circuit breaker.
+                                if err_base == "assistant_rate_limited":
+                                    break
                                 breaker.record_failure()
-                            yield last_error
+                                yield last_error
+                                return
+
+                            yield event
                             return
 
+                        emitted = emitted or event.kind == "text"
                         yield event
-                        return
+                        if event.kind == "complete":
+                            return
 
-                    emitted = emitted or event.kind == "text"
-                    yield event
-                    if event.kind == "complete":
-                        return
+                    if not retry_same_model:
+                        break
 
                 if not should_fallback:
                     break
 
             if last_fallback_reason == "assistant_rate_limited":
+                # Google's Interactions API returns a generic HTTP 429 ("You exceeded your
+                # current quota...") when google_search grounding has zero quota, even when
+                # the underlying model itself is healthy. If every attempted model hit 429
+                # while google_search was attached, probe once without google_search before
+                # failing the turn.
+                if rate_limited_with_search:
+                    probe_model = rate_limited_with_search[0]
+                    probe_prev_id = (
+                        previous_interaction_id
+                        if previous_interaction_id and probe_model == owner_model
+                        else None
+                    )
+                    probe_input = user_input
+                    if (
+                        previous_interaction_id
+                        and probe_prev_id is None
+                        and fallback_input is not None
+                    ):
+                        probe_input = fallback_input
+                    log.warning(
+                        "All Gemini models returned HTTP 429 with google_search attached; probing %s without google_search",
+                        probe_model,
+                    )
+                    probe_emitted = False
+                    async for event in self._stream_once(
+                        model=probe_model,
+                        user_input=probe_input,
+                        system_instruction=system_instruction,
+                        tools=tools,
+                        previous_interaction_id=probe_prev_id,
+                        thinking_level=effective_thinking,
+                        allow_google_search=False,
+                    ):
+                        if event.kind == "error":
+                            if probe_emitted:
+                                yield event
+                                return
+                            break
+                        if event.kind == "text":
+                            probe_emitted = True
+                        if event.kind == "complete":
+                            for m in rate_limited_with_search:
+                                self._mark_google_search_incompatible(m)
+                                with self._rate_limit_lock:
+                                    self._rate_limit_until.pop(m, None)
+                            log.warning(
+                                "Gemini probe without google_search succeeded on %s; cached google_search incompatibility for %s",
+                                probe_model,
+                                rate_limited_with_search,
+                            )
+                            yield event
+                            return
+                        yield event
+
                 wait_s = min(rate_limited_waits) if rate_limited_waits else float(settings.gemini_rate_limit_cooldown)
                 yield Event(
                     kind="error",
@@ -1115,6 +1224,7 @@ class GeminiClient:
             if last_fallback_reason in {
                 "assistant_retryable_model_error",
                 "assistant_retryable_timeout",
+                "assistant_retryable_transport",
             }:
                 breaker.record_failure()
             yield last_error or Event(kind="error", text="assistant_error")
@@ -1131,13 +1241,16 @@ class GeminiClient:
         tools: list[dict] | None = None,
         previous_interaction_id: str | None = None,
         thinking_level: str = "low",
+        allow_google_search: bool = True,
     ) -> AsyncIterator[Event]:
         """One interaction against one specific model."""
         has_custom_functions = bool(
             tools and any(isinstance(t, dict) and t.get("type") == "function" for t in tools)
         )
         should_combine_search = bool(
-            has_custom_functions and self.is_google_search_enabled(model)
+            allow_google_search
+            and has_custom_functions
+            and self.is_google_search_enabled(model)
         )
         search_attempts = (True, False) if should_combine_search else (False,)
         deferred_search_incompat = False
@@ -1495,9 +1608,8 @@ class GeminiClient:
                 interactions_errors.APIConnectionError,
                 httpx.TransportError,
             ) as exc:
-                breaker.record_failure()
-                log.error("Gemini unreachable: %s", exc)
-                yield Event(kind="error", text="assistant_unreachable")
+                log.error("Gemini transport error (%s): %s", model, exc)
+                yield Event(kind="error", text="assistant_retryable_transport")
                 return
 
             except Exception:  # a chat must never 500

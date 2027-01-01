@@ -19,11 +19,16 @@ const server = await createServer({
 
 const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
 const i18n = i18nMod.default;
-const { ConfirmationCard } = await server.ssrLoadModule(
+const { ConfirmationCard, preloadAdminConfirmationCards } = await server.ssrLoadModule(
   "./src/components/ChatConfirmationCards.tsx",
 );
-const { ChatWidgets } = await server.ssrLoadModule("./src/components/ChatWidgets.tsx");
-const { AdminChatWidget } = await server.ssrLoadModule("./src/components/AdminChatWidgets.tsx");
+const { ChatWidgets, preloadAllUserChatWidgets } = await server.ssrLoadModule("./src/components/ChatWidgets.tsx");
+const { AdminChatWidget, preloadAllAdminChatWidgets } = await server.ssrLoadModule("./src/components/AdminChatWidgets.tsx");
+await Promise.all([
+  preloadAllUserChatWidgets(),
+  preloadAllAdminChatWidgets(),
+  preloadAdminConfirmationCards(),
+]);
 const {
   localizeEscalationStatus,
   localizePlaybackReason,
@@ -452,17 +457,17 @@ test("DownloadsWidget renders tag-gray for idle 0% downloads, tag-orange for act
   };
 
   const enHtml = await renderInLang("en", React.createElement(ChatWidgets, { widgets: [widget] }));
-  assert.match(enHtml, /Idle Movie[\s\S]*?tag shrink-0 tag-gray[^>]*>Queued</);
-  assert.match(enHtml, /Active Show[\s\S]*?tag shrink-0 tag-orange[^>]*>Downloading</);
+  assert.match(enHtml, /Idle Movie[\s\S]*?tag tag-wrap sm:shrink-0 tag-gray[^>]*>Queued</);
+  assert.match(enHtml, /Active Show[\s\S]*?tag tag-wrap sm:shrink-0 tag-orange[^>]*>Downloading</);
   assert.match(enHtml, /15 min left/);
   assert.match(enHtml, />43%</);
-  assert.match(enHtml, /Stuck Movie[\s\S]*?tag shrink-0 tag-amber[^>]*>Stuck</);
+  assert.match(enHtml, /Stuck Movie[\s\S]*?tag tag-wrap sm:shrink-0 tag-amber[^>]*>Stuck</);
 
   const elHtml = await renderInLang("el", React.createElement(ChatWidgets, { widgets: [widget] }));
-  assert.match(elHtml, /Idle Movie[\s\S]*?tag shrink-0 tag-gray[^>]*>Στην ουρά</);
-  assert.match(elHtml, /Active Show[\s\S]*?tag shrink-0 tag-orange[^>]*>Λήψη</);
+  assert.match(elHtml, /Idle Movie[\s\S]*?tag tag-wrap sm:shrink-0 tag-gray[^>]*>Στην ουρά</);
+  assert.match(elHtml, /Active Show[\s\S]*?tag tag-wrap sm:shrink-0 tag-orange[^>]*>Λήψη</);
   assert.match(elHtml, /15 λεπτά/);
-  assert.match(elHtml, /Stuck Movie[\s\S]*?tag shrink-0 tag-amber/);
+  assert.match(elHtml, /Stuck Movie[\s\S]*?tag tag-wrap sm:shrink-0 tag-amber/);
 });
 
 test("ChatWidgets renders user widgets immediately while admin widgets use height-reserved fallback", async () => {
@@ -626,11 +631,13 @@ test("QuotaWatchlistWidget renders tag-blue Importing badge in EN and EL with li
 
   const enHtml = await renderInLang("en", React.createElement(ChatWidgets, { widgets: [widget] }));
   assert.match(enHtml, /Importing Movie[\s\S]*?tag tag-wrap tag-blue[^>]*>Importing</);
+  assert.match(enHtml, /Importing Movie[\s\S]*?Importing into library…[\s\S]*?100%[\s\S]*?hub-progress-info/);
   assert.match(enHtml, /Import Pending Show[\s\S]*?tag tag-wrap tag-blue[^>]*>Importing</);
   assert.match(enHtml, /Partial Importing Show[\s\S]*?tag tag-wrap tag-blue[^>]*>Importing</);
   assert.match(enHtml, /Partial Importing Show[\s\S]*?Partial on Plex/);
   assert.match(enHtml, /Partial Importing Show[\s\S]*?Watch on Plex/);
-  assert.match(enHtml, /Partial Importing Show[\s\S]*?92%/);
+  assert.match(enHtml, /Partial Importing Show[\s\S]*?100%/);
+  assert.doesNotMatch(enHtml, />92%</);
   assert.match(enHtml, /Completed Movie[\s\S]*?tag tag-wrap tag-green[^>]*>On Plex</);
   assert.doesNotMatch(enHtml, /In Watchlist/);
 
@@ -747,11 +754,11 @@ test("MediaStatusWidget and DownloadsWidget render tag-blue Importing badge with
   assert.ok(elMedia.includes("Εισαγωγή στη βιβλιοθήκη…"));
 
   const enDownloads = await renderInLang("en", React.createElement(ChatWidgets, { widgets: [downloadsWidget] }));
-  assert.match(enDownloads, /Dune: Part Two[\s\S]*?tag shrink-0 tag-blue[^>]*>Importing</);
+  assert.match(enDownloads, /Dune: Part Two[\s\S]*?tag tag-wrap sm:shrink-0 tag-blue[^>]*>Importing</);
   assert.ok(enDownloads.includes("hub-progress-info"));
 
   const elDownloads = await renderInLang("el", React.createElement(ChatWidgets, { widgets: [downloadsWidget] }));
-  assert.match(elDownloads, /Dune: Part Two[\s\S]*?tag shrink-0 tag-blue[^>]*>Εισαγωγή</);
+  assert.match(elDownloads, /Dune: Part Two[\s\S]*?tag tag-wrap sm:shrink-0 tag-blue[^>]*>Εισαγωγή</);
 });
 
 test("all five admin chat widgets localize titles live in EN and EL even with legacy widget.title", async () => {
@@ -878,10 +885,123 @@ test("AdminHealthWidget renders canonical qBittorrent and OmniSub brand names wi
   };
 
   const enHtml = await renderInLang("en", React.createElement(AdminChatWidget, { widget }));
-  assert.match(enHtml, /<span>qBittorrent<\/span>/);
-  assert.match(enHtml, /<span>OmniSub<\/span>/);
-  assert.match(enHtml, /<span>Plex<\/span>/);
-  assert.match(enHtml, /<span>Customsvc<\/span>/);
+  assert.match(enHtml, /<span class="min-w-0 break-words">qBittorrent<\/span>/);
+  assert.match(enHtml, /<span class="min-w-0 break-words">OmniSub<\/span>/);
+  assert.match(enHtml, /<span class="min-w-0 break-words">Plex<\/span>/);
+  assert.match(enHtml, /<span class="min-w-0 break-words">Customsvc<\/span>/);
   assert.doesNotMatch(enHtml, /class="capitalize"/);
   assert.doesNotMatch(enHtml, />qbittorrent<|>omnisub</);
+});
+
+test("Chat download widgets suppress residual ETA and speed on stuck rows and clamp importing progress to 100% in EN and EL", async () => {
+  const mediaWidget = {
+    kind: "media_status",
+    title: "Dune: Part Two",
+    year: 2024,
+    media_type: "movie",
+    poster: null,
+    on_server: false,
+    in_library: true,
+    plex_url: null,
+    resolution: null,
+    downloading: {
+      status: "stalled",
+      progress_percent: 64,
+      speed: "24 KB/s",
+      eta: "12m",
+      stuck: true,
+      stuck_reason: "no_seeders",
+      stuck_explanation: "No seeders available.",
+    },
+  };
+  const watchlistWidget = {
+    kind: "quota_watchlist",
+    limited: false,
+    media_type_limited: null,
+    movie_quota: null,
+    show_quota: null,
+    items: [
+      {
+        title: "Dune: Part Two",
+        year: 2024,
+        media_type: "movie",
+        rating_key: "rk-stuck-1",
+        status: "stuck",
+        thumb: null,
+        on_server: false,
+        progress: 64,
+        download_speed: "24 KB/s",
+        eta: "12m",
+        stuck_reason: "no_seeders",
+        stuck_explanation: "No seeders available.",
+      },
+      {
+        title: "Zero Stuck Movie",
+        year: 2025,
+        media_type: "movie",
+        rating_key: "rk-stuck-0",
+        status: "stuck",
+        thumb: null,
+        on_server: false,
+        progress: 0,
+        download_speed: "12 KB/s",
+        eta: "9m",
+      },
+    ],
+  };
+  const downloadsWidget = {
+    kind: "downloads",
+    total_download_speed: "14.2 MB/s",
+    items: [
+      {
+        title: "Dune: Part Two",
+        progress_percent: 64,
+        speed: "24 KB/s",
+        eta: "12m",
+        state: "stalled",
+        stuck: true,
+        stuck_reason: "no_seeders",
+      },
+      {
+        title: "Severance",
+        progress_percent: 78,
+        speed: "0 B/s",
+        eta: null,
+        state: "importing",
+        stuck: false,
+      },
+    ],
+  };
+
+  for (const [lang, expectedStopped64, expectedStopped0, expectedImporting] of [
+    ["en", "Stopped at 64%", "Stopped at 0%", "Importing into library…"],
+    ["el", "Σταμάτησε στο 64%", "Σταμάτησε στο 0%", "Εισαγωγή στη βιβλιοθήκη…"],
+  ]) {
+    const mediaHtml = await renderInLang(lang, React.createElement(ChatWidgets, { widgets: [mediaWidget] }));
+    assert.ok(mediaHtml.includes(expectedStopped64), `MediaStatusWidget (${lang}) should show stoppedAt`);
+    assert.match(mediaHtml, /text-warning/);
+    assert.match(mediaHtml, /hub-progress-warn/);
+    assert.doesNotMatch(mediaHtml, /24 KB\/s|12 min|12 λεπτ/);
+
+    const watchlistHtml = await renderInLang(
+      lang,
+      React.createElement(ChatWidgets, { widgets: [watchlistWidget] }),
+    );
+    assert.ok(watchlistHtml.includes(expectedStopped64), `QuotaWatchlistWidget (${lang}) should show stoppedAt 64%`);
+    assert.ok(watchlistHtml.includes(expectedStopped0), `QuotaWatchlistWidget (${lang}) should show stoppedAt 0%`);
+    assert.match(watchlistHtml, /text-warning/);
+    assert.match(watchlistHtml, /hub-progress-warn/);
+    assert.doesNotMatch(watchlistHtml, /24 KB\/s|12 KB\/s|12 min|12 λεπτ|9 min|9 λεπτ/);
+
+    const downloadsHtml = await renderInLang(
+      lang,
+      React.createElement(ChatWidgets, { widgets: [downloadsWidget] }),
+    );
+    assert.ok(downloadsHtml.includes(expectedStopped64), `DownloadsWidget (${lang}) should show stoppedAt`);
+    assert.match(downloadsHtml, /hub-progress-warn/);
+    assert.doesNotMatch(downloadsHtml, /24 KB\/s|12 min|12 λεπτ/);
+    assert.ok(downloadsHtml.includes(expectedImporting), `DownloadsWidget (${lang}) should show importing copy`);
+    assert.match(downloadsHtml, /Severance[\s\S]*?100%[\s\S]*?hub-progress-info/);
+    assert.doesNotMatch(downloadsHtml, />78%</);
+  }
 });
