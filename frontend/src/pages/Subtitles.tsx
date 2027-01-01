@@ -429,6 +429,7 @@ export default function SubtitlesPage() {
   const [refreshing, setRefreshing] = useState(false);
   const [requestFilter, setRequestFilter] = useState<RequestFilter>("all");
   const [retryingId, setRetryingId] = useState<number | null>(null);
+  const [askingAiId, setAskingAiId] = useState<number | null>(null);
 
   const [hasQuery, setHasQuery] = useState(false);
   const [committedQuery, setCommittedQuery] = useState("");
@@ -1180,45 +1181,59 @@ export default function SubtitlesPage() {
     [openReportIssue, owner, t],
   );
 
-  // Held from the first tap until the chat opens, so a double tap cannot send
-  // the prompt twice. The ref blocks taps that land before the re-render.
-  const askingAiRef = useRef(false);
-  const [askingAiId, setAskingAiId] = useState<number | null>(null);
+  const askingAiIdRef = useRef(askingAiId);
+  askingAiIdRef.current = askingAiId;
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
-    askingAiRef.current = false;
+    askingAiIdRef.current = null;
     setAskingAiId(null);
     return () => {
       mountedRef.current = false;
     };
   }, [location.key]);
 
+  const [actionsTarget, setActionsTarget] = useState<SubtitleRequestItem | null>(null);
+  // Kept apart from the target so the sheet keeps its rows while it slides out.
+  const [actionsOpen, setActionsOpen] = useState(false);
+  const handleOpenCardActions = useCallback((request: SubtitleRequestItem) => {
+    setActionsTarget(request);
+    setActionsOpen(true);
+  }, []);
+  const closeCardActions = useCallback(() => setActionsOpen(false), []);
+
   const askAi = useCallback(
     async (req: SubtitleRequestItem) => {
-      if (askingAiRef.current) return;
-      askingAiRef.current = true;
+      if (askingAiIdRef.current !== null || offlineRef.current) return;
+      askingAiIdRef.current = req.id;
       setAskingAiId(req.id);
-      const detailed = await resolveAskAiRequest(req, (id) => api.subtitleRequest(id));
-      if (!mountedRef.current) return;
-      setActionsOpen(false);
-      navigate("/", {
-        state: {
-          prompt: t("subtitles.askAiPrompt", { title: detailed.title }),
-          subtitleRequestId: detailed.id,
-          subtitleContext: {
-            request_id: detailed.id,
-            title: detailed.title,
-            media_type: detailed.media_type,
-            status: detailed.status,
-            stage: detailed.stage ?? null,
-            error: detailed.error ?? null,
-            logs: (detailed.logs ?? []).slice(-15),
+      try {
+        const detailed = await resolveAskAiRequest(req, (id) => api.subtitleRequest(id));
+        if (!mountedRef.current) return;
+        closeCardActions();
+        navigate("/", {
+          state: {
+            prompt: t("subtitles.askAiPrompt", { title: detailed.title }),
+            subtitleRequestId: detailed.id,
+            subtitleContext: {
+              request_id: detailed.id,
+              title: detailed.title,
+              media_type: detailed.media_type,
+              status: detailed.status,
+              stage: detailed.stage ?? null,
+              error: detailed.error ?? null,
+              logs: (detailed.logs ?? []).slice(-15),
+            },
           },
-        },
-      });
+        });
+      } finally {
+        askingAiIdRef.current = null;
+        if (mountedRef.current) {
+          setAskingAiId(null);
+        }
+      }
     },
-    [navigate, t],
+    [closeCardActions, navigate, t],
   );
 
   const retryingIdRef = useRef(retryingId);
@@ -1311,15 +1326,6 @@ export default function SubtitlesPage() {
     setCancelTarget(req);
   }, []);
 
-  const [actionsTarget, setActionsTarget] = useState<SubtitleRequestItem | null>(null);
-  // Kept apart from the target so the sheet keeps its rows while it slides out.
-  const [actionsOpen, setActionsOpen] = useState(false);
-  const handleOpenCardActions = useCallback((request: SubtitleRequestItem) => {
-    setActionsTarget(request);
-    setActionsOpen(true);
-  }, []);
-  const closeCardActions = useCallback(() => setActionsOpen(false), []);
-
   // ?request=12 / ?id=12 / #request-12 opens that request's actions, from the
   // saved list when it is there and from the server otherwise.
   const linkedRequestId = parseSubtitleRequestLink(searchParams, location.hash);
@@ -1371,7 +1377,6 @@ export default function SubtitlesPage() {
     showToast,
     t,
   ]);
-
   const activeSheetRequest = useMemo(() => {
     if (!actionsTarget) return null;
     return allRequests.find((r) => r.id === actionsTarget.id) ?? actionsTarget;
@@ -1984,10 +1989,10 @@ export default function SubtitlesPage() {
                       request={r}
                       offline={offline}
                       retrying={retryingId === r.id}
+                      askingAi={askingAiId === r.id}
                       onRetry={handleRetryRequest}
                       onCancel={handleCancelRequest}
                       onAskAi={askAi}
-                      askingAi={askingAiId === r.id}
                       actionsOpen={actionsOpen && actionsTarget?.id === r.id}
                       onOpenActions={handleOpenCardActions}
                     />
@@ -2038,11 +2043,19 @@ export default function SubtitlesPage() {
         <LazySheetSlot
           chunk={Sheet}
           open={actionsOpen}
-          onClose={closeCardActions}
+          onClose={() => {
+            if (askingAiId === null && askingAiIdRef.current === null) {
+              closeCardActions();
+            }
+          }}
         >
           <Sheet
             open={actionsOpen}
-            onClose={closeCardActions}
+            onClose={() => {
+              if (askingAiId === null && askingAiIdRef.current === null) {
+                closeCardActions();
+              }
+            }}
             title={
               activeSheetRequest
                 ? t("common.actionsSheetTitle", { title: activeSheetRequest.title })
@@ -2059,14 +2072,16 @@ export default function SubtitlesPage() {
                 {activeSheetIsFailure && (
                   <button
                     type="button"
-                    {...sheetOfflineGuard.getActionProps()}
-                    disabled={offline || askingAiId !== null}
-                    aria-busy={askingAiId !== null || undefined}
-                    onClick={() => void askAi(activeSheetRequest)}
+                    {...sheetOfflineGuard.getActionProps(askingAiId !== null)}
+                    aria-busy={askingAiId === activeSheetRequest.id || undefined}
+                    onClick={() => {
+                      const target = activeSheetRequest;
+                      void askAi(target);
+                    }}
                     className="btn btn-gray btn-wrap w-full justify-start gap-3 px-4 text-left"
                   >
-                    {askingAiId !== null ? (
-                      <Spinner className="h-4 w-4 shrink-0" />
+                    {askingAiId === activeSheetRequest.id ? (
+                      <Spinner className="h-4 w-4 shrink-0 text-label-2" />
                     ) : (
                       <ChatIcon className="h-4 w-4 shrink-0 text-label-2" />
                     )}
@@ -2075,7 +2090,7 @@ export default function SubtitlesPage() {
                 )}
                 <button
                   type="button"
-                  {...sheetOfflineGuard.getActionProps()}
+                  {...sheetOfflineGuard.getActionProps(askingAiId !== null)}
                   onClick={() => {
                     const target = activeSheetRequest;
                     closeCardActions();
@@ -2091,7 +2106,7 @@ export default function SubtitlesPage() {
                 {activeSheetCanCancel && (
                   <button
                     type="button"
-                    {...sheetOfflineGuard.getActionProps()}
+                    {...sheetOfflineGuard.getActionProps(askingAiId !== null)}
                     onClick={() => {
                       const target = activeSheetRequest;
                       closeCardActions();
@@ -2237,20 +2252,20 @@ export const RequestCard = memo(function RequestCard({
   request,
   offline: offlineOverride,
   retrying = false,
+  askingAi = false,
   onRetry,
   onCancel,
   onAskAi,
-  askingAi = false,
   actionsOpen = false,
   onOpenActions,
 }: {
   request: SubtitleRequestItem;
   offline?: boolean;
   retrying?: boolean;
+  askingAi?: boolean;
   onRetry: (req: SubtitleRequestItem) => void;
   onCancel: (req: SubtitleRequestItem) => void;
   onAskAi: (req: SubtitleRequestItem) => void;
-  askingAi?: boolean;
   actionsOpen?: boolean;
   onOpenActions?: (req: SubtitleRequestItem) => void;
 }) {
@@ -2497,8 +2512,7 @@ export const RequestCard = memo(function RequestCard({
               ) : (
                 <button
                   type="button"
-                  {...offlineGuard.getActionProps()}
-                  disabled={offline || askingAi}
+                  {...offlineGuard.getActionProps(askingAi)}
                   aria-busy={askingAi || undefined}
                   onClick={() => onAskAi(request)}
                   className="btn btn-tinted btn-wrap min-w-0 flex-auto gap-1.5 px-4"

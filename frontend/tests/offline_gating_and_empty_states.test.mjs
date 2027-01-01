@@ -309,14 +309,19 @@ test("Requests.tsx and Subtitles.tsx gate overflow sheets, load older buttons, a
   // Subtitles.tsx disables Retry, Ask AI, and Cancel request in RequestCard via useOfflineActionGuard
   const cardSlice = subtitlesSrc.slice(subtitlesSrc.indexOf("{(canCancel || hasProblem) && ("));
   assert.match(cardSlice, /offlineGuard\.getActionProps\(retrying\)/);
-  const cardOfflineDisabled = cardSlice.match(/offlineGuard\.getActionProps\(\)/g) ?? [];
-  assert.equal(cardOfflineDisabled.length, 2, "Ask AI and Cancel request in Subtitles RequestCard must disable offline");
+  assert.match(cardSlice, /offlineGuard\.getActionProps\(askingAi\)/);
+  assert.match(cardSlice, /offlineGuard\.getActionProps\(\)/);
 
-  // Subtitles.tsx disables Ask AI, Message owner, and Cancel in the overflow sheet offline and displays hintText
+  // Subtitles.tsx disables Ask AI, Message owner, and Cancel in the overflow sheet offline and while Ask AI is pending
   const sheetStart = subtitlesSrc.indexOf("{activeSheetRequest && (");
   const sheetEnd = subtitlesSrc.indexOf("</Sheet>", sheetStart);
   const sheetSlice = subtitlesSrc.slice(sheetStart, sheetEnd);
-  const sheetOfflineDisabled = sheetSlice.match(/sheetOfflineGuard\.getActionProps\(\)/g) ?? [];
-  assert.equal(sheetOfflineDisabled.length, 3, "Ask AI, Message owner, and Cancel request in Subtitles overflow sheet must disable offline");
+  const sheetOfflineDisabled =
+    sheetSlice.match(/sheetOfflineGuard\.getActionProps\(askingAiId !== null\)/g) ?? [];
+  assert.equal(
+    sheetOfflineDisabled.length,
+    3,
+    "Ask AI, Message owner, and Cancel request in Subtitles overflow sheet must disable offline and while Ask AI is pending",
+  );
   assert.ok(sheetSlice.includes("sheetOfflineGuard.hintText"), "Subtitles overflow sheet must display offline hint when offline");
 });
