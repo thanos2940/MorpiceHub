@@ -470,12 +470,12 @@ async def stream_chat(
 
 
 @router.get("/turns/{turn_id}")
-def get_chat_turn(
+async def get_chat_turn(
     turn_id: str,
     user: User = Depends(get_current_user),
 ) -> dict:
     """Return status, partial text, and completion metadata for a server-owned chat turn."""
-    state = turn_manager.get(turn_id, user.id or 0)
+    state = await turn_manager.aget(turn_id, user.id or 0)
     if state is None:
         raise StructuredHTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

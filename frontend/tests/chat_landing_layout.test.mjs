@@ -175,12 +175,12 @@ test("Greek landing composer placeholder is concise enough for single-line mobil
 test("landing cards and StatusCard use rounded-card without backdrop blur and semantic play badge tokens", () => {
   assert.match(
     chatSrc,
-    /\{ownerReply && \(\s*<OwnerReplyNoticeCard[\s\S]{0,220}variant="desktop"/,
+    /\{ownerReply && \(\s*<OwnerReplyNoticeCard[\s\S]{0,220}onDismiss=\{handleDismissOwnerReply\}/,
     "Chat.tsx desktop stack should render OwnerReplyNoticeCard",
   );
   assert.match(
     chatSrc,
-    /\{checkup && \(\s*<PlaybackCheckupNoticeCard[\s\S]{0,220}variant="desktop"/,
+    /\{checkup && \(\s*<PlaybackCheckupNoticeCard[\s\S]{0,220}onDismiss=\{handleDismissCheckup\}/,
     "Chat.tsx desktop stack should render PlaybackCheckupNoticeCard",
   );
   const desktopCardWrappers =
@@ -188,7 +188,7 @@ test("landing cards and StatusCard use rounded-card without backdrop blur and se
   assert.equal(
     desktopCardWrappers.length,
     2,
-    "Both OwnerReplyNoticeCard and PlaybackCheckupNoticeCard desktop variants should use rounded-card bg-surface without backdrop blur or duplicate inset border",
+    "Both OwnerReplyNoticeCard and PlaybackCheckupNoticeCard should use rounded-card bg-surface without backdrop blur or duplicate inset border",
   );
   assert.match(
     chatSrc,
