@@ -46,9 +46,12 @@ from app.db import engine, run_db
 from app.integrations.base import (
     CircuitBreakerOpenError,
     ServiceMaintenanceError,
+    _cap_timeout_to_remaining,
     build_timeout,
+    effective_request_deadline,
     get_http_client,
     is_service_in_maintenance,
+    scoped_request_deadline,
 )
 from app.models import PushSubscription, ReadyWatch, RequestAudit, Role, User, ensure_utc, utcnow
 from app.resilience import OutageTracker, run_adaptive_poll_loop
@@ -219,6 +222,10 @@ _ALLOWED_PUSH_SUFFIXES: tuple[str, ...] = (
 )
 _TRANSIENT_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 _DELIVERY_RETRY_DELAY = 1.0
+_DELIVERY_ATTEMPT_TIMEOUT_SECONDS = 15.0
+# Shared interactive deadline for POST /push/test across up to 2 attempts + retry
+# delay. Kept strictly under frontend MULTI_HOP_MUTATION_TIMEOUT_MS (45s).
+INTERACTIVE_TEST_DEADLINE_SECONDS = 25.0
 _READY_RETRY_WINDOW = timedelta(hours=24)
 _DELIVERY_CONCURRENCY = 8
 _CHECK_CONCURRENCY = 6
@@ -248,9 +255,17 @@ def _retry_delay(response: httpx.Response | None) -> float:
     return _DELIVERY_RETRY_DELAY
 
 
-async def _deliver(subscription: PushSubscription, message: dict) -> tuple[int, str]:
+async def _deliver(
+    subscription: PushSubscription,
+    message: dict,
+    *,
+    deadline: float | None = None,
+) -> tuple[int, str]:
     if not is_allowed_push_endpoint(subscription.endpoint):
         raise ValueError("push endpoint host is not in the allowed Web Push provider list")
+    effective_deadline = effective_request_deadline(deadline)
+    if effective_deadline is not None and effective_deadline - time.monotonic() <= 0:
+        raise httpx.TimeoutException("push delivery deadline exceeded")
     body = encrypt(
         json.dumps(message, ensure_ascii=False).encode("utf-8"),
         subscription.p256dh,
@@ -266,23 +281,36 @@ async def _deliver(subscription: PushSubscription, message: dict) -> tuple[int, 
         # promptly via Apple APNs on iOS.
         "Urgency": "high",
     }
+    base_timeout = build_timeout(_DELIVERY_ATTEMPT_TIMEOUT_SECONDS)
     for attempt in range(2):
+        if effective_deadline is not None:
+            remaining = effective_deadline - time.monotonic()
+            if remaining <= 0:
+                raise httpx.TimeoutException("push delivery deadline exceeded")
+            attempt_timeout = _cap_timeout_to_remaining(base_timeout, remaining)
+        else:
+            attempt_timeout = base_timeout
         try:
             response = await client.post(
                 subscription.endpoint,
                 content=body,
                 headers=headers,
-                timeout=build_timeout(15.0),
+                timeout=attempt_timeout,
                 follow_redirects=False,
             )
         except (httpx.TransportError, httpx.TimeoutException):
             if attempt == 0:
-                await asyncio.sleep(_DELIVERY_RETRY_DELAY)
+                delay = _DELIVERY_RETRY_DELAY
+                if effective_deadline is not None and effective_deadline - time.monotonic() <= delay:
+                    raise
+                await asyncio.sleep(delay)
                 continue
             raise
         if response.status_code in _TRANSIENT_STATUS_CODES and attempt == 0:
-            await asyncio.sleep(_retry_delay(response))
-            continue
+            delay = _retry_delay(response)
+            if effective_deadline is None or effective_deadline - time.monotonic() > delay:
+                await asyncio.sleep(delay)
+                continue
         detail = (response.text or "").strip()[:200] if response.status_code >= 400 else ""
         return response.status_code, detail
     raise RuntimeError("unreachable")
@@ -296,10 +324,12 @@ async def notify_user(
     tag: str | None = None,
     *,
     subscriptions: list[PushSubscription] | None = None,
+    deadline: float | None = None,
 ) -> int:
     """Send one notification to every device the user subscribed. Returns how
     many push services accepted it. Never raises."""
     message = {"title": title, "body": body, "url": url, "tag": tag}
+    effective_deadline = effective_request_deadline(deadline)
     delivered = 0
     try:
         if subscriptions is None:
@@ -324,8 +354,19 @@ async def notify_user(
             subscription: PushSubscription,
         ) -> tuple[PushSubscription, int | None, str]:
             async with sem:
+                if effective_deadline is not None and effective_deadline - time.monotonic() <= 0:
+                    log.warning(
+                        "Push to subscription %s skipped: delivery deadline exceeded",
+                        subscription.id,
+                    )
+                    return subscription, None, ""
                 try:
-                    status_code, detail = await _deliver(subscription, message)
+                    if deadline is not None:
+                        remaining = max(0.0, effective_deadline - time.monotonic())
+                        with scoped_request_deadline(remaining):
+                            status_code, detail = await _deliver(subscription, message)
+                    else:
+                        status_code, detail = await _deliver(subscription, message)
                     return subscription, status_code, detail
                 except Exception as exc:  # noqa: BLE001 - one bad device must not stop the rest
                     log.warning("Push to subscription %s failed: %s", subscription.id, exc)
@@ -528,7 +569,14 @@ def has_subscriptions(user_id: int) -> bool:
 async def notify_test(user_id: int) -> int:
     with Session(engine) as session:
         copy = _copy(session, user_id)
-    return await notify_user(user_id, copy["test_title"], copy["test_body"], "/account", "test")
+    with scoped_request_deadline(INTERACTIVE_TEST_DEADLINE_SECONDS):
+        return await notify_user(
+            user_id,
+            copy["test_title"],
+            copy["test_body"],
+            "/account",
+            "test",
+        )
 
 
 def locale_of(user_id: int) -> str:

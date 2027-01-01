@@ -140,6 +140,17 @@ export function findNextFocusableSibling(el: HTMLElement | null): HTMLElement | 
 }
 
 /**
+ * The card after (or else before) the one holding `control`, for moving focus
+ * when that card is about to leave its list. Cards take focus through
+ * `tabIndex={-1}`: landing on the card itself, not on a control inside it,
+ * avoids opening the keyboard or arming the next card's action.
+ */
+export function findNeighborCard(control: HTMLElement | null): HTMLElement | null {
+  const card = control?.closest("article");
+  return (card?.nextElementSibling ?? card?.previousElementSibling ?? null) as HTMLElement | null;
+}
+
+/**
  * Shared transition-focus hook for dynamic view changes that unmount or swap
  * the currently focused control.
  *

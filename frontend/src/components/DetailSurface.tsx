@@ -26,12 +26,8 @@ export const DETAIL_SURFACE_QUERY = "(min-width: 1280px)";
 function subscribeDesktop(onChange: () => void): () => void {
   if (typeof window.matchMedia !== "function") return () => {};
   const query = window.matchMedia(DETAIL_SURFACE_QUERY);
-  if (typeof query.addEventListener === "function") {
-    query.addEventListener("change", onChange);
-    return () => query.removeEventListener("change", onChange);
-  }
-  query.addListener(onChange);
-  return () => query.removeListener(onChange);
+  query.addEventListener("change", onChange);
+  return () => query.removeEventListener("change", onChange);
 }
 
 const isDesktop = () =>

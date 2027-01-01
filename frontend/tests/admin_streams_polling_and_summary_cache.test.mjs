@@ -177,7 +177,7 @@ describe("Admin overview-to-summary cache projection and refresh", () => {
     }
   });
 
-  it("writing /admin/overview with degraded services preserves existing /admin/summary maintenance flags", async () => {
+  it("fetching /admin/overview with degraded services bypasses overview cache and preserves existing /admin/summary", async () => {
     apiMod.setApiCache("/admin/summary", {
       open_escalations: 1,
       pending_approvals: 0,
@@ -202,8 +202,9 @@ describe("Admin overview-to-summary cache projection and refresh", () => {
 
     await apiMod.api.adminOverview();
 
+    assert.equal(apiMod.peekApiCache("/admin/overview"), undefined);
     const cachedSummary = apiMod.peekApiCache("/admin/summary");
-    assert.equal(cachedSummary.open_escalations, 4);
+    assert.equal(cachedSummary.open_escalations, 1);
     assert.deepEqual(
       cachedSummary.maintenance,
       { radarr: true, plex: false },
