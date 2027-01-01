@@ -1468,12 +1468,13 @@ def test_failed_stream_writes_no_conversation_message_or_rate_limit_event(
         return_value=httpx.Response(429, json={"error": "quota"})
     )
 
-    # First call exhausts all models with 429 and sets per-model cooldown (does not trip breaker).
+    # First call exhausts all models with 429 (+ 1 probe without google_search)
+    # and sets per-model cooldown (does not trip breaker).
     r1 = as_viewer.post("/api/chat/stream", json={"message": "hello during outage"})
     assert r1.status_code == 200
     ev1 = parse_sse(r1.text)
     assert ev1[-1] == {"type": "error", "code": "assistant_rate_limited:12"}
-    assert route.call_count == 2
+    assert route.call_count == 3
     assert breaker.is_open is False
 
     # Second call fails fast because both models are in 429 cooldown.
@@ -1482,7 +1483,7 @@ def test_failed_stream_writes_no_conversation_message_or_rate_limit_event(
     ev2 = parse_sse(r2.text)
     assert ev2[-1]["type"] == "error"
     assert ev2[-1]["code"].startswith("assistant_rate_limited:")
-    assert route.call_count == 2  # did not hit Gemini again
+    assert route.call_count == 3  # did not hit Gemini again
 
     db.expire_all()
     assert db.exec(select(Conversation)).all() == []
@@ -1508,7 +1509,8 @@ def test_retry_failed_first_turn_and_followup_turn_produce_single_rows(
 
     respx.post(ENDPOINT).mock(
         side_effect=[
-            # 1) First turn fails with 429
+            # 1) First turn fails with 429 (with google_search + probe without google_search)
+            httpx.Response(429, json={"error": "quota"}),
             httpx.Response(429, json={"error": "quota"}),
             # 2) Retry of first turn succeeds
             httpx.Response(
@@ -1521,7 +1523,8 @@ def test_retry_failed_first_turn_and_followup_turn_produce_single_rows(
                 ),
                 headers={"content-type": "text/event-stream"},
             ),
-            # 3) Follow-up turn fails with 429
+            # 3) Follow-up turn fails with 429 (with google_search + probe without google_search)
+            httpx.Response(429, json={"error": "quota"}),
             httpx.Response(429, json={"error": "quota"}),
             # 4) Retry of follow-up turn succeeds
             httpx.Response(
