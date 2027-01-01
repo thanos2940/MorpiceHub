@@ -66,6 +66,34 @@ interface ConvIndexEntry {
 interface ApiIndexEntry {
   path: string;
   accessedAt: number;
+  /**
+   * When the server last confirmed the stored payload. Newer than the
+   * envelope's own `savedAt` once an unchanged response moved it forward.
+   * Missing on entries written by older versions.
+   */
+  savedAt?: number;
+  ownerId?: number | null;
+}
+
+interface MemoizedApiIndex {
+  storage: Storage;
+  raw: string;
+  entries: readonly ApiIndexEntry[];
+}
+
+interface PendingApiWrite {
+  storage: Storage;
+  ownerId: number | null;
+  savedAt: number;
+  /** The payload as JSON, without its envelope. */
+  text: string;
+  /**
+   * Set when the payload is unchanged since this tab stored it at that time.
+   * If that copy is still there, only the index needs writing.
+   */
+  storedAt?: number;
+  /** Parsed from `text` on the first read, so repeated reads share one object. */
+  snapshot?: OfflineSnapshot<unknown>;
 }
 
 interface MemoizedApiSnapshot {
@@ -110,7 +138,12 @@ const parsedApiSnapshotCache = new Map<string, MemoizedApiSnapshot>();
 
 /** How often an unchanged response may rewrite its snapshot's `savedAt`. */
 const OFFLINE_TOUCH_INTERVAL_MS = 60_000;
+/** When this tab last saved or confirmed each snapshot, queued writes included. */
 const lastSavedAtByKey = new Map<string, number>();
+/** The envelope `savedAt` of each payload this tab wrote to storage. */
+const storedAtByKey = new Map<string, number>();
+/** Checked against the raw string on every read, so other tabs' writes are seen. */
+let memoizedApiIndex: MemoizedApiIndex | null = null;
 
 /** Memoized active owner ID keyed by storage reference + raw `USER_KEY` string. */
 let memoizedOwnerId: MemoizedOwnerId | null = null;
@@ -118,15 +151,18 @@ let memoizedOwnerId: MemoizedOwnerId | null = null;
 /** Lazily initialized module-level TextEncoder for UTF-8 byte length checks. */
 let sharedTextEncoder: TextEncoder | null | undefined;
 
-/** Coalesced idle write queue for chat snapshots and `CONV_INDEX_KEY` updates. */
-const CHAT_WRITE_IDLE_TIMEOUT_MS = 1500;
-const CHAT_WRITE_FALLBACK_DELAY_MS = 250;
+/** Coalesced idle write queue for API and chat snapshots and their indexes. */
+const OFFLINE_WRITE_IDLE_TIMEOUT_MS = 1500;
+const OFFLINE_WRITE_FALLBACK_DELAY_MS = 250;
+
+/** Queued API snapshot writes by path; a newer response replaces an older one. */
+const pendingApiWrites = new Map<string, PendingApiWrite>();
 
 let pendingConversationsWrite: PendingConversationsWrite | null = null;
 const pendingConversationWrites = new Map<number, PendingConversationWrite>();
 const pendingConversationTouches = new Map<number, PendingConversationTouch>();
-let scheduledChatFlushKind: "idle" | "timeout" | null = null;
-let scheduledChatFlushId: number | ReturnType<typeof setTimeout> | null = null;
+let scheduledFlushKind: "idle" | "timeout" | null = null;
+let scheduledFlushId: number | ReturnType<typeof setTimeout> | null = null;
 
 const boundWindows = new WeakSet<object>();
 const boundDocuments = new WeakSet<object>();
@@ -224,6 +260,13 @@ function sanitizeUser(user: User): User | null {
   };
 }
 
+/** Drop what this tab remembers about a stored API snapshot. */
+function forgetApiSnapshot(key: string): void {
+  parsedApiSnapshotCache.delete(key);
+  lastSavedAtByKey.delete(key);
+  storedAtByKey.delete(key);
+}
+
 function clearUserScopedEntries(storage: Storage): void {
   const toRemove: string[] = [];
   try {
@@ -243,15 +286,14 @@ function clearUserScopedEntries(storage: Storage): void {
   }
   for (const key of toRemove) {
     safeRemove(storage, key);
-    parsedApiSnapshotCache.delete(key);
-    lastSavedAtByKey.delete(key);
+    forgetApiSnapshot(key);
   }
   // Prune non-public entries from API index.
   const index = readApiIndex(storage).filter((entry) =>
     PUBLIC_API_PATHNAMES.has(extractPathname(entry.path)),
   );
   if (index.length > 0) {
-    trySetItem(storage, API_INDEX_KEY, JSON.stringify(index));
+    writeApiIndex(storage, index);
   } else {
     safeRemove(storage, API_INDEX_KEY);
   }
@@ -259,10 +301,12 @@ function clearUserScopedEntries(storage: Storage): void {
 
 /** Wipe every key managed by the offline store. */
 export function clearOfflineStore(): void {
-  cancelPendingChatWrites();
+  cancelPendingWrites();
   invalidateOwnerIdCache();
   parsedApiSnapshotCache.clear();
   lastSavedAtByKey.clear();
+  storedAtByKey.clear();
+  memoizedApiIndex = null;
   const storage = getStorage();
   if (!storage) return;
   const toRemove: string[] = [];
@@ -290,11 +334,11 @@ export function saveOfflineUser(user: User): boolean {
 
   const existing = readOfflineUser();
   if (existing && existing.id !== safe.id) {
-    cancelPendingChatWrites();
+    cancelPendingUserWrites();
     invalidateOwnerIdCache();
     clearUserScopedEntries(storage);
   } else {
-    dropPendingChatWritesForOtherOwner(storage, safe.id);
+    dropPendingWritesForOtherOwner(storage, safe.id);
   }
 
   let serialized: string;
@@ -450,36 +494,68 @@ function isOwnerMatch(
 // API response snapshots
 // ---------------------------------------------------------------------------
 
-function readApiIndex(storage: Storage): ApiIndexEntry[] {
+function readApiIndex(storage: Storage): readonly ApiIndexEntry[] {
+  let raw: string | null;
+  try {
+    raw = storage.getItem(API_INDEX_KEY);
+  } catch {
+    return [];
+  }
+  if (!raw) return [];
+  if (memoizedApiIndex?.storage === storage && memoizedApiIndex.raw === raw) {
+    return memoizedApiIndex.entries;
+  }
   const parsed = readRawJson<unknown>(storage, API_INDEX_KEY);
   if (!Array.isArray(parsed)) return [];
-  return parsed.filter(
+  const entries = parsed.filter(
     (item): item is ApiIndexEntry =>
       Boolean(item) &&
       typeof item === "object" &&
       typeof (item as ApiIndexEntry).path === "string" &&
       typeof (item as ApiIndexEntry).accessedAt === "number",
   );
+  memoizedApiIndex = { storage, raw, entries };
+  return entries;
 }
 
-function writeApiIndex(storage: Storage, entries: ApiIndexEntry[]): void {
-  trySetItem(storage, API_INDEX_KEY, JSON.stringify(entries));
+function writeApiIndex(storage: Storage, entries: readonly ApiIndexEntry[]): void {
+  const raw = JSON.stringify(entries);
+  if (trySetItem(storage, API_INDEX_KEY, raw)) memoizedApiIndex = { storage, raw, entries };
 }
 
-function evictOldestApiEntry(storage: Storage, entries: ApiIndexEntry[]): ApiIndexEntry[] {
-  if (entries.length === 0) return entries;
+function evictOldestApiEntry(storage: Storage, entries: readonly ApiIndexEntry[]): ApiIndexEntry[] {
   const sorted = [...entries].sort((a, b) => a.accessedAt - b.accessedAt);
   const evicted = sorted.shift();
   if (evicted) {
     const evictedKey = `${API_KEY_PREFIX}${evicted.path}`;
     safeRemove(storage, evictedKey);
-    parsedApiSnapshotCache.delete(evictedKey);
-    lastSavedAtByKey.delete(evictedKey);
+    forgetApiSnapshot(evictedKey);
   }
   return sorted;
 }
 
-export function saveOfflineApiResponse<T>(path: string, data: T): boolean {
+/** Everything in a stored API envelope before its payload. */
+function apiEnvelopeHead(ownerId: number | null, savedAt: number): string {
+  return `{"v":1,"ownerId":${ownerId},"savedAt":${savedAt},"data":`;
+}
+
+/** Matches `apiEnvelopeHead`, so the metadata can be read without parsing the payload. */
+const API_ENVELOPE_HEAD_RE = /^\{"v":1,"ownerId":(null|-?\d+),"savedAt":(\d+),"data":/;
+
+/** When the payload stored at `storedAt` was last confirmed by the server. */
+function confirmedAt(
+  storage: Storage,
+  path: string,
+  ownerId: number | null,
+  storedAt: number,
+): number {
+  const entry = readApiIndex(storage).find((item) => item.path === path);
+  return entry?.savedAt !== undefined && entry.ownerId === ownerId
+    ? Math.max(storedAt, entry.savedAt)
+    : storedAt;
+}
+
+function queueApiWrite(path: string, data: unknown, rawText?: string, storedAt?: number): boolean {
   if (!isOfflineEligiblePath(path)) return false;
   const storage = getStorage();
   if (!storage) return false;
@@ -488,53 +564,187 @@ export function saveOfflineApiResponse<T>(path: string, data: T): boolean {
   const ownerId = isPublic ? null : currentOwnerId(storage);
   if (!isPublic && ownerId === null) return false;
 
-  const savedAt = Date.now();
-  const envelope: StoredEnvelope<T> = {
-    v: 1,
-    ownerId,
-    savedAt,
-    data,
-  };
-
-  let serialized: string;
+  let text: string | undefined;
   try {
-    serialized = JSON.stringify(envelope);
+    text = rawText ?? JSON.stringify(data);
   } catch {
     return false;
   }
-  if (byteLength(serialized) > MAX_OFFLINE_ENTRY_BYTES) return false;
-
-  const key = `${API_KEY_PREFIX}${path}`;
-  let index = readApiIndex(storage).filter((entry) => entry.path !== path);
-
-  while (index.length >= MAX_OFFLINE_API_ENTRIES) {
-    index = evictOldestApiEntry(storage, index);
+  if (text === undefined) return false;
+  const savedAt = Date.now();
+  // UTF-8 never needs more than three bytes per UTF-16 unit, so small payloads skip encoding.
+  const headLength = apiEnvelopeHead(ownerId, savedAt).length + 1;
+  if (
+    headLength + text.length * 3 > MAX_OFFLINE_ENTRY_BYTES &&
+    (headLength + text.length > MAX_OFFLINE_ENTRY_BYTES ||
+      headLength + byteLength(text) > MAX_OFFLINE_ENTRY_BYTES)
+  ) {
+    return false;
   }
 
-  let saved = trySetItem(storage, key, serialized);
-  if (!saved && index.length > 0) {
-    // Quota recovery: evict oldest API entry and retry once.
-    index = evictOldestApiEntry(storage, index);
-    saved = trySetItem(storage, key, serialized);
+  pruneStalePendingStorage(storage);
+  pendingApiWrites.delete(path);
+  pendingApiWrites.set(path, { storage, ownerId, savedAt, text, storedAt });
+  if (pendingApiWrites.size > MAX_OFFLINE_API_ENTRIES) {
+    const oldest = pendingApiWrites.keys().next().value;
+    if (oldest !== undefined) {
+      pendingApiWrites.delete(oldest);
+      lastSavedAtByKey.delete(`${API_KEY_PREFIX}${oldest}`);
+    }
   }
-  if (!saved) return false;
-
-  parsedApiSnapshotCache.delete(key);
-  lastSavedAtByKey.set(key, savedAt);
-  index.push({ path, accessedAt: savedAt });
-  writeApiIndex(storage, index);
+  lastSavedAtByKey.set(`${API_KEY_PREFIX}${path}`, savedAt);
+  scheduleFlush();
   return true;
+}
+
+/**
+ * Queue a GET response to be stored once the browser is idle. Reads see it
+ * straight away. Pass the response body as `rawText` when it is at hand, so
+ * it isn't serialized again.
+ */
+export function saveOfflineApiResponse<T>(path: string, data: T, rawText?: string): boolean {
+  return queueApiWrite(path, data, rawText);
 }
 
 /**
  * The server just confirmed that `data` is unchanged. Move the snapshot's
  * `savedAt` forward so "Updated 12 min ago" and the 24-hour expiry stay
  * truthful, but write at most once a minute: polls run every few seconds.
+ * While the stored payload is still the one this tab wrote, that only
+ * touches the index.
  */
-export function touchOfflineApiResponse<T>(path: string, data: T): void {
-  const lastSavedAt = lastSavedAtByKey.get(`${API_KEY_PREFIX}${path}`);
+export function touchOfflineApiResponse<T>(path: string, data: T, rawText?: string): void {
+  const key = `${API_KEY_PREFIX}${path}`;
+  const lastSavedAt = lastSavedAtByKey.get(key);
   if (lastSavedAt !== undefined && Date.now() - lastSavedAt < OFFLINE_TOUCH_INTERVAL_MS) return;
-  saveOfflineApiResponse(path, data);
+  const pending = pendingApiWrites.get(path);
+  queueApiWrite(path, data, rawText, pending ? pending.storedAt : storedAtByKey.get(key));
+}
+
+function flushPendingApiWrites(): void {
+  if (pendingApiWrites.size === 0) return;
+  const writes = Array.from(pendingApiWrites);
+  pendingApiWrites.clear();
+
+  const storage = getStorage();
+  if (!storage) return;
+  const activeOwner = currentOwnerId(storage);
+
+  let index = readApiIndex(storage);
+  let indexDirty = false;
+  for (const [path, item] of writes) {
+    if (item.storage !== storage) continue;
+    if (item.ownerId !== null && item.ownerId !== activeOwner) continue;
+
+    const key = `${API_KEY_PREFIX}${path}`;
+    const entry: ApiIndexEntry = {
+      path,
+      accessedAt: item.savedAt,
+      savedAt: item.savedAt,
+      ownerId: item.ownerId,
+    };
+    const others = index.filter((other) => other.path !== path);
+
+    if (item.storedAt !== undefined) {
+      let stored: string | null = null;
+      try {
+        stored = storage.getItem(key);
+      } catch {
+        // Write the whole snapshot below.
+      }
+      if (stored?.startsWith(apiEnvelopeHead(item.ownerId, item.storedAt))) {
+        index = [...others, entry];
+        indexDirty = true;
+        continue;
+      }
+    }
+
+    const serialized = `${apiEnvelopeHead(item.ownerId, item.savedAt)}${item.text}}`;
+    let kept = others;
+    while (kept.length >= MAX_OFFLINE_API_ENTRIES) {
+      kept = evictOldestApiEntry(storage, kept);
+    }
+    let saved = trySetItem(storage, key, serialized);
+    if (!saved && kept.length > 0) {
+      // Quota recovery: evict oldest API entry and retry once.
+      kept = evictOldestApiEntry(storage, kept);
+      saved = trySetItem(storage, key, serialized);
+    }
+    if (!saved) {
+      // Any older copy is still there, so keep its entry, and let the next
+      // unchanged response try again.
+      const previous = index.find((other) => other.path === path);
+      if (kept.length !== others.length) {
+        index = previous ? [...kept, previous] : kept;
+        indexDirty = true;
+      }
+      lastSavedAtByKey.delete(key);
+      continue;
+    }
+
+    storedAtByKey.set(key, item.savedAt);
+    // Keep handing out the object that queued reads already returned.
+    if (item.snapshot) {
+      parsedApiSnapshotCache.set(key, {
+        storage,
+        raw: serialized,
+        ownerId: item.ownerId,
+        snapshot: item.snapshot,
+      });
+    } else {
+      parsedApiSnapshotCache.delete(key);
+    }
+    index = [...kept, entry];
+    indexDirty = true;
+  }
+  if (indexDirty) writeApiIndex(storage, index);
+}
+
+/** The queued write for `path` if the current user may read it. */
+function readablePendingApiWrite(storage: Storage, path: string): PendingApiWrite | null {
+  const pending = pendingApiWrites.get(path);
+  if (!pending || pending.storage !== storage) return null;
+  return isOwnerMatch(storage, pending.ownerId, true) ? pending : null;
+}
+
+function removeExpiredApiSnapshot(storage: Storage, path: string): void {
+  const key = `${API_KEY_PREFIX}${path}`;
+  pendingApiWrites.delete(path);
+  safeRemove(storage, key);
+  forgetApiSnapshot(key);
+}
+
+/** When `path` was last confirmed by the server, without parsing its payload. */
+export function readOfflineApiSavedAt(
+  path: string,
+  maxAgeMs: number = MAX_OFFLINE_API_AGE_MS,
+): number | null {
+  if (!isOfflineEligiblePath(path)) return null;
+  const storage = getStorage();
+  if (!storage) return null;
+
+  let savedAt = readablePendingApiWrite(storage, path)?.savedAt;
+  if (savedAt === undefined) {
+    let raw: string | null;
+    try {
+      raw = storage.getItem(`${API_KEY_PREFIX}${path}`);
+    } catch {
+      return null;
+    }
+    if (!raw) return null;
+    const head = API_ENVELOPE_HEAD_RE.exec(raw);
+    // Not written by this store's format: let the full read validate or remove it.
+    if (!head) return readOfflineApiSnapshot(path, maxAgeMs)?.savedAt ?? null;
+    const ownerId = head[1] === "null" ? null : Number(head[1]);
+    const isPublic = PUBLIC_API_PATHNAMES.has(extractPathname(path));
+    if (!isOwnerMatch(storage, ownerId, isPublic)) return null;
+    savedAt = confirmedAt(storage, path, ownerId, Number(head[2]));
+  }
+  if (Date.now() - savedAt > maxAgeMs) {
+    removeExpiredApiSnapshot(storage, path);
+    return null;
+  }
+  return savedAt;
 }
 
 export function readOfflineApiSnapshot<T>(
@@ -546,6 +756,18 @@ export function readOfflineApiSnapshot<T>(
   if (!storage) return null;
 
   const key = `${API_KEY_PREFIX}${path}`;
+  const pending = readablePendingApiWrite(storage, path);
+  if (pending) {
+    if (Date.now() - pending.savedAt > maxAgeMs) {
+      removeExpiredApiSnapshot(storage, path);
+      return null;
+    }
+    // Parsed afresh rather than sharing the live response: api.ts marks what
+    // it serves offline, and the live object must not carry that mark.
+    pending.snapshot ??= { data: JSON.parse(pending.text), savedAt: pending.savedAt };
+    return pending.snapshot as OfflineSnapshot<T>;
+  }
+
   let raw: string | null;
   try {
     raw = storage.getItem(key);
@@ -565,10 +787,13 @@ export function readOfflineApiSnapshot<T>(
     if (!isOwnerMatch(storage, cached.ownerId, isPublic)) {
       return null;
     }
-    if (now - cached.snapshot.savedAt > maxAgeMs) {
-      safeRemove(storage, key);
-      parsedApiSnapshotCache.delete(key);
+    const savedAt = confirmedAt(storage, path, cached.ownerId, cached.snapshot.savedAt);
+    if (now - savedAt > maxAgeMs) {
+      removeExpiredApiSnapshot(storage, path);
       return null;
+    }
+    if (savedAt !== cached.snapshot.savedAt) {
+      cached.snapshot = { data: cached.snapshot.data, savedAt };
     }
     return cached.snapshot as OfflineSnapshot<T>;
   }
@@ -598,16 +823,13 @@ export function readOfflineApiSnapshot<T>(
     return null;
   }
 
-  if (now - envelope.savedAt > maxAgeMs) {
-    safeRemove(storage, key);
-    parsedApiSnapshotCache.delete(key);
+  const savedAt = confirmedAt(storage, path, envelope.ownerId, envelope.savedAt);
+  if (now - savedAt > maxAgeMs) {
+    removeExpiredApiSnapshot(storage, path);
     return null;
   }
 
-  const snapshot: OfflineSnapshot<T> = {
-    data: envelope.data,
-    savedAt: envelope.savedAt,
-  };
+  const snapshot: OfflineSnapshot<T> = { data: envelope.data, savedAt };
   parsedApiSnapshotCache.set(key, {
     storage,
     raw,
@@ -648,6 +870,9 @@ function evictOldestConversation(storage: Storage, entries: ConvIndexEntry[]): C
 }
 
 function pruneStalePendingStorage(storage: Storage): void {
+  for (const [path, entry] of pendingApiWrites) {
+    if (entry.storage !== storage) pendingApiWrites.delete(path);
+  }
   if (pendingConversationsWrite && pendingConversationsWrite.storage !== storage) {
     pendingConversationsWrite = null;
   }
@@ -659,8 +884,18 @@ function pruneStalePendingStorage(storage: Storage): void {
   }
 }
 
-function dropPendingChatWritesForOtherOwner(storage: Storage, ownerId: number): void {
+/** Drop queued API writes that belong to an account other than `ownerId`. */
+function dropPendingApiWrites(ownerId: number | null): void {
+  for (const [path, entry] of pendingApiWrites) {
+    if (entry.ownerId === null || entry.ownerId === ownerId) continue;
+    pendingApiWrites.delete(path);
+    lastSavedAtByKey.delete(`${API_KEY_PREFIX}${path}`);
+  }
+}
+
+function dropPendingWritesForOtherOwner(storage: Storage, ownerId: number): void {
   pruneStalePendingStorage(storage);
+  dropPendingApiWrites(ownerId);
   if (pendingConversationsWrite && pendingConversationsWrite.ownerId !== ownerId) {
     pendingConversationsWrite = null;
   }
@@ -671,20 +906,21 @@ function dropPendingChatWritesForOtherOwner(storage: Storage, ownerId: number): 
     if (entry.ownerId !== ownerId) pendingConversationTouches.delete(id);
   }
   if (
+    pendingApiWrites.size === 0 &&
     pendingConversationsWrite === null &&
     pendingConversationWrites.size === 0 &&
     pendingConversationTouches.size === 0
   ) {
-    cancelScheduledChatFlush();
+    cancelScheduledFlush();
   }
 }
 
-function cancelScheduledChatFlush(): void {
-  if (scheduledChatFlushKind === null) return;
-  const kind = scheduledChatFlushKind;
-  const id = scheduledChatFlushId;
-  scheduledChatFlushKind = null;
-  scheduledChatFlushId = null;
+function cancelScheduledFlush(): void {
+  if (scheduledFlushKind === null) return;
+  const kind = scheduledFlushKind;
+  const id = scheduledFlushId;
+  scheduledFlushKind = null;
+  scheduledFlushId = null;
 
   if (kind === "idle") {
     if (
@@ -699,20 +935,27 @@ function cancelScheduledChatFlush(): void {
   }
 }
 
-function cancelPendingChatWrites(): void {
-  cancelScheduledChatFlush();
+/** Drop every queued write that belongs to an account; public ones stay queued. */
+function cancelPendingUserWrites(): void {
+  dropPendingApiWrites(null);
   pendingConversationsWrite = null;
   pendingConversationWrites.clear();
   pendingConversationTouches.clear();
+  if (pendingApiWrites.size === 0) cancelScheduledFlush();
+}
+
+function cancelPendingWrites(): void {
+  pendingApiWrites.clear();
+  cancelPendingUserWrites();
 }
 
 function handlePageHide(): void {
-  flushPendingChatWrites();
+  flushPendingOfflineWrites();
 }
 
 function handleVisibilityChange(): void {
   if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-    flushPendingChatWrites();
+    flushPendingOfflineWrites();
   }
 }
 
@@ -721,10 +964,12 @@ function handleStorageEvent(event: StorageEvent): void {
     invalidateOwnerIdCache();
     const storage = getStorage();
     const activeOwner = storage ? currentOwnerId(storage) : null;
-    if (activeOwner === null || !storage) {
-      cancelPendingChatWrites();
+    if (!storage) {
+      cancelPendingWrites();
+    } else if (activeOwner === null) {
+      cancelPendingUserWrites();
     } else {
-      dropPendingChatWritesForOtherOwner(storage, activeOwner);
+      dropPendingWritesForOtherOwner(storage, activeOwner);
     }
   }
 }
@@ -749,27 +994,27 @@ function ensureBrowserListeners(): void {
   }
 }
 
-function scheduleChatFlush(): void {
+function scheduleFlush(): void {
   ensureBrowserListeners();
-  if (scheduledChatFlushKind !== null) return;
+  if (scheduledFlushKind !== null) return;
 
   if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
-    scheduledChatFlushKind = "idle";
-    scheduledChatFlushId = window.requestIdleCallback(
+    scheduledFlushKind = "idle";
+    scheduledFlushId = window.requestIdleCallback(
       () => {
-        scheduledChatFlushKind = null;
-        scheduledChatFlushId = null;
-        flushPendingChatWrites();
+        scheduledFlushKind = null;
+        scheduledFlushId = null;
+        flushPendingOfflineWrites();
       },
-      { timeout: CHAT_WRITE_IDLE_TIMEOUT_MS },
+      { timeout: OFFLINE_WRITE_IDLE_TIMEOUT_MS },
     );
   } else {
-    scheduledChatFlushKind = "timeout";
+    scheduledFlushKind = "timeout";
     const timer: unknown = setTimeout(() => {
-      scheduledChatFlushKind = null;
-      scheduledChatFlushId = null;
-      flushPendingChatWrites();
-    }, CHAT_WRITE_FALLBACK_DELAY_MS);
+      scheduledFlushKind = null;
+      scheduledFlushId = null;
+      flushPendingOfflineWrites();
+    }, OFFLINE_WRITE_FALLBACK_DELAY_MS);
     if (
       timer &&
       typeof timer === "object" &&
@@ -778,7 +1023,7 @@ function scheduleChatFlush(): void {
     ) {
       (timer as { unref: () => void }).unref();
     }
-    scheduledChatFlushId = timer as ReturnType<typeof setTimeout>;
+    scheduledFlushId = timer as ReturnType<typeof setTimeout>;
   }
 }
 
@@ -807,12 +1052,18 @@ function writeConversationsSnapshotNow(
 }
 
 /**
- * Flush all queued chat snapshot writes and LRU index updates immediately.
- * Called automatically on idle callbacks, `pagehide`, `visibilitychange` (hidden),
- * and `removeOfflineConversation`.
+ * Write every queued API and chat snapshot now. Runs by itself when the
+ * browser is idle, and when the page is hidden or closed.
  */
+export function flushPendingOfflineWrites(): void {
+  cancelScheduledFlush();
+  flushPendingApiWrites();
+  flushPendingChatWrites();
+}
+
+/** Write only the queued chat snapshots and LRU index updates now. */
 export function flushPendingChatWrites(): void {
-  cancelScheduledChatFlush();
+  if (pendingApiWrites.size === 0) cancelScheduledFlush();
 
   const convList = pendingConversationsWrite;
   pendingConversationsWrite = null;
@@ -918,7 +1169,7 @@ export function saveOfflineConversations<T>(data: T): boolean {
     savedAt: Date.now(),
     data,
   };
-  scheduleChatFlush();
+  scheduleFlush();
   return true;
 }
 
@@ -976,7 +1227,7 @@ export function saveOfflineConversation<T>(id: number, data: T): boolean {
     pendingConversationWrites.delete(oldestId);
   }
 
-  scheduleChatFlush();
+  scheduleFlush();
   return true;
 }
 
@@ -988,7 +1239,7 @@ export function readOfflineConversation<T>(id: number): T | null {
   const pending = pendingConversationWrites.get(id);
   if (pending && pending.storage === storage && isOwnerMatch(storage, pending.ownerId, false)) {
     pending.accessedAt = Date.now();
-    scheduleChatFlush();
+    scheduleFlush();
     return pending.data as T;
   }
 
@@ -1011,7 +1262,7 @@ export function readOfflineConversation<T>(id: number): T | null {
       ownerId,
       accessedAt: Date.now(),
     });
-    scheduleChatFlush();
+    scheduleFlush();
   }
 
   return envelope.data;

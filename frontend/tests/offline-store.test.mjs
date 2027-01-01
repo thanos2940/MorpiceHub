@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { after, before, beforeEach, describe, it } from "node:test";
+import { after, afterEach, before, beforeEach, describe, it } from "node:test";
 import { createServer } from "vite";
 
 // ---------------------------------------------------------------------------
@@ -146,7 +146,10 @@ describe("offlineStore unit behavior", () => {
   it("degrades gracefully when localStorage throws quota or access errors", () => {
     storage._setThrowOnSet(true);
     assert.equal(storeMod.saveOfflineUser(alice), false);
-    assert.equal(storeMod.saveOfflineApiResponse("/config", { app_name: "Hub" }), false);
+    // Writes are queued, so a full disk only shows once they are flushed.
+    storeMod.saveOfflineApiResponse("/config", { app_name: "Hub" });
+    storeMod.flushPendingOfflineWrites();
+    assert.equal(storeMod.readOfflineApiSnapshot("/config"), null);
     assert.equal(storeMod.saveOfflineConversations({ conversations: [] }), false);
     assert.equal(storeMod.saveOfflineConversation(1, { id: 1, title: "t", messages: [] }), false);
     assert.equal(storeMod.readOfflineUser(), null);
@@ -875,5 +878,161 @@ describe("offlineStore owner memoization, deferred LRU, and quota guardrails", (
       Date.now = origDateNow;
       globalThis.window = origWindow;
     }
+  });
+});
+
+describe("offlineStore queued API snapshot writes", () => {
+  const P = () => storeMod.OFFLINE_STORE_PREFIX;
+  const realNow = Date.now;
+  let clock;
+  let writes;
+  let parses;
+  const realParse = JSON.parse;
+
+  beforeEach(() => {
+    clock = 1_700_000_000_000;
+    Date.now = () => clock;
+    storeMod.saveOfflineUser(alice);
+    writes = [];
+    const setItem = storage.setItem;
+    storage.setItem = (k, v) => {
+      setItem(k, v);
+      writes.push(k.slice(P().length));
+    };
+    parses = 0;
+    JSON.parse = (...args) => {
+      parses += 1;
+      return realParse(...args);
+    };
+  });
+  afterEach(() => {
+    storeMod.clearOfflineStore();
+    Date.now = realNow;
+    JSON.parse = realParse;
+  });
+
+  it("batches writes, updates the index once, and reads queued data back", () => {
+    storeMod.saveOfflineApiResponse("/requests/me", { n: 1 });
+    storeMod.saveOfflineApiResponse("/requests/me", { n: 2 });
+    storeMod.saveOfflineApiResponse("/status/me", { s: 1 }, '{"s":1}');
+    assert.deepEqual(writes, [], "nothing is written while the page is busy");
+
+    const queued = storeMod.readOfflineApiSnapshot("/requests/me");
+    assert.deepEqual(queued, { data: { n: 2 }, savedAt: clock });
+
+    storeMod.flushPendingOfflineWrites();
+    assert.deepEqual(writes, ["api:/requests/me", "api:/status/me", "api_index"]);
+    assert.strictEqual(storeMod.readOfflineApiSnapshot("/requests/me"), queued);
+    assert.deepEqual(realParse(storage.getItem(`${P()}api:/status/me`)), {
+      v: 1,
+      ownerId: alice.id,
+      savedAt: clock,
+      data: { s: 1 },
+    });
+  });
+
+  it("moves an unchanged snapshot forward by writing only the index", () => {
+    const data = { n: 1 };
+    storeMod.saveOfflineApiResponse("/requests/me", data);
+    storeMod.flushPendingOfflineWrites();
+    const before = storeMod.readOfflineApiSnapshot("/requests/me");
+
+    clock += 61_000;
+    writes.length = 0;
+    storeMod.touchOfflineApiResponse("/requests/me", data);
+    assert.equal(storeMod.readOfflineApiSavedAt("/requests/me"), clock, "before the flush");
+    storeMod.flushPendingOfflineWrites();
+    assert.deepEqual(writes, ["api_index"]);
+
+    parses = 0;
+    assert.equal(storeMod.readOfflineApiSavedAt("/requests/me"), clock);
+    const after = storeMod.readOfflineApiSnapshot("/requests/me");
+    assert.equal(after.savedAt, clock);
+    assert.strictEqual(after.data, before.data);
+    assert.strictEqual(storeMod.readOfflineApiSnapshot("/requests/me"), after);
+    assert.equal(parses, 0, "neither read parses the payload again");
+
+    // The 24 hours count from the last confirmation, not the first write.
+    clock += storeMod.MAX_OFFLINE_API_AGE_MS - 1_000;
+    assert.ok(storeMod.readOfflineApiSnapshot("/requests/me"));
+    clock += 2_000;
+    assert.equal(storeMod.readOfflineApiSavedAt("/requests/me"), null);
+    assert.equal(storage.getItem(`${P()}api:/requests/me`), null);
+  });
+
+  it("rewrites the payload when another tab replaced it since", () => {
+    const key = `${P()}api:/requests/me`;
+    storeMod.saveOfflineApiResponse("/requests/me", { n: 1 });
+    storeMod.flushPendingOfflineWrites();
+    storage.setItem(
+      key,
+      JSON.stringify({ v: 1, ownerId: alice.id, savedAt: clock + 5, data: { n: "other tab" } }),
+    );
+    clock += 61_000;
+    storeMod.touchOfflineApiResponse("/requests/me", { n: 1 });
+    storeMod.flushPendingOfflineWrites();
+    assert.deepEqual(storeMod.readOfflineApiSnapshot("/requests/me"), { data: { n: 1 }, savedAt: clock });
+  });
+
+  it("reads snapshots and index entries written by older versions", () => {
+    const savedAt = clock - 1_000;
+    storage.setItem(
+      `${P()}api:/requests/me`,
+      JSON.stringify({ v: 1, ownerId: alice.id, savedAt, data: { n: 1 } }),
+    );
+    storage.setItem(`${P()}api_index`, JSON.stringify([{ path: "/requests/me", accessedAt: savedAt }]));
+    assert.equal(storeMod.readOfflineApiSavedAt("/requests/me"), savedAt);
+    assert.equal(storeMod.readOfflineApiSnapshot("/requests/me").savedAt, savedAt);
+  });
+
+  it("drops queued writes of the previous account but keeps /config", () => {
+    storeMod.saveOfflineApiResponse("/config", { app_name: "Hub" });
+    storeMod.saveOfflineApiResponse("/requests/me", { secret: "alice" });
+    storeMod.saveOfflineUser(bob);
+    assert.equal(storeMod.readOfflineApiSnapshot("/requests/me"), null);
+    storeMod.flushPendingOfflineWrites();
+    assert.equal(storage.getItem(`${P()}api:/requests/me`), null);
+    assert.deepEqual(storeMod.readOfflineApiSnapshot("/config").data, { app_name: "Hub" });
+
+    storeMod.saveOfflineApiResponse("/requests/me", { n: 1 });
+    storeMod.clearOfflineStore();
+    storeMod.flushPendingOfflineWrites();
+    assert.equal(storage.length, 0, "a cleared store stays empty");
+  });
+
+  it("keeps at most 40 entries and evicts the oldest when storage is full", () => {
+    for (let i = 0; i < storeMod.MAX_OFFLINE_API_ENTRIES; i++) {
+      clock += 1;
+      storeMod.saveOfflineApiResponse(`/requests/me?limit=${i}`, { i });
+    }
+    storeMod.flushPendingOfflineWrites();
+    clock += 1;
+    storeMod.saveOfflineApiResponse("/requests/me", { n: 1 });
+    storeMod.flushPendingOfflineWrites();
+    assert.equal(realParse(storage.getItem(`${P()}api_index`)).length, storeMod.MAX_OFFLINE_API_ENTRIES);
+    assert.equal(storage.getItem(`${P()}api:/requests/me?limit=0`), null);
+
+    const setItem = storage.setItem;
+    let failures = 1;
+    storage.setItem = (k, v) => {
+      if (k.endsWith("api:/status/me") && failures-- > 0) throw new Error("QuotaExceededError");
+      setItem(k, v);
+    };
+    clock += 1;
+    storeMod.saveOfflineApiResponse("/status/me", { s: 1 });
+    storeMod.flushPendingOfflineWrites();
+    assert.deepEqual(storeMod.readOfflineApiSnapshot("/status/me").data, { s: 1 });
+    assert.equal(storage.getItem(`${P()}api:/requests/me?limit=2`), null, "made room by evicting");
+  });
+
+  it("doesn't mark the live response as offline when a queued write is served", async () => {
+    globalThis.fetch = async () => jsonResponse({ requests: [] });
+    const live = await apiMod.api.myRequests();
+    globalThis.fetch = async () => {
+      throw new TypeError("Failed to fetch");
+    };
+    const served = await apiMod.api.myRequests({ force: true });
+    assert.ok(apiMod.getOfflineSnapshotMeta(served));
+    assert.equal(apiMod.getOfflineSnapshotMeta(live), null);
   });
 });

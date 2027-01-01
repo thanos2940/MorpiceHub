@@ -32,7 +32,7 @@ import { useAppConfig } from "../appConfig";
 import { useAuth } from "../auth";
 import { useOfflineActionGuard } from "../hooks/useOfflineActionGuard";
 import { useSnapshotSavedAt } from "../hooks/useSnapshotSavedAt";
-import { readOfflineApiSnapshot } from "../utils/offlineStore";
+import { readOfflineApiSavedAt, readOfflineApiSnapshot } from "../utils/offlineStore";
 import {
   AlertIcon,
   ChatIcon,
@@ -422,7 +422,7 @@ export default function SubtitlesPage() {
     recent: readCachedView<RecentSubtitles>("/subtitles/recent", offline),
   }));
   const [mineSnapshotAt, noteMineSnapshot] = useSnapshotSavedAt(
-    () => readOfflineApiSnapshot("/subtitles/me")?.savedAt ?? null,
+    () => readOfflineApiSavedAt("/subtitles/me"),
   );
   const [mine, setMine] = useState<MySubtitles | null>(initialCache.mine);
   const [mineError, setMineError] = useState<string | null>(null);

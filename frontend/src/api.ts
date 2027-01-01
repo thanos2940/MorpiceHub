@@ -1954,7 +1954,7 @@ function fetchAndCache<T>(
             // identical — skip JSON.parse, listener notifications, and
             // redundant offline localStorage writes.
             if (isOfflineEligiblePath(cacheKey)) {
-              touchOfflineApiResponse(cacheKey, existing.data);
+              touchOfflineApiResponse(cacheKey, existing.data, fingerprint);
             }
             return refreshCacheEntry<T>(cacheKey, existing, policy).data;
           }
@@ -1979,8 +1979,8 @@ function fetchAndCache<T>(
         }
         if (!degraded) {
           if (isOfflineEligiblePath(cacheKey)) {
-            if (changed) saveOfflineApiResponse(cacheKey, result);
-            else touchOfflineApiResponse(cacheKey, result);
+            if (changed) saveOfflineApiResponse(cacheKey, result, fingerprint);
+            else touchOfflineApiResponse(cacheKey, result, fingerprint);
           } else if (changed) {
             persistOfflineChatSnapshot(cacheKey, result);
           }

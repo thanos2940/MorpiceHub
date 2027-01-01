@@ -39,7 +39,7 @@ import {
   type UserQuotaSummary,
   type UserRequestItem,
 } from "../api";
-import { readOfflineApiSnapshot } from "../utils/offlineStore";
+import { readOfflineApiSavedAt, readOfflineApiSnapshot } from "../utils/offlineStore";
 import {
   AlertIcon,
   BookmarkIcon,
@@ -1612,10 +1612,10 @@ export default function RequestsPage() {
   }));
 
   const [requestsSnapshotAt, noteRequestsSnapshot] = useSnapshotSavedAt(
-    () => readOfflineApiSnapshot("/requests/me")?.savedAt ?? null,
+    () => readOfflineApiSavedAt("/requests/me"),
   );
   const [leavingSnapshotAt, noteLeavingSnapshot] = useSnapshotSavedAt(
-    () => readOfflineApiSnapshot("/requests/leaving-soon")?.savedAt ?? null,
+    () => readOfflineApiSavedAt("/requests/leaving-soon"),
   );
 
   const [requests, setRequests] = useState<UserRequestItem[]>(
