@@ -585,41 +585,34 @@ async def test_blocklist_and_research_and_admin_ops_share_nested_deadline(
 
     monkeypatch.setattr(configured_radarr, "_send", spy_send)
 
-    def slow_secondary_delete(_request: httpx.Request) -> httpx.Response:
-        # Consume 20s during the secondary queue item delete (leaving 5s of the 25s budget).
-        now[0] += 20.0
+    def slow_bulk_delete(_request: httpx.Request) -> httpx.Response:
+        # Consume the full 25s budget during the unified bulk delete so research cannot fire.
+        now[0] += 26.0
         return httpx.Response(200, json={})
 
-    def slow_primary_delete(_request: httpx.Request) -> httpx.Response:
-        # Consume the remaining 6s during the primary delete so research cannot fire.
-        now[0] += 6.0
-        return httpx.Response(200, json={})
-
-    secondary_route = respx.delete("http://radarr.test:7878/api/v3/queue/bulk").mock(
-        side_effect=slow_secondary_delete
-    )
-    primary_route = respx.delete("http://radarr.test:7878/api/v3/queue/201").mock(
-        side_effect=slow_primary_delete
+    bulk_route = respx.delete("http://radarr.test:7878/api/v3/queue/bulk").mock(
+        side_effect=slow_bulk_delete
     )
     command_route = respx.post("http://radarr.test:7878/api/v3/command").respond(
         status_code=201, json={"id": 9}
     )
 
-    with pytest.raises(admin_ops.AdminOpsError) as exc_info:
-        await admin_ops._execute_arr_blocklist_and_research(
-            configured_radarr,
-            "blocklist_and_research",
-            [201, 202],
-            item_id=55,
-        )
+    res = await admin_ops._execute_arr_blocklist_and_research(
+        configured_radarr,
+        "blocklist_and_research",
+        [201, 202],
+        item_id=55,
+    )
 
-    assert exc_info.value.error_code == "blocklist_failed"
-    assert secondary_route.call_count == 1
-    assert primary_route.call_count == 1
+    assert res["ok"] is True
+    assert res["result"]["ok"] is True
+    assert res["result"]["deleted"] is True
+    assert res["result"]["searched"] is False
+    assert bulk_route.call_count == 1
     # Research command must NOT be sent because the shared 25s deadline expired.
     assert command_route.call_count == 0
     # Outer deadline (3025.0) was inherited by blocklist_and_research, never extended.
-    assert len(seen_deadlines) == 3
+    assert len(seen_deadlines) == 2
     assert all(d == 3000.0 + arr_mod.ARR_BLOCKLIST_DEADLINE_SECONDS for d in seen_deadlines)
 
 
