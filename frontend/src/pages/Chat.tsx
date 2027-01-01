@@ -5660,15 +5660,20 @@ export function ErrorNotice({
     () => (isCooldown ? parseCooldownSeconds(code) : 0),
     [code, isCooldown],
   );
-  const [remainingSeconds, setRemainingSeconds] = useState(initialSeconds);
+  const [cooldownState, setCooldownState] = useState(() => ({
+    code,
+    remaining: initialSeconds,
+  }));
+  const remainingSeconds =
+    cooldownState.code === code ? cooldownState.remaining : initialSeconds;
 
   useEffect(() => {
-    setRemainingSeconds(initialSeconds);
+    setCooldownState({ code, remaining: initialSeconds });
     if (initialSeconds <= 0) return;
     const deadline = Date.now() + initialSeconds * 1000;
     const timer = window.setInterval(() => {
       const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
-      setRemainingSeconds(left);
+      setCooldownState({ code, remaining: left });
       if (left <= 0) {
         window.clearInterval(timer);
       }
@@ -5678,33 +5683,28 @@ export function ErrorNotice({
 
   const countdownLabel = formatCooldownDuration(remainingSeconds, i18n.language || "en");
   const isCoolingDown = isCooldown && remainingSeconds > 0;
+  const cooldownCompleted = isCooldown && initialSeconds > 0 && remainingSeconds === 0;
 
   let text: string;
   if (rawMessage) {
     text = rawMessage;
+  } else if (cooldownCompleted) {
+    text = t("chat.errors.cooldown_ready");
   } else if (base === "rate_limited") {
     text =
       remainingSeconds > 0
         ? t("chat.errors.rate_limited_countdown", { time: countdownLabel })
-        : initialSeconds > 0
-          ? t("chat.errors.cooldown_ready")
-          : t("chat.errors.rate_limited_generic", {
-              defaultValue: t("chat.errors.assistant_rate_limited"),
-            });
+        : t("chat.errors.rate_limited_generic");
+  } else if (base === "assistant_rate_limited") {
+    text =
+      remainingSeconds > 0
+        ? t("chat.errors.assistant_rate_limited_countdown", { time: countdownLabel })
+        : t("chat.errors.assistant_rate_limited");
   } else if (base === "assistant_unavailable") {
     text =
       remainingSeconds > 0
         ? t("chat.errors.assistant_unavailable", { seconds: remainingSeconds })
-        : initialSeconds > 0
-          ? t("chat.errors.cooldown_ready")
-          : t("chat.errors.assistant_unavailable_generic", {
-              defaultValue: t("chat.errors.assistant_unreachable"),
-            });
-  } else if (base === "assistant_rate_limited" && isCooldown) {
-    text =
-      remainingSeconds > 0
-        ? t("chat.errors.assistant_rate_limited_countdown", { seconds: remainingSeconds })
-        : t("chat.errors.cooldown_ready");
+        : t("chat.errors.assistant_unavailable_generic");
   } else if (base === "unauthorized") {
     text = sessionExpired
       ? t("chat.errors.unauthorized", {

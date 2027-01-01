@@ -3567,8 +3567,12 @@ export async function streamChat(
         return;
       }
       if (response.status === 429) {
-        const retry = extractStreamRetryAfter(detail, response) ?? 0;
-        onEvent({ type: "error", code: `rate_limited:${retry}` });
+        const retryAfter = extractStreamRetryAfter(detail, response);
+        if (typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter > 0) {
+          onEvent({ type: "error", code: `rate_limited:${Math.ceil(retryAfter)}` });
+          return;
+        }
+        onEvent({ type: "error", code: "rate_limited" });
         return;
       }
       if (response.status === 503) {

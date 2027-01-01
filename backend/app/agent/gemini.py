@@ -10,7 +10,6 @@ diagnostics while isolating Gemini's HTTP pool from LAN integrations.
 from __future__ import annotations
 
 import asyncio
-import email.utils
 import inspect
 import json
 import logging
@@ -22,6 +21,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any, Literal
 
 import httpx
@@ -265,30 +265,15 @@ rate_limiter = ModelRateLimiter()
 
 
 def _parse_retry_after(response: Any) -> float | None:
-    """Parse an HTTP ``Retry-After`` header as seconds (delta or HTTP-date)."""
+    """Parse an HTTP ``Retry-After`` header as positive capped seconds (delta or HTTP-date)."""
     if response is None:
         return None
     headers = getattr(response, "headers", None)
     if not headers:
         return None
     raw = headers.get("retry-after") or headers.get("Retry-After")
-    if not raw:
-        return None
-    text = str(raw).strip()
-    if not text:
-        return None
-    try:
-        value = float(text)
-        return max(0.0, value) if math.isfinite(value) else None
-    except ValueError:
-        pass
-    try:
-        dt = email.utils.parsedate_to_datetime(text)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=UTC)
-        return max(0.0, (dt - datetime.now(UTC)).total_seconds())
-    except (TypeError, ValueError, OverflowError):
-        return None
+    parsed = _parse_retry_after_header(raw)
+    return float(parsed) if parsed is not None else None
 
 
 def _compute_backoff_delay(
@@ -374,6 +359,50 @@ def _extract_error_detail(exc: interactions_errors.APIStatusError) -> str:
         except Exception:
             pass
     return " | ".join(parts)[:600]
+
+
+_MAX_RETRY_AFTER_SECONDS = 3600
+
+
+def _parse_retry_after_header(
+    value: str | None,
+    *,
+    now: float | None = None,
+    max_seconds: int = _MAX_RETRY_AFTER_SECONDS,
+) -> int | None:
+    """Parse an HTTP Retry-After header (delta-seconds or HTTP-date) into positive seconds."""
+    if not isinstance(value, str):
+        return None
+    trimmed = value.strip()
+    if not trimmed:
+        return None
+    if re.fullmatch(r"\d+", trimmed):
+        seconds = int(trimmed)
+        if seconds <= 0:
+            return None
+        return min(seconds, max_seconds)
+    try:
+        dt = parsedate_to_datetime(trimmed)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    now_ts = time.time() if now is None else now
+    delta = dt.timestamp() - now_ts
+    if not math.isfinite(delta) or delta <= 0:
+        return None
+    return min(math.ceil(delta), max_seconds)
+
+
+def _extract_retry_after_seconds(exc: interactions_errors.APIStatusError) -> int | None:
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        return None
+    raw = headers.get("Retry-After")
+    if raw is None:
+        raw = headers.get("retry-after")
+    return _parse_retry_after_header(raw)
 
 
 def _is_model_not_found_error(status_code: int, detail: str) -> bool:
@@ -1553,7 +1582,7 @@ class GeminiClient:
                             model,
                         )
                         continue
-                    retry_after = _parse_retry_after(getattr(exc, "response", None))
+                    retry_after = _extract_retry_after_seconds(exc)
                     cooldown_s = self._set_rate_limit_cooldown(model, retry_after)
                     yield Event(
                         kind="error",
