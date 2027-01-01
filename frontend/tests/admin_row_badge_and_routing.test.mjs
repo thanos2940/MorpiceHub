@@ -358,7 +358,7 @@ describe("AdminPage smart approval routing", () => {
     );
     assert.match(
       adminSource,
-      /const selectTab = \(next: Tab\) => \{[\s\S]*?userPickedTabRef\.current = true;/,
+      /const selectTab = useCallback\(\s*\(next: Tab\) => \{[\s\S]*?userPickedTabRef\.current = true;/,
       "Manual tab selection must prevent subsequent auto-routing overrides",
     );
     assert.match(

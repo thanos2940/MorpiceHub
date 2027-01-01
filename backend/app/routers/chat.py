@@ -35,6 +35,10 @@ from app.auth.deps import get_current_user
 from app.config import settings
 from app.db import get_session, open_session, run_db
 from app.errors import StructuredHTTPException
+from app.integrations.base import (
+    ensure_maintenance_state_loaded,
+    is_service_in_maintenance,
+)
 from app.models import (
     Conversation,
     Escalation,
@@ -375,6 +379,7 @@ async def stream_chat(
         )
 
     def _prepare_stream(session: Session) -> tuple[str | None, int | None]:
+        ensure_maintenance_state_loaded(session=session)
         if wait := check_rate_limit(session, user):
             safe_wait = max(1, int(wait))
             raise HTTPException(
@@ -398,6 +403,21 @@ async def stream_chat(
     model_context, existing_conversation_id = await run_db(
         _prepare_stream, session_factory=open_session
     )
+
+    if gemini.configured and is_service_in_maintenance(gemini.name):
+        async def maintenance_generator() -> AsyncIterator[str]:
+            yield _sse({"type": "error", "code": "assistant_maintenance"})
+
+        return StreamingResponse(
+            maintenance_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                # Stops nginx buffering the stream into one lump.
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     if gemini.configured and breaker.is_open:
         retry_after = max(0, int(breaker.retry_after()))
@@ -470,12 +490,12 @@ async def stream_chat(
 
 
 @router.get("/turns/{turn_id}")
-def get_chat_turn(
+async def get_chat_turn(
     turn_id: str,
     user: User = Depends(get_current_user),
 ) -> dict:
     """Return status, partial text, and completion metadata for a server-owned chat turn."""
-    state = turn_manager.get(turn_id, user.id or 0)
+    state = await turn_manager.aget(turn_id, user.id or 0)
     if state is None:
         raise StructuredHTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

@@ -22,7 +22,7 @@ test("Admin.tsx renders InlineErrorBanner above loaded tab panels when currentTa
 
   assert.match(
     admin,
-    /\{currentTabError && loadedTabs\.has\(tab\) && \(\s*<InlineErrorBanner[\s\S]*?message=\{currentTabError\.message\}[\s\S]*?onRetry=\{\(\) => void loadTab\(tab, true\)\}[\s\S]*?retrying=\{refreshing \|\| tabLoading\}[\s\S]*?\/>\s*\)\}/,
+    /\{tab !== "streams" && currentTabError && loadedTabs\.has\(tab\) && \(\s*<InlineErrorBanner[\s\S]*?message=\{currentTabError\.message\}[\s\S]*?onRetry=\{\(\) => void loadTab\(tab, true\)\}[\s\S]*?retrying=\{refreshing \|\| tabLoading\}[\s\S]*?\/>\s*\)\}/,
     "Admin.tsx must render InlineErrorBanner with currentTabError.message, loadTab(tab, true), and retrying={refreshing || tabLoading} for loaded tabs",
   );
 });

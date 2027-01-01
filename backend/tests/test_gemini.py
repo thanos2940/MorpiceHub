@@ -1470,6 +1470,68 @@ async def test_google_search_429_retries_without_search_and_caches(
     assert breaker.failures == 0
 
 
+@respx.mock
+async def test_generic_429_across_all_models_with_google_search_probes_without_search_and_caches(
+    gemini_client, monkeypatch
+):
+    """When every model returns a generic HTTP 429 with google_search attached, probe without google_search, cache incompatibility, and clear cooldowns."""
+    import json
+
+    from app.agent.gemini import breaker
+    from app.config import settings
+
+    monkeypatch.setattr(gemini_client, "models", ["gemini-primary", "gemini-fallback"])
+    monkeypatch.setattr(settings, "gemini_enable_google_search", True)
+    monkeypatch.setattr(settings, "gemini_rate_limit_backoff_base", 0.0)
+    gemini_client.clear_google_search_capability_cache()
+    gemini_client.clear_rate_limit_cooldowns()
+    breaker.reset()
+
+    generic_429 = {
+        "error": {
+            "code": "too_many_requests",
+            "message": "You exceeded your current quota, please check your plan and billing details.",
+        }
+    }
+    route = respx.post(ENDPOINT).mock(
+        side_effect=[
+            httpx.Response(429, json=generic_429),
+            httpx.Response(429, json=generic_429),
+            httpx.Response(
+                200,
+                content=sse(
+                    '{"event_type":"interaction.created","id":"int_probe_ok"}',
+                    '{"event_type":"step.delta","index":0,"delta":{"text":"Recovered without search!"}}',
+                    '{"event_type":"interaction.completed","interaction":'
+                    '{"id":"int_probe_ok","status":"completed","steps":[]}}',
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+
+    tools = [{"type": "function", "name": "check_media", "parameters": {"type": "object"}}]
+    events = await collect(gemini_client, user_input="hi", tools=tools)
+
+    assert route.call_count == 3
+    body0 = json.loads(route.calls[0].request.content)
+    body1 = json.loads(route.calls[1].request.content)
+    body2 = json.loads(route.calls[2].request.content)
+    assert body0["model"] == "gemini-primary"
+    assert any(t.get("type") == "google_search" for t in body0.get("tools", []))
+    assert body1["model"] == "gemini-fallback"
+    assert any(t.get("type") == "google_search" for t in body1.get("tools", []))
+    assert body2["model"] == "gemini-primary"
+    assert not any(t.get("type") == "google_search" for t in body2.get("tools", []))
+    assert events[-1].kind == "complete"
+    assert events[-1].result.text == "Recovered without search!"
+    assert gemini_client.is_google_search_enabled("gemini-primary") is False
+    assert gemini_client.is_google_search_enabled("gemini-fallback") is False
+    assert gemini_client.rate_limit_retry_after("gemini-primary") == 0.0
+    assert gemini_client.rate_limit_retry_after("gemini-fallback") == 0.0
+    assert breaker.failures == 0
+
+
 async def test_gemini_rate_limiter_queues_and_respects_max_wait(monkeypatch):
     """ModelRateLimiter paces requests beyond burst and rejects when wait exceeds max_wait."""
     from app.agent.gemini import ModelRateLimiter

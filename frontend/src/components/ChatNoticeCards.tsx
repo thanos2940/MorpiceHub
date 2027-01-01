@@ -1,9 +1,8 @@
-import type { Ref } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { PlaybackCheckupIssue, UserEscalation } from "../api";
 import { ChatLink } from "./ChatNavigationContext";
-import { ChevronDown, ChevronRight, LightbulbIcon, SparklesIcon, XIcon } from "./Icons";
+import { ChevronRight, LightbulbIcon, SparklesIcon, XIcon } from "./Icons";
 
 export function buildCheckupTranslationParams(checkup: PlaybackCheckupIssue) {
   return {
@@ -19,31 +18,18 @@ export interface OwnerReplyNoticeCardProps {
   ownerReply: UserEscalation;
   ownerName: string;
   onDismiss: () => void;
-  variant: "mobile" | "desktop";
-  bodyId?: string;
-  bodyRef?: Ref<HTMLParagraphElement>;
-  expanded?: boolean;
-  showExpandToggle?: boolean;
-  onToggleExpand?: () => void;
 }
 
 export function OwnerReplyNoticeCard({
   ownerReply,
   ownerName,
   onDismiss,
-  variant,
-  bodyId,
-  bodyRef,
-  expanded = false,
-  showExpandToggle = false,
-  onToggleExpand,
 }: OwnerReplyNoticeCardProps) {
   const { t } = useTranslation();
-  const isDesktop = variant === "desktop";
 
   const content = (
-    <div className={`flex items-start justify-between ${isDesktop ? "gap-3" : "gap-2.5"}`}>
-      <div className={`flex min-w-0 items-start ${isDesktop ? "gap-3" : "gap-2.5"}`}>
+    <div className="flex items-start justify-between gap-3">
+      <div className="flex min-w-0 items-start gap-3">
         <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent/[0.15] text-accent-text">
           <SparklesIcon className="h-[18px] w-[18px]" />
         </span>
@@ -56,39 +42,9 @@ export function OwnerReplyNoticeCard({
               {ownerReply.summary}
             </p>
           )}
-          <p
-            id={bodyId}
-            ref={bodyRef}
-            className={
-              isDesktop
-                ? "mt-1.5 whitespace-pre-line break-words text-subhead text-label-2"
-                : `mt-1 whitespace-pre-line break-words text-footnote leading-[1.4] text-label-2${
-                    expanded ? "" : " line-clamp-3"
-                  }`
-            }
-          >
+          <p className="mt-1.5 whitespace-pre-line break-words text-subhead text-label-2">
             {ownerReply.admin_reply}
           </p>
-          {!isDesktop && showExpandToggle && onToggleExpand && (
-            <button
-              type="button"
-              aria-expanded={expanded}
-              aria-controls={bodyId}
-              onClick={onToggleExpand}
-              className="-mb-1.5 -ml-2 mt-0.5 inline-flex min-h-[44px] items-center gap-1 rounded-lg px-2 text-footnote font-medium text-accent-text transition-colors hover:bg-fill active:opacity-80"
-            >
-              <span>
-                {expanded
-                  ? t("home.mobileNotice.showLess")
-                  : t("home.mobileNotice.showMore")}
-              </span>
-              <ChevronDown
-                className={`h-3.5 w-3.5 shrink-0 transition-transform duration-200 ${
-                  expanded ? "rotate-180" : ""
-                }`}
-              />
-            </button>
-          )}
         </div>
       </div>
       <button
@@ -102,39 +58,20 @@ export function OwnerReplyNoticeCard({
     </div>
   );
 
-  if (isDesktop) {
-    return <div className="rounded-card bg-surface p-3.5 sm:p-4">{content}</div>;
-  }
-  return content;
+  return <div className="rounded-card bg-surface p-3.5 sm:p-4">{content}</div>;
 }
 
 export interface PlaybackCheckupNoticeCardProps {
   checkup: PlaybackCheckupIssue;
   onDismiss: () => void;
-  variant: "mobile" | "desktop";
-  blurb?: string;
-  bodyId?: string;
-  bodyRef?: Ref<HTMLParagraphElement>;
-  expanded?: boolean;
-  showExpandToggle?: boolean;
-  onToggleExpand?: () => void;
 }
 
 export function PlaybackCheckupNoticeCard({
   checkup,
   onDismiss,
-  variant,
-  blurb,
-  bodyId,
-  bodyRef,
-  expanded = false,
-  showExpandToggle = false,
-  onToggleExpand,
 }: PlaybackCheckupNoticeCardProps) {
   const { t } = useTranslation();
-  const isDesktop = variant === "desktop";
   const translationParams = buildCheckupTranslationParams(checkup);
-  const resolvedBlurb = blurb ?? t(`home.checkup.${checkup.kind}Blurb`, translationParams);
 
   const content = (
     <>
@@ -154,52 +91,16 @@ export function PlaybackCheckupNoticeCard({
           <XIcon className="h-4 w-4" />
         </button>
       </div>
-      <div className={isDesktop ? "mt-2 min-w-0 sm:mt-2.5" : "mt-2 min-w-0"}>
+      <div className="mt-2 min-w-0 sm:mt-2.5">
         <p className="text-subhead font-semibold leading-snug text-label">
           {t(`home.checkup.${checkup.kind}Title`, translationParams)}
         </p>
-        <p
-          id={bodyId}
-          ref={bodyRef}
-          className={
-            isDesktop
-              ? "mt-1 text-footnote leading-[1.4] text-label-2"
-              : `mt-1 text-footnote leading-[1.4] text-label-2${
-                  expanded ? "" : " line-clamp-2"
-                }`
-          }
-        >
-          {resolvedBlurb}
+        <p className="mt-1 text-footnote leading-[1.4] text-label-2">
+          {t(`home.checkup.${checkup.kind}Blurb`, translationParams)}
         </p>
-        {!isDesktop && showExpandToggle && onToggleExpand && (
-          <button
-            type="button"
-            aria-expanded={expanded}
-            aria-controls={bodyId}
-            onClick={onToggleExpand}
-            className="-ml-2 mt-0.5 inline-flex min-h-[44px] items-center gap-1 rounded-lg px-2 text-footnote font-medium text-accent-text transition-colors hover:bg-fill active:opacity-80"
-          >
-            <span>
-              {expanded
-                ? t("home.mobileNotice.showLess")
-                : t("home.mobileNotice.showMore")}
-            </span>
-            <ChevronDown
-              className={`h-3.5 w-3.5 shrink-0 transition-transform duration-200 ${
-                expanded ? "rotate-180" : ""
-              }`}
-            />
-          </button>
-        )}
         <ChatLink
           to={`/guides/${checkup.guide_id}`}
-          className={
-            isDesktop
-              ? "btn btn-tinted mt-2.5 flex min-h-[44px] w-full items-center justify-center gap-1 px-4 py-2 text-footnote sm:mt-3 sm:inline-flex sm:w-auto sm:text-subhead"
-              : `btn btn-tinted flex min-h-[44px] w-full items-center justify-center gap-1 px-4 py-2 text-footnote ${
-                  showExpandToggle ? "mt-1" : "mt-2.5"
-                }`
-          }
+          className="btn btn-tinted mt-2.5 flex min-h-[44px] w-full items-center justify-center gap-1 px-4 py-2 text-footnote sm:mt-3 sm:inline-flex sm:w-auto sm:text-subhead"
         >
           <span className="min-w-0">{t("home.checkup.openGuide")}</span>
           <ChevronRight className="h-3.5 w-3.5 shrink-0" />
@@ -208,8 +109,5 @@ export function PlaybackCheckupNoticeCard({
     </>
   );
 
-  if (isDesktop) {
-    return <div className="rounded-card bg-surface p-3.5 sm:p-4">{content}</div>;
-  }
-  return <div>{content}</div>;
+  return <div className="rounded-card bg-surface p-3.5 sm:p-4">{content}</div>;
 }
