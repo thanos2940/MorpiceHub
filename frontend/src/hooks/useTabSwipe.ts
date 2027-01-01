@@ -390,18 +390,10 @@ export function attachTabSwipe({
   };
 
   syncListeners();
-  if (typeof narrow.addEventListener === "function") {
-    narrow.addEventListener("change", syncListeners);
-  } else if (typeof narrow.addListener === "function") {
-    narrow.addListener(syncListeners);
-  }
+  narrow.addEventListener("change", syncListeners);
 
   return () => {
-    if (typeof narrow.removeEventListener === "function") {
-      narrow.removeEventListener("change", syncListeners);
-    } else if (typeof narrow.removeListener === "function") {
-      narrow.removeListener(syncListeners);
-    }
+    narrow.removeEventListener("change", syncListeners);
     detachListeners();
   };
 }

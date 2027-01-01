@@ -48,10 +48,10 @@ test("MobileRequestsAlertStrip and MobileChatNoticeSlot disclosure buttons use .
   );
 
   const noticeSrc = readSrc("components/MobileChatNoticeSlot.tsx");
-  assert.match(
-    noticeSrc,
-    /aria-controls=\{panelId\}[\s\S]{0,360}className="row-press /,
-    "MobileChatNoticeSlot switcher button must apply .row-press",
+  assert.equal(
+    (noticeSrc.match(/onClick=\{openSheet\}\s*className="row-press /g) ?? []).length,
+    2,
+    "The MobileChatNoticeSlot strip and its +N pill must apply .row-press",
   );
 });
 
@@ -140,14 +140,14 @@ test("Admin tabs avoid ad-hoc 38px/40px heights and use gap-3 on wrapped .btn-sm
   assert.doesNotMatch(adminSrc, /min-h-\[40px\]/, "Admin.tsx must not use min-h-[40px]");
   assert.match(
     adminSrc,
-    /<div className="flex flex-wrap gap-3">\s*<button[\s\S]{0,200}handleStatusSubmit\("resolved"\)/,
+    /<div className="flex flex-wrap gap-3">\s*<button[\s\S]{0,200}handleStatusSubmit\("resolved", event\.currentTarget\)/,
     "Escalations wrapped .btn-sm action group must use gap-3",
   );
 
   const approvalsSrc = readSrc("pages/admin/ApprovalsTab.tsx");
   assert.match(
     approvalsSrc,
-    /<div className="flex flex-wrap gap-3">\s*<button[\s\S]{0,200}onApprove\(item, note\)/,
+    /<div className="flex flex-wrap gap-3">\s*<button[\s\S]{0,200}onApprove\(item, note, event\.currentTarget\)/,
     "Approvals wrapped .btn-sm action group must use gap-3",
   );
 

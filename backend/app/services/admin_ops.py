@@ -327,7 +327,7 @@ async def get_admin_summary(session: Session | None) -> dict[str, Any]:
     )
 
     maintenance: dict[str, bool] = {
-        name: is_service_in_maintenance(name)
+        name: is_service_in_maintenance(status_router.resolve_maintenance_key(name))
         for name in status_router.INTEGRATION_CLIENTS
     }
 
@@ -688,19 +688,16 @@ async def _execute_arr_blocklist_and_research(
     item_id: int | None = None,
     episode_ids: list[int] | None = None,
 ) -> dict[str, Any]:
-    """Delete secondary season-pack queue items, then blocklist & research primary."""
+    """Delete & blocklist queue item(s) together, then trigger replacement search once."""
     try:
         with scoped_request_deadline(ARR_BLOCKLIST_DEADLINE_SECONDS):
-            # Delete any secondary records sharing a season pack first, then blocklist & research once.
+            kwargs: dict[str, Any] = {
+                "item_id": item_id,
+                "episode_ids": episode_ids or None,
+            }
             if len(qids) > 1:
-                await client.delete_queue_items(
-                    qids[1:], remove_from_client=True, blocklist=True
-                )
-            res = await client.blocklist_and_research(
-                qids[0],
-                item_id=item_id,
-                episode_ids=episode_ids or None,
-            )
+                kwargs["queue_ids"] = qids
+            res = await client.blocklist_and_research(qids[0], **kwargs)
     except IntegrationError as exc:
         raise AdminOpsError(
             "upstream",
@@ -739,8 +736,8 @@ async def remediate_download(
 ) -> dict[str, Any]:
     """Remediate a stuck download via qBittorrent or Radarr/Sonarr.
 
-    Handles qBittorrent `IntegrationError` consistently and deletes any
-    secondary season-pack queue entries before calling `blocklist_and_research`
+    Handles qBittorrent `IntegrationError` consistently and deletes all
+    season-pack queue entries together inside `blocklist_and_research`
     on both the direct fast path and the queue-resolution path.
     """
     norm_action = (action or "").strip().lower()
