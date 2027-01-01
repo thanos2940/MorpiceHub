@@ -20,10 +20,8 @@ from typing import Any
 from app.config import settings
 from app.integrations.base import (
     TTL_LIVE,
-    CircuitBreakerOpenError,
     IntegrationError,
     ServiceClient,
-    ServiceMaintenanceError,
     async_ttl_cache,
     format_transport_error,
     get_active_deadline,
@@ -1014,7 +1012,7 @@ class QBittorrentClient(ServiceClient):
                         raise
             self._clear_torrent_caches()
             return True
-        except (ServiceMaintenanceError, CircuitBreakerOpenError):
+        except IntegrationError:
             raise
         except Exception as exc:  # noqa: BLE001
             log.warning(
@@ -1034,7 +1032,7 @@ class QBittorrentClient(ServiceClient):
             await self.request_qb("POST", "/api/v2/torrents/reannounce", data={"hashes": clean_hash})
             self._clear_torrent_caches()
             return True
-        except (ServiceMaintenanceError, CircuitBreakerOpenError):
+        except IntegrationError:
             raise
         except Exception as exc:  # noqa: BLE001
             log.warning(
