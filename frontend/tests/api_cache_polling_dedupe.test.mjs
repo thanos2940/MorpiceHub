@@ -976,6 +976,8 @@ describe("API cache payload deduplication and polling stability", () => {
         resetCounts();
         const first = await c.call();
         assert.equal(notifications, 1, `${c.path}: initial cold fetch notifies subscribers`);
+        assert.equal(setItemCalls, 0, `${c.path}: the write must wait for idle time`);
+        offlineStoreMod.flushPendingOfflineWrites();
         assert.ok(setItemCalls > 0, `${c.path}: initial cold fetch must persist offline snapshot`);
 
         // Reset counters and run 3 unchanged stale-window poll ticks.
@@ -1009,6 +1011,7 @@ describe("API cache payload deduplication and polling stability", () => {
       const updatedDl = await apiMod.api.downloads({ revalidate: "await" });
       assert.equal(updatedDl.downloads[0].progress, 88);
       assert.equal(dlNotifications, 1, "changed payload must notify subscribers");
+      offlineStoreMod.flushPendingOfflineWrites();
       assert.ok(setItemCalls > 0, "changed payload must update offline snapshot in localStorage");
       unsubDl();
 
@@ -1094,6 +1097,7 @@ describe("API cache payload deduplication and polling stability", () => {
       globalThis.fetch = async () => jsonResponse(reqBody);
       resetCounts();
       const fb1 = await apiMod.api.myRequests({ revalidate: "await" });
+      offlineStoreMod.flushPendingOfflineWrites();
       assert.ok(setItemCalls > 0, "json-only fallback initial fetch persists offline snapshot");
 
       now += 10_000;
