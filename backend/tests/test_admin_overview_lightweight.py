@@ -296,9 +296,9 @@ async def test_lightweight_stuck_counter_hashless_record_falls_back_to_active_ti
 
     summary = await get_admin_stuck_downloads_summary()
     assert summary == {"stuck_count": 1, "needs_owner_count": 1, "degraded": {}}
-    assert request_qb_mock.await_count == 3
+    assert request_qb_mock.await_count == 5
     queried_filters = {call.kwargs["params"]["filter"] for call in request_qb_mock.await_args_list}
-    assert queried_filters == {"downloading", "paused", "errored"}
+    assert queried_filters == {"downloading", "paused", "errored", "moving", "checking"}
 
 
 @pytest.mark.asyncio
@@ -335,9 +335,9 @@ async def test_lightweight_stuck_counter_qbittorrent_only_mode(monkeypatch):
 
     summary = await get_admin_stuck_downloads_summary()
     assert summary == {"stuck_count": 1, "needs_owner_count": 1, "degraded": {}}
-    assert request_qb_mock.await_count == 3
+    assert request_qb_mock.await_count == 5
     queried_filters = {call.kwargs["params"]["filter"] for call in request_qb_mock.await_args_list}
-    assert queried_filters == {"downloading", "paused", "errored"}
+    assert queried_filters == {"downloading", "paused", "errored", "moving", "checking"}
 
 
 @pytest.mark.asyncio
