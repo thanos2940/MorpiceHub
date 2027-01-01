@@ -1045,13 +1045,15 @@ export default function SubtitlesPage() {
   }, []);
 
   const handleClearSearch = useCallback(() => {
+    captureTrigger();
     searchInputRef.current?.setValue("");
     setHasQuery(false);
     setCommittedQuery("");
     closeSelectionRef.current();
     // Drop a link still waiting for the connection, or it would reopen later.
     if (hasTitleLinkRef.current) clearDeepLink();
-  }, [clearDeepLink]);
+    scheduleFocus(searchInputRef);
+  }, [captureTrigger, clearDeepLink, scheduleFocus]);
 
   const pickScope = useCallback((next: Scope) => {
     setScope(next);

@@ -83,6 +83,7 @@ import {
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { usePolling } from "../hooks/usePolling";
 import { useSnapshotSavedAt } from "../hooks/useSnapshotSavedAt";
+import { findNeighborCard, useTransitionFocus } from "../hooks/useTransitionFocus";
 import {
   resolveAdminError,
   resolvePlexLibrariesError,
@@ -1091,11 +1092,25 @@ export default function AdminPage() {
     [t, loadSummary, runEscalationAction, showToast, dismissToast],
   );
 
+  const escalationsRef = useRef<HTMLDivElement>(null);
+  const { captureTrigger, scheduleFocus } = useTransitionFocus();
   const handleUpdateEscalation = useCallback(
-    (id: number, status: string, reply: string): Promise<boolean> => {
-      return updateEscalation(id, status, reply);
+    async (
+      id: number,
+      status: string,
+      reply: string,
+      button: HTMLElement,
+    ): Promise<boolean> => {
+      const card = button.closest("article");
+      const neighbor = findNeighborCard(button);
+      const resolveButton = button.parentElement?.querySelector<HTMLElement>("button") ?? null;
+      const saved = await updateEscalation(id, status, reply);
+      captureTrigger(button);
+      // The filter may hide the card, and its buttons go once it is resolved.
+      scheduleFocus([button, resolveButton, card, neighbor, escalationsRef]);
+      return saved;
     },
-    [updateEscalation],
+    [captureTrigger, scheduleFocus, updateEscalation],
   );
 
   const handleRequestConfirm = useCallback((confirm: PendingAdminConfirm) => {
@@ -1689,7 +1704,7 @@ export default function AdminPage() {
                 />
               )}
               {tab === "escalations" ? (
-                <div className="space-y-4">
+                <div ref={escalationsRef} tabIndex={-1} className="space-y-4 outline-none">
                   <ScrollFadeStrip scrollClassName="pb-1">
                     {(
                       [
@@ -1990,7 +2005,12 @@ export const EscalationCard = memo(function EscalationCard({
   draftsRef: MutableRefObject<Record<number, string>>;
   saving: boolean;
   offlineGuard?: OfflineActionGuard;
-  onUpdateStatus: (id: number, status: string, reply: string) => Promise<boolean>;
+  onUpdateStatus: (
+    id: number,
+    status: string,
+    reply: string,
+    button: HTMLElement,
+  ) => Promise<boolean>;
 }) {
   const { t } = useTranslation();
   const [reply, setReply] = useState(() => draftsRef.current[item.id] ?? "");
@@ -2004,15 +2024,18 @@ export const EscalationCard = memo(function EscalationCard({
     }
   };
 
-  const handleStatusSubmit = async (status: "resolved" | "acknowledged") => {
-    const ok = await onUpdateStatus(item.id, status, reply);
+  const handleStatusSubmit = async (
+    status: "resolved" | "acknowledged",
+    button: HTMLElement,
+  ) => {
+    const ok = await onUpdateStatus(item.id, status, reply, button);
     if (ok) {
       setReply("");
     }
   };
 
   return (
-    <article className="rounded-card bg-surface p-4 sm:p-5">
+    <article tabIndex={-1} className="rounded-card bg-surface p-4 sm:p-5">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <p className="min-w-0 whitespace-normal break-words text-body font-semibold text-label">
@@ -2081,7 +2104,7 @@ export const EscalationCard = memo(function EscalationCard({
             <button
               type="button"
               {...guardedActionProps(offlineGuard, saving)}
-              onClick={() => void handleStatusSubmit("resolved")}
+              onClick={(event) => void handleStatusSubmit("resolved", event.currentTarget)}
               className="btn btn-sm btn-filled"
             >
               {saving ? (
@@ -2099,7 +2122,7 @@ export const EscalationCard = memo(function EscalationCard({
               <button
                 type="button"
                 {...guardedActionProps(offlineGuard, saving)}
-                onClick={() => void handleStatusSubmit("acknowledged")}
+                onClick={(event) => void handleStatusSubmit("acknowledged", event.currentTarget)}
                 className="btn btn-sm btn-gray"
               >
                 {t("admin.acknowledge")}

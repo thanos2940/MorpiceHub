@@ -12,6 +12,7 @@ import { Switch } from "../../components/Switch";
 import type { ToastData } from "../../components/Toast";
 import type { OfflineActionGuard } from "../../hooks/useOfflineActionGuard";
 import { usePerKeyBusy } from "./adminFormatters";
+import { useTransitionFocus } from "../../hooks/useTransitionFocus";
 import { useVisibilityCountdown } from "../../hooks/useVisibilityCountdown";
 import { resolveAdminError, resolveProbeError } from "../../utils/adminLocalization";
 import { formatIntegrationName } from "../../utils/maintenanceDegraded";
@@ -81,6 +82,7 @@ export default function IntegrationsTab({
     fn: () => Promise<void>,
   ) => runWithKey(service, () => runWithKey(`${action}:${service}`, fn));
   const actionSeqRef = useRef(0);
+  const { captureTrigger, scheduleFocus } = useTransitionFocus();
   const forceRefreshAbortRef = useRef<AbortController | null>(null);
   const coordinatorRef = useRef(integrationCoordinator);
   coordinatorRef.current = integrationCoordinator;
@@ -254,8 +256,10 @@ export default function IntegrationsTab({
     });
   };
 
-  const handleResetBreaker = async (service: string) => {
+  const handleResetBreaker = async (service: string, button: HTMLElement) => {
     if (forceRefreshingIntegrations) return;
+    // Reset disappears once the breaker closes; "Test now" and the row stay.
+    const fallbacks = [button.nextElementSibling as HTMLElement | null, button.closest("li")];
     await runRowAction(service, "reset", async () => {
       beginIntegrationAction();
       try {
@@ -302,6 +306,8 @@ export default function IntegrationsTab({
         endIntegrationAction();
       }
     });
+    captureTrigger(button);
+    scheduleFocus([button, ...fallbacks]);
   };
 
   const entries = Object.entries(integrations);
@@ -364,6 +370,7 @@ export default function IntegrationsTab({
           return (
             <li
               key={name}
+              tabIndex={-1}
               className={
                 state.configured
                   ? "flex flex-col gap-3 px-4 py-3.5"
@@ -456,7 +463,7 @@ export default function IntegrationsTab({
                         <button
                           type="button"
                           {...guardedActionProps(offlineGuard, rowLocked)}
-                          onClick={() => void handleResetBreaker(name)}
+                          onClick={(event) => void handleResetBreaker(name, event.currentTarget)}
                           className="btn btn-sm btn-tinted inline-flex items-center gap-1.5"
                         >
                           {isResetting ? (

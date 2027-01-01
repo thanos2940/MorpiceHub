@@ -14,6 +14,7 @@ import { useAuth } from "../auth";
 import { useOfflineActionGuard } from "../hooks/useOfflineActionGuard";
 import { usePolling } from "../hooks/usePolling";
 import { useSnapshotSavedAt } from "../hooks/useSnapshotSavedAt";
+import { useTransitionFocus } from "../hooks/useTransitionFocus";
 import { useUndoableDelete } from "../hooks/useUndoableDelete";
 import { UNDO_DELETE_DURATION_MS } from "../utils/undo";
 import { haptic } from "../utils/haptics";
@@ -1928,6 +1929,7 @@ export default function RequestsPage() {
   }, []);
 
   const searchInputRef = useRef<DebouncedSearchInputHandle>(null);
+  const { captureTrigger, scheduleFocus } = useTransitionFocus();
   // Only the newest search may write results. Without this a slower earlier
   // response could land last and replace the results for the query the user
   // is actually looking at.
@@ -2184,7 +2186,7 @@ export default function RequestsPage() {
   };
 
   const handleRescue = useCallback(
-    async (item: LeavingSoonItem) => {
+    async (item: LeavingSoonItem): Promise<boolean> => {
       const key = `${item.collection_id}:${item.media_server_id}`;
       setRescuingIds((prev) => ({ ...prev, [key]: true }));
       dismissToast();
@@ -2206,6 +2208,7 @@ export default function RequestsPage() {
           title: t("requests.rescuedTitle"),
           message: t("requests.rescuedToast", { title: item.title }),
         });
+        return true;
       } catch (err: unknown) {
         const { message, diagnostic } = resolveRequestMutationError(
           err,
@@ -2219,6 +2222,7 @@ export default function RequestsPage() {
           message,
           diagnostic,
         });
+        return false;
       } finally {
         setRescuingIds((prev) => ({ ...prev, [key]: false }));
       }
@@ -2273,6 +2277,7 @@ export default function RequestsPage() {
   }, []);
 
   const handleClearSearch = useCallback(() => {
+    captureTrigger();
     searchInputRef.current?.clear();
     searchSeqRef.current++;
     setHasQuery(false);
@@ -2282,7 +2287,8 @@ export default function RequestsPage() {
     setSearchError(false);
     setSearchMaintenance(false);
     setSearching(false);
-  }, []);
+    scheduleFocus(searchInputRef);
+  }, [captureTrigger, scheduleFocus]);
 
   // Discover search (debounced 350 ms in DebouncedSearchInput).
   const lastSearchNonceRef = useRef(searchNonce);

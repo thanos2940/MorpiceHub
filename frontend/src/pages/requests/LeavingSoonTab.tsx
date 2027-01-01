@@ -1,4 +1,4 @@
-import { memo, useId } from "react";
+import { memo, useCallback, useId, useRef } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { LeavingSoonItem } from "../../api";
@@ -14,6 +14,7 @@ import { Poster } from "../../components/Poster";
 import { ServiceStatusNotice, resolveStatusBanner } from "../../components/ServiceStatusNotice";
 import { LeavingSoonCardSkeleton } from "../../components/MediaSkeletons";
 import { SnapshotFreshnessNotice } from "../../components/SnapshotFreshnessNotice";
+import { findNeighborCard, useTransitionFocus } from "../../hooks/useTransitionFocus";
 
 export interface LeavingSoonTabProps {
   loading: boolean;
@@ -29,7 +30,8 @@ export interface LeavingSoonTabProps {
   offline?: boolean;
   snapshotSavedAt?: number | null;
   onRetry: () => void;
-  onRescue: (item: LeavingSoonItem) => void;
+  /** Resolves to whether the title was kept and left the list. */
+  onRescue: (item: LeavingSoonItem) => Promise<boolean>;
   onShowAll: () => void;
 }
 
@@ -42,7 +44,7 @@ const LeavingSoonCard = memo(function LeavingSoonCard({
   item: LeavingSoonItem;
   rescuing: boolean;
   offline?: boolean;
-  onRescue: (item: LeavingSoonItem) => void;
+  onRescue: (item: LeavingSoonItem, button: HTMLElement) => void;
 }) {
   const { t } = useTranslation();
   const offlineHintId = useId();
@@ -56,7 +58,10 @@ const LeavingSoonCard = memo(function LeavingSoonCard({
   const urgent = item.days_left <= 3;
 
   return (
-    <article className="flex flex-col rounded-card bg-surface p-4 transition-colors duration-200 hover:bg-surface-2">
+    <article
+      tabIndex={-1}
+      className="flex flex-col rounded-card bg-surface p-4 transition-colors duration-200 hover:bg-surface-2"
+    >
       <div className="flex gap-3.5">
         <Poster src={item.poster} alt={item.title} className="h-24 w-16 rounded-[10px]" />
 
@@ -94,7 +99,7 @@ const LeavingSoonCard = memo(function LeavingSoonCard({
             disabled={rescuing || offline}
             title={offlineHint}
             aria-describedby={offline ? offlineHintId : undefined}
-            onClick={() => void onRescue(item)}
+            onClick={(event) => onRescue(item, event.currentTarget)}
             className="btn btn-sm btn-filled gap-1.5"
           >
             {rescuing ? <Spinner className="h-4 w-4" /> : <HeartIcon className="h-4 w-4" />}
@@ -134,6 +139,18 @@ export default function LeavingSoonTab({
   onShowAll,
 }: LeavingSoonTabProps) {
   const { t } = useTranslation();
+  const showAllRef = useRef<HTMLButtonElement>(null);
+  const { captureTrigger, scheduleFocus } = useTransitionFocus();
+
+  const handleRescue = useCallback(
+    async (item: LeavingSoonItem, button: HTMLElement) => {
+      const neighbor = findNeighborCard(button);
+      const kept = await onRescue(item);
+      captureTrigger(button);
+      scheduleFocus(kept ? [neighbor, showAllRef] : button);
+    },
+    [captureTrigger, onRescue, scheduleFocus],
+  );
 
   if (loading && items.length === 0) {
     return <LeavingSoonCardSkeleton />;
@@ -193,7 +210,7 @@ export default function LeavingSoonTab({
                 item={item}
                 rescuing={Boolean(rescuingIds[key])}
                 offline={offline}
-                onRescue={onRescue}
+                onRescue={handleRescue}
               />
             );
           })}
@@ -210,6 +227,7 @@ export default function LeavingSoonTab({
         blurb={t("requests.leavingOfflineBlurb")}
         action={
           <button
+            ref={showAllRef}
             type="button"
             onClick={onShowAll}
             className="btn btn-gray"
@@ -232,7 +250,7 @@ export default function LeavingSoonTab({
         onRetry={onRetry}
         retrying={retrying}
         secondaryAction={
-          <button type="button" onClick={onShowAll} className="btn btn-plain">
+          <button ref={showAllRef} type="button" onClick={onShowAll} className="btn btn-plain">
             {t("requests.tabs.all")}
           </button>
         }
@@ -253,7 +271,7 @@ export default function LeavingSoonTab({
         onRetry={onRetry}
         retrying={retrying}
         secondaryAction={
-          <button type="button" onClick={onShowAll} className="btn btn-plain">
+          <button ref={showAllRef} type="button" onClick={onShowAll} className="btn btn-plain">
             {t("requests.tabs.all")}
           </button>
         }
@@ -268,6 +286,7 @@ export default function LeavingSoonTab({
       blurb={t("requests.leavingEmptyBlurb")}
       action={
         <button
+          ref={showAllRef}
           type="button"
           onClick={onShowAll}
           className="btn btn-gray"

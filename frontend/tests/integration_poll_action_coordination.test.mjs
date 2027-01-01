@@ -543,7 +543,7 @@ describe("Integration poll and operator action shared abort & generation coordin
         );
         assert.ok(resetBtn, "Reset breaker button must exist");
 
-        const resetPromise = resetBtn.props.onClick();
+        const resetPromise = resetBtn.props.onClick({ currentTarget: { nextElementSibling: null, closest: () => null } });
         const resetCall = fetchHarness.calls.filter((c) => c.method === "POST").at(-1);
         resetCall.resolve({
           ok: true,

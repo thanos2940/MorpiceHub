@@ -473,7 +473,7 @@ test("IntegrationsTab ticks open breaker countdown every second, stops at zero/c
   // Controls lock while Force Refresh is active and handlers guard against overlapping Force Refresh
   assert.match(
     src,
-    /const rowLocked = forceRefreshingIntegrations \|\| isBusy\(name\);[\s\S]*?\{\.\.\.guardedActionProps\(offlineGuard, rowLocked\)\}\s*onClick=\{\(\) => void handleResetBreaker\(name\)\}/,
+    /const rowLocked = forceRefreshingIntegrations \|\| isBusy\(name\);[\s\S]*?\{\.\.\.guardedActionProps\(offlineGuard, rowLocked\)\}\s*onClick=\{\(event\) => void handleResetBreaker\(name, event\.currentTarget\)\}/,
     "Reset Breaker must be disabled during Force Refresh",
   );
   assert.match(
