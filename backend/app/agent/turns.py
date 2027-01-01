@@ -78,7 +78,7 @@ class TurnManager:
         now = time.monotonic()
         expired = [
             tid
-            for tid, state in self._turns.items()
+            for tid, state in list(self._turns.items())
             if (state._loop is not None and state._loop.is_closed())
             or (
                 state.status != "running"
@@ -93,7 +93,7 @@ class TurnManager:
         finished = sorted(
             (
                 state
-                for state in self._turns.values()
+                for state in list(self._turns.values())
                 if state.user_id == user_id and state.status != "running"
             ),
             key=lambda s: s.finished_at or s.created_at,
@@ -113,6 +113,10 @@ class TurnManager:
         if state is None or state.user_id != user_id:
             return None
         return state
+
+    async def aget(self, turn_id: str, user_id: int) -> TurnState | None:
+        """Async event-loop lookup for a turn scoped to ``user_id``."""
+        return self.get(turn_id, user_id)
 
     def start_or_attach(
         self,
@@ -270,7 +274,7 @@ class TurnManager:
 
     def reset(self) -> None:
         """Clear all tracked turns (for test isolation)."""
-        for state in self._turns.values():
+        for state in list(self._turns.values()):
             if state.task is not None and not state.task.done():
                 state.task.cancel()
         self._turns.clear()

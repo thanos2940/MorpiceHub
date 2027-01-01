@@ -138,7 +138,51 @@ describe("aligned frontend timeouts and SSE streamChat watchdogs", () => {
     );
     assert.equal(apiMod.SUBTITLE_LOOKUP_TIMEOUT_MS, 70_000);
     assert.equal(apiMod.MULTI_HOP_MUTATION_TIMEOUT_MS, 45_000);
+    assert.equal(apiMod.MULTI_STEP_READ_TIMEOUT_MS, 25_000);
     assert.equal(apiMod.DEFAULT_TIMEOUT_MS, 15_000);
+    assert.equal(clock.activeTimers.size, 0, "all request timers must be cleared");
+  });
+
+  it("aligns multi-step read and mutation timeouts above their backend shared deadlines", async () => {
+    const clock = createFakeClock();
+    globalThis.fetch = async () =>
+      jsonResponse({
+        ok: true,
+        delivered: 1,
+        rating_key: "rk-1",
+        media_server_id: "42",
+        collection_id: 7,
+        issue: null,
+        items: [],
+      });
+
+    await apiMod.api.removeWatchlistItem("rk-1", "Dune");
+    await apiMod.api.rescueLeavingSoon({
+      media_server_id: "42",
+      collection_id: 7,
+      title: "Dune",
+    });
+    await apiMod.api.pushTest();
+    await apiMod.api.playbackCheckup({ force: true });
+    await apiMod.api.recentSubtitles({ force: true });
+    // Single-hop read retains 15s DEFAULT_TIMEOUT_MS.
+    await apiMod.api.me();
+
+    const observed = clock.scheduled.map((t) => t.ms);
+    assert.deepEqual(observed, [
+      apiMod.MULTI_HOP_MUTATION_TIMEOUT_MS,
+      apiMod.MULTI_HOP_MUTATION_TIMEOUT_MS,
+      apiMod.MULTI_HOP_MUTATION_TIMEOUT_MS,
+      apiMod.MULTI_STEP_READ_TIMEOUT_MS,
+      apiMod.MULTI_STEP_READ_TIMEOUT_MS,
+      apiMod.DEFAULT_TIMEOUT_MS,
+    ]);
+    // Ensure >= 5s transport headroom above backend deadlines:
+    // removeWatchlistItem (17s), rescueLeavingSoon (30s), pushTest (25s),
+    // playbackCheckup (18s), recentSubtitles (18s).
+    assert.ok(apiMod.MULTI_HOP_MUTATION_TIMEOUT_MS - 30_000 >= 5_000);
+    assert.ok(apiMod.MULTI_HOP_MUTATION_TIMEOUT_MS - 25_000 >= 5_000);
+    assert.ok(apiMod.MULTI_STEP_READ_TIMEOUT_MS - 18_000 >= 5_000);
     assert.equal(clock.activeTimers.size, 0, "all request timers must be cleared");
   });
 

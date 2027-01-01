@@ -121,20 +121,20 @@ export default function DeviceFrame({
             </div>
 
             {/* TV Bottom Chin */}
-            <div className="mt-1.5 flex items-center justify-between px-2">
-              <div className="flex items-center gap-2">
+            <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-2">
+              <div className="flex min-w-0 max-w-full items-center gap-2">
                 <span
                   aria-hidden="true"
-                  className="h-1.5 w-1.5 rounded-full bg-[#E5A00D] shadow-[0_0_6px_rgba(229,160,13,0.8)]"
+                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#E5A00D] shadow-[0_0_6px_rgba(229,160,13,0.8)]"
                 />
-                <span className="text-[10px] font-semibold tracking-wider text-[#8A9099] uppercase">
+                <span className="min-w-0 text-[10px] font-semibold uppercase leading-snug tracking-wider text-[#8A9099] [overflow-wrap:anywhere]">
                   {trimmedHighlightLabel || "Plex TV"}
                 </span>
               </div>
               <button
                 type="button"
                 onClick={() => setZoomed(true)}
-                className="hit-44 inline-flex items-center gap-1.5 rounded-full bg-white/[0.06] px-3 py-1 text-[11px] font-semibold text-[#C8CDD5] hover:bg-white/[0.12] transition-colors"
+                className="hit-44 ml-auto inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-white/[0.06] px-3 py-1 text-[11px] font-semibold text-[#C8CDD5] hover:bg-white/[0.12] transition-colors"
               >
                 <SearchIcon className="h-3 w-3 text-accent-text" />
                 <span>{lang === "el" ? "Μεγέθυνση" : "Expand"}</span>
@@ -252,16 +252,19 @@ export default function DeviceFrame({
               tabIndex={-1}
               className="relative z-10 flex max-h-[calc(100dvh-var(--safe-top)-var(--safe-bottom)-32px)] w-full max-w-2xl flex-col outline-none"
             >
-              <button
-                type="button"
-                onClick={() => setZoomed(false)}
-                className="absolute right-2 top-2 z-20 flex h-11 w-11 items-center justify-center rounded-full active:scale-90"
-                aria-label={lang === "el" ? "Κλείσιμο" : "Close"}
-              >
-                <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[#232629] text-white border border-white/20 shadow-2xl hover:bg-[#E5A00D] hover:text-[#181A1C] transition-colors">
-                  <XIcon className="h-4 w-4" />
-                </span>
-              </button>
+              {/* In flow, above the preview, so it never covers the zoomed screen. */}
+              <div className="mb-2 flex shrink-0 items-center justify-end">
+                <button
+                  type="button"
+                  onClick={() => setZoomed(false)}
+                  className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full active:scale-90"
+                  aria-label={lang === "el" ? "Κλείσιμο" : "Close"}
+                >
+                  <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[#232629] text-white border border-white/20 shadow-2xl hover:bg-[#E5A00D] hover:text-[#181A1C] transition-colors">
+                    <XIcon className="h-4 w-4" />
+                  </span>
+                </button>
+              </div>
               <div className="min-h-0 overflow-y-auto overscroll-contain rounded-2xl border border-white/15 bg-[#181A1C] shadow-2xl">
                 {renderScreenContent(true)}
               </div>

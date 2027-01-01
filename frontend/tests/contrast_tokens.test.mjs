@@ -472,18 +472,13 @@ test("all seven audited dark-theme surface stacks meet WCAG 2.1 AA across restin
     `expected Chat attached-stream caption over warm lobe >= 5.58, got ${chatCaptionWarm.toFixed(2)}`,
   );
 
-  // 3. .btn-plain active:bg-fill-2 and hover:opacity-80 on bg-surface for text-accent-text and text-label-2
+  // 3. .btn-plain active:bg-fill-2 and hover:bg-fill on bg-surface for text-accent-text and text-label-2
   const fill2OnSurface = composite(fill2, surface);
   const btnPlainAccentActive = contrastRatio(accentText, fill2OnSurface);
   const btnPlainLabel2Active = contrastRatio(composite(label2, fill2OnSurface), fill2OnSurface);
-  const btnPlainAccentHover = contrastRatio(
-    composite([...accentText.slice(0, 3), 0.8], surface),
-    surface,
-  );
-  const btnPlainLabel2Hover = contrastRatio(
-    composite([...label2.slice(0, 3), label2[3] * 0.8], surface),
-    surface,
-  );
+  const btnPlainHoverBg = composite(fill, surface);
+  const btnPlainAccentHover = contrastRatio(accentText, btnPlainHoverBg);
+  const btnPlainLabel2Hover = contrastRatio(composite(label2, btnPlainHoverBg), btnPlainHoverBg);
   assert.ok(
     btnPlainAccentActive >= 4.5 && Number(btnPlainAccentActive.toFixed(2)) >= 6.02,
     `expected .btn-plain text-accent-text active >= 6.02, got ${btnPlainAccentActive.toFixed(2)}`,
@@ -580,9 +575,10 @@ test("source assertions lock in all seven dark-theme contrast fixes and reject o
   assert.ok(btnPlainMatch, "Expected .btn-plain rule in index.css");
   assert.doesNotMatch(
     btnPlainMatch[1],
-    /\bactive:opacity-60\b/,
-    ".btn-plain must not use active:opacity-60",
+    /\b(?:hover|active):opacity-/,
+    ".btn-plain must not dim its text on hover or press",
   );
+  assert.match(btnPlainMatch[1], /\bhover:bg-fill(?!-)\b/);
   assert.match(btnPlainMatch[1], /\bactive:bg-fill-2\b/);
 
   const pwaSrc = fs.readFileSync(
@@ -650,12 +646,12 @@ test("Requests.tsx Remove from Watchlist button hover:text-danger-text meets WCA
     `expected Remove from Watchlist hover:text-danger-text on hovered card >= 4.96, got ${contrastHoveredCard.toFixed(2)}`,
   );
 
-  const requestsSrc = fs.readFileSync(path.join(frontendDir, "src/pages/Requests.tsx"), "utf8");
+  const requestsSrc = fs.readFileSync(path.join(frontendDir, "src/components/RequestRow.tsx"), "utf8");
   const removeBtnMatch =
     /aria-label=\{\`\$\{t\("requests\.removeFromWatchlist"\)\} — \$\{item\.title\}\`\}\s+className="([^"]+)"/.exec(
       requestsSrc,
     );
-  assert.ok(removeBtnMatch, "Expected Remove from Watchlist button in Requests.tsx");
+  assert.ok(removeBtnMatch, "Expected Remove from Watchlist button in RequestRow.tsx");
   assert.match(removeBtnMatch[1], /\bbtn-gray\b/);
   assert.match(removeBtnMatch[1], /\bhover:text-danger-text\b/);
   assert.doesNotMatch(
