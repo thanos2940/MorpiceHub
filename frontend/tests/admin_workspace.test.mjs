@@ -860,12 +860,12 @@ test("non-Streams Admin tabs and handlers never invoke api.adminOverview or load
   const prefetch = readSrc("prefetch.ts");
   const prefetchAdmin = readSrc("prefetchAdmin.ts");
 
-  // Only tab === "streams" may prefetch api.adminOverview; all other Admin tabs prefetch api.adminSummary.
   assert.doesNotMatch(
     prefetch,
     /api\.adminOverview/,
-    "prefetch.ts must not call api.adminOverview on /admin boot",
+    "prefetch.ts must not call api.adminOverview directly",
   );
+  // Only tab === "streams" may prefetch api.adminOverview; all other Admin tabs prefetch api.adminSummary.
   assert.match(
     prefetchAdmin,
     /function enqueueAdminTabDataTasks[^{]*\{\s*if \(tab === "streams"\) \{\s*tasks\.push\(\s*api\.adminOverview\(\)\.catch\(\(\) => undefined\),\s*api\.adminSessions\(\)\.catch\(\(\) => undefined\),\s*\);\s*return;\s*\}\s*tasks\.push\(api\.adminSummary\(\)\.catch/,
