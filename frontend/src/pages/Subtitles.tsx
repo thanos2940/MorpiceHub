@@ -1733,7 +1733,7 @@ export default function SubtitlesPage() {
                         onMouseEnter={offline ? undefined : prefetchSubtitlePicker}
                         onFocus={offline ? undefined : prefetchSubtitlePicker}
                         onClick={() => chooseFromUi(item)}
-                        className={`card-interactive group w-[calc(118px*var(--dt,1))] shrink-0 snap-start rounded-[14px] bg-surface p-2 text-left sm:w-[calc(132px*var(--dt,1))] ${
+                        className={`card-interactive group flex w-[calc(118px*var(--dt,1))] shrink-0 snap-start flex-col items-stretch justify-start rounded-[14px] bg-surface p-2 text-left sm:w-[calc(132px*var(--dt,1))] ${
                           offline ? "cursor-not-allowed opacity-50" : "active:scale-[0.97]"
                         }`}
                       >

@@ -57,7 +57,9 @@ export function ScrollFadeStrip({
     .filter(Boolean)
     .join(" ");
   const innerClasses = [
-    "flex gap-2 overflow-x-auto px-5 scrollbar-none sm:px-6 lg:px-8 -mt-1 pt-1 pb-1 scroll-px-10",
+    scrollClassName?.includes("scroll-px-")
+      ? "flex gap-2 overflow-x-auto px-5 scrollbar-none sm:px-6 lg:px-8 -mt-1 pt-1 pb-1"
+      : "flex gap-2 overflow-x-auto px-5 scrollbar-none sm:px-6 lg:px-8 -mt-1 pt-1 pb-1 scroll-px-10",
     scrollClassName,
   ]
     .filter(Boolean)
@@ -73,7 +75,11 @@ export function ScrollFadeStrip({
       >
         {children}
       </div>
-      <ScrollFadeOverlays left={scrollCue.left} right={scrollCue.right} />
+      <ScrollFadeOverlays
+        left={scrollCue.left}
+        right={scrollCue.right}
+        widthClassName="w-5 sm:w-6 lg:w-8"
+      />
     </div>
   );
 }
