@@ -39,6 +39,7 @@ from app.integrations.base import (
     log_integration_failure,
     record_maintenance,
     sanitize_error_message,
+    scoped_request_deadline,
 )
 from app.integrations.downloads import (
     get_filtered_download_telemetry,
@@ -346,6 +347,15 @@ async def leaving_soon(_: User = Depends(get_current_user)) -> dict[str, Any]:
     }
 
 
+# Shared deadline for POST /requests/leaving-soon/rescue (Maintainerr POST +
+# DELETE plus optional Plex metadata enrichment). Kept strictly below
+# frontend MULTI_HOP_MUTATION_TIMEOUT_MS (45s) with transport headroom.
+LEAVING_SOON_RESCUE_DEADLINE_SECONDS = 30.0
+# Short cap for the non-fatal Plex metadata lookup so a slow Plex server cannot
+# stall a completed Maintainerr rescue.
+LEAVING_SOON_RESCUE_METADATA_DEADLINE_SECONDS = 3.0
+
+
 @router.post("/leaving-soon/rescue")
 async def rescue_leaving_soon(
     payload: RescueRequest,
@@ -358,30 +368,32 @@ async def rescue_leaving_soon(
             error_code="cleanup_service_not_configured",
             detail="Cleanup protection is not configured on this server.",
         )
-    try:
-        res = await maintainerr.rescue_item(payload.media_server_id, payload.collection_id)
-    except IntegrationError as exc:
-        raise map_integration_error(
-            exc,
-            fallback_error_code="rescue_failed",
-            fallback_detail="Could not save this title right now.",
-            logger=log,
-            log_context=(
-                f"Maintainerr rescue failed for user {user.username} "
-                f"(media={payload.media_server_id}, collection={payload.collection_id})"
-            ),
-        ) from exc
-
-    resolved_title = (payload.title or "").strip() or None
-    resolved_media_type: str | None = None
-    if plex.configured and payload.media_server_id:
+    with scoped_request_deadline(LEAVING_SOON_RESCUE_DEADLINE_SECONDS):
         try:
-            meta = await plex.get_metadata(str(payload.media_server_id))
-            if isinstance(meta, dict):
-                resolved_title = resolved_title or meta.get("title")
-                resolved_media_type = meta.get("media_type")
-        except Exception:  # noqa: BLE001
-            pass
+            res = await maintainerr.rescue_item(payload.media_server_id, payload.collection_id)
+        except IntegrationError as exc:
+            raise map_integration_error(
+                exc,
+                fallback_error_code="rescue_failed",
+                fallback_detail="Could not save this title right now.",
+                logger=log,
+                log_context=(
+                    f"Maintainerr rescue failed for user {user.username} "
+                    f"(media={payload.media_server_id}, collection={payload.collection_id})"
+                ),
+            ) from exc
+
+        resolved_title = (payload.title or "").strip() or None
+        resolved_media_type: str | None = None
+        if plex.configured and payload.media_server_id:
+            try:
+                with scoped_request_deadline(LEAVING_SOON_RESCUE_METADATA_DEADLINE_SECONDS):
+                    meta = await plex.get_metadata(str(payload.media_server_id))
+                if isinstance(meta, dict):
+                    resolved_title = resolved_title or meta.get("title")
+                    resolved_media_type = meta.get("media_type")
+            except Exception:  # noqa: BLE001
+                pass
 
     mutation = SharedMutationAudit(
         user_id=user.id or 0,

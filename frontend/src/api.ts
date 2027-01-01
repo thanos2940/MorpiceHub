@@ -746,7 +746,9 @@ export function isAbortError(error: unknown): boolean {
 /** No API call should hang a spinner forever; the hub is on the LAN. */
 export const DEFAULT_TIMEOUT_MS = 15_000;
 const CONFIRM_DEFAULT_TIMEOUT_MS = 30_000;
-/** Multi-hop mutations chaining Plex Watchlist, Radarr/Sonarr, qBittorrent, or Pulsarr. */
+/** Multi-step reads chaining Tautulli history with downstream stream or library fan-out. */
+export const MULTI_STEP_READ_TIMEOUT_MS = 25_000;
+/** Multi-hop mutations chaining Plex Watchlist, Maintainerr, Radarr/Sonarr, qBittorrent, Pulsarr, or retried Web Push. */
 export const MULTI_HOP_MUTATION_TIMEOUT_MS = 45_000;
 /** Omnisub LOOKUP_TIMEOUT is 60s; allow 10s transport headroom so backend 503s surface cleanly. */
 export const SUBTITLE_LOOKUP_TIMEOUT_MS = 70_000;
@@ -2197,7 +2199,7 @@ export const api = {
     request<{ issue: PlaybackCheckupIssue | null }>(
       "/status/playback-checkup",
       undefined,
-      DEFAULT_TIMEOUT_MS,
+      MULTI_STEP_READ_TIMEOUT_MS,
       options,
     ),
   myEscalations: (options?: GetRequestOptions) =>
@@ -2409,6 +2411,7 @@ export const api = {
         body: JSON.stringify({ rating_key: ratingKey, title: title ?? null }),
         ...(options?.keepalive ? { keepalive: true } : {}),
       },
+      MULTI_HOP_MUTATION_TIMEOUT_MS,
     ),
   leavingSoon: (options?: GetRequestOptions) =>
     request<
@@ -2430,6 +2433,7 @@ export const api = {
     request<{ ok: boolean; media_server_id: string; collection_id: number }>(
       "/requests/leaving-soon/rescue",
       { method: "POST", body: JSON.stringify(payload) },
+      MULTI_HOP_MUTATION_TIMEOUT_MS,
     ),
   searchMedia: (
     query: string,
@@ -2530,7 +2534,7 @@ export const api = {
     request<{ items: SubtitleCandidate[] } & ServiceHealthMeta>(
       "/subtitles/recent",
       undefined,
-      DEFAULT_TIMEOUT_MS,
+      MULTI_STEP_READ_TIMEOUT_MS,
       options,
     ),
   /** Finished requests not yet looked at — the Subtitles tab badge. */
@@ -2725,7 +2729,12 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ endpoint }),
     }),
-  pushTest: () => request<{ delivered: number }>("/push/test", { method: "POST" }),
+  pushTest: () =>
+    request<{ delivered: number }>(
+      "/push/test",
+      { method: "POST" },
+      MULTI_HOP_MUTATION_TIMEOUT_MS,
+    ),
 };
 
 export interface AdminAttention {

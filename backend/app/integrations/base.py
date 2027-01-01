@@ -103,6 +103,14 @@ _request_deadline_var: contextvars.ContextVar[float | None] = contextvars.Contex
 )
 
 
+def effective_request_deadline(deadline: float | None = None) -> float | None:
+    """Return the tighter (earlier) of `deadline` and any active scoped deadline."""
+    ctx_deadline = _request_deadline_var.get()
+    if deadline is not None and ctx_deadline is not None:
+        return min(deadline, ctx_deadline)
+    return deadline if deadline is not None else ctx_deadline
+
+
 @contextmanager
 def scoped_request_deadline(seconds: float) -> Iterator[float]:
     """Scope a shared monotonic deadline in `_request_deadline_var`.
@@ -143,11 +151,6 @@ class _CookielessJar(http.cookiejar.CookieJar):
 
 _client: httpx.AsyncClient | None = None
 _client_lock = asyncio.Lock()
-
-# Ambient request deadline propagated across ServiceClient and qBittorrent calls.
-_request_deadline_var: contextvars.ContextVar[float | None] = contextvars.ContextVar(
-    "_request_deadline_var", default=None
-)
 
 
 def get_active_deadline() -> float | None:
@@ -999,11 +1002,7 @@ class ServiceClient:
         record_read_timeout_failure: bool = True,
         **kwargs,
     ) -> httpx.Response:
-        ambient_deadline = _request_deadline_var.get()
-        if ambient_deadline is not None:
-            deadline = (
-                ambient_deadline if deadline is None else min(deadline, ambient_deadline)
-            )
+        deadline = effective_request_deadline(deadline)
         if deadline is not None and deadline - time.monotonic() <= 0:
             raise httpx.TimeoutException("request deadline exceeded")
 
@@ -1088,11 +1087,7 @@ class ServiceClient:
         merged = {**self._headers(), **(headers or {})}
         body = json if json is not None else json_body
 
-        ctx_deadline = _request_deadline_var.get()
-        if deadline is not None and ctx_deadline is not None:
-            effective_deadline: float | None = min(deadline, ctx_deadline)
-        else:
-            effective_deadline = deadline if deadline is not None else ctx_deadline
+        effective_deadline = effective_request_deadline(deadline)
 
         try:
             response = await self._send(
