@@ -175,9 +175,11 @@ async def test_get_my_requests_unlinked_plex_watchlist_fallback(db: Session, mon
 
     res = await get_my_requests(ctx)
     assert res["requests"] == []
-    assert len(res["watchlist"]) == 15
+    assert len(res["watchlist"]) == 8
     assert res["watchlist_total"] == 16
+    assert res["watchlist_truncated"] is True
     assert res["_widgets"][0]["kind"] == "quota_watchlist"
+    assert len(res["_widgets"][0]["items"]) == 16
     assert "not yet linked" in res["note"]
 
 
@@ -305,9 +307,11 @@ async def test_get_my_requests_linked_requests_error_falls_back_to_plex_watchlis
 
     res = await get_my_requests(ctx)
     assert res["requests"] == []
-    assert len(res["watchlist"]) == 15
+    assert len(res["watchlist"]) == 8
     assert res["watchlist_total"] == 16
+    assert res["watchlist_truncated"] is True
     assert res["_widgets"][0]["kind"] == "quota_watchlist"
+    assert len(res["_widgets"][0]["items"]) == 16
     if limit_ok:
         assert res["_widgets"][0]["movie_quota"]["used"] == 1
     else:
