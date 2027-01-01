@@ -116,7 +116,13 @@ function ChunkErrorOverlayDialog({
   if (typeof document === "undefined") return null;
 
   return createPortal(
-    <div className="pointer-events-none fixed inset-x-0 bottom-0 z-[75] flex justify-center px-4 pb-[calc(max(var(--tabbar-space),var(--safe-bottom))_+_16px)] pt-4">
+    <div className="fixed inset-0 z-[75] flex items-end justify-center px-4 pb-[calc(max(var(--tabbar-space),var(--safe-bottom))_+_16px)] pt-4">
+      {/* #root is inert behind this card, so dim it rather than leave it looking usable. */}
+      <div
+        aria-hidden="true"
+        className="absolute inset-0 animate-fade-in bg-black/55"
+        onClick={onDismiss}
+      />
       <div
         ref={panelRef}
         role="alertdialog"
@@ -124,7 +130,7 @@ function ChunkErrorOverlayDialog({
         aria-labelledby={titleId}
         aria-describedby={descId}
         tabIndex={-1}
-        className="material-thick pointer-events-auto w-full max-w-md rounded-card p-4 shadow-[0_16px_40px_-12px_rgb(0_0_0/0.75)] ring-1 ring-inset ring-white/[0.1] outline-none"
+        className="material-thick relative w-full max-w-md rounded-card p-4 shadow-[0_16px_40px_-12px_rgb(0_0_0/0.75)] ring-1 ring-inset ring-white/[0.1] outline-none"
       >
         <div className="flex items-start gap-3">
           <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
@@ -280,18 +286,18 @@ export class ChunkErrorBoundary extends Component<
 
     if (variant === "compact") {
       return (
-        <div className="flex items-center justify-between gap-3 rounded-card bg-warning/[0.1] px-4 py-3 ring-1 ring-inset ring-warning/25">
+        <div className="flex flex-col items-stretch gap-3 rounded-card bg-warning/[0.1] px-4 py-3 ring-1 ring-inset ring-warning/25 sm:flex-row sm:items-center sm:justify-between">
           <div
             role="alert"
-            className="flex min-w-0 items-center gap-2.5 text-subhead text-label"
+            className="flex min-w-0 items-start gap-2.5 text-subhead text-label sm:items-center"
           >
-            <AlertIcon className="h-5 w-5 shrink-0 text-warning" />
+            <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning sm:mt-0" />
             <span className="min-w-0 break-words">{resolvedMessage}</span>
           </div>
           <button
             type="button"
             onClick={this.handleRetry}
-            className="btn btn-sm btn-gray shrink-0"
+            className="btn btn-sm btn-gray w-full shrink-0 min-h-[44px] sm:min-h-[34px] sm:w-auto"
           >
             {resolvedRetry}
           </button>

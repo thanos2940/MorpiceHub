@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import sys
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -151,6 +152,199 @@ def test_search_media(client: TestClient, linked_viewer: User, stub_plex_discove
     assert len(candidates) == 1
     assert candidates[0]["title"] == "Dune: Part Two"
     assert candidates[0]["rating_key"] == "rk-dune-2"
+    assert candidates[0]["existing_status"] is None
+    assert candidates[0]["held_reason"] is None
+    assert candidates[0]["available_on_server"] is False
+
+
+def test_search_media_enriches_server_availability_history_and_held_state(
+    client: TestClient,
+    linked_viewer: User,
+    db: Session,
+    monkeypatch,
+):
+    from app.integrations.pulsarr import pulsarr
+
+    linked_viewer.pulsarr_user_id = "pulsarr-u-1"
+    db.add(linked_viewer)
+    # Create 55 historical requests so the oldest one is beyond page 1 (limit=50)
+    for i in range(55):
+        db.add(
+            RequestAudit(
+                user_id=linked_viewer.id,
+                media_type="movie",
+                title=f"Older Movie {i}",
+                external_id=f"rk-older-{i}",
+                backend="pulsarr",
+                result="submitted",
+                detail=json.dumps({"year": 2020}),
+            )
+        )
+    # Add a cancelled audit that must NOT show as existing_status
+    db.add(
+        RequestAudit(
+            user_id=linked_viewer.id,
+            media_type="movie",
+            title="Cancelled Dune",
+            external_id="rk-cancelled-dune",
+            backend="pulsarr",
+            result="cancelled",
+            detail=json.dumps({"year": 2021}),
+        )
+    )
+    db.commit()
+
+    async def fake_search(query, user_token=None, *, media_type=None, limit=10):
+        return [
+            {
+                "title": "Dune: Part Two",
+                "year": 2024,
+                "media_type": "movie",
+                "rating_key": "rk-dune-2",
+                "guid": "plex://movie/dune2",
+                "summary": "On Plex",
+                "thumb": None,
+            },
+            {
+                "title": "Dune: Prophecy",
+                "year": 2024,
+                "media_type": "show",
+                "rating_key": "rk-dune-prophecy",
+                "guid": "plex://show/prophecy",
+                "summary": "Held by quota",
+                "thumb": None,
+            },
+            {
+                "title": "Older Movie 0",
+                "year": 2020,
+                "media_type": "movie",
+                "rating_key": "rk-older-0",
+                "guid": "plex://movie/older0",
+                "summary": "Beyond page 1",
+                "thumb": None,
+            },
+            {
+                "title": "Cancelled Dune",
+                "year": 2021,
+                "media_type": "movie",
+                "rating_key": "rk-cancelled-dune",
+                "guid": "plex://movie/cancelled",
+                "summary": "Cancelled",
+                "thumb": None,
+            },
+        ]
+
+    async def fake_radarr_movies():
+        return [{"title": "Dune: Part Two", "year": 2024, "hasFile": True, "monitored": True}]
+
+    async def fake_pulsarr_limit(pid):
+        return {
+            "movie": {"used": 1, "limit": 5, "exceeded": False},
+            "show": {"used": 3, "limit": 3, "exceeded": True},
+            "any_exceeded": True,
+            "pending_items": [
+                {
+                    "title": "Dune: Prophecy",
+                    "year": 2024,
+                    "media_type": "show",
+                    "rating_key": "rk-dune-prophecy",
+                    "status": "quota_exceeded",
+                }
+            ],
+            "watchlist_items": [],
+        }
+
+    monkeypatch.setattr(plex_discover, "search", fake_search)
+    monkeypatch.setattr(radarr, "_configured_override", True, raising=False)
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_library_movies", fake_radarr_movies)
+    monkeypatch.setattr(type(pulsarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", fake_pulsarr_limit)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post("/api/requests/search", json={"query": "Dune"})
+    assert resp.status_code == 200
+    data = resp.json()
+    by_rk = {c["rating_key"]: c for c in data["candidates"]}
+
+    assert by_rk["rk-dune-2"]["available_on_server"] is True
+    assert by_rk["rk-dune-2"]["existing_status"] == "completed"
+    assert by_rk["rk-dune-2"]["held_reason"] is None
+
+    assert by_rk["rk-dune-prophecy"]["available_on_server"] is False
+    assert by_rk["rk-dune-prophecy"]["existing_status"] == "held"
+    assert by_rk["rk-dune-prophecy"]["held_reason"] == "quota_exceeded"
+
+    assert by_rk["rk-older-0"]["available_on_server"] is False
+    assert by_rk["rk-older-0"]["existing_status"] == "queued"
+    assert by_rk["rk-older-0"]["held_reason"] is None
+
+    assert by_rk["rk-cancelled-dune"]["available_on_server"] is False
+    assert by_rk["rk-cancelled-dune"]["existing_status"] is None
+    assert by_rk["rk-cancelled-dune"]["held_reason"] is None
+
+
+def test_search_media_degrades_gracefully_when_enrichment_fails_or_in_maintenance(
+    client: TestClient,
+    linked_viewer: User,
+    db: Session,
+    stub_plex_discover,
+    monkeypatch,
+):
+    from app.integrations.pulsarr import pulsarr
+
+    linked_viewer.pulsarr_user_id = "pulsarr-u-2"
+    db.add(linked_viewer)
+    db.commit()
+
+    async def failing_radarr_movies():
+        raise IntegrationError("radarr", "Radarr offline")
+
+    async def maintenance_pulsarr_limit(pid):
+        raise ServiceMaintenanceError("pulsarr")
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "get_library_movies", failing_radarr_movies)
+    monkeypatch.setattr(type(pulsarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(pulsarr, "get_user_limit_summary", maintenance_pulsarr_limit)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp = client.post("/api/requests/search", json={"query": "Dune", "media_type": "movie"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert len(data["candidates"]) == 1
+    assert data["candidates"][0]["title"] == "Dune: Part Two"
+    assert "radarr" in data["degraded"]
+    assert "pulsarr" in data["maintenance"]
+
+
+async def test_search_enrichment_shares_one_budget_when_plex_hangs(
+    linked_viewer: User, monkeypatch
+):
+    from app.routers import requests as requests_router
+
+    async def hang(*args, **kwargs):
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(type(plex), "configured", property(lambda self: True))
+    monkeypatch.setattr(requests_router, "warm_plex_lookups", hang)
+    monkeypatch.setattr(requests_router, "is_media_complete_on_server", hang)
+    monkeypatch.setattr(requests_router, "_SEARCH_ENRICH_BUDGET_S", 0.3)
+
+    degraded: dict[str, str] = {}
+    raw = [
+        {"title": f"Movie {i}", "year": 2024, "media_type": "movie", "rating_key": f"rk-{i}"}
+        for i in range(10)
+    ]
+    started = time.monotonic()
+    enriched = await requests_router._enrich_search_candidates(
+        raw, user=linked_viewer, degraded=degraded, maintenance=[]
+    )
+    # Per-call timeouts alone would take 11 x 3.5s here.
+    assert time.monotonic() - started < 3.0
+    assert len(enriched) == 10
+    assert all(c["available_on_server"] is False for c in enriched)
+    assert "plex" in degraded
 
 
 def test_create_request(client: TestClient, linked_viewer: User, db: Session, stub_plex_discover):
@@ -5600,6 +5794,216 @@ def test_cancel_dl_and_dl_synth_admin_ownership_scoping(
     assert resp_own.json()["ok"] is True
     assert deleted_ids == [741]
     assert removed_watchlist_calls == [("rk-admin-interstellar", "owner-plex-token")]
+
+
+def test_cancel_dl_request_sonarr_forbidden_and_multi_record_deletion(
+    client: TestClient, linked_viewer: User, other_user: User, db: Session, monkeypatch
+):
+    """Sonarr dl-<hash> enforces 403 cancel_forbidden for non-owners and deletes all matching records for the owner."""
+    monkeypatch.setattr(radarr, "base_url", None)
+    monkeypatch.setattr(radarr, "api_key", None)
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr-test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "test-key")
+
+    async def fake_sonarr_queue():
+        return [
+            {
+                "id": 201,
+                "downloadId": "SONARRHASH1",
+                "title": "Severance S02E01",
+                "series": {"id": 10, "title": "Severance", "tags": [77]},
+            },
+            {
+                "id": 202,
+                "downloadId": "sonarrhash1",
+                "title": "Severance S02E02",
+                "series": {"id": 10, "title": "Severance", "tags": [77]},
+            },
+        ]
+
+    async def fake_sonarr_tags(username: str):
+        return {77} if username == linked_viewer.username.lower() else {88}
+
+    deleted_queue_ids: list[int] = []
+
+    async def fake_delete_queue_item(client_arg, queue_id, record):
+        assert client_arg is sonarr
+        deleted_queue_ids.append(queue_id)
+        return True
+
+    async def empty_watchlist(_token: str, *, limit: int = 50):
+        return []
+
+    monkeypatch.setattr(sonarr, "get_queue", fake_sonarr_queue)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_sonarr_tags)
+    monkeypatch.setattr("app.routers.requests._delete_arr_queue_item", fake_delete_queue_item)
+    monkeypatch.setattr(plex_discover, "get_watchlist", empty_watchlist)
+
+    audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="show",
+        title="Severance",
+        external_id="rk-sev-s2",
+        backend="pulsarr",
+        result="submitted",
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(audit)
+
+    # Non-owner gets 403 cancel_forbidden and nothing is deleted
+    client.cookies.set(COOKIE_NAME, issue_session(other_user.id))
+    resp_forbidden = client.post("/api/requests/dl-sonarrhash1/cancel")
+    assert resp_forbidden.status_code == 403
+    assert resp_forbidden.json()["error_code"] == "cancel_forbidden"
+    assert deleted_queue_ids == []
+
+    # Owner deletes all queue records sharing the downloadId and cancels matching audit
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    resp_ok = client.post("/api/requests/dl-sonarrhash1/cancel")
+    assert resp_ok.status_code == 200
+    assert resp_ok.json()["ok"] is True
+    assert deleted_queue_ids == [201, 202]
+
+    db.refresh(audit)
+    assert audit.result == "cancelled"
+
+
+def test_cancel_dl_request_radarr_error_falls_back_to_sonarr(
+    client: TestClient, linked_viewer: User, monkeypatch, caplog
+):
+    """When Radarr queue lookup fails, dl-<hash> still cancels a matching Sonarr record and logs a warning."""
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "test-key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr-test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "test-key")
+
+    async def failing_radarr_queue():
+        raise RuntimeError("radarr offline")
+
+    async def fake_tags(_username: str):
+        return {15}
+
+    async def fake_sonarr_queue():
+        return [
+            {
+                "id": 401,
+                "downloadId": "fallback-hash",
+                "title": "Andor",
+                "series": {"id": 9, "title": "Andor", "tags": [15]},
+            }
+        ]
+
+    deleted_queue_ids: list[int] = []
+
+    async def fake_delete_queue_item(client_arg, queue_id, record):
+        assert client_arg is sonarr
+        deleted_queue_ids.append(queue_id)
+        return True
+
+    async def empty_watchlist(_token: str, *, limit: int = 50):
+        return []
+
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_tags)
+    monkeypatch.setattr(radarr, "get_queue", failing_radarr_queue)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_tags)
+    monkeypatch.setattr(sonarr, "get_queue", fake_sonarr_queue)
+    monkeypatch.setattr("app.routers.requests._delete_arr_queue_item", fake_delete_queue_item)
+    monkeypatch.setattr(plex_discover, "get_watchlist", empty_watchlist)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    with caplog.at_level(logging.WARNING, logger="app.routers.requests"):
+        resp = client.post("/api/requests/dl-fallback-hash/cancel")
+
+    assert resp.status_code == 200
+    assert resp.json()["ok"] is True
+    assert deleted_queue_ids == [401]
+    assert any(
+        "Failed to cancel Radarr queue item for hash fallback-hash: radarr offline" in rec.message
+        for rec in caplog.records
+    )
+
+
+def test_cancel_audit_logs_warnings_when_queue_scan_and_item_delete_fail(
+    client: TestClient, linked_viewer: User, db: Session, stub_plex_discover, monkeypatch, caplog
+):
+    """Queue inspection and per-item deletion failures log warnings without aborting cancellations."""
+    monkeypatch.setattr(radarr, "base_url", "http://radarr-test:7878")
+    monkeypatch.setattr(radarr, "api_key", "test-key")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr-test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "test-key")
+
+    async def failing_radarr_queue():
+        raise RuntimeError("radarr scan error")
+
+    async def fake_tags(_username: str):
+        return {22}
+
+    async def fake_sonarr_queue():
+        return [
+            {"id": 601, "series": {"title": "Fallout", "tags": [22]}},
+            {"id": 602, "series": {"title": "Fallout", "tags": [22]}},
+        ]
+
+    deleted_queue_ids: list[int] = []
+
+    async def partially_failing_delete(client_arg, queue_id, record):
+        assert client_arg is sonarr
+        if queue_id == 601:
+            raise RuntimeError("sonarr delete error")
+        deleted_queue_ids.append(queue_id)
+        return True
+
+    async def not_complete(**_kwargs):
+        return False
+
+    monkeypatch.setattr(radarr, "get_user_tag_ids", fake_tags)
+    monkeypatch.setattr(radarr, "get_queue", failing_radarr_queue)
+    monkeypatch.setattr(sonarr, "get_user_tag_ids", fake_tags)
+    monkeypatch.setattr(sonarr, "get_queue", fake_sonarr_queue)
+    monkeypatch.setattr("app.routers.requests._delete_arr_queue_item", partially_failing_delete)
+    monkeypatch.setattr("app.routers.requests.is_media_complete_on_server", not_complete)
+
+    movie_audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="movie",
+        title="Arrival",
+        external_id="rk-arrival",
+        backend="pulsarr",
+        result="submitted",
+    )
+    show_audit = RequestAudit(
+        user_id=linked_viewer.id,
+        media_type="show",
+        title="Fallout",
+        external_id="rk-fallout",
+        backend="pulsarr",
+        result="submitted",
+    )
+    db.add(movie_audit)
+    db.add(show_audit)
+    db.commit()
+    db.refresh(movie_audit)
+    db.refresh(show_audit)
+
+    client.cookies.set(COOKIE_NAME, issue_session(linked_viewer.id))
+    with caplog.at_level(logging.WARNING, logger="app.routers.requests"):
+        resp_movie = client.post(f"/api/requests/{movie_audit.id}/cancel")
+        resp_show = client.post(f"/api/requests/{show_audit.id}/cancel")
+
+    assert resp_movie.status_code == 200
+    assert resp_movie.json()["ok"] is True
+    assert resp_show.status_code == 200
+    assert resp_show.json()["ok"] is True
+    assert deleted_queue_ids == [602]
+
+    db.refresh(movie_audit)
+    db.refresh(show_audit)
+    assert movie_audit.result == "cancelled"
+    assert show_audit.result == "cancelled"
+    assert any("Could not inspect Radarr queue: radarr scan error" in rec.message for rec in caplog.records)
+    assert any("sonarr delete error" in rec.message for rec in caplog.records)
+
 
 
 

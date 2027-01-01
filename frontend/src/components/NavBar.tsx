@@ -3,6 +3,8 @@ import { memo, useEffect, useRef, useState, type ReactNode, type Ref, type RefOb
 import { useSwipeBack } from "../hooks/useSwipeBack";
 import { ChevronLeft } from "./Icons";
 
+const TITLE_MAX = "max-w-[60%] sm:group-has-[[data-nav-wide]]/nav:max-w-[44%]";
+
 /**
  * The iOS navigation bar.
  *
@@ -15,6 +17,11 @@ import { ChevronLeft } from "./Icons";
  * The bar is `sticky`, so it works inside any scrolling ancestor — the app's
  * `<main>` or a signed-out page's own scroller — and it pads itself by the
  * status-bar inset, which is what the installed app was missing.
+ *
+ * The title stays centred while each side fits in its half of what the title
+ * leaves. A trailing group too wide for that marks itself `data-nav-wide`,
+ * which gives the title less of the row, and drops what it can on phones and
+ * once `data-scrolled` is true (`group/nav`), when the title needs the room.
  *
  * `back` renders the back button *and* gives the page the iOS swipe-from-the-
  * left-edge gesture (installed iOS app only; see useSwipeBack), so the two
@@ -122,7 +129,7 @@ export const NavBar = memo(function NavBar({
       <header
         ref={barRef}
         data-scrolled={isScrolled}
-        className="nav-bar sticky top-0 z-30 shrink-0 pt-nav-safe"
+        className="nav-bar group/nav sticky top-0 z-30 shrink-0 pt-nav-safe"
       >
         <div className="pt-2">
           <div
@@ -156,14 +163,16 @@ export const NavBar = memo(function NavBar({
                 // label is not squeezed by a title nobody can see yet.
                 className={`min-w-0 shrink truncate text-center text-body font-semibold text-label transition-[opacity,transform] duration-300 ease-smooth ${
                   showInlineTitle
-                    ? "max-w-[60%] translate-y-0 opacity-100"
+                    ? `${TITLE_MAX} translate-y-0 opacity-100`
                     : "max-w-0 translate-y-1 opacity-0"
                 }`}
               >
                 {title}
               </p>
             ) : (
-              <h1 className="min-w-0 max-w-[60%] shrink truncate text-center text-body font-semibold text-label">
+              <h1
+                className={`min-w-0 shrink truncate text-center text-body font-semibold text-label ${TITLE_MAX}`}
+              >
                 {title}
               </h1>
             )}

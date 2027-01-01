@@ -28,6 +28,7 @@ from app.integrations.base import (
     ServiceClient,
     ServiceMaintenanceError,
     async_ttl_cache,
+    effective_request_deadline,
 )
 from app.redaction import redact_secrets
 
@@ -334,6 +335,11 @@ class TautulliClient(ServiceClient):
     def configured(self) -> bool:
         return bool(self.base_url and self.api_key)
 
+    def reset_recovery_state(self) -> None:
+        """Reset circuit breaker and negative root-discovery cache before recovery probes."""
+        super().reset_recovery_state()
+        self._failed_root_lookups.clear()
+
     def _is_root_discovery_negatively_cached(self, base_url: str) -> bool:
         failed_at = self._failed_root_lookups.get(base_url)
         if failed_at is None:
@@ -512,7 +518,7 @@ class TautulliClient(ServiceClient):
         """Call a Tautulli API v2 command and unwrap its envelope."""
         query_params = {"apikey": self.api_key, "cmd": cmd, **params}
         failed_base_url = self.base_url
-        deadline = time.monotonic() + COMMAND_DEADLINE_SECONDS
+        deadline = effective_request_deadline(time.monotonic() + COMMAND_DEADLINE_SECONDS)
         try:
             payload = await self.get("/api/v2", params=query_params, deadline=deadline)
         except IntegrationError as exc:

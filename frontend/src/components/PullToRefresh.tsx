@@ -29,6 +29,18 @@ export interface AttachPullToRefreshOptions {
   getArrow: () => HTMLSpanElement | null;
   onRefresh: () => Promise<unknown>;
   setPhase: (phase: PullPhase) => void;
+  /** Called as a touch that could become a pull begins. */
+  onPullStart?: () => void;
+}
+
+/**
+ * Where the indicator sits: just under the page's bar. A status banner pushes
+ * the scroller down and takes over the status-bar inset, so the scroller's own
+ * top already includes both; without one the scroller starts at the screen's
+ * edge and the inset is the page bar's.
+ */
+export function pullIndicatorTop(scrollerTop: number): string {
+  return `calc(max(var(--safe-top), ${Math.max(0, Math.round(scrollerTop))}px) + 58px)`;
 }
 
 export function attachPullToRefresh({
@@ -37,6 +49,7 @@ export function attachPullToRefresh({
   getArrow,
   onRefresh,
   setPhase,
+  onPullStart,
 }: AttachPullToRefreshOptions): () => void {
   let startX: number | null = null;
   let startY: number | null = null;
@@ -101,6 +114,7 @@ export function attachPullToRefresh({
     startY = touch.clientY;
     axis = "pending";
     armed = false;
+    onPullStart?.();
   };
 
   const onMove = (event: TouchEvent) => {
@@ -208,19 +222,32 @@ export function PullToRefresh({ onRefresh }: { onRefresh: () => Promise<unknown>
   const onRefreshRef = useRef(onRefresh);
   onRefreshRef.current = onRefresh;
   const [phase, setPhase] = useState<PullPhase>("idle");
+  const [top, setTop] = useState(() => pullIndicatorTop(0));
 
   useEffect(() => {
     if (!isTouchDevice()) return;
     const scroller = anchorRef.current?.closest<HTMLElement>(".overflow-y-auto");
     if (!scroller) return;
 
-    return attachPullToRefresh({
+    const place = () => setTop(pullIndicatorTop(scroller.getBoundingClientRect().top));
+    place();
+    // A banner arriving, wrapping or leaving resizes the scroller, including
+    // while a refresh is showing.
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(place);
+    observer?.observe(scroller);
+
+    const detach = attachPullToRefresh({
       scroller,
       getIndicator: () => indicatorRef.current,
       getArrow: () => arrowRef.current,
       onRefresh: () => onRefreshRef.current(),
       setPhase,
+      onPullStart: place,
     });
+    return () => {
+      observer?.disconnect();
+      detach();
+    };
   }, []);
 
   const refreshing = phase === "refreshing";
@@ -241,7 +268,7 @@ export function PullToRefresh({ onRefresh }: { onRefresh: () => Promise<unknown>
             aria-live="polite"
             aria-atomic="true"
             className="pointer-events-none fixed inset-x-0 z-50 flex justify-center"
-            style={{ top: "calc(var(--safe-top) + 58px)" }}
+            style={{ top }}
           >
             <span className="sr-only">{statusText}</span>
             <div

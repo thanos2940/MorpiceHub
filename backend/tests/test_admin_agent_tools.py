@@ -398,15 +398,27 @@ async def test_prepare_admin_review_pulsarr_approval_guards_and_paths(
     assert prep_reject["confirmation"]["title"] == "The Bear"
     assert prep_reject["confirmation"]["requester"] == "7"
 
-    # Lookup raises IntegrationError -> still prepares fallback title
+    # Missing approval ID -> fails closed without fabricating a confirmation card
+    prep_missing = await prepare_admin_review_pulsarr_approval(
+        ToolContext(user=owner, session=db), "99999", "approve"
+    )
+    assert "confirmation" not in prep_missing
+    assert prep_missing["ok"] is False
+    assert prep_missing["retryable"] is False
+    assert "99999" in prep_missing["error"]
+
+    # Lookup raises IntegrationError -> fails closed without fabricating a confirmation card
     async def fail_lookup():
         raise IntegrationError("pulsarr", "timeout")
 
     monkeypatch.setattr(handlers.pulsarr, "get_all_pending_approvals", fail_lookup)
-    prep_fallback = await prepare_admin_review_pulsarr_approval(
+    prep_failed = await prepare_admin_review_pulsarr_approval(
         ToolContext(user=owner, session=db), "77", "approve"
     )
-    assert prep_fallback["confirmation"]["title"] == "Request #77"
+    assert "confirmation" not in prep_failed
+    assert prep_failed["ok"] is False
+    assert prep_failed["retryable"] is True
+    assert "error" in prep_failed
 
 
 @pytest.mark.asyncio
@@ -773,15 +785,18 @@ async def test_execute_admin_fix_stuck_download_torrent_and_arr_paths(
     )["ok"] is False
 
     monkeypatch.setattr(type(handlers.sonarr), "configured", property(lambda self: True))
-    deleted_extras = []
+    seen_queue_ids: list[list[int] | None] = []
 
-    async def fake_delete_queue(qid, *, remove_from_client=True, blocklist=True):
-        deleted_extras.append((qid, remove_from_client, blocklist))
+    async def fake_blocklist(qid, *, queue_ids=None, item_id=None, episode_ids=None):
+        seen_queue_ids.append(queue_ids)
+        return {
+            "ok": True,
+            "queue_id": qid,
+            "queue_ids": queue_ids,
+            "item_id": item_id,
+            "episode_ids": episode_ids,
+        }
 
-    async def fake_blocklist(qid, *, item_id=None, episode_ids=None):
-        return {"ok": True, "queue_id": qid, "item_id": item_id, "episode_ids": episode_ids}
-
-    monkeypatch.setattr(handlers.sonarr, "delete_queue_item", fake_delete_queue)
     monkeypatch.setattr(handlers.sonarr, "blocklist_and_research", fake_blocklist)
 
     owner.locale = "en"
@@ -798,11 +813,11 @@ async def test_execute_admin_fix_stuck_download_torrent_and_arr_paths(
         },
     )
     assert res_bl["ok"] is True
-    assert deleted_extras == [(502, True, True)]
+    assert seen_queue_ids == [[501, 502]]
     assert "Blocklisted" in res_bl["message"]
 
     # Partial outcome: blocklist succeeded, but replacement search did not start (EN & EL).
-    async def fake_blocklist_not_searched(qid, *, item_id=None, episode_ids=None):
+    async def fake_blocklist_not_searched(qid, *, queue_ids=None, item_id=None, episode_ids=None):
         return {
             "ok": True,
             "deleted": True,
