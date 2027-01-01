@@ -55,7 +55,9 @@ TORRENT_NO_SEEDS = {
     "total_size": 2000000000,
     "downloaded": 240000000,
     "num_seeds": 0,
+    "num_complete": 12,
     "num_leechs": 0,
+    "num_incomplete": 4,
 }
 
 TORRENT_HEALTHY = {
@@ -217,10 +219,15 @@ def test_import_pending_is_import_stuck_not_failure():
 
 def test_torrent_without_seeds_is_distinguished_from_a_stall():
     parsed_none = qbittorrent._parse_torrent(TORRENT_NO_SEEDS)
+    assert parsed_none["seeds"] == 0
+    assert parsed_none["peers"] == 0
     assert health.diagnose_torrent(parsed_none)[0] == health.NO_SEEDS
 
     parsed_peers = qbittorrent._parse_torrent({**TORRENT_NO_SEEDS, "num_leechs": 6})
     assert health.diagnose_torrent(parsed_peers)[0] == health.STALLED
+
+    parsed_seeds = qbittorrent._parse_torrent({**TORRENT_NO_SEEDS, "num_seeds": 2})
+    assert health.diagnose_torrent(parsed_seeds)[0] == health.STALLED
 
 
 def test_healthy_torrent_is_not_a_problem():

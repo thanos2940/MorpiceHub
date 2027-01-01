@@ -209,6 +209,71 @@ def test_parse_torrent_optional_timestamps():
     assert invalid["state"] == "completed"
 
 
+def test_parse_torrent_peer_counts_preserve_zero_and_clamp_negatives():
+    # Explicit 0 connected peers must not fall back to non-zero swarm totals.
+    zero_connected = qbittorrent._parse_torrent(
+        {
+            "hash": "zero-peers",
+            "name": "Dead.Torrent.2024",
+            "progress": 0.1,
+            "state": "stalledDL",
+            "num_seeds": 0,
+            "num_complete": 15,
+            "num_leechs": 0,
+            "num_incomplete": 4,
+        }
+    )
+    assert zero_connected["seeds"] == 0
+    assert zero_connected["peers"] == 0
+
+    # Absent or None connected counts fall back to swarm totals.
+    none_fallback = qbittorrent._parse_torrent(
+        {
+            "hash": "none-peers",
+            "name": "Fallback.Torrent.2024",
+            "progress": 0.2,
+            "state": "stalledDL",
+            "num_seeds": None,
+            "num_complete": 12,
+            "num_incomplete": 3,
+        }
+    )
+    assert none_fallback["seeds"] == 12
+    assert none_fallback["peers"] == 3
+
+    # Negative sentinel values (e.g. -1 from qBittorrent) are clamped to 0.
+    negative_swarm = qbittorrent._parse_torrent(
+        {
+            "hash": "neg-swarm",
+            "name": "Unknown.Swarm.2024",
+            "progress": 0.0,
+            "state": "stalledDL",
+            "num_seeds": None,
+            "num_complete": -1,
+            "num_leechs": -1,
+            "num_incomplete": -1,
+        }
+    )
+    assert negative_swarm["seeds"] == 0
+    assert negative_swarm["peers"] == 0
+
+    # Non-zero connected counts take precedence over swarm totals.
+    connected = qbittorrent._parse_torrent(
+        {
+            "hash": "connected-peers",
+            "name": "Active.Torrent.2024",
+            "progress": 0.5,
+            "state": "downloading",
+            "num_seeds": 2,
+            "num_complete": 40,
+            "num_leechs": 5,
+            "num_incomplete": 18,
+        }
+    )
+    assert connected["seeds"] == 2
+    assert connected["peers"] == 5
+
+
 def test_normalize_progress():
     assert normalize_progress(0) == 0.0
     assert normalize_progress(0.7342) == 73.4
