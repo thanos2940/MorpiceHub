@@ -64,6 +64,44 @@ export const VALID_TEXT_TOKENS = new Set([
 
 const TEXT_UTILITY_RE =
   /(?<![a-zA-Z0-9_-])text-(?:\[[^\]]+\]|([a-zA-Z0-9-]+)(?:\/(?:\[[^\]]+\]|[a-zA-Z0-9_.]+))?)(?!\s*:)/g;
+const CSS_VAR_REF_RE = /(?<![a-zA-Z0-9-])var\(\s*(--[a-zA-Z0-9_-]+)/g;
+const CSS_VAR_DECL_CSS_RE = /(?<![a-zA-Z0-9_-])(--[a-zA-Z0-9_-]+)\s*:/g;
+const CSS_VAR_DECL_INLINE_RE = /["'](--[a-zA-Z0-9_-]+)["']\s*\]?\s*:/g;
+const CSS_VAR_DECL_SET_PROPERTY_RE = /\.setProperty\(\s*["'](--[a-zA-Z0-9_-]+)["']/g;
+
+export function extractDeclaredCssVars(content, { isCss = false } = {}) {
+  const declared = new Set();
+  if (isCss) {
+    const stripped = content.replace(/\/\*[\s\S]*?\*\//g, "");
+    for (const match of stripped.matchAll(CSS_VAR_DECL_CSS_RE)) {
+      declared.add(match[1]);
+    }
+    return declared;
+  }
+
+  for (const line of content.split(/\r?\n/)) {
+    if (/^\s*(?:\/\/|\/\*|\*)/.test(line)) continue;
+    for (const match of line.matchAll(CSS_VAR_DECL_INLINE_RE)) {
+      declared.add(match[1]);
+    }
+    for (const match of line.matchAll(CSS_VAR_DECL_SET_PROPERTY_RE)) {
+      declared.add(match[1]);
+    }
+  }
+  return declared;
+}
+
+export function findUndefinedCssVars(line, declaredCssVars) {
+  if (!declaredCssVars || /^\s*(?:\/\/|\/\*|\*)/.test(line)) return [];
+  const invalid = [];
+  for (const match of line.matchAll(CSS_VAR_REF_RE)) {
+    const varName = match[1];
+    if (!declaredCssVars.has(varName) && !invalid.includes(varName)) {
+      invalid.push(varName);
+    }
+  }
+  return invalid;
+}
 
 export function findUndefinedTextTokens(line) {
   if (/^\s*(?:\/\/|\/\*|\*)/.test(line)) return [];
@@ -291,6 +329,8 @@ export function scanSourceForViolations({
   checkColors = true,
   checkVh = true,
   checkTextTokens = checkColors,
+  declaredCssVars = null,
+  checkCssVars = declaredCssVars != null,
 }) {
   const violations = [];
   const lines = content.split(/\r?\n/);
@@ -321,6 +361,15 @@ export function scanSourceForViolations({
       if (undefinedTextTokens.length > 0) {
         violations.push(
           `${relPath}:${lineNo}: undefined text-* Tailwind utility (${undefinedTextTokens.join(", ")}) — not defined in tailwind.config.js`,
+        );
+      }
+    }
+
+    if (checkCssVars && declaredCssVars) {
+      const undefinedCssVars = findUndefinedCssVars(line, declaredCssVars);
+      if (undefinedCssVars.length > 0) {
+        violations.push(
+          `${relPath}:${lineNo}: undefined CSS custom property (${undefinedCssVars.join(", ")}) — not declared in src/index.css or inline styles`,
         );
       }
     }
@@ -405,12 +454,33 @@ export function runTokenChecks() {
     }),
   );
 
-  // 4. Scan ALL files under src/ for legacy vh units
+  // 4. Index declared CSS custom properties across src/index.css and inline/programmatic TSX/TS styles,
+  //    then scan ALL .ts/.tsx/.css files under src/ for legacy vh units and undefined var(--...) references
   const allSrcFiles = walkFiles(path.join(frontendDir, "src"), (p) => /\.(tsx?|css)$/.test(p));
+  const declaredCssVars = extractDeclaredCssVars(indexCssText, { isCss: true });
+  const loadedSrcFiles = [];
+
   for (const fullPath of allSrcFiles) {
     const relPath = toPosix(path.relative(frontendDir, fullPath));
     const content = fs.readFileSync(fullPath, "utf8");
-    failures.push(...scanSourceForViolations({ relPath, content, checkColors: false, checkVh: true }));
+    const isCss = relPath.endsWith(".css");
+    for (const varName of extractDeclaredCssVars(content, { isCss })) {
+      declaredCssVars.add(varName);
+    }
+    loadedSrcFiles.push({ relPath, content });
+  }
+
+  for (const { relPath, content } of loadedSrcFiles) {
+    failures.push(
+      ...scanSourceForViolations({
+        relPath,
+        content,
+        checkColors: false,
+        checkVh: true,
+        declaredCssVars,
+        checkCssVars: true,
+      }),
+    );
   }
 
   // 5. Every var(--x) without a fallback must be defined somewhere in the app
