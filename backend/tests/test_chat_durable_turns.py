@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 
 import pytest
@@ -188,3 +189,32 @@ def test_chat_stream_backward_compatible_without_turn_id(as_viewer, monkeypatch)
     assert status_resp.status_code == 200
     assert status_resp.json()["status"] == "completed"
     turn_manager.reset()
+
+
+@pytest.mark.asyncio
+async def test_get_and_cancel_chat_turn_routes_run_on_event_loop():
+    """Turn status and cancel routes must be async so TurnManager is only mutated on the event loop."""
+    assert inspect.iscoroutinefunction(chat_router.get_chat_turn)
+    assert inspect.iscoroutinefunction(chat_router.cancel_chat_turn)
+
+    mgr = TurnManager(retention_seconds=-1.0)
+
+    async def quick_runner():
+        yield {"type": "text", "text": "ok"}
+        yield {"type": "done", "conversation_id": 7}
+
+    state, created = mgr.start_or_attach(
+        turn_id="turn-async-get-1",
+        user_id=12,
+        username="nikos",
+        conversation_id=None,
+        runner=quick_runner,
+    )
+    assert created is True
+    assert await mgr.aget("turn-async-get-1", user_id=12) is state
+    assert await mgr.aget("turn-async-get-1", user_id=999) is None
+
+    assert state.task is not None
+    await asyncio.wait_for(state.task, timeout=2.0)
+    # Retention is 0.0s, so a subsequent lookup prunes the finished turn cleanly.
+    assert await mgr.aget("turn-async-get-1", user_id=12) is None
