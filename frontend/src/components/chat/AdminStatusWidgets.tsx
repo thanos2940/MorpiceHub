@@ -34,11 +34,11 @@ export function AdminSessionsWidget({
   return (
     <section className="rounded-card bg-surface p-4 animate-fade-up">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5">
+        <div className="flex min-w-0 items-center gap-2.5">
           <span className="icon-tile tile-blue">
             <TvIcon className="h-[18px] w-[18px]" />
           </span>
-          <h2 className="text-body font-semibold text-label">
+          <h2 className="min-w-0 break-words text-body font-semibold text-label">
             {t("chat.widgets.adminSessionsTitle", { defaultValue: "Live server streams" })}
           </h2>
         </div>
@@ -100,10 +100,10 @@ export function AdminSessionsWidget({
               >
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div className="min-w-0 flex-1 basis-40">
-                    <p className="truncate text-subhead font-semibold text-label" title={streamTitle}>
+                    <p className="line-clamp-2 break-words text-subhead font-semibold text-label" title={streamTitle}>
                       {userName} · {streamTitle}
                     </p>
-                    <p className="mt-0.5 truncate text-footnote text-label-2">
+                    <p className="mt-0.5 break-words text-footnote text-label-2">
                       {[session.player || session.product, stateLabel, bwMbps]
                         .filter(Boolean)
                         .join(" · ")}
@@ -214,11 +214,11 @@ export function AdminHealthWidget({ widget }: { widget: AdminHealthData }) {
   return (
     <section className="rounded-card bg-surface p-4 animate-fade-up">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5">
+        <div className="flex min-w-0 items-center gap-2.5">
           <span className={`icon-tile ${headerTileTone}`}>
             <ServerIcon className="h-[18px] w-[18px]" />
           </span>
-          <h2 className="text-body font-semibold text-label">
+          <h2 className="min-w-0 break-words text-body font-semibold text-label">
             {t("chat.widgets.adminHealthTitle", { defaultValue: "Server health" })}
           </h2>
         </div>
@@ -274,10 +274,10 @@ export function AdminHealthWidget({ widget }: { widget: AdminHealthData }) {
                     ? t("chat.widgets.serviceOnline", { defaultValue: "Online" })
                     : t("chat.widgets.serviceOffline", { defaultValue: "Unreachable" });
               return (
-                <li key={name}>
-                  <span className={`tag ${tone}`}>
-                    <span>{formatIntegrationName(name)}</span>
-                    <span className="font-normal">· {label}</span>
+                <li key={name} className="min-w-0 max-w-full">
+                  <span className={`tag tag-wrap flex-wrap gap-y-0 ${tone}`}>
+                    <span className="min-w-0 break-words">{formatIntegrationName(name)}</span>
+                    <span className="min-w-0 break-words font-normal">· {label}</span>
                   </span>
                 </li>
               );
@@ -297,11 +297,11 @@ export function AdminHealthWidget({ widget }: { widget: AdminHealthData }) {
             const pct = Math.round((used / total) * 100);
             return (
               <div key={disk.path} className="space-y-1">
-                <div className="flex items-baseline justify-between gap-2 text-footnote">
-                  <span className="min-w-0 truncate font-mono font-semibold text-label" title={disk.path}>
+                <div className="flex flex-col gap-0.5 text-footnote sm:flex-row sm:items-baseline sm:justify-between sm:gap-2">
+                  <span className="min-w-0 max-w-full break-words font-mono font-semibold text-label [overflow-wrap:anywhere]" title={disk.path}>
                     {disk.path}
                   </span>
-                  <span className={`shrink-0 tabular-nums ${disk.low ? "text-danger" : "text-label-2"}`}>
+                  <span className={`tabular-nums sm:shrink-0 ${disk.low ? "text-danger" : "text-label-2"}`}>
                     {t("chat.widgets.diskFreeOfTotal", {
                       free: disk.free_gb,
                       total: disk.total_gb,

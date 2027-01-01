@@ -209,7 +209,7 @@ test("StreamsTab renders hero Retry button only for unreachable, error, offline,
     assert.equal(matches.length, 1, `Expected 1 hero Retry button for telemetryState=${state}`);
   }
 
-  // Unreachable hero + unavailable sessions -> 2 Retry buttons (hero + Active Streams ServiceStatusNotice kind="degraded")
+  // Unreachable hero + no sessions -> the hero alone reports it: one alert, one Retry
   const unreachableHtml = await renderInLang(
     "en",
     React.createElement(StreamsTab, {
@@ -220,10 +220,10 @@ test("StreamsTab renders hero Retry button only for unreachable, error, offline,
       onRetry: noop,
     }),
   );
-  assert.equal((unreachableHtml.match(retryButtonPattern) ?? []).length, 2);
-  assert.match(unreachableHtml, /role="alert"/);
+  assert.equal((unreachableHtml.match(retryButtonPattern) ?? []).length, 1);
+  assert.equal((unreachableHtml.match(/role="alert"/g) ?? []).length, 1);
 
-  // Active Streams maintenance -> hero maintenance Retry + Active Streams ServiceStatusNotice kind="maintenance" (role="status" + WrenchIcon)
+  // Maintenance -> the hero explains it once, without a second maintenance card
   const streamsMaintHtml = await renderInLang(
     "en",
     React.createElement(StreamsTab, {
@@ -239,12 +239,30 @@ test("StreamsTab renders hero Retry button only for unreachable, error, offline,
       onRetry: noop,
     }),
   );
-  assert.match(streamsMaintHtml, /M14\.7 6\.3a1 1 0 0 0 0 1\.4/, "Expected WrenchIcon in maintenance ServiceStatusNotice");
+  assert.doesNotMatch(streamsMaintHtml, /role="alert"/, "Maintenance is not an outage");
   assert.equal(
     (streamsMaintHtml.match(new RegExp(`<button[^>]*disabled=""[^>]*>${retryLabel}<\\/button>`, "g")) ?? []).length,
-    2,
-    "Both hero and Active Streams Retry buttons should be disabled while retrying",
+    1,
+    "The hero Retry button should be disabled while retrying",
   );
+
+  // Sessions unavailable while telemetry is fine -> only the section can say so
+  const sectionOnlyHtml = await renderInLang(
+    "en",
+    React.createElement(StreamsTab, {
+      overview: null,
+      sessionsData: {
+        available: false,
+        sessions: [],
+        server_load: { ...baseLoad, telemetry_state: "online" },
+      },
+      hasStreamsError: false,
+      retrying: false,
+      onRetry: noop,
+    }),
+  );
+  assert.equal((sectionOnlyHtml.match(retryButtonPattern) ?? []).length, 1);
+  assert.equal((sectionOnlyHtml.match(/role="alert"/g) ?? []).length, 1);
 
   // Non-alert/non-maintenance hero states (online, degraded, unconfigured) with available empty sessions -> 0 Retry buttons
   for (const state of ["online", "degraded", "unconfigured"]) {
