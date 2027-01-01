@@ -108,6 +108,20 @@ function createStubDom() {
       }
       return null;
     }
+    get previousElementSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.children.indexOf(this);
+      for (let i = idx - 1; i >= 0; i--) {
+        if (this.parentNode.children[i]?.nodeType === 1) return this.parentNode.children[i];
+      }
+      return null;
+    }
+    closest(tag) {
+      for (let node = this; node; node = node.parentNode) {
+        if (node.tagName === tag.toUpperCase()) return node;
+      }
+      return null;
+    }
     contains(target) {
       if (!target) return false;
       if (target === this) return true;
@@ -648,4 +662,145 @@ test("NotifyPrompt wires showDenied -> Dismiss and Later/Dismiss -> fallback/sib
   assert.match(src, /ref=\{cardRef\}/);
   assert.match(src, /ref=\{dismissButtonRef\}/);
   assert.match(src, /ref=\{enableButtonRef\}/);
+});
+
+/** Calls a rendered element's React click handler the way a tap would. */
+function press(node) {
+  const key = Object.keys(node).find((k) => k.startsWith("__reactProps$"));
+  return node[key].onClick({ currentTarget: node });
+}
+
+test("LeavingSoonTab moves focus to the next card, then the previous one, then Show all", async () => {
+  const { default: LeavingSoonTab } = await server.ssrLoadModule(
+    "./src/pages/requests/LeavingSoonTab.tsx",
+  );
+  await withStubDom(async (dom) => {
+    const container = new dom.StubNode("div");
+    container.ownerDocument = dom.stubDocument;
+    dom.body.appendChild(container);
+    const root = createRoot(container);
+    const noop = () => {};
+    let kept = true;
+    let onRescuing = noop;
+
+    function Harness() {
+      const [items, setItems] = useState(
+        ["a", "b", "c"].map((id) => ({
+          collection_id: 1,
+          media_server_id: id,
+          title: id,
+          media_type: "movie",
+          days_left: 5,
+          poster: null,
+        })),
+      );
+      const rescue = React.useCallback(async (item) => {
+        // The real button is disabled while it works, which drops focus.
+        dom.stubDocument.activeElement = dom.body;
+        await Promise.resolve();
+        onRescuing();
+        if (kept) setItems((prev) => prev.filter((other) => other !== item));
+        return kept;
+      }, []);
+      return React.createElement(LeavingSoonTab, {
+        loading: false,
+        items,
+        loadFailed: false,
+        maintenanceServices: null,
+        hasDegraded: false,
+        rescuingIds: {},
+        onRetry: noop,
+        onRescue: rescue,
+        onShowAll: noop,
+      });
+    }
+
+    await act(async () => root.render(React.createElement(Harness)));
+    const cards = () => container.children[0].children.flatMap((el) => el.children).filter((el) => el.tagName === "ARTICLE");
+    const keep = async (card) => {
+      const button = card.querySelectorAll("button:not([disabled])")[0];
+      button.focus();
+      await act(async () => press(button));
+      await act(async () => dom.flushRaf());
+      return button;
+    };
+    const [a, b, c] = cards();
+
+    await keep(b);
+    assert.ok(dom.stubDocument.activeElement === c, "the next card takes focus");
+    assert.deepEqual(dom.focusLog.at(-1).options, { preventScroll: true });
+
+    kept = false;
+    const button = await keep(c);
+    assert.ok(dom.stubDocument.activeElement === button, "a failure returns to the button");
+    kept = true;
+
+    await keep(c);
+    assert.ok(dom.stubDocument.activeElement === a, "the last card hands back to the previous one");
+
+    await keep(a);
+    assert.equal(cards().length, 0);
+    const showAll = container.querySelectorAll("button:not([disabled])")[0];
+    assert.ok(showAll && dom.stubDocument.activeElement === showAll, "an empty list offers Show all");
+
+    await act(async () => root.unmount());
+  });
+});
+
+test("a finished rescue leaves focus alone if the user moved on meanwhile", async () => {
+  const { useTransitionFocus, findNeighborCard } = await server.ssrLoadModule(
+    "./src/hooks/useTransitionFocus.ts",
+  );
+  await withStubDom(async (dom) => {
+    assert.equal(findNeighborCard(null), null);
+    const make = (tag) => {
+      const node = new dom.StubNode(tag);
+      dom.body.appendChild(node);
+      return node;
+    };
+    const [card, neighbor, elsewhere] = [make("article"), make("article"), make("input")];
+    const button = new dom.StubNode("button");
+    card.appendChild(button);
+    assert.ok(findNeighborCard(button) === neighbor);
+
+    let focus;
+    const host = make("div");
+    host.ownerDocument = dom.stubDocument;
+    const root = createRoot(host);
+    await act(async () =>
+      root.render(
+        React.createElement(function Host() {
+          focus = useTransitionFocus();
+          return null;
+        }),
+      ),
+    );
+    dom.body.removeChild(card);
+    elsewhere.focus();
+    focus.captureTrigger(button);
+    focus.scheduleFocus(neighbor);
+    dom.flushRaf();
+    assert.ok(dom.stubDocument.activeElement === elsewhere);
+    await act(async () => root.unmount());
+  });
+});
+
+test("search clears and inline actions hand focus on instead of dropping it", () => {
+  assert.match(
+    readSrc("components/DebouncedSearchInput.tsx"),
+    /const handleClear = \(\) => \{[\s\S]*?inputRef\.current\?\.focus\(\{ preventScroll: true \}\);\s*onClear\(\);/,
+  );
+  for (const page of ["pages/Requests.tsx", "pages/Subtitles.tsx"]) {
+    assert.match(
+      readSrc(page),
+      /const handleClearSearch = useCallback\(\(\) => \{\s*captureTrigger\(\);[\s\S]*?scheduleFocus\(searchInputRef\);/,
+    );
+  }
+  assert.match(readSrc("pages/Admin.tsx"), /scheduleFocus\(\[button, resolveButton, card, neighbor, escalationsRef\]\)/);
+  assert.match(readSrc("pages/admin/ApprovalsTab.tsx"), /scheduleFocus\(approved \? \[neighbor, listRef\] : button\)/);
+  assert.match(readSrc("pages/admin/IntegrationsTab.tsx"), /scheduleFocus\(\[button, \.\.\.fallbacks\]\)/);
+  const picker = readSrc("pages/subtitles/SubtitleLibraryPicker.tsx");
+  assert.match(picker, /scheduleFocus\(next \? redoCancelRef : redoLinkRef\)/);
+  assert.equal(picker.match(/ref=\{selectAllRef\}/g)?.length, 2);
+  assert.match(readSrc("components/PWAInstallPrompt.tsx"), /findNextFocusableSibling\(cardRef\.current\);[\s\S]*?scheduleFocus\(nextSibling\)/);
 });

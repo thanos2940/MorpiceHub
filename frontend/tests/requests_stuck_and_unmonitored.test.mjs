@@ -30,8 +30,11 @@ if (!globalThis.localStorage) {
 
 const i18nMod = await server.ssrLoadModule("./src/i18n.ts");
 const i18n = i18nMod.default;
-const { RequestCard, canKickstart, isIdleDownload } = await server.ssrLoadModule(
+const { RequestCard, canKickstart } = await server.ssrLoadModule(
   "./src/pages/Requests.tsx",
+);
+const { isIdleDownload } = await server.ssrLoadModule(
+  "./src/components/RequestRow.tsx",
 );
 
 test.after(() => server.close());
