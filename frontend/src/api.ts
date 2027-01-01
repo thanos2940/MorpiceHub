@@ -417,6 +417,7 @@ export interface AutoSearchResult {
   media_type?: string;
   blocked_by_limit?: boolean;
   warning?: string | null;
+  warning_code?: string | null;
   diagnostic?: string | null;
   quota?: UserQuotaSummary | null;
   item?: {
@@ -749,7 +750,9 @@ export function isAbortError(error: unknown): boolean {
 /** No API call should hang a spinner forever; the hub is on the LAN. */
 export const DEFAULT_TIMEOUT_MS = 15_000;
 const CONFIRM_DEFAULT_TIMEOUT_MS = 30_000;
-/** Multi-hop mutations chaining Plex Watchlist, Radarr/Sonarr, qBittorrent, or Pulsarr. */
+/** Multi-step reads chaining Tautulli history with downstream stream or library fan-out. */
+export const MULTI_STEP_READ_TIMEOUT_MS = 25_000;
+/** Multi-hop mutations chaining Plex Watchlist, Maintainerr, Radarr/Sonarr, qBittorrent, Pulsarr, or retried Web Push. */
 export const MULTI_HOP_MUTATION_TIMEOUT_MS = 45_000;
 /** Omnisub LOOKUP_TIMEOUT is 60s; allow 10s transport headroom so backend 503s surface cleanly. */
 export const SUBTITLE_LOOKUP_TIMEOUT_MS = 70_000;
@@ -1272,6 +1275,18 @@ function isDegradedErrorPayload(path: string, data: unknown): boolean {
       }
     }
   }
+  if (
+    pathname === "/admin/overview" &&
+    record.services &&
+    typeof record.services === "object" &&
+    !Array.isArray(record.services) &&
+    isDegradedErrorPayload("/status/integrations", record.services)
+  ) {
+    return true;
+  }
+  if (pathname === "/admin/quotas" && record.maintenance === true) {
+    return true;
+  }
   if (hasNonEmptyRecord(record.degraded)) {
     return true;
   }
@@ -1297,6 +1312,23 @@ function isDegradedErrorPayload(path: string, data: unknown): boolean {
   return false;
 }
 
+function evictDegradedCacheEntry(cacheKey: string, data: unknown): void {
+  responseCache.delete(cacheKey);
+  const queryIndex = cacheKey.indexOf("?");
+  const pathname = queryIndex === -1 ? cacheKey : cacheKey.slice(0, queryIndex);
+  if (pathname === "/admin/overview" && data && typeof data === "object" && !Array.isArray(data)) {
+    const services = (data as Record<string, unknown>).services;
+    if (
+      services &&
+      typeof services === "object" &&
+      !Array.isArray(services) &&
+      isDegradedErrorPayload("/status/integrations", services)
+    ) {
+      responseCache.delete("/status/integrations");
+    }
+  }
+}
+
 /**
  * Directly update a cached GET entry and notify subscribers.
  * Used e.g. to clear `/subtitles/unseen` to `{ unseen: 0 }` when visiting `/subtitles`.
@@ -1305,7 +1337,7 @@ export function setApiCache<T>(path: string, data: T): void {
   const policy = getCachePolicy(path);
   if (!policy) return;
   if (isDegradedErrorPayload(path, data)) {
-    responseCache.delete(path);
+    evictDegradedCacheEntry(path, data);
     return;
   }
   writeCacheEntry(path, data, policy);
@@ -1377,7 +1409,6 @@ export interface OfflineSnapshotMeta {
 }
 
 const offlinePayloadMeta = new WeakMap<object, OfflineSnapshotMeta>();
-const lastOfflineSnapshotAtByPath = new Map<string, number>();
 
 /** Returns whether the API transport currently considers the hub unreachable. */
 export function isTransportOffline(): boolean {
@@ -1391,14 +1422,6 @@ export function isTransportOffline(): boolean {
 export function getOfflineSnapshotMeta(payload: unknown): OfflineSnapshotMeta | null {
   if (!payload || typeof payload !== "object") return null;
   return offlinePayloadMeta.get(payload as object) ?? null;
-}
-
-/**
- * Returns the `savedAt` timestamp for the most recent offline fallback served
- * for `path` (or `null` once a live response succeeds or cache is cleared).
- */
-export function getLastOfflineSnapshotAt(path: string): number | null {
-  return lastOfflineSnapshotAtByPath.get(path) ?? null;
 }
 
 /** Subscribe to transport-level API events (offline, online, reconnect, HTTP 401). */
@@ -1435,7 +1458,6 @@ export function clearApiCache(): void {
   const previouslyCached = Array.from(responseCache.keys());
   responseCache.clear();
   inFlight.clear();
-  lastOfflineSnapshotAtByPath.clear();
   clearOfflineStore();
   for (const key of previouslyCached) {
     notifyCacheListeners(key, undefined);
@@ -1931,9 +1953,8 @@ function fetchAndCache<T>(
             // matching fingerprint guarantees the response is non-degraded and
             // identical — skip JSON.parse, listener notifications, and
             // redundant offline localStorage writes.
-            lastOfflineSnapshotAtByPath.delete(path);
             if (isOfflineEligiblePath(cacheKey)) {
-              touchOfflineApiResponse(cacheKey, existing.data);
+              touchOfflineApiResponse(cacheKey, existing.data, fingerprint);
             }
             return refreshCacheEntry<T>(cacheKey, existing, policy).data;
           }
@@ -1948,7 +1969,7 @@ function fetchAndCache<T>(
         let changed = true;
         if (policy) {
           if (degraded) {
-            responseCache.delete(cacheKey);
+            evictDegradedCacheEntry(cacheKey, data);
             changed = false;
           } else {
             const written = writeCacheEntry(cacheKey, data, policy, fingerprint);
@@ -1958,13 +1979,12 @@ function fetchAndCache<T>(
         }
         if (!degraded) {
           if (isOfflineEligiblePath(cacheKey)) {
-            if (changed) saveOfflineApiResponse(cacheKey, result);
-            else touchOfflineApiResponse(cacheKey, result);
+            if (changed) saveOfflineApiResponse(cacheKey, result, fingerprint);
+            else touchOfflineApiResponse(cacheKey, result, fingerprint);
           } else if (changed) {
             persistOfflineChatSnapshot(cacheKey, result);
           }
         }
-        lastOfflineSnapshotAtByPath.delete(path);
         return result;
       }
 
@@ -1977,7 +1997,7 @@ function fetchAndCache<T>(
       let changed = true;
       if (policy) {
         if (degraded) {
-          responseCache.delete(cacheKey);
+          evictDegradedCacheEntry(cacheKey, data);
           changed = false;
         } else {
           const written = writeCacheEntry(cacheKey, data, policy);
@@ -1993,7 +2013,6 @@ function fetchAndCache<T>(
           persistOfflineChatSnapshot(cacheKey, result);
         }
       }
-      lastOfflineSnapshotAtByPath.delete(path);
       return result;
     })
     .finally(() => {
@@ -2071,7 +2090,6 @@ async function request<T>(
         if (error instanceof NetworkError) {
           const fallback = readOfflineApiSnapshot<T>(path);
           if (fallback !== null) {
-            lastOfflineSnapshotAtByPath.set(path, fallback.savedAt);
             if (fallback.data && typeof fallback.data === "object") {
               offlinePayloadMeta.set(fallback.data as object, {
                 offline: true,
@@ -2200,7 +2218,7 @@ export const api = {
     request<{ issue: PlaybackCheckupIssue | null }>(
       "/status/playback-checkup",
       undefined,
-      DEFAULT_TIMEOUT_MS,
+      MULTI_STEP_READ_TIMEOUT_MS,
       options,
     ),
   myEscalations: (options?: GetRequestOptions) =>
@@ -2412,6 +2430,7 @@ export const api = {
         body: JSON.stringify({ rating_key: ratingKey, title: title ?? null }),
         ...(options?.keepalive ? { keepalive: true } : {}),
       },
+      MULTI_HOP_MUTATION_TIMEOUT_MS,
     ),
   leavingSoon: (options?: GetRequestOptions) =>
     request<
@@ -2433,6 +2452,7 @@ export const api = {
     request<{ ok: boolean; media_server_id: string; collection_id: number }>(
       "/requests/leaving-soon/rescue",
       { method: "POST", body: JSON.stringify(payload) },
+      MULTI_HOP_MUTATION_TIMEOUT_MS,
     ),
   searchMedia: (
     query: string,
@@ -2533,7 +2553,7 @@ export const api = {
     request<{ items: SubtitleCandidate[] } & ServiceHealthMeta>(
       "/subtitles/recent",
       undefined,
-      DEFAULT_TIMEOUT_MS,
+      MULTI_STEP_READ_TIMEOUT_MS,
       options,
     ),
   /** Finished requests not yet looked at — the Subtitles tab badge. */
@@ -2728,7 +2748,12 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ endpoint }),
     }),
-  pushTest: () => request<{ delivered: number }>("/push/test", { method: "POST" }),
+  pushTest: () =>
+    request<{ delivered: number }>(
+      "/push/test",
+      { method: "POST" },
+      MULTI_HOP_MUTATION_TIMEOUT_MS,
+    ),
 };
 
 export interface AdminAttention {

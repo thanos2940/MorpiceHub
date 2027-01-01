@@ -7,13 +7,14 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
-import type { TFunction } from "i18next";
+import type { i18n as I18nInstance, TFunction } from "i18next";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
 import { useAuth } from "../auth";
 import { useOfflineActionGuard } from "../hooks/useOfflineActionGuard";
 import { usePolling } from "../hooks/usePolling";
 import { useSnapshotSavedAt } from "../hooks/useSnapshotSavedAt";
+import { useTransitionFocus } from "../hooks/useTransitionFocus";
 import { useUndoableDelete } from "../hooks/useUndoableDelete";
 import { UNDO_DELETE_DURATION_MS } from "../utils/undo";
 import { haptic } from "../utils/haptics";
@@ -39,7 +40,7 @@ import {
   type UserQuotaSummary,
   type UserRequestItem,
 } from "../api";
-import { readOfflineApiSnapshot } from "../utils/offlineStore";
+import { readOfflineApiSavedAt, readOfflineApiSnapshot } from "../utils/offlineStore";
 import {
   AlertIcon,
   BookmarkIcon,
@@ -80,7 +81,6 @@ import {
   RequestRow,
   canKickstart,
   formatRequestDate,
-  isIdleDownload,
   type CardSubtitleState,
   type RequestItemWithKey,
 } from "../components/RequestRow";
@@ -96,7 +96,7 @@ import {
   type MobileAlertStripSkeletonVariant,
 } from "./requests/MobileAlertStripSkeleton";
 import { StuckBanner } from "../components/StuckNotice";
-import type { ToastDiagnostic } from "../components/Toast";
+import type { ToastData, ToastDiagnostic } from "../components/Toast";
 import { SnapshotFreshnessNotice } from "../components/SnapshotFreshnessNotice";
 import { useToast } from "../components/ToastProvider";
 
@@ -1349,11 +1349,116 @@ export function matchSubtitleStatusForCard(
   return hasDone ? "available" : null;
 }
 
+export function resolveAutoSearchWarningText(
+  warningCode: string | null | undefined,
+  hasRawWarning: boolean,
+  isMonitored: boolean,
+  t: TFunction,
+  i18nInstance: Pick<I18nInstance, "exists">,
+): string {
+  if (warningCode) {
+    const key = `requests.warnings.${warningCode}`;
+    const genericWarning = t("requests.warnings.generic");
+    if (i18nInstance.exists(key)) {
+      return t(key, { defaultValue: genericWarning });
+    }
+    return genericWarning;
+  }
+  if (hasRawWarning) {
+    return t("requests.warnings.generic");
+  }
+  if (!isMonitored) {
+    return t("requests.warnings.monitored_state_update_failed");
+  }
+  return "";
+}
+
+export function buildAutoSearchSuccessToast(params: {
+  id: string;
+  res: AutoSearchResult;
+  mediaType?: string | null;
+  season?: number | null;
+  episode?: number | null;
+  t: TFunction;
+  i18n: Pick<I18nInstance, "exists">;
+  resolveApiMessage: (
+    messageKey: string | null | undefined,
+    fallbackKey: string | null | undefined,
+    fallbackDefault: string,
+    rawMessage?: string | null,
+  ) => string;
+}): ToastData {
+  const { id, res, mediaType, season, episode, t, i18n: i18nInstance, resolveApiMessage } = params;
+  const isCreatedNew = Boolean(
+    res.created_new || (!res.already_existed && res.action?.includes("added")),
+  );
+  const actionLabel =
+    res.command_name === "EpisodeSearch" || episode != null
+      ? t("requests.actions.episodeSearch")
+      : res.command_name === "SeasonSearch" || season != null
+        ? t("requests.actions.seasonSearch")
+        : (res.media_type ?? mediaType) === "movie" || res.command_name === "MoviesSearch"
+          ? t("requests.actions.movieSearch")
+          : t("requests.actions.seriesSearch");
+  const reasonKey = res.reason_code ? `requests.reasons.${res.reason_code}` : null;
+  const fallbackMsg = isCreatedNew
+    ? t("requests.kickstartCreated")
+    : t("requests.kickstartDispatched");
+  const localizedMsg = resolveApiMessage(
+    res.message_key,
+    reasonKey,
+    fallbackMsg,
+    res.message,
+  );
+  const isMonitored = res.monitored !== false;
+  const knownWarning = resolveAutoSearchWarning(res.warning_code, t);
+  const hasWarning = Boolean(res.warning_code || res.warning);
+
+  if (!isMonitored || hasWarning) {
+    const warningText = resolveAutoSearchWarningText(
+      res.warning_code,
+      Boolean(res.warning),
+      isMonitored,
+      t,
+      i18nInstance,
+    );
+    const baseMessage = localizedMsg || knownWarning?.message || "";
+    const toastMessage = warningText
+      ? baseMessage
+        ? `${baseMessage} ${warningText}`
+        : warningText
+      : baseMessage;
+    return {
+      id,
+      type: "warning",
+      title: t("requests.kickstartMonitorWarningTitle"),
+      message: toastMessage,
+      actionLabel,
+      monitored: isMonitored,
+      diagnostic: res.diagnostic || res.warning || undefined,
+    };
+  }
+
+  return {
+    id,
+    type: "success",
+    title: isCreatedNew
+      ? t("requests.kickstartCreatedTitle")
+      : t("requests.kickstartExistingTitle"),
+    message: localizedMsg,
+    badge: isCreatedNew
+      ? t("requests.createdNewBadge")
+      : t("requests.existingBadge"),
+    actionLabel,
+    createdNew: isCreatedNew,
+    monitored: true,
+  };
+}
+
 export {
   RequestRow as RequestCard,
   canKickstart,
   formatRequestDate,
-  isIdleDownload,
 };
 export type { RequestItemWithKey };
 export { formatDegradedServices };
@@ -1508,10 +1613,10 @@ export default function RequestsPage() {
   }));
 
   const [requestsSnapshotAt, noteRequestsSnapshot] = useSnapshotSavedAt(
-    () => readOfflineApiSnapshot("/requests/me")?.savedAt ?? null,
+    () => readOfflineApiSavedAt("/requests/me"),
   );
   const [leavingSnapshotAt, noteLeavingSnapshot] = useSnapshotSavedAt(
-    () => readOfflineApiSnapshot("/requests/leaving-soon")?.savedAt ?? null,
+    () => readOfflineApiSavedAt("/requests/leaving-soon"),
   );
 
   const [requests, setRequests] = useState<UserRequestItem[]>(
@@ -1824,6 +1929,7 @@ export default function RequestsPage() {
   }, []);
 
   const searchInputRef = useRef<DebouncedSearchInputHandle>(null);
+  const { captureTrigger, scheduleFocus } = useTransitionFocus();
   // Only the newest search may write results. Without this a slower earlier
   // response could land last and replace the results for the query the user
   // is actually looking at.
@@ -1872,6 +1978,7 @@ export default function RequestsPage() {
     const force = forceOrSignal === true;
     const signal = forceOrSignal instanceof AbortSignal ? forceOrSignal : undefined;
     const seq = ++requestsSeqRef.current;
+    if (force) setRequestsRetrying(true);
     const targetLimit = force ? loadedLimitRef.current : REQUESTS_PAGE_SIZE;
     const shouldUseLivePoll =
       !force &&
@@ -2011,6 +2118,7 @@ export default function RequestsPage() {
       setLoadFailed(true);
     } finally {
       if (!signal?.aborted && seq === requestsSeqRef.current) setLoading(false);
+      if (force && seq === requestsSeqRef.current) setRequestsRetrying(false);
     }
   }, []);
 
@@ -2078,7 +2186,7 @@ export default function RequestsPage() {
   };
 
   const handleRescue = useCallback(
-    async (item: LeavingSoonItem) => {
+    async (item: LeavingSoonItem): Promise<boolean> => {
       const key = `${item.collection_id}:${item.media_server_id}`;
       setRescuingIds((prev) => ({ ...prev, [key]: true }));
       dismissToast();
@@ -2100,6 +2208,7 @@ export default function RequestsPage() {
           title: t("requests.rescuedTitle"),
           message: t("requests.rescuedToast", { title: item.title }),
         });
+        return true;
       } catch (err: unknown) {
         const { message, diagnostic } = resolveRequestMutationError(
           err,
@@ -2113,6 +2222,7 @@ export default function RequestsPage() {
           message,
           diagnostic,
         });
+        return false;
       } finally {
         setRescuingIds((prev) => ({ ...prev, [key]: false }));
       }
@@ -2167,6 +2277,7 @@ export default function RequestsPage() {
   }, []);
 
   const handleClearSearch = useCallback(() => {
+    captureTrigger();
     searchInputRef.current?.clear();
     searchSeqRef.current++;
     setHasQuery(false);
@@ -2176,7 +2287,8 @@ export default function RequestsPage() {
     setSearchError(false);
     setSearchMaintenance(false);
     setSearching(false);
-  }, []);
+    scheduleFocus(searchInputRef);
+  }, [captureTrigger, scheduleFocus]);
 
   // Discover search (debounced 350 ms in DebouncedSearchInput).
   const lastSearchNonceRef = useRef(searchNonce);
@@ -2206,7 +2318,11 @@ export default function RequestsPage() {
     const controller = new AbortController();
     const seq = ++searchSeqRef.current;
     if (cached) {
-      const searchDegraded = Boolean(cached.degraded && Object.keys(cached.degraded).length > 0);
+      const effectiveSearchDegraded = excludeMaintenanceFromDegraded(
+        cached.degraded,
+        cached.maintenance,
+      );
+      const searchDegraded = Object.keys(effectiveSearchDegraded).length > 0;
       const searchInMaintenance = Boolean(cached.maintenance && cached.maintenance.length > 0);
       setCandidates(cached.candidates);
       setSearchMaintenance(searchInMaintenance);
@@ -2229,7 +2345,11 @@ export default function RequestsPage() {
       })
       .then((res) => {
         if (seq !== searchSeqRef.current || controller.signal.aborted) return; // a newer search has started
-        const searchDegraded = Boolean(res.degraded && Object.keys(res.degraded).length > 0);
+        const effectiveSearchDegraded = excludeMaintenanceFromDegraded(
+          res.degraded,
+          res.maintenance,
+        );
+        const searchDegraded = Object.keys(effectiveSearchDegraded).length > 0;
         const searchInMaintenance = Boolean(res.maintenance && res.maintenance.length > 0);
         setCandidates(res.candidates);
         setSearchMaintenance(searchInMaintenance);
@@ -2311,59 +2431,18 @@ export default function RequestsPage() {
           setQuota(res.quota);
         }
         if (res.ok || res.status === "success") {
-          const isCreatedNew = Boolean(res.created_new || (!res.already_existed && res.action?.includes("added")));
-          const actionLabel =
-            res.command_name === "EpisodeSearch" || episode != null
-              ? t("requests.actions.episodeSearch")
-              : res.command_name === "SeasonSearch" || season != null
-                ? t("requests.actions.seasonSearch")
-                : (res.media_type ?? mediaType) === "movie" || res.command_name === "MoviesSearch"
-                  ? t("requests.actions.movieSearch")
-                  : t("requests.actions.seriesSearch");
-          const reasonKey = res.reason_code ? `requests.reasons.${res.reason_code}` : null;
-          const fallbackMsg = isCreatedNew
-            ? t("requests.kickstartCreated")
-            : t("requests.kickstartDispatched");
-          const localizedMsg = resolveApiMessage(
-            res.message_key,
-            reasonKey,
-            fallbackMsg,
-            res.message,
+          showToast(
+            buildAutoSearchSuccessToast({
+              id: `${Date.now()}-${id}`,
+              res,
+              mediaType,
+              season,
+              episode,
+              t,
+              i18n,
+              resolveApiMessage,
+            }),
           );
-          const isMonitored = res.monitored !== false;
-
-          const knownWarning = resolveAutoSearchWarning(res.warning_code, t);
-
-          if (!isMonitored || res.warning || res.warning_code) {
-            showToast({
-              id: `${Date.now()}-${id}`,
-              type: "warning",
-              title: t("requests.kickstartMonitorWarningTitle"),
-              message: knownWarning?.message ?? localizedMsg,
-              actionLabel,
-              monitored: isMonitored,
-              diagnostic:
-                knownWarning?.diagnostic ??
-                (res.diagnostic ||
-                  res.warning ||
-                  (res.warning_code ? { code: res.warning_code } : undefined)),
-            });
-          } else {
-            showToast({
-              id: `${Date.now()}-${id}`,
-              type: "success",
-              title: isCreatedNew
-                ? t("requests.kickstartCreatedTitle")
-                : t("requests.kickstartExistingTitle"),
-              message: localizedMsg,
-              badge: isCreatedNew
-                ? t("requests.createdNewBadge")
-                : t("requests.existingBadge"),
-              actionLabel,
-              createdNew: isCreatedNew,
-              monitored: true,
-            });
-          }
           haptic();
           startKickstartCooldown(id);
           activatePostKickstartFastPoll();
@@ -2430,7 +2509,7 @@ export default function RequestsPage() {
         setAutoSearchingKeys((prev) => ({ ...prev, [id]: false }));
       }
     },
-    [canRequest, t, resolveApiMessage, startKickstartCooldown, activatePostKickstartFastPoll, fetchMyRequests, showToast, dismissToast],
+    [canRequest, t, i18n, resolveApiMessage, startKickstartCooldown, activatePostKickstartFastPoll, fetchMyRequests, showToast, dismissToast],
   );
 
   const handleCreateRequest = useCallback(
@@ -3347,21 +3426,14 @@ export default function RequestsPage() {
                     </>
                   ) : !offline && requests.length === 0 && requestsEmptyState === "error" ? (
                     /* A failed load is not an empty list — say which one it is. */
-                    <EmptyState
-                      tone="amber"
-                      role="alert"
-                      icon={<AlertIcon className="h-7 w-7" />}
+                    <ServiceStatusNotice
+                      kind="error"
+                      variant="empty"
+                      framed={false}
                       title={t("requests.loadFailed")}
-                      blurb={t("requests.loadFailedBlurb")}
-                      action={
-                        <button
-                          type="button"
-                          onClick={() => void fetchMyRequests(true)}
-                          className="btn btn-gray"
-                        >
-                          {t("common.retry")}
-                        </button>
-                      }
+                      message={t("requests.loadFailedBlurb")}
+                      retrying={requestsRetrying}
+                      onRetry={() => void fetchMyRequests(true)}
                     />
                   ) : !offline && requests.length === 0 && requestsEmptyState === "maintenance" ? (
                     <ServiceStatusNotice
@@ -3372,6 +3444,7 @@ export default function RequestsPage() {
                       message={t("requests.maintenanceWarning", {
                         services: requestsMaintenanceServices,
                       })}
+                      retrying={requestsRetrying}
                       onRetry={() => void fetchMyRequests(true)}
                     />
                   ) : !offline && requests.length === 0 && requestsEmptyState === "degraded" ? (
@@ -3383,6 +3456,7 @@ export default function RequestsPage() {
                       message={t("requests.degradedWarning", {
                         services: requestsDegradedServices,
                       })}
+                      retrying={requestsRetrying}
                       onRetry={() => void fetchMyRequests(true)}
                     />
                   ) : offline && requests.length === 0 ? (

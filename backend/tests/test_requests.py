@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import sys
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -315,6 +316,35 @@ def test_search_media_degrades_gracefully_when_enrichment_fails_or_in_maintenanc
     assert data["candidates"][0]["title"] == "Dune: Part Two"
     assert "radarr" in data["degraded"]
     assert "pulsarr" in data["maintenance"]
+
+
+async def test_search_enrichment_shares_one_budget_when_plex_hangs(
+    linked_viewer: User, monkeypatch
+):
+    from app.routers import requests as requests_router
+
+    async def hang(*args, **kwargs):
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(type(plex), "configured", property(lambda self: True))
+    monkeypatch.setattr(requests_router, "warm_plex_lookups", hang)
+    monkeypatch.setattr(requests_router, "is_media_complete_on_server", hang)
+    monkeypatch.setattr(requests_router, "_SEARCH_ENRICH_BUDGET_S", 0.3)
+
+    degraded: dict[str, str] = {}
+    raw = [
+        {"title": f"Movie {i}", "year": 2024, "media_type": "movie", "rating_key": f"rk-{i}"}
+        for i in range(10)
+    ]
+    started = time.monotonic()
+    enriched = await requests_router._enrich_search_candidates(
+        raw, user=linked_viewer, degraded=degraded, maintenance=[]
+    )
+    # Per-call timeouts alone would take 11 x 3.5s here.
+    assert time.monotonic() - started < 3.0
+    assert len(enriched) == 10
+    assert all(c["available_on_server"] is False for c in enriched)
+    assert "plex" in degraded
 
 
 def test_create_request(client: TestClient, linked_viewer: User, db: Session, stub_plex_discover):

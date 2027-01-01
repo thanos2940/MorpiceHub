@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import time
 from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal, NamedTuple
@@ -39,6 +40,7 @@ from app.integrations.base import (
     log_integration_failure,
     record_maintenance,
     sanitize_error_message,
+    scoped_request_deadline,
 )
 from app.integrations.downloads import (
     get_filtered_download_telemetry,
@@ -346,6 +348,15 @@ async def leaving_soon(_: User = Depends(get_current_user)) -> dict[str, Any]:
     }
 
 
+# Shared deadline for POST /requests/leaving-soon/rescue (Maintainerr POST +
+# DELETE plus optional Plex metadata enrichment). Kept strictly below
+# frontend MULTI_HOP_MUTATION_TIMEOUT_MS (45s) with transport headroom.
+LEAVING_SOON_RESCUE_DEADLINE_SECONDS = 30.0
+# Short cap for the non-fatal Plex metadata lookup so a slow Plex server cannot
+# stall a completed Maintainerr rescue.
+LEAVING_SOON_RESCUE_METADATA_DEADLINE_SECONDS = 3.0
+
+
 @router.post("/leaving-soon/rescue")
 async def rescue_leaving_soon(
     payload: RescueRequest,
@@ -358,30 +369,32 @@ async def rescue_leaving_soon(
             error_code="cleanup_service_not_configured",
             detail="Cleanup protection is not configured on this server.",
         )
-    try:
-        res = await maintainerr.rescue_item(payload.media_server_id, payload.collection_id)
-    except IntegrationError as exc:
-        raise map_integration_error(
-            exc,
-            fallback_error_code="rescue_failed",
-            fallback_detail="Could not save this title right now.",
-            logger=log,
-            log_context=(
-                f"Maintainerr rescue failed for user {user.username} "
-                f"(media={payload.media_server_id}, collection={payload.collection_id})"
-            ),
-        ) from exc
-
-    resolved_title = (payload.title or "").strip() or None
-    resolved_media_type: str | None = None
-    if plex.configured and payload.media_server_id:
+    with scoped_request_deadline(LEAVING_SOON_RESCUE_DEADLINE_SECONDS):
         try:
-            meta = await plex.get_metadata(str(payload.media_server_id))
-            if isinstance(meta, dict):
-                resolved_title = resolved_title or meta.get("title")
-                resolved_media_type = meta.get("media_type")
-        except Exception:  # noqa: BLE001
-            pass
+            res = await maintainerr.rescue_item(payload.media_server_id, payload.collection_id)
+        except IntegrationError as exc:
+            raise map_integration_error(
+                exc,
+                fallback_error_code="rescue_failed",
+                fallback_detail="Could not save this title right now.",
+                logger=log,
+                log_context=(
+                    f"Maintainerr rescue failed for user {user.username} "
+                    f"(media={payload.media_server_id}, collection={payload.collection_id})"
+                ),
+            ) from exc
+
+        resolved_title = (payload.title or "").strip() or None
+        resolved_media_type: str | None = None
+        if plex.configured and payload.media_server_id:
+            try:
+                with scoped_request_deadline(LEAVING_SOON_RESCUE_METADATA_DEADLINE_SECONDS):
+                    meta = await plex.get_metadata(str(payload.media_server_id))
+                if isinstance(meta, dict):
+                    resolved_title = resolved_title or meta.get("title")
+                    resolved_media_type = meta.get("media_type")
+            except Exception:  # noqa: BLE001
+                pass
 
     mutation = SharedMutationAudit(
         user_id=user.id or 0,
@@ -2063,6 +2076,9 @@ async def get_my_requests(
 
 
 _SEARCH_ENRICH_TIMEOUT_S = 3.5
+# Shared budget across every enrichment step, so a hung Plex cannot multiply the
+# per-call timeout by the candidate count and outlive the client's 15s timeout.
+_SEARCH_ENRICH_BUDGET_S = 6.0
 
 
 def _parse_audit_year(detail: str | None) -> int | None:
@@ -2112,6 +2128,12 @@ async def _enrich_search_candidates(
     if not candidates:
         return candidates
 
+    budget_deadline = time.monotonic() + _SEARCH_ENRICH_BUDGET_S
+
+    def step_timeout() -> float:
+        # The small floor lets checks answered from the in-memory index still finish.
+        return max(0.05, min(timeout_s, budget_deadline - time.monotonic()))
+
     existing_pulsarr_uid = (
         str(user.pulsarr_user_id) if getattr(user, "pulsarr_user_id", None) else None
     )
@@ -2142,7 +2164,7 @@ async def _enrich_search_candidates(
         log.warning("Failed to load user audits for search enrichment: %s", redact_secrets(str(exc)))
 
     async def _fetch_availability() -> _AvailabilityIndex | None:
-        return await asyncio.wait_for(build_availability_index(), timeout=timeout_s)
+        return await asyncio.wait_for(build_availability_index(), timeout=step_timeout())
 
     async def _fetch_quota() -> dict[str, Any] | None:
         pid = existing_pulsarr_uid
@@ -2151,7 +2173,7 @@ async def _enrich_search_candidates(
                 "pulsarr",
                 lambda: asyncio.wait_for(
                     resolve_pulsarr_user_id(user, raise_on_error=True),
-                    timeout=timeout_s,
+                    timeout=step_timeout(),
                 ),
                 default=None,
                 degraded=degraded,
@@ -2166,7 +2188,7 @@ async def _enrich_search_candidates(
             "pulsarr",
             lambda: asyncio.wait_for(
                 pulsarr.get_user_limit_summary(pid),
-                timeout=timeout_s,
+                timeout=step_timeout(),
             ),
             default=None,
             degraded=degraded,
@@ -2257,7 +2279,7 @@ async def _enrich_search_candidates(
                 plex_warm_titles.append(c_title)
             if plex_warm_titles:
                 try:
-                    await asyncio.wait_for(warm_plex_lookups(plex_warm_titles), timeout=timeout_s)
+                    await asyncio.wait_for(warm_plex_lookups(plex_warm_titles), timeout=step_timeout())
                 except TimeoutError:
                     plex_availability_degraded = True
                     log.warning("Search enrichment Plex warmup timed out for %s", user.username)
@@ -2367,7 +2389,7 @@ async def _enrich_search_candidates(
                             media_type=c_mt,
                             index=availability,
                         ),
-                        timeout=timeout_s,
+                        timeout=step_timeout(),
                     )
                 if plex_degraded_flag[0]:
                     plex_availability_degraded = True
@@ -2976,6 +2998,28 @@ async def trigger_auto_search(
             message_key = "requests.errors.auto_search_failed"
         monitored_val = bool(res["monitored"]) if "monitored" in res else is_ok
 
+        is_admin = getattr(user, "role", None) in {Role.ADMIN, "admin"}
+        has_warning = bool(res.get("warning") or res.get("warning_code"))
+        if has_warning and not is_admin:
+            if command_sent:
+                message_text = (
+                    "Movie auto-search dispatched."
+                    if media_kind == "movie"
+                    else "Series auto-search dispatched."
+                )
+            else:
+                message_text = (
+                    "Movie is already in the library."
+                    if media_kind == "movie"
+                    else "Series is already in the library."
+                )
+        else:
+            message_text = res.get("message") or (
+                "Movie is monitored and auto-search dispatched."
+                if media_kind == "movie"
+                else "Series is monitored and auto-search dispatched."
+            )
+
         response_payload: dict[str, Any] = {
             # PROJECT.md contract fields
             "status": "success" if is_ok else "error",
@@ -2992,11 +3036,7 @@ async def trigger_auto_search(
             "already_existed": already_existed,
             "has_file": has_file,
             "search_initiated": command_sent,
-            "message": res.get("message") or (
-                "Movie is monitored and auto-search dispatched."
-                if media_kind == "movie"
-                else "Series is monitored and auto-search dispatched."
-            ),
+            "message": message_text,
             "item": {
                 "title": res.get("title") or payload.title,
                 "year": res.get("year") or payload.year,
@@ -3005,10 +3045,13 @@ async def trigger_auto_search(
                 "episode": payload.episode,
             },
         }
-        if res.get("warning"):
-            response_payload["warning"] = res["warning"]
-        if res.get("diagnostic"):
-            response_payload["diagnostic"] = res["diagnostic"]
+        if res.get("warning_code"):
+            response_payload["warning_code"] = res["warning_code"]
+        if is_admin:
+            if res.get("warning"):
+                response_payload["warning"] = res["warning"]
+            if res.get("diagnostic"):
+                response_payload["diagnostic"] = res["diagnostic"]
         return response_payload
     except HTTPException:
         raise
