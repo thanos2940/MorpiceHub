@@ -39,6 +39,7 @@ from app.integrations.base import (
     is_service_in_maintenance,
     log_integration_failure,
     scoped_deadline,
+    scoped_request_deadline,
 )
 from app.integrations.download_health import (
     diagnose as diagnose_download_health,
@@ -1955,6 +1956,11 @@ async def submit_watchlist_request(
 # ---------------------------------------------------------------------------
 
 
+# Short shared budget for post-removal Pulsarr user lookup + quota refresh so a
+# Pulsarr outage cannot stall a completed Plex Watchlist removal.
+WATCHLIST_REMOVAL_QUOTA_REFRESH_DEADLINE_SECONDS = 5.0
+
+
 async def remove_watchlist_request(
     user: User,
     session: Session | None = None,
@@ -2017,8 +2023,9 @@ async def remove_watchlist_request(
             )
         else:
             try:
-                if pid := await ensure_pulsarr_user_id(user, session):
-                    limit_summary = await pulsarr.get_user_limit_summary(pid)
+                with scoped_request_deadline(WATCHLIST_REMOVAL_QUOTA_REFRESH_DEADLINE_SECONDS):
+                    if pid := await ensure_pulsarr_user_id(user, session):
+                        limit_summary = await pulsarr.get_user_limit_summary(pid)
             except Exception as exc:  # noqa: BLE001
                 log_integration_failure(
                     log,

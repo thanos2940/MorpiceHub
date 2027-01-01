@@ -95,6 +95,7 @@ const LAZY_SHARED_MODULES = new Set([
   "src/components/LayoutReportHost.tsx",
   "src/utils/maintenanceDegraded.ts",
   "src/utils/chatWidgets.ts",
+  "src/hooks/useMediaQuery.ts",
   "src/hooks/useSnapshotSavedAt.ts",
   "src/components/SnapshotFreshnessNotice.tsx",
   "src/hooks/useUndoableDelete.ts",

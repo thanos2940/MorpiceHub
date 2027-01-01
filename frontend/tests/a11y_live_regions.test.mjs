@@ -115,8 +115,14 @@ test("All 13 error and loading banners across 8 files expose role=alert or role=
   const errorBoundary = readSrc("components/ErrorBoundary.tsx");
   assert.match(errorBoundary, /role="alert"/);
 
-  const subtitles = readSrc("pages/Subtitles.tsx") + "\n" + readSrc("pages/subtitles/SubtitleLibraryPicker.tsx");
-  assert.equal((subtitles.match(/role="alert"/g) ?? []).length >= 2, true, "Subtitles.tsx + SubtitleLibraryPicker.tsx need role=alert on notConfigured and searchError");
+  const subtitles = readSrc("pages/Subtitles.tsx");
+  const picker = readSrc("pages/subtitles/SubtitleLibraryPicker.tsx");
+  assert.match(subtitles, /role="alert"/, "Subtitles.tsx needs role=alert on notConfigured");
+  assert.match(
+    picker,
+    /searchError \? \(\s*<ServiceStatusNotice[\s\S]*?kind="error"[\s\S]*?variant="empty"/,
+    "SubtitleLibraryPicker.tsx must delegate searchError to ServiceStatusNotice kind='error' (role='alert')",
+  );
   const reportSheet = readSrc("components/ReportIssueSheet.tsx");
   assert.match(reportSheet, /role="alert"/, "ReportIssueSheet.tsx needs role=alert on inline submission error");
   const inlineErr = readSrc("components/InlineErrorBanner.tsx");
@@ -127,7 +133,11 @@ test("All 13 error and loading banners across 8 files expose role=alert or role=
   assert.match(serverHero, /role=\{heroIsAlert \? "alert" : "status"\}/);
 
   const discoverSearch = readSrc("pages/requests/DiscoverSearchSection.tsx");
-  assert.match(discoverSearch, /searchError \? \(\s*<div role="alert"/);
+  assert.match(
+    discoverSearch,
+    /searchError \? \(\s*<ServiceStatusNotice[\s\S]*?kind="error"[\s\S]*?variant="empty"/,
+    "DiscoverSearchSection.tsx must delegate searchError to ServiceStatusNotice kind='error' (role='alert')",
+  );
 
   const admin = readSrc("pages/Admin.tsx");
   assert.match(admin, /currentTabError && !loadedTabs\.has\(tab\) \? \(\s*<div role="alert"/);
@@ -168,20 +178,20 @@ test("EmptyState and split status views expose ARIA live-region roles without du
   const quotasTab = readSrc("pages/admin/QuotasTab.tsx");
   assert.match(quotasTab, /quotasMaintenance \? \(\s*<ServiceStatusNotice[\s\S]*?kind="maintenance"/);
 
-  // LeavingSoonTab loadFailed || hasDegraded empty state exposes role="alert"
+  // LeavingSoonTab loadFailed || hasDegraded empty state delegates to ServiceStatusNotice (role="alert")
   const leavingSoonTab = readSrc("pages/requests/LeavingSoonTab.tsx");
   assert.match(
     leavingSoonTab,
-    /if \(loadFailed \|\| hasDegraded\) \{\s*return \(\s*<EmptyState[\s\S]*?role="alert"[\s\S]*?\/>/,
-    "LeavingSoonTab must pass role='alert' to EmptyState on loadFailed || hasDegraded",
+    /if \(loadFailed \|\| hasDegraded\) \{\s*return \(\s*<ServiceStatusNotice[\s\S]*?kind=\{loadFailed \? "error" : "degraded"\}[\s\S]*?variant="empty"/,
+    "LeavingSoonTab must delegate loadFailed || hasDegraded to ServiceStatusNotice (role='alert')",
   );
 
-  // Requests loadFailed empty state exposes role="alert"
+  // Requests loadFailed empty state delegates to ServiceStatusNotice (role="alert")
   const requests = readSrc("pages/Requests.tsx");
   assert.match(
     requests,
-    /requestsEmptyState === "error" \? \([\s\S]*?<EmptyState[\s\S]*?role="alert"[\s\S]*?\/>/,
-    "Requests.tsx must pass role='alert' to EmptyState on requestsEmptyState === 'error'",
+    /requestsEmptyState === "error" \? \([\s\S]*?<ServiceStatusNotice[\s\S]*?kind="error"[\s\S]*?variant="empty"/,
+    "Requests.tsx must delegate requestsEmptyState === 'error' to ServiceStatusNotice (role='alert')",
   );
 
   // StuckBanner exposes role="status", while per-card StuckReasonBlock stays without a live-region role
