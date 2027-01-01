@@ -322,7 +322,7 @@ async def get_admin_summary(session: Session | None) -> dict[str, Any]:
         ensure_maintenance_state_loaded(session=session)
 
     maintenance: dict[str, bool] = {
-        name: is_service_in_maintenance(name)
+        name: is_service_in_maintenance(status_router.resolve_maintenance_key(name))
         for name in status_router.INTEGRATION_CLIENTS
     }
 

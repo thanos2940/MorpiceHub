@@ -100,7 +100,7 @@ def test_integrations_force_bypass_and_single_service_test(
     r1 = as_owner.get("/api/status/integrations")
     assert r1.status_code == 200
     d1 = r1.json()
-    assert len(d1) == 8
+    assert len(d1) == 12
     assert d1["radarr"]["configured"] is True
     assert d1["radarr"]["reachable"] is False
     assert d1["radarr"]["status_code"] == 500
@@ -337,7 +337,7 @@ def test_integrations_status_exposes_circuit_breaker_for_all_eight_services(
     r = as_owner.get("/api/status/integrations?force=true")
     assert r.status_code == 200
     data = r.json()
-    assert len(data) == 8
+    assert len(data) == 12
     for name, diag in data.items():
         assert "circuit_breaker" in diag, f"missing circuit_breaker for {name}"
         cb = diag["circuit_breaker"]
