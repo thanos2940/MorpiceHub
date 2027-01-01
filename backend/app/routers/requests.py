@@ -1839,22 +1839,34 @@ async def get_my_requests(
         if is_live_scope:
             # Also include user-filtered Radarr/Sonarr queue records not already
             # matched by an audit or qBittorrent download (e.g. watchlist-only
-            # items currently importing or stuck in *arr queues).
-            # Rank records by severity before deduplicating so a stuck episode
-            # of a season pack is never hidden behind a healthy sibling record.
-            from app.integrations.download_health import reason_severity as _reason_severity
-
+            # items currently importing or stuck in *arr queues). Group by
+            # (media_type, normalized_title) and rank with _select_best_queue_match
+            # so stuck/active episodes are never shadowed by earlier queued records.
             for q_media_type, q_records in (
                 ("movie", user_radarr_queue),
                 ("show", user_sonarr_queue),
             ):
-                ranked_records = sorted(
-                    q_records,
-                    key=lambda rec: _reason_severity(
-                        (diagnose_arr_record(rec) or (None, None))[0]
-                    ),
-                )
-                for q_rec in ranked_records:
+                grouped_records: dict[str, list[dict[str, Any]]] = {}
+                for q_rec in q_records:
+                    q_meta = (
+                        (q_rec.get("movie") or {})
+                        if q_media_type == "movie"
+                        else (q_rec.get("series") or {})
+                    )
+                    q_title = q_meta.get("title") or q_rec.get("title") or ""
+                    q_norm = _normalize_title(q_title)
+                    if not q_title or _has_scoped_title(processed_titles, q_media_type, q_norm):
+                        continue
+                    group_key = q_norm or f"__raw__:{id(q_rec)}"
+                    grouped_records.setdefault(group_key, []).append(q_rec)
+
+                for group_records in grouped_records.values():
+                    q_rec = _select_best_queue_match(
+                        group_records,
+                        diagnose_fn=diagnose_arr_record,
+                    )
+                    if not q_rec:
+                        continue
                     if q_media_type == "movie":
                         q_meta = q_rec.get("movie") or {}
                         q_title = q_meta.get("title") or q_rec.get("title") or ""
@@ -1869,8 +1881,6 @@ async def get_my_requests(
                         q_ep = q_rec.get("episode") or {}
                         q_season = q_ep.get("seasonNumber")
                     q_norm = _normalize_title(q_title)
-                    if not q_title or _has_scoped_title(processed_titles, q_media_type, q_norm):
-                        continue
                     q_stuck = _queue_stuck_info(q_rec, media_type=q_media_type)
                     if q_stuck:
                         q_status = "stuck"
@@ -3728,79 +3738,6 @@ async def cancel_request(
             detail="Download not found.",
         )
 
-    # If the request was a direct Arr queue item (radarr-q-<id> / sonarr-q-<id>)
-    if request_id.startswith(("radarr-q-", "sonarr-q-")):
-        is_radarr_q = request_id.startswith("radarr-q-")
-        service_name = "radarr" if is_radarr_q else "sonarr"
-        client = radarr if is_radarr_q else sonarr
-        raw_qid = request_id.removeprefix("radarr-q-" if is_radarr_q else "sonarr-q-").strip()
-        if not raw_qid.isdigit():
-            raise StructuredHTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                error_code="invalid_request_id",
-                detail="Invalid queue item ID.",
-            )
-        queue_id = int(raw_qid)
-        if not client.configured:
-            raise StructuredHTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                error_code="service_not_configured",
-                detail=f"{service_name.capitalize()} is not configured.",
-            )
-        try:
-            queue_records = await client.get_queue()
-            target_rec = next(
-                (r for r in queue_records if isinstance(r, dict) and r.get("id") == queue_id),
-                None,
-            )
-            if target_rec is None:
-                return {
-                    "ok": True,
-                    "status": "cancelled",
-                    "message_key": "requests.alreadyCancelled",
-                    "message": "Already cancelled",
-                }
-            if not is_admin:
-                meta_obj = (
-                    (target_rec.get("movie") or {})
-                    if is_radarr_q
-                    else (target_rec.get("series") or {})
-                )
-                item_tags = set(meta_obj.get("tags") or [])
-                user_tags = await client.get_user_tag_ids(username)
-                if not (user_tags & item_tags):
-                    raise StructuredHTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        error_code="cancel_forbidden",
-                        detail="You cannot cancel another user's request.",
-                    )
-            deleted = await client.delete_queue_item(
-                queue_id, remove_from_client=True, blocklist=False
-            )
-        except StructuredHTTPException:
-            raise
-        except IntegrationError as exc:
-            raise map_integration_error(
-                exc,
-                fallback_error_code="cancel_failed",
-                fallback_detail=f"Could not cancel {service_name.capitalize()} queue item.",
-                logger=log,
-                log_context=f"Cancel {service_name} queue item {queue_id}",
-            ) from exc
-
-        if not deleted:
-            raise StructuredHTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                error_code="cancel_failed",
-                detail=f"Could not remove item from {service_name.capitalize()} queue.",
-            )
-        return {
-            "ok": True,
-            "status": "cancelled",
-            "message_key": "requests.cancelled",
-            "message": "Cancelled",
-        }
-
     # If the request was a direct download item (dl-<hash>)
     if request_id.startswith("dl-"):
         dl_hash = request_id.removeprefix("dl-").strip().lower()
@@ -4222,6 +4159,204 @@ async def cancel_request(
             maintenance_services=maintenance_services,
         )
 
+    # If the request was a synthetic live Radarr/Sonarr queue item (radarr-q-* / sonarr-q-*)
+    if request_id.startswith(("radarr-q-", "sonarr-q-")):
+        if request_id.startswith("radarr-q-"):
+            service_name = "radarr"
+            arr_client: Any = radarr
+            media_type = "movie"
+            media_key = "movie"
+            raw_queue_ref = request_id.removeprefix("radarr-q-").strip()
+        else:
+            service_name = "sonarr"
+            arr_client = sonarr
+            media_type = "show"
+            media_key = "series"
+            raw_queue_ref = request_id.removeprefix("sonarr-q-").strip()
+
+        target_queue_id: int | None = int(raw_queue_ref) if raw_queue_ref.isdigit() else None
+        target_norm_title = "" if target_queue_id is not None else _normalize_title(raw_queue_ref)
+        if target_queue_id is None and not target_norm_title:
+            raise StructuredHTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                error_code="request_not_found",
+                detail="Request not found.",
+            )
+
+        if not arr_client.configured:
+            raise StructuredHTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                error_code="request_not_found",
+                detail="Request not found.",
+            )
+
+        if is_service_in_maintenance(service_name):
+            exc = ServiceMaintenanceError(service_name)
+            raise map_integration_error(
+                exc,
+                fallback_error_code="download_cancel_failed",
+                fallback_detail=f"Failed to inspect {service_name.title()} queue.",
+                logger=log,
+                log_context=f"Failed to inspect {service_name.title()} queue for {request_id}",
+            ) from exc
+
+        try:
+            raw_tags, raw_queue = await asyncio.gather(
+                arr_client.get_user_tag_ids(username),
+                arr_client.get_queue(),
+            )
+            user_tags = set(raw_tags or set())
+            queue_records = list(raw_queue or [])
+        except NotConfigured as exc:
+            raise StructuredHTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                error_code="request_not_found",
+                detail="Request not found.",
+            ) from exc
+        except IntegrationError as exc:
+            raise map_integration_error(
+                exc,
+                fallback_error_code="download_cancel_failed",
+                fallback_detail=f"Failed to inspect {service_name.title()} queue.",
+                logger=log,
+                log_context=f"Failed to inspect {service_name.title()} queue for {request_id}",
+            ) from exc
+        except Exception as exc:
+            log.warning(
+                "Failed to inspect %s queue for %s: %s",
+                service_name.title(),
+                request_id,
+                redact_secrets(str(exc)),
+            )
+            raise StructuredHTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                error_code="download_cancel_failed",
+                detail=f"Failed to inspect {service_name.title()} queue.",
+            ) from exc
+
+        authorized_records: list[dict[str, Any]] = []
+        for rec in queue_records:
+            if not isinstance(rec, dict):
+                continue
+            media_obj = rec.get(media_key) or {}
+            rec_tags = set(media_obj.get("tags") or [])
+            if is_admin or bool(user_tags & rec_tags):
+                authorized_records.append(rec)
+
+        seed_matches: list[dict[str, Any]] = []
+        for rec in authorized_records:
+            if target_queue_id is not None:
+                rec_id = rec.get("id")
+                if rec_id is not None and str(rec_id).strip() == str(target_queue_id):
+                    seed_matches.append(rec)
+            else:
+                media_obj = rec.get(media_key) or {}
+                rec_title = media_obj.get("title") or rec.get("title") or ""
+                if _normalize_title(rec_title) == target_norm_title:
+                    seed_matches.append(rec)
+
+        if not seed_matches:
+            raise StructuredHTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                error_code="request_not_found",
+                detail="Request not found.",
+            )
+
+        seed_meta = seed_matches[0].get(media_key) or {}
+        matched_title = (seed_meta.get("title") or seed_matches[0].get("title") or "").strip()
+
+        matched_records: list[dict[str, Any]] = list(seed_matches)
+        seen_record_keys: set[tuple[Any, int]] = {
+            (rec.get("id"), id(rec)) for rec in seed_matches
+        }
+        if matched_title:
+            for rec in authorized_records:
+                rec_key = (rec.get("id"), id(rec))
+                if rec_key in seen_record_keys:
+                    continue
+                rec_meta = rec.get(media_key) or {}
+                candidate_title = (rec_meta.get("title") or rec.get("title") or "").strip()
+                if candidate_title and _matches_title(matched_title, candidate_title):
+                    seen_record_keys.add(rec_key)
+                    matched_records.append(rec)
+
+        failed_services: list[str] = []
+        maintenance_services: list[str] = []
+
+        del_recs, del_int_errs, del_fail = await _delete_arr_queue_records(
+            arr_client,
+            matched_records,
+            log_context=f"Failed to delete {service_name.title()} queue items for {request_id}",
+        )
+        if not del_recs:
+            if del_int_errs:
+                raise map_integration_error(
+                    _pick_priority_integration_error(del_int_errs),
+                    fallback_error_code="download_cancel_failed",
+                    fallback_detail="Failed to delete download from queue.",
+                    logger=log,
+                    log_context=f"Failed to cancel {service_name.title()} queue item {request_id}",
+                )
+            if del_fail:
+                raise StructuredHTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    error_code="download_cancel_failed",
+                    detail="Failed to delete download from queue.",
+                )
+
+        _classify_arr_errors(
+            service_name, del_int_errs, failed_services, maintenance_services
+        )
+        if del_fail:
+            failed_services.append(service_name)
+
+        removed_arr_hashes: set[str] = set()
+        for rec in del_recs:
+            dl_id = str(rec.get("downloadId") or "").strip().lower()
+            if dl_id:
+                removed_arr_hashes.add(dl_id)
+
+        if matched_title:
+            teardown = await _teardown_user_downloads(
+                user=user,
+                title=matched_title,
+                media_type=media_type,
+                prematched_radarr=[],
+                prematched_sonarr=[],
+                prematched_failures=failed_services,
+                prematched_maintenance=maintenance_services,
+                already_removed_hashes=removed_arr_hashes,
+            )
+            failed_services = list(teardown["failed_services"])
+            maintenance_services = list(teardown["maintenance_services"])
+
+            if user.id is not None:
+                def _cancel_arr_q_audits(session: Session) -> None:
+                    _cancel_matching_audits(session, user.id, matched_title)
+                    session.commit()
+
+                await run_db(_cancel_arr_q_audits)
+
+            owned_by_caller = (not is_admin) or any(
+                bool(user_tags & set((rec.get(media_key) or {}).get("tags") or []))
+                for rec in matched_records
+            )
+            if owned_by_caller:
+                await _cleanup_plex_watchlist_for_downloads(
+                    plex_token=plex_token,
+                    targets=[(matched_title, media_type)],
+                    request_id=request_id,
+                    username=username,
+                    failed_services=failed_services,
+                    maintenance_services=maintenance_services,
+                )
+
+        return _build_cancel_response(
+            request_id=request_id,
+            failed_services=failed_services,
+            maintenance_services=maintenance_services,
+        )
+
     raise StructuredHTTPException(
         status_code=status.HTTP_404_NOT_FOUND,
         error_code="request_not_found",
@@ -4324,6 +4459,7 @@ async def _teardown_user_downloads(
     prematched_sonarr: list[dict[str, Any]] | None = None,
     prematched_failures: list[str] | None = None,
     prematched_maintenance: list[str] | None = None,
+    already_removed_hashes: set[str] | None = None,
 ) -> dict[str, Any]:
     """Tear down user-scoped Radarr/Sonarr queue items and lingering qBittorrent torrents."""
     cleaned_title = (title or "").strip()
@@ -4358,7 +4494,9 @@ async def _teardown_user_downloads(
 
     removed_arr = 0
     removed_torrents = 0
-    removed_arr_hashes: set[str] = set()
+    removed_arr_hashes: set[str] = {
+        h.strip().lower() for h in (already_removed_hashes or set()) if h and h.strip()
+    }
 
     arr_delete_tasks: list[tuple[str, Any]] = []
     for service_name, client, records in (
