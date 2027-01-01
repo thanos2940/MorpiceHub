@@ -1,4 +1,4 @@
-import { memo, type MutableRefObject } from "react";
+import { memo, useRef, type MutableRefObject } from "react";
 import { useTranslation } from "react-i18next";
 
 import type {
@@ -7,7 +7,6 @@ import type {
   SubtitleLookup,
 } from "../../api";
 import {
-  AlertIcon,
   CheckIcon,
   ChevronRight,
   SearchIcon,
@@ -20,6 +19,7 @@ import { ScrollFadeStrip } from "../../components/ScrollFadeStrip";
 import { ServiceStatusNotice, resolveStatusBanner } from "../../components/ServiceStatusNotice";
 import { SearchRowsSkeleton } from "../../components/MediaSkeletons";
 import { RowsSkeleton } from "../../components/RowsSkeleton";
+import { useTransitionFocus } from "../../hooks/useTransitionFocus";
 import { haptic } from "../../utils/haptics";
 import {
   StateBadge,
@@ -29,6 +29,12 @@ import {
 } from "./subtitleBadges";
 
 type Scope = number | "all";
+
+/**
+ * Narrowest a row title may get before its status badge wraps underneath.
+ * Without it the badge squeezes the title to a sliver on 360px phones.
+ */
+const TITLE_FLOOR = "min-w-[min(100%,calc(9rem*var(--dt,1)))] flex-1";
 
 const SeasonRow = memo(function SeasonRow({
   season,
@@ -72,10 +78,10 @@ const SeasonRow = memo(function SeasonRow({
       <button
         type="button"
         onClick={() => onOpen(season.season)}
-        className={`row row-press flex-1 ${selectable ? "pl-1" : ""}`}
+        className={`row row-press min-w-0 flex-1 ${selectable ? "pl-1" : ""}`}
       >
         <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1.5 sm:flex-nowrap">
-          <span className="block min-w-0 flex-1">
+          <span className={`block ${TITLE_FLOOR}`}>
             <span className="block text-body text-label">
               {t("subtitles.season", { season: season.season })}
             </span>
@@ -145,13 +151,13 @@ const EpisodeRow = memo(function EpisodeRow({
         </span>
       )}
       <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1.5 sm:flex-nowrap">
-        <span className="block min-w-0 flex-1">
+        <span className={`block ${TITLE_FLOOR}`}>
           {label && (
             <span className={`block font-mono text-footnote ${deemphasized ? "text-label-3" : "text-label-2"}`}>
               {label}
             </span>
           )}
-          <span className={`block truncate text-body ${deemphasized ? "text-label-2" : "text-label"}`}>
+          <span className={`line-clamp-2 text-body [overflow-wrap:anywhere] ${deemphasized ? "text-label-2" : "text-label"}`}>
             {episode.title}
           </span>
           {note && (
@@ -276,6 +282,21 @@ export default function SubtitleLibraryPicker({
   canOfferRedo,
 }: SubtitleLibraryPickerProps) {
   const { t } = useTranslation();
+  const selectAllRef = useRef<HTMLButtonElement>(null);
+  const redoCancelRef = useRef<HTMLButtonElement>(null);
+  const redoLinkRef = useRef<HTMLButtonElement>(null);
+  const { captureTrigger, scheduleFocus } = useTransitionFocus();
+
+  const clearSelection = (clear: () => void) => {
+    captureTrigger();
+    clear();
+    scheduleFocus(selectAllRef);
+  };
+  const setRedo = (next: boolean) => {
+    captureTrigger();
+    onSetRedo(next);
+    scheduleFocus(next ? redoCancelRef : redoLinkRef);
+  };
   const searchBanner = resolveStatusBanner({
     hasMaintenance: maintenanceServices !== null,
     hasDegraded: degradedServices !== null,
@@ -308,7 +329,10 @@ export default function SubtitleLibraryPicker({
         <section className="animate-fade-in">
           {candidates.length > 0 ? (
             <div className="space-y-3">
-              {searchBanner && (
+              {searchError && !searching && (
+                <InlineErrorBanner message={searchError} onRetry={onRetrySearch} />
+              )}
+              {!searchError && searchBanner && (
                 <ServiceStatusNotice
                   kind={searchBanner.kind}
                   variant="banner"
@@ -330,9 +354,9 @@ export default function SubtitleLibraryPicker({
                       onClick={() => onChooseCandidate(c)}
                       className="row row-press gap-3.5 py-3"
                     >
-                      <Poster src={c.poster} className="h-[72px] w-12 rounded-lg" />
+                      <Poster src={c.poster} className="h-[72px] w-12 shrink-0 rounded-lg" />
                       <span className="min-w-0 flex-1">
-                        <span className="line-clamp-2 text-body font-medium text-label">
+                        <span className="line-clamp-2 text-body font-medium text-label [overflow-wrap:anywhere]">
                           {c.title}
                         </span>
                         <span className="block text-subhead text-label-2">
@@ -348,19 +372,19 @@ export default function SubtitleLibraryPicker({
               </ul>
             </div>
           ) : hasSearched && !searching && searchError ? (
-            <div role="alert" className="flex flex-col items-center rounded-card bg-surface px-6 py-10 text-center">
-              <span className="flex h-12 w-12 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
-                <AlertIcon className="h-6 w-6" />
-              </span>
-              <p className="mt-3 text-body font-semibold text-label">{searchError}</p>
-              <button
-                type="button"
-                onClick={onRetrySearch}
-                className="btn btn-sm btn-gray mt-4"
-              >
-                {t("common.retry")}
-              </button>
-            </div>
+            <ServiceStatusNotice
+              kind="error"
+              variant="empty"
+              framed
+              message={searchError}
+              onRetry={onRetrySearch}
+              retrying={searching}
+              secondaryAction={
+                <button type="button" onClick={onClearSearch} className="btn btn-plain">
+                  {t("subtitles.clearSearch")}
+                </button>
+              }
+            />
           ) : hasSearched && !searching && maintenanceServices !== null ? (
             <ServiceStatusNotice
               kind="maintenance"
@@ -369,6 +393,7 @@ export default function SubtitleLibraryPicker({
               title={t("subtitles.searchMaintenanceTitle")}
               message={t("subtitles.searchMaintenanceBlurb", { services: maintenanceServices })}
               onRetry={onRetrySearch}
+              retrying={searching}
               secondaryAction={
                 <button type="button" onClick={onClearSearch} className="btn btn-plain">
                   {t("subtitles.clearSearch")}
@@ -383,6 +408,7 @@ export default function SubtitleLibraryPicker({
               title={t("subtitles.searchDegradedTitle")}
               message={t("subtitles.searchDegradedBlurb", { services: degradedServices })}
               onRetry={onRetrySearch}
+              retrying={searching}
               secondaryAction={
                 <button type="button" onClick={onClearSearch} className="btn btn-plain">
                   {t("subtitles.clearSearch")}
@@ -474,8 +500,9 @@ export default function SubtitleLibraryPicker({
                       <p className="mt-0.5 text-subhead text-label-2">{redoHint}</p>
                     </div>
                     <button
+                      ref={redoCancelRef}
                       type="button"
-                      onClick={() => onSetRedo(false)}
+                      onClick={() => setRedo(false)}
                       className="btn btn-plain -my-2 -mr-2 shrink-0 text-subhead"
                     >
                       {t("subtitles.redoCancel")}
@@ -488,6 +515,7 @@ export default function SubtitleLibraryPicker({
                     {workSeasons.length > 1 && (
                       <div className="mb-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-3">
                         <button
+                          ref={selectAllRef}
                           type="button"
                           onClick={onSelectAllSeasons}
                           className="btn btn-sm btn-tinted"
@@ -497,7 +525,7 @@ export default function SubtitleLibraryPicker({
                         {pickedSeasons.size > 0 && (
                           <button
                             type="button"
-                            onClick={onClearSeasons}
+                            onClick={() => clearSelection(onClearSeasons)}
                             className="btn btn-sm btn-gray text-label-2"
                           >
                             {t("subtitles.clear")}
@@ -528,6 +556,7 @@ export default function SubtitleLibraryPicker({
                     {isShow && pickable.length > 1 && (
                       <div className="mb-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-3">
                         <button
+                          ref={selectAllRef}
                           type="button"
                           onClick={onSelectAllEpisodes}
                           className="btn btn-sm btn-tinted"
@@ -537,7 +566,7 @@ export default function SubtitleLibraryPicker({
                         {picked.size > 0 && (
                           <button
                             type="button"
-                            onClick={onClearEpisodes}
+                            onClick={() => clearSelection(onClearEpisodes)}
                             className="btn btn-sm btn-gray text-label-2"
                           >
                             {t("subtitles.clear")}
@@ -583,8 +612,9 @@ export default function SubtitleLibraryPicker({
                 {!redo && canOfferRedo && (
                   <div className="mt-3 flex justify-center">
                     <button
+                      ref={redoLinkRef}
                       type="button"
-                      onClick={() => onSetRedo(true)}
+                      onClick={() => setRedo(true)}
                       className="btn btn-plain text-subhead text-label-2"
                     >
                       {t("subtitles.redoLink")}

@@ -565,7 +565,7 @@ describe("Source contracts for mobile history gating, idle push sync, and alert 
     const chatSrc = fs.readFileSync(path.join(frontendRoot, "src/pages/Chat.tsx"), "utf-8");
 
     // Desktop matchMedia pattern matching lg breakpoint
-    assert.match(chatSrc, /window\.matchMedia\("\(min-width: 1024px\)"\)/);
+    assert.match(chatSrc, /useMediaQuery\("\(min-width: 1024px\)",\s*true\)/);
     assert.match(chatSrc, /const shouldLoadHistory = isDesktop \|\| hasOpenedHistory;/);
 
     // Hydrates initial history state from peekApiCache("/chat/conversations")

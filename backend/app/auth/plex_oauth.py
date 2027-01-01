@@ -14,16 +14,21 @@ import time
 from typing import Any
 from urllib.parse import urlencode
 
+import httpx
+
 from app.config import settings
 from app.integrations.base import (
+    EXTERNAL_PROBE_TIMEOUT,
     CircuitBreakerOpenError,
     IntegrationError,
     ServiceClient,
     ServiceMaintenanceError,
     _request_deadline_var,
+    format_transport_error,
 )
 from app.integrations.plex import PLEX_TV, client_identifier, plex_client_headers
 from app.integrations.tautulli import tautulli
+from app.redaction import sanitize_error_message
 
 log = logging.getLogger(__name__)
 
@@ -43,7 +48,33 @@ class PlexTvClient(ServiceClient):
         return True
 
     async def healthcheck(self) -> Any:
-        return await self.get("/api/v2/ping", headers=plex_client_headers())
+        base = self._require()
+        try:
+            response = await self._send(
+                "GET",
+                f"{base}/api/v2/ping",
+                headers=plex_client_headers(),
+                timeout=EXTERNAL_PROBE_TIMEOUT,
+                max_attempts=1,
+            )
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            raise IntegrationError(self.name, format_transport_error(exc)) from exc
+
+        # /api/v2/ping returns 401 without a user token, which still confirms plex.tv is reachable.
+        if response.status_code in {200, 204, 401}:
+            return True
+
+        detail = sanitize_error_message(response.text[:4000])
+        msg = (
+            f"HTTP {response.status_code}: {detail}"
+            if detail
+            else f"HTTP {response.status_code}"
+        )
+        raise IntegrationError(
+            self.name,
+            msg,
+            status_code=response.status_code,
+        )
 
     async def create_pin(self) -> dict:
         """Ask Plex for a login PIN. `strong=true` yields a longer, safer code."""

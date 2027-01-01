@@ -15,6 +15,10 @@ export const INTEGRATION_DISPLAY_NAMES: Record<string, string> = {
   qbittorrent: "qBittorrent",
   omnisub: "OmniSub",
   maintainerr: "Maintainerr",
+  gemini: "Gemini",
+  discord: "Discord",
+  plex_discover: "Plex Discover",
+  plex_tv: "Plex.tv",
 };
 
 /**
@@ -80,7 +84,6 @@ export function isCompositeDegradedKeyInMaintenance(
 
 export const ADMIN_SERVICE_LABELS: Record<string, string> = {
   ...INTEGRATION_DISPLAY_NAMES,
-  plex_discover: "Plex Discover",
   downloads: "Downloads",
   availability: "Library",
 };

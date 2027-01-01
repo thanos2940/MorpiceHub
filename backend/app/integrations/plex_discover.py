@@ -19,6 +19,7 @@ from typing import Any
 import httpx
 
 from app.integrations.base import (
+    EXTERNAL_PROBE_TIMEOUT,
     TTL_METADATA,
     TTL_QUERY,
     IntegrationError,
@@ -119,6 +120,31 @@ class PlexDiscoverClient(ServiceClient):
         return True  # Discover is a public Plex service; only a user token is needed.
 
     async def healthcheck(self) -> Any:
+        """Lightweight network reachability check against Discover without a user token."""
+        base = self._require()
+        try:
+            response = await self._send(
+                "GET",
+                f"{base}/",
+                headers=plex_client_headers(),
+                timeout=EXTERNAL_PROBE_TIMEOUT,
+                max_attempts=1,
+            )
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            raise IntegrationError(self.name, format_transport_error(exc)) from exc
+
+        if response.status_code >= 500:
+            detail = sanitize_error_message(response.text[:4000])
+            msg = (
+                f"HTTP {response.status_code}: {detail}"
+                if detail
+                else f"HTTP {response.status_code}"
+            )
+            raise IntegrationError(
+                self.name,
+                msg,
+                status_code=response.status_code,
+            )
         return True
 
     @async_ttl_cache(ttl=TTL_METADATA)

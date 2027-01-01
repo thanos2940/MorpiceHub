@@ -36,6 +36,7 @@ from app.integrations.base import (
     log_integration_failure,
     record_maintenance,
     sanitize_error_message,
+    scoped_request_deadline,
 )
 from app.integrations.discord import discord
 from app.integrations.omnisub import OmnisubError, omnisub
@@ -235,6 +236,12 @@ def unseen_subtitle_requests(
     return {"unseen": subtitles.unseen_count(session, user)}
 
 
+# Shared deadline for GET /subtitles/recent spanning Tautulli history fetch and
+# parallel Radarr/Sonarr library lookups. Strictly under frontend
+# MULTI_STEP_READ_TIMEOUT_MS (25s) with transport headroom.
+RECENT_SUBTITLES_DEADLINE_SECONDS = 18.0
+
+
 @router.get("/recent")
 async def recent_watched_for_subtitles(
     user: User = Depends(get_current_user),
@@ -245,57 +252,58 @@ async def recent_watched_for_subtitles(
 
     degraded: dict[str, str] = {}
     maintenance: list[str] = []
-    history_outcome = await call_integration(
-        "tautulli",
-        lambda: tautulli.get_user_history(user.tautulli_user_id, length=15),
-        default=[],
-        degraded=degraded,
-        maintenance=maintenance,
-        logger=log,
-        context="Recent history for subtitles",
-    )
-    if history_outcome.status != "ok":
-        return {"items": [], "degraded": degraded, "maintenance": maintenance}
-    history = history_outcome.value
-
-    seen: set[tuple[str, str]] = set()
-    queries: list[tuple[str, str, int | None]] = []
-    for row in history:
-        mtype = "show" if row.get("media_type") == "episode" else (
-            "movie" if row.get("media_type") == "movie" else None
+    with scoped_request_deadline(RECENT_SUBTITLES_DEADLINE_SECONDS):
+        history_outcome = await call_integration(
+            "tautulli",
+            lambda: tautulli.get_user_history(user.tautulli_user_id, length=15),
+            default=[],
+            degraded=degraded,
+            maintenance=maintenance,
+            logger=log,
+            context="Recent history for subtitles",
         )
-        if not mtype:
-            continue
-        title = (
-            (row.get("grandparent_title") if mtype == "show" else row.get("title"))
-            or row.get("full_title")
-            or ""
-        ).strip()
-        if not title:
-            continue
-        norm_key = (mtype, title.lower())
-        if norm_key in seen:
-            continue
-        seen.add(norm_key)
-        raw_year = row.get("year")
-        try:
-            year = int(raw_year) if raw_year else None
-        except (TypeError, ValueError):
-            year = None
-        queries.append((title, mtype, year))
-        if len(queries) >= 6:
-            break
+        if history_outcome.status != "ok":
+            return {"items": [], "degraded": degraded, "maintenance": maintenance}
+        history = history_outcome.value
 
-    if not queries:
-        return {"items": [], "degraded": degraded, "maintenance": maintenance}
+        seen: set[tuple[str, str]] = set()
+        queries: list[tuple[str, str, int | None]] = []
+        for row in history:
+            mtype = "show" if row.get("media_type") == "episode" else (
+                "movie" if row.get("media_type") == "movie" else None
+            )
+            if not mtype:
+                continue
+            title = (
+                (row.get("grandparent_title") if mtype == "show" else row.get("title"))
+                or row.get("full_title")
+                or ""
+            ).strip()
+            if not title:
+                continue
+            norm_key = (mtype, title.lower())
+            if norm_key in seen:
+                continue
+            seen.add(norm_key)
+            raw_year = row.get("year")
+            try:
+                year = int(raw_year) if raw_year else None
+            except (TypeError, ValueError):
+                year = None
+            queries.append((title, mtype, year))
+            if len(queries) >= 6:
+                break
 
-    results = await asyncio.gather(
-        *(
-            subtitles.find_library_titles_with_status(q, mtype, year=yr, limit=1)
-            for q, mtype, yr in queries
-        ),
-        return_exceptions=True,
-    )
+        if not queries:
+            return {"items": [], "degraded": degraded, "maintenance": maintenance}
+
+        results = await asyncio.gather(
+            *(
+                subtitles.find_library_titles_with_status(q, mtype, year=yr, limit=1)
+                for q, mtype, yr in queries
+            ),
+            return_exceptions=True,
+        )
     items: list[dict] = []
     seen_keys: set[str] = set()
     for batch in results:

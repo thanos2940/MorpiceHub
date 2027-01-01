@@ -54,9 +54,11 @@ test("Requests, Guides, StuckNotice, and Subtitles open the unified report sheet
   assert.match(stuckSrc, /openReportIssue\(\{ initialSummary: summary \}\)/);
   assert.doesNotMatch(stuckSrc, /state:\s*\{\s*escalate/);
 
+  const requestRowSrc = fs.readFileSync(path.join(frontendDir, "src/components/RequestRow.tsx"), "utf8");
   assert.match(requestsSrc, /const \{ openReportIssue \} = useReportIssue\(\)/);
-  assert.match(requestsSrc, /openReportIssue\(\{ initialSummary: stuckSummary \}\)/);
+  assert.match(requestRowSrc, /openReportIssue\(\{ initialSummary: stuckSummary \}\)/);
   assert.doesNotMatch(requestsSrc, /state:\s*\{\s*escalate/);
+  assert.doesNotMatch(requestRowSrc, /state:\s*\{\s*escalate/);
 
   assert.match(guidesSrc, /const \{ openReportIssue \} = useReportIssue\(\)/);
   assert.match(guidesSrc, /openReportIssue\(\{\s*initialSummary: t\("guides\.escalateSummary"/);
