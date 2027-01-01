@@ -14,6 +14,8 @@ export type ScrollFadeStripProps = Omit<HTMLAttributes<HTMLDivElement>, "classNa
   className?: string;
   /** Extra classes applied to the inner horizontal scrolling container (e.g. `pb-1`). */
   scrollClassName?: string;
+  /** Gutter bleed preset matching either page padding (`px-5 sm:px-6 lg:px-8`) or mobile dock padding (`px-4 sm:px-0`). */
+  bleed?: "page" | "dock";
   /** Optional scroll listener forwarded from the inner scrolling container. */
   onScroll?: UIEventHandler<HTMLDivElement>;
 };
@@ -36,6 +38,7 @@ export function ScrollFadeStrip({
   children,
   className,
   scrollClassName,
+  bleed = "page",
   onScroll,
   ...rest
 }: ScrollFadeStripProps) {
@@ -53,13 +56,15 @@ export function ScrollFadeStrip({
     onScroll?.(event);
   };
 
-  const outerClasses = ["relative -mx-5 sm:-mx-6 lg:-mx-8", className]
+  const outerBleed = bleed === "dock" ? "-mx-4 sm:mx-0" : "-mx-5 sm:-mx-6 lg:-mx-8";
+  const innerBase =
+    bleed === "dock"
+      ? "flex gap-2 overflow-x-auto px-4 scrollbar-none sm:px-0 -mt-1 pt-1 pb-1 scroll-px-10"
+      : "flex gap-2 overflow-x-auto px-5 scrollbar-none sm:px-6 lg:px-8 -mt-1 pt-1 pb-1 scroll-px-10";
+  const outerClasses = [`relative ${outerBleed}`, className]
     .filter(Boolean)
     .join(" ");
-  const innerClasses = [
-    "flex gap-2 overflow-x-auto px-5 scrollbar-none sm:px-6 lg:px-8 -mt-1 pt-1 pb-1 scroll-px-10",
-    scrollClassName,
-  ]
+  const innerClasses = [innerBase, scrollClassName]
     .filter(Boolean)
     .join(" ");
 

@@ -39,9 +39,6 @@ const UI_PRIMITIVES_MODULES = new Set([
   "src/components/EmptyState.tsx",
   "src/components/InlineErrorBanner.tsx",
   "src/components/ServiceStatusNotice.tsx",
-  "src/components/ScrollFadeStrip.tsx",
-  "src/components/ScrollFadeOverlays.tsx",
-  "src/hooks/useScrollFade.ts",
   "src/hooks/useOfflineActionGuard.ts",
   "src/components/FilterStripSkeleton.tsx",
   "src/components/PullToRefresh.tsx",
@@ -70,11 +67,14 @@ const LAZY_FOCUS_MODULES = new Set([
   "src/utils/haptics.ts",
 ]);
 
-// Modal dialog focus-trap and presence hooks shared by Chat, ui-sheet, and DeviceFrame.
+// Modal dialog focus-trap, presence, and drag-gesture helpers shared by Chat, ui-sheet, and DeviceFrame.
 // Kept separate from ui-sheet so Chat stays isolated from Sheet/ConfirmSheet.
 const LAZY_DIALOG_MODULES = new Set([
   "src/hooks/useModalDialog.ts",
   "src/hooks/usePresence.ts",
+  "src/hooks/useMediaQuery.ts",
+  "src/utils/dragFrame.ts",
+  "src/utils/gestureLock.ts",
 ]);
 
 // Minimal authenticated route-shell chunk (never preloaded on initial boot).
@@ -88,14 +88,14 @@ const LAZY_SHARED_MODULES = new Set([
   "src/components/NavBar.tsx",
   "src/components/ChunkErrorBoundary.tsx",
   "src/components/ChatBusyContext.tsx",
+  "src/components/ScrollFadeStrip.tsx",
+  "src/components/ScrollFadeOverlays.tsx",
+  "src/hooks/useScrollFade.ts",
   "src/hooks/useSwipeBack.ts",
-  "src/utils/dragFrame.ts",
-  "src/utils/gestureLock.ts",
   "src/utils/dateFormat.ts",
   "src/components/LayoutReportHost.tsx",
   "src/utils/maintenanceDegraded.ts",
   "src/utils/chatWidgets.ts",
-  "src/hooks/useMediaQuery.ts",
   "src/hooks/useSnapshotSavedAt.ts",
   "src/components/SnapshotFreshnessNotice.tsx",
   "src/hooks/useUndoableDelete.ts",

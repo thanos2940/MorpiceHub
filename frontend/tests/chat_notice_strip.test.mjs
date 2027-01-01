@@ -173,14 +173,15 @@ test("the overflow sheet is lazy, lists every notice, and never outlives the rou
 
 test("quick asks stay on one scrolling row on phones that never starts a tab swipe", () => {
   const strip = chatSrc.match(
-    /<div\s+data-no-tab-swipe=""\s+className="(chat-landing-chips [^"]+)"\s*>\s*\{quickAsks\.map/,
+    /<ScrollFadeStrip\s+bleed="dock"\s+data-horizontal-scroll=""\s+className="(chat-landing-chips)"\s+scrollClassName="([^"]+)"\s+data-no-tab-swipe=""\s*>\s*\{quickAsks\.map/,
   );
-  assert.ok(strip, "chip strip must opt out of tab swipes");
-  const classes = strip[1].split(" ");
-  for (const cls of ["flex-nowrap", "overflow-x-auto", "sm:flex-wrap"]) {
+  assert.ok(strip, "chip strip must use ScrollFadeStrip and opt out of tab swipes");
+  const classes = strip[2].split(" ");
+  for (const cls of ["flex-nowrap", "sm:flex-wrap"]) {
     assert.ok(classes.includes(cls), `chip strip must include ${cls}`);
   }
   assert.ok(!classes.includes("flex-wrap"));
+  assert.match(read("components/ScrollFadeStrip.tsx"), /\boverflow-x-auto\b/);
   assert.match(chatSrc, /min-w-\[44px\] max-w-full shrink-0 items-center/);
 });
 

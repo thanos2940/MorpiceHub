@@ -102,7 +102,7 @@ test("Chat.tsx landing headline wraps and quick-ask chips prevent narrow overflo
   );
 
   const chipsContainerMatch = src.match(
-    /\{\(!offline \|\| isSmUp\) && \(\s*<div\s+data-no-tab-swipe=""\s+className="([^"]+)"\s*>\s*\{quickAsks\.map/,
+    /\{\(!offline \|\| isSmUp\) && \(\s*<ScrollFadeStrip[\s\S]*?className="([^"]+)"[\s\S]*?>\s*\{quickAsks\.map/,
   );
   assert.ok(chipsContainerMatch, "Could not locate Chat.tsx quick-ask chips container");
   assert.ok(

@@ -29,6 +29,7 @@ import {
   isStrugglingSession,
   MobileChatNoticeSlot,
 } from "../components/MobileChatNoticeSlot";
+import { ScrollFadeStrip } from "../components/ScrollFadeStrip";
 import { triggerInPlaceSignIn } from "../utils/inPlaceSignIn";
 import { useToast } from "../components/ToastProvider";
 import { SnapshotFreshnessNotice } from "../components/SnapshotFreshnessNotice";
@@ -88,6 +89,7 @@ import {
   ArrowDownIcon,
   ArrowUpIcon,
   CheckIcon,
+  ChevronDown,
   ComposeIcon,
   FilmIcon,
   HistoryIcon,
@@ -1156,6 +1158,7 @@ const ChatPage = memo(function ChatPage({
   const messageLogRef = useRef<HTMLDivElement>(null);
   const { captureTrigger, scheduleFocus, clearPendingTransition } = useTransitionFocus();
   const landingScrollRef = useRef<HTMLDivElement>(null);
+  const [showLandingScrollCue, setShowLandingScrollCue] = useState(false);
   const landingComposerRef = useRef<ChatComposerHandle>(null);
   const threadComposerRef = useRef<ChatComposerHandle>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -3506,11 +3509,114 @@ const ChatPage = memo(function ChatPage({
     scrollElementTo(scrollRef.current, { top: 0 });
     scrollElementTo(landingScrollRef.current, { top: 0 });
   }, []);
-  const handleLandingContextScroll = useCallback((event: React.UIEvent<HTMLDivElement>) => {
-    if (!activeRef.current) return;
-    const nextAtTop = event.currentTarget.scrollTop < 4;
-    setAtTop((prev) => (prev === nextAtTop ? prev : nextAtTop));
+  const updateLandingScrollCue = useCallback(() => {
+    if (isSmUp || !activeRef.current) {
+      setShowLandingScrollCue(false);
+      return;
+    }
+    const el = landingScrollRef.current;
+    if (!el || el.clientHeight <= 0 || el.scrollTop > 8) {
+      setShowLandingScrollCue(false);
+      return;
+    }
+    const stack = el.firstElementChild;
+    let hasUnseenBelow = el.scrollHeight - el.clientHeight - el.scrollTop > 48;
+    if (stack && stack.children.length > 0) {
+      const containerBottom = el.getBoundingClientRect().bottom;
+      let maxChildBottom = 0;
+      for (let i = 0; i < stack.children.length; i += 1) {
+        const rect = stack.children[i].getBoundingClientRect();
+        if (rect.height > 0 && rect.bottom > maxChildBottom) {
+          maxChildBottom = rect.bottom;
+        }
+      }
+      if (maxChildBottom > 0) {
+        hasUnseenBelow = maxChildBottom > containerBottom + 4;
+      }
+    }
+    setShowLandingScrollCue((prev) => (prev === hasUnseenBelow ? prev : hasUnseenBelow));
+  }, [isSmUp]);
+  const isLandingView = !loadingConversation && threadLoadError === null && messages.length === 0;
+  useEffect(() => {
+    if (!active || isSmUp || !isLandingView) {
+      setShowLandingScrollCue(false);
+      return;
+    }
+    const el = landingScrollRef.current;
+    if (!el) return;
+
+    let rafId: number | null = null;
+    const schedule = () => {
+      if (typeof requestAnimationFrame === "undefined") {
+        updateLandingScrollCue();
+        return;
+      }
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        updateLandingScrollCue();
+      });
+    };
+
+    schedule();
+    const cleanups: Array<() => void> = [];
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", schedule);
+      cleanups.push(() => window.removeEventListener("resize", schedule));
+    } else {
+      const ro = new ResizeObserver(schedule);
+      ro.observe(el);
+      if (el.firstElementChild) ro.observe(el.firstElementChild);
+      cleanups.push(() => ro.disconnect());
+    }
+    if (typeof MutationObserver !== "undefined") {
+      const mo = new MutationObserver(schedule);
+      mo.observe(el, { childList: true, subtree: true, characterData: true });
+      cleanups.push(() => mo.disconnect());
+    }
+    let cancelled = false;
+    if (typeof document !== "undefined" && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (!cancelled) schedule();
+      });
+    }
+    return () => {
+      cancelled = true;
+      if (rafId !== null && typeof cancelAnimationFrame !== "undefined") {
+        cancelAnimationFrame(rafId);
+      }
+      for (const cleanup of cleanups) cleanup();
+    };
+  }, [
+    active,
+    isSmUp,
+    isLandingView,
+    activeSession,
+    activeDownloads.length,
+    ownerReply,
+    checkup,
+    showPWABanner,
+    lang,
+    updateLandingScrollCue,
+  ]);
+  const handleScrollLandingMore = useCallback(() => {
+    const el = landingScrollRef.current;
+    if (!el) return;
+    const delta = Math.max(180, Math.round(el.clientHeight * 0.7));
+    scrollElementTo(el, {
+      top: el.scrollTop + delta,
+      behavior: getScrollBehavior(),
+    });
   }, []);
+  const handleLandingContextScroll = useCallback(
+    (event: React.UIEvent<HTMLDivElement>) => {
+      if (!activeRef.current) return;
+      const nextAtTop = event.currentTarget.scrollTop < 4;
+      setAtTop((prev) => (prev === nextAtTop ? prev : nextAtTop));
+      updateLandingScrollCue();
+    },
+    [updateLandingScrollCue],
+  );
   const handleStatusCardAsk = useCallback(
     (prompt: string, stream?: PlaybackSession | null) => {
       const streamOverride = resolveStatusCardAskStream(stream);
@@ -3701,10 +3807,10 @@ const ChatPage = memo(function ChatPage({
                 onScroll={handleLandingContextScroll}
                 className="min-h-0 flex-1 touch-pan-y overflow-y-auto overflow-x-hidden overscroll-contain [-webkit-overflow-scrolling:touch] sm:flex-none sm:overflow-visible"
               >
-                <div className="mx-auto flex w-full max-w-3xl flex-col gap-3.5 px-4 pb-11 pt-1.5 sm:gap-7 sm:px-0 sm:pb-0 sm:pt-0">
+                <div className="mx-auto flex w-full max-w-3xl flex-col gap-2.5 px-4 pb-9 pt-0.5 sm:gap-7 sm:px-0 sm:pb-0 sm:pt-0">
                   <div className={`min-w-0 px-0.5 ${landingComposerFocused ? "hidden sm:block" : ""}`}>
                     <p className="break-words [overflow-wrap:anywhere] text-subhead text-label-2 sm:text-body">{greeting}</p>
-                    <h2 className="headline-gradient mt-1 break-words [overflow-wrap:anywhere] text-[calc(31px*var(--dt,1))] font-bold leading-[1.15] tracking-[-0.026em] sm:mt-1.5 sm:text-large md:text-[calc(44px*var(--dt,1))]">
+                    <h2 className="headline-gradient mt-0.5 break-words [overflow-wrap:anywhere] text-[calc(30px*var(--dt,1))] font-bold leading-[1.15] tracking-[-0.026em] sm:mt-1.5 sm:text-large md:text-[calc(44px*var(--dt,1))]">
                       {t("home.question")}
                     </h2>
                   </div>
@@ -3803,14 +3909,29 @@ const ChatPage = memo(function ChatPage({
               </div>
 
               <div
-                className="relative z-10 shrink-0 touch-none select-none overscroll-none bg-canvas/95 px-4 pt-2 sm:static sm:z-auto sm:touch-auto sm:select-auto sm:bg-transparent sm:px-0 sm:pt-0"
+                className="relative z-10 shrink-0 touch-none select-none overscroll-none bg-canvas/95 px-4 pt-1.5 sm:static sm:z-auto sm:touch-auto sm:select-auto sm:bg-transparent sm:px-0 sm:pt-0"
                 style={{ paddingBottom: "max(var(--tabbar-space), 12px)" }}
               >
                 <div
                   aria-hidden="true"
                   className="pointer-events-none absolute inset-x-0 -top-7 h-7 bg-gradient-to-t from-canvas/95 to-transparent sm:hidden"
                 />
-                <div className="mx-auto flex w-full max-w-3xl flex-col gap-2.5 sm:gap-4">
+                {showLandingScrollCue && !isSmUp && !landingComposerFocused && (
+                  <div className="pointer-events-none absolute inset-x-0 -top-8 z-10 flex justify-center sm:hidden">
+                    <button
+                      type="button"
+                      onClick={handleScrollLandingMore}
+                      aria-label={t("home.scrollMore")}
+                      data-landing-scroll-cue=""
+                      className="pointer-events-auto flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full text-label-2 transition-[transform,color] hover:text-label active:scale-95"
+                    >
+                      <span className="flex h-6 w-9 items-center justify-center rounded-full border border-white/10 bg-surface-solid/90 shadow-sm">
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      </span>
+                    </button>
+                  </div>
+                )}
+                <div className="mx-auto flex w-full max-w-3xl flex-col gap-2 sm:gap-4">
                   <ImageAttachmentPreview
                     image={pendingImage}
                     error={imageError}
@@ -3818,7 +3939,7 @@ const ChatPage = memo(function ChatPage({
                     onDismissError={handleDismissImageError}
                     lang={lang}
                   />
-                  <div className="flex flex-col gap-2">
+                  <div className="flex flex-col gap-1.5 sm:gap-2">
                     {attachedStream && (
                       <AttachedStreamBar
                         attachedStream={attachedStream}
@@ -3846,9 +3967,12 @@ const ChatPage = memo(function ChatPage({
                   </div>
 
                   {(!offline || isSmUp) && (
-                    <div
+                    <ScrollFadeStrip
+                      bleed="dock"
+                      data-horizontal-scroll=""
+                      className="chat-landing-chips"
+                      scrollClassName="flex-nowrap !touch-pan-x items-center overscroll-x-contain [-webkit-overflow-scrolling:touch] sm:mt-0 sm:flex-wrap sm:justify-start sm:gap-2.5 sm:overflow-visible sm:py-0 sm:!touch-auto"
                       data-no-tab-swipe=""
-                      className="chat-landing-chips -mx-4 flex flex-nowrap items-center gap-2 overflow-x-auto overscroll-x-contain px-4 py-1 scroll-px-4 scrollbar-none !touch-pan-x [mask-image:linear-gradient(to_right,transparent,black_16px,black_calc(100%-24px),transparent)] sm:mx-0 sm:flex-wrap sm:gap-2.5 sm:overflow-visible sm:px-0 sm:py-0 sm:!touch-auto sm:[mask-image:none]"
                     >
                       {quickAsks.map(({ key, label, prompt, stream }) => (
                         <button
@@ -3885,7 +4009,7 @@ const ChatPage = memo(function ChatPage({
                           <span className="truncate">{label}</span>
                         </button>
                       ))}
-                    </div>
+                    </ScrollFadeStrip>
                   )}
                 </div>
               </div>
@@ -4783,26 +4907,28 @@ export function StatusCard({
         </div>
       )}
       {session && (
-        <div className="flex items-center gap-3.5 p-3.5 sm:p-4">
-          <span className="relative h-[54px] w-[38px] shrink-0">
-            <span className="absolute inset-x-0.5 bottom-0 top-2 rounded-lg bg-accent-grad-to opacity-60 blur-[10px]" />
-            <span className="relative flex h-full w-full items-center justify-center rounded-lg bg-gradient-to-br from-surface-bubble to-surface-solid text-accent-grad-from shadow-[inset_0_0_0_1px_rgb(255_255_255/0.1)]">
-              <PlayIcon className="h-4 w-4 fill-current [stroke-width:1.5]" />
+        <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2.5 p-3.5 sm:gap-y-3 sm:p-4">
+          <div className="flex min-w-[min(100%,calc(12.5rem*var(--dt,1)))] grow-[999] basis-0 items-center gap-3.5">
+            <span className="relative h-[54px] w-[38px] shrink-0">
+              <span className="absolute inset-x-0.5 bottom-0 top-2 rounded-lg bg-accent-grad-to opacity-60 blur-[10px]" />
+              <span className="relative flex h-full w-full items-center justify-center rounded-lg bg-gradient-to-br from-surface-bubble to-surface-solid text-accent-grad-from shadow-[inset_0_0_0_1px_rgb(255_255_255/0.1)]">
+                <PlayIcon className="h-4 w-4 fill-current [stroke-width:1.5]" />
+              </span>
             </span>
-          </span>
-          <span className="min-w-0 flex-1">
-            <span
-              className={`flex items-center gap-1.5 text-footnote ${struggling ? "text-warning" : "text-positive"}`}
-            >
-              {!offline && (
-                <span className="dot-live h-[7px] w-[7px] shrink-0 rounded-full bg-current" />
-              )}
-              {struggling ? t("home.lowQuality") : t("now.playingFine")}
+            <span className="min-w-0 flex-1">
+              <span
+                className={`flex items-center gap-1.5 text-footnote ${struggling ? "text-warning" : "text-positive"}`}
+              >
+                {!offline && (
+                  <span className="dot-live h-[7px] w-[7px] shrink-0 rounded-full bg-current" />
+                )}
+                {struggling ? t("home.lowQuality") : t("now.playingFine")}
+              </span>
+              <span className="line-clamp-2 break-words text-callout font-semibold text-label">
+                {session.title || "Plex"}
+              </span>
             </span>
-            <span className="line-clamp-2 break-words text-callout font-semibold text-label">
-              {session.title || "Plex"}
-            </span>
-          </span>
+          </div>
           <button
             type="button"
             disabled={offline}
@@ -4820,7 +4946,7 @@ export function StatusCard({
                 session,
               );
             }}
-            className={`btn min-h-[44px] min-w-[44px] shrink-0 px-4 py-2 text-subhead ${struggling ? "btn-filled" : "btn-gray"}`}
+            className={`btn min-h-[44px] min-w-[44px] shrink-0 grow px-4 py-2 text-subhead sm:grow-0 ${struggling ? "btn-filled" : "btn-gray"}`}
           >
             {struggling && !offline && (
               <span
