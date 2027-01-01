@@ -119,6 +119,8 @@ export const DebouncedSearchInput = memo(
         }
         wasNonEmptyRef.current = false;
         setValue("");
+        // The clear button unmounts with the text, so hand focus back first.
+        inputRef.current?.focus({ preventScroll: true });
         onClear();
       };
 
