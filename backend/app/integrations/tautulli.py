@@ -335,10 +335,14 @@ class TautulliClient(ServiceClient):
     def configured(self) -> bool:
         return bool(self.base_url and self.api_key)
 
-    def reset_recovery_state(self) -> None:
-        """Reset circuit breaker and negative root-discovery cache before recovery probes."""
-        super().reset_recovery_state()
+    def clear_failed_root_lookups(self) -> None:
+        """Clear cached failed HTTP root lookups so discovery can retry immediately."""
         self._failed_root_lookups.clear()
+
+    def reset_recovery_state(self) -> None:
+        """Reset both circuit breaker and negative HTTP root discovery cache before recovery probing."""
+        super().reset_recovery_state()
+        self.clear_failed_root_lookups()
 
     def _is_root_discovery_negatively_cached(self, base_url: str) -> bool:
         failed_at = self._failed_root_lookups.get(base_url)
