@@ -1002,8 +1002,8 @@ class ServiceClient:
         record_read_timeout_failure: bool = True,
         **kwargs,
     ) -> httpx.Response:
-        deadline = effective_request_deadline(deadline)
-        if deadline is not None and deadline - time.monotonic() <= 0:
+        effective_deadline = effective_request_deadline(deadline)
+        if effective_deadline is not None and effective_deadline - time.monotonic() <= 0:
             raise httpx.TimeoutException("request deadline exceeded")
 
         allowed, is_probe = self.breaker.try_acquire()
@@ -1027,8 +1027,8 @@ class ServiceClient:
 
         try:
             for attempt in range(effective_max_attempts):
-                if deadline is not None:
-                    remaining = deadline - time.monotonic()
+                if effective_deadline is not None:
+                    remaining = effective_deadline - time.monotonic()
                     if remaining <= 0:
                         raise httpx.TimeoutException("request deadline exceeded")
                     attempt_timeout = _cap_timeout_to_remaining(structured_timeout, remaining)
@@ -1047,7 +1047,7 @@ class ServiceClient:
                     if attempt + 1 >= effective_max_attempts:
                         raise
                     delay = RETRY_BACKOFF_BASE * (2**attempt)
-                    if deadline is not None and deadline - time.monotonic() <= delay:
+                    if effective_deadline is not None and effective_deadline - time.monotonic() <= delay:
                         raise
                     await asyncio.sleep(delay)
                     continue

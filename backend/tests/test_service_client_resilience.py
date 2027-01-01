@@ -1416,3 +1416,226 @@ async def test_tautulli_post_discovery_retry_forwards_deadline_and_max_attempts(
     assert stub.calls[0]["timeout"].read == pytest.approx(2.5)
     assert stub.calls[0]["timeout"].connect == pytest.approx(2.5)
 
+
+async def test_send_enforces_context_deadline_and_picks_earlier_explicit_deadline(monkeypatch):
+    """ServiceClient._send merges _request_deadline_var with any explicit deadline via min()."""
+    now = [6000.0]
+    monkeypatch.setattr(base_module.time, "monotonic", lambda: now[0])
+
+    stub = _RecordingClient(lambda req, _n: httpx.Response(200, json={"ok": True}))
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    client = ServiceClient("http://svc.local")
+    client.name = "svc-deadline-test"
+
+    # 1. Context deadline alone caps _send timeout.
+    with base_module.scoped_request_deadline(2.0):
+        await client._send("GET", "http://svc.local/a")
+    assert stub.calls[-1]["timeout"].read == pytest.approx(2.0)
+    assert stub.calls[-1]["timeout"].connect == pytest.approx(2.0)
+
+    # 2. Explicit deadline earlier than context deadline wins.
+    with base_module.scoped_request_deadline(5.0):
+        await client._send("GET", "http://svc.local/b", deadline=now[0] + 1.25)
+    assert stub.calls[-1]["timeout"].read == pytest.approx(1.25)
+    assert stub.calls[-1]["timeout"].connect == pytest.approx(1.25)
+
+    # 3. Context deadline earlier than explicit deadline wins.
+    with base_module.scoped_request_deadline(1.5):
+        await client._send("GET", "http://svc.local/c", deadline=now[0] + 4.0)
+    assert stub.calls[-1]["timeout"].read == pytest.approx(1.5)
+    assert stub.calls[-1]["timeout"].connect == pytest.approx(1.5)
+
+    # 4. Already-expired context deadline fails fast before touching the HTTP client.
+    calls_before = len(stub.calls)
+    with base_module.scoped_request_deadline(0.0):
+        with pytest.raises(httpx.TimeoutException):
+            await client._send("GET", "http://svc.local/d")
+    assert len(stub.calls) == calls_before
+
+
+async def test_direct_send_callers_honor_scoped_request_deadline(monkeypatch):
+    """Omnisub, Discord, Plex log download, and Tautulli root discovery honor scoped_request_deadline."""
+    import io
+    import zipfile
+
+    from app.integrations import omnisub as omnisub_module
+    from app.integrations import plex as plex_module
+    from app.integrations.discord import DiscordClient
+    from app.integrations.omnisub import OmnisubClient
+    from app.integrations.plex import PlexClient
+
+    now = [7000.0]
+    monkeypatch.setattr(base_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(tautulli_module.time, "monotonic", lambda: now[0])
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w") as zf:
+        zf.writestr("Plex Media Server.log", "INFO started\n")
+    zip_bytes = zip_buf.getvalue()
+
+    def handler(req: httpx.Request, _n: int) -> httpx.Response:
+        url = str(req.url)
+        if url.endswith("/diagnostics/logs"):
+            return httpx.Response(200, content=zip_bytes)
+        if url == "http://tautulli.local:8181":
+            return httpx.Response(302, headers={"location": "/tautulli"})
+        return httpx.Response(200, json={"ok": True})
+
+    stub = _RecordingClient(handler)
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+    monkeypatch.setattr(omnisub_module, "get_http_client", fake_get_client)
+
+    # 1. OmnisubClient._call honors scoped_request_deadline and preserves 60s timeout outside any scope.
+    omni = OmnisubClient()
+    omni.base_url = "http://omnisub.local:8000"
+    await omni._call("POST", "/jobs", timeout=60.0)
+    assert stub.calls[-1]["timeout"].read == pytest.approx(60.0)
+
+    with base_module.scoped_request_deadline(1.75):
+        await omni._call("POST", "/jobs", timeout=60.0)
+    assert stub.calls[-1]["timeout"].read == pytest.approx(1.75)
+    assert stub.calls[-1]["timeout"].connect == pytest.approx(1.75)
+
+    # 2. DiscordClient._request_webhook honors scoped_request_deadline.
+    discord = DiscordClient()
+    discord.webhook_url = "https://discord.com/api/webhooks/123/abc"
+    with base_module.scoped_request_deadline(1.2):
+        await discord._request_webhook("GET")
+    assert stub.calls[-1]["timeout"].read == pytest.approx(1.2)
+    assert stub.calls[-1]["timeout"].connect == pytest.approx(1.2)
+
+    # 3. PlexClient.get_server_log honors scoped_request_deadline and preserves DIAGNOSTICS_LOG_TIMEOUT outside.
+    plex = PlexClient()
+    plex.base_url = "http://plex.local:32400"
+    plex.token = "plex-token"
+    plex.get_server_log.cache_clear()
+    await plex.get_server_log()
+    assert stub.calls[-1]["timeout"].read == pytest.approx(plex_module.DIAGNOSTICS_LOG_TIMEOUT)
+
+    plex.get_server_log.cache_clear()
+    with base_module.scoped_request_deadline(2.25):
+        await plex.get_server_log()
+    assert stub.calls[-1]["timeout"].read == pytest.approx(2.25)
+    assert stub.calls[-1]["timeout"].connect == pytest.approx(2.25)
+
+    # 4. TautulliClient._discover_http_root_locked honors scoped_request_deadline directly.
+    tautulli = TautulliClient()
+    tautulli.base_url = "http://tautulli.local:8181"
+    tautulli.api_key = "TAUTULLI_TEST_KEY"
+    with base_module.scoped_request_deadline(1.4):
+        discovered = await tautulli._discover_http_root_locked()
+    assert discovered == "http://tautulli.local:8181/tautulli"
+    assert stub.calls[-1]["timeout"].read == pytest.approx(1.4)
+    assert stub.calls[-1]["timeout"].connect == pytest.approx(1.4)
+
+
+async def test_tautulli_command_tightens_against_outer_scoped_deadline(monkeypatch):
+    """TautulliClient.command tightens its 12s command deadline against an outer scoped_request_deadline."""
+    now = [8000.0]
+    monkeypatch.setattr(base_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(tautulli_module.time, "monotonic", lambda: now[0])
+
+    def handler(req: httpx.Request, _n: int) -> httpx.Response:
+        url = str(req.url).split("?")[0]
+        if url == "http://tautulli.local:8181/api/v2":
+            now[0] += 1.5
+            return httpx.Response(404, text="Not Found")
+        if url == "http://tautulli.local:8181":
+            now[0] += 0.5
+            return httpx.Response(302, headers={"location": "/tautulli"})
+        return httpx.Response(200, json={"response": {"result": "success", "data": {"ok": True}}})
+
+    stub = _RecordingClient(handler)
+
+    async def fake_get_client():
+        return stub
+
+    monkeypatch.setattr(base_module, "get_http_client", fake_get_client)
+
+    client = TautulliClient()
+    client.base_url = "http://tautulli.local:8181"
+    client.api_key = "TAUTULLI_TEST_KEY"
+
+    with base_module.scoped_request_deadline(3.0):
+        data = await client.command("get_activity")
+
+    assert data == {"ok": True}
+    assert len(stub.calls) == 3
+    # Call 1 starts with 3.0s outer budget (tighter than 12s COMMAND_DEADLINE_SECONDS).
+    assert stub.calls[0]["timeout"].read == pytest.approx(3.0)
+    # Call 2 (root discovery) starts with 1.5s remaining.
+    assert stub.calls[1]["timeout"].read == pytest.approx(1.5)
+    # Call 3 (verified /tautulli/api/v2) starts with 1.0s remaining.
+    assert stub.calls[2]["timeout"].read == pytest.approx(1.0)
+
+
+async def test_pulsarr_scoped_deadline_tightens_against_outer_deadline(monkeypatch):
+    """PulsarrClient._scoped_pulsarr_deadline delegates to scoped_request_deadline and honors outer budgets."""
+    from app.integrations import pulsarr as pulsarr_module
+
+    now = [9000.0]
+    monkeypatch.setattr(base_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(pulsarr_module.time, "monotonic", lambda: now[0])
+
+    with base_module.scoped_request_deadline(4.0) as outer:
+        with pulsarr_module._scoped_pulsarr_deadline() as inner:
+            assert inner == pytest.approx(outer)
+            assert base_module.effective_request_deadline() == pytest.approx(9004.0)
+
+    # Outside any outer scope, it still allocates PULSARR_BULK_FALLBACK_DEADLINE_SECONDS.
+    with pulsarr_module._scoped_pulsarr_deadline() as standalone:
+        assert standalone == pytest.approx(
+            now[0] + pulsarr_module.PULSARR_BULK_FALLBACK_DEADLINE_SECONDS
+        )
+
+
+async def test_arr_delete_queue_items_fallback_skips_items_after_deadline(monkeypatch):
+    """ArrClient._delete_queue_items_fallback passes active deadline to run_bounded_batch and skips expired items."""
+    import asyncio
+
+    from app import resilience as resilience_module
+    from app.integrations.arr import RadarrClient
+
+    now = [9500.0]
+    monkeypatch.setattr(base_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(resilience_module.time, "monotonic", lambda: now[0])
+
+    client = RadarrClient()
+    client.base_url = "http://radarr.local:7878"
+    client.api_key = "RADARR_KEY"
+
+    attempted: list[int] = []
+
+    async def fake_delete_queue_item(qid: int, *, remove_from_client: bool = True, blocklist: bool = False) -> bool:
+        attempted.append(qid)
+        # Advance clock past the 2.0s deadline once the first wave runs.
+        now[0] += 3.0
+        await asyncio.sleep(0)
+        return True
+
+    monkeypatch.setattr(client, "delete_queue_item", fake_delete_queue_item)
+
+    queue_ids = list(range(1, 13))
+    deleted_ids: list[int] = []
+
+    with base_module.scoped_request_deadline(2.0):
+        ok = await client._delete_queue_items_fallback(
+            queue_ids,
+            deleted_ids=deleted_ids,
+        )
+
+    assert ok is False
+    assert len(attempted) < len(queue_ids)
+    assert len(attempted) >= 1
+    assert deleted_ids == attempted
+
+

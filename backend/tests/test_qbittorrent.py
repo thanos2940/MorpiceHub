@@ -21,6 +21,7 @@ from app.integrations.base import (
     close_http_client,
     format_service_unavailable_reason,
     get_http_client,
+    scoped_request_deadline,
 )
 from app.integrations.qbittorrent import (
     ACTIVE_DOWNLOAD_STATES,
@@ -31,7 +32,6 @@ from app.integrations.qbittorrent import (
     QB_TORRENT_HASH_CHUNK_CONCURRENCY,
     TORRENT_HASH_CHUNK_SIZE,
     QBittorrentClient,
-    _qb_deadline_var,
     format_eta,
     format_size,
     format_speed,
@@ -2567,7 +2567,7 @@ async def test_get_torrents_hash_chunks_aborts_remaining_on_outage(monkeypatch, 
 
 @pytest.mark.asyncio
 async def test_request_qb_inherits_active_deadline_var(monkeypatch):
-    """request_qb reuses an existing _qb_deadline_var instead of allocating a fresh 12s budget."""
+    """request_qb reuses an active scoped_request_deadline instead of allocating a fresh 12s budget."""
     from app.integrations import base as base_mod
     from app.integrations import qbittorrent as qb_mod
 
@@ -2590,11 +2590,8 @@ async def test_request_qb_inherits_active_deadline_var(monkeypatch):
     client = QBittorrentClient(base_url=MOCK_QB_URL, username="admin", password="adminadmin")
     client._sid = "valid-sid"
 
-    token = _qb_deadline_var.set(now[0] + 2.5)
-    try:
+    with scoped_request_deadline(2.5):
         res = await client.request_qb("GET", "/api/v2/transfer/info")
-    finally:
-        _qb_deadline_var.reset(token)
 
     assert res["connection_status"] == "connected"
     assert len(captured_timeouts) == 1
@@ -2730,6 +2727,185 @@ async def test_set_speed_limits_mode_404_fallback_shares_single_deadline(monkeyp
         await client.set_speed_limits_mode(1)
     assert "timed out" in str(exc_info.value).lower()
     assert len(captured) == 2
+
+
+@pytest.mark.asyncio
+async def test_download_telemetry_and_non_seeding_include_cold_auth_in_shared_deadline(monkeypatch):
+    """get_download_telemetry and get_non_seeding_torrents_summary include cold _ensure_auth inside the 12s budget and tighten to outer scopes."""
+    from app.integrations import base as base_mod
+    from app.integrations import qbittorrent as qb_mod
+
+    now = [4000.0]
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(qb_mod.time, "monotonic", lambda: now[0])
+
+    captured: list[tuple[str, httpx.Timeout]] = []
+
+    class _ColdAuthClient:
+        async def request(self, method: str, url: str, **kwargs) -> httpx.Response:
+            captured.append((url, kwargs["timeout"]))
+            req = httpx.Request(method, url)
+            if url.endswith("/api/v2/auth/login"):
+                now[0] += 8.0
+                return httpx.Response(200, text="Ok.", headers={"set-cookie": "SID=cold-sid"}, request=req)
+            if url.endswith("/api/v2/transfer/info"):
+                return httpx.Response(200, json=TRANSFER_DATA, request=req)
+            return httpx.Response(200, json=[], request=req)
+
+    async def fake_get_client():
+        return _ColdAuthClient()
+
+    monkeypatch.setattr(base_mod, "get_http_client", fake_get_client)
+
+    # 1. get_download_telemetry: cold login takes 8.0s -> transfer + torrent queries get only 4.0s remaining.
+    client = QBittorrentClient(base_url=MOCK_QB_URL, username="admin", password="adminadmin")
+    client._sid = None
+    telemetry = await client.get_download_telemetry()
+    assert telemetry["available"] is True
+    assert captured[0][0].endswith("/api/v2/auth/login")
+    assert captured[0][1].read == pytest.approx(6.0)
+    follow_up_timeouts = [t for url, t in captured[1:]]
+    assert len(follow_up_timeouts) == 1 + len(qb_mod.NON_SEEDING_TORRENT_FILTERS)  # transfer/info + non-seeding filters
+    for t in follow_up_timeouts:
+        assert t.read == pytest.approx(4.0)
+        assert t.connect == pytest.approx(3.0)
+
+    # 2. get_non_seeding_torrents_summary inside a shorter 5.0s outer deadline tightens both login and queries.
+    captured.clear()
+    now[0] = 4100.0
+    client2 = QBittorrentClient(base_url=MOCK_QB_URL, username="admin", password="adminadmin")
+    client2._sid = None
+
+    class _TightColdAuthClient:
+        async def request(self, method: str, url: str, **kwargs) -> httpx.Response:
+            captured.append((url, kwargs["timeout"]))
+            req = httpx.Request(method, url)
+            if url.endswith("/api/v2/auth/login"):
+                now[0] += 3.0
+                return httpx.Response(200, text="Ok.", headers={"set-cookie": "SID=tight-sid"}, request=req)
+            return httpx.Response(200, json=[], request=req)
+
+    async def fake_tight_client():
+        return _TightColdAuthClient()
+
+    monkeypatch.setattr(base_mod, "get_http_client", fake_tight_client)
+
+    with scoped_request_deadline(5.0):
+        torrents = await client2.get_non_seeding_torrents_summary()
+
+    assert torrents == []
+    assert captured[0][0].endswith("/api/v2/auth/login")
+    assert captured[0][1].read == pytest.approx(5.0)
+    assert len(captured) == 1 + len(qb_mod.NON_SEEDING_TORRENT_FILTERS)  # login + non-seeding filters
+    for _url, t in captured[1:]:
+        assert t.read == pytest.approx(2.0)
+        assert t.connect == pytest.approx(2.0)
+
+
+@pytest.mark.asyncio
+async def test_get_torrents_cached_chunked_shares_single_deadline_across_auth_and_chunks(monkeypatch):
+    """_get_torrents_cached over >50 hashes shares one 12s deadline across _ensure_auth and all chunks, skipping expired chunks."""
+    from app import resilience as resilience_mod
+    from app.integrations import base as base_mod
+    from app.integrations import qbittorrent as qb_mod
+
+    now = [5000.0]
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(qb_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(resilience_mod.time, "monotonic", lambda: now[0])
+
+    captured: list[tuple[str, httpx.Timeout]] = []
+
+    class _ChunkedClient:
+        async def request(self, method: str, url: str, **kwargs) -> httpx.Response:
+            captured.append((url, kwargs["timeout"]))
+            req = httpx.Request(method, url)
+            if url.endswith("/api/v2/auth/login"):
+                now[0] += 9.0
+                return httpx.Response(200, text="Ok.", headers={"set-cookie": "SID=chunk-sid"}, request=req)
+            # Each torrent chunk sees the remaining 3.0s budget from the shared 12s deadline.
+            return httpx.Response(200, json=[], request=req)
+
+    async def fake_get_client():
+        return _ChunkedClient()
+
+    monkeypatch.setattr(base_mod, "get_http_client", fake_get_client)
+
+    client = QBittorrentClient(base_url=MOCK_QB_URL, username="admin", password="adminadmin")
+    client._sid = None
+    hashes = tuple(f"h{i:04d}" for i in range(TORRENT_HASH_CHUNK_SIZE * 2 + 10))  # 3 chunks
+
+    result = await client._get_torrents_cached(None, hashes)
+    assert result == []
+    assert captured[0][0].endswith("/api/v2/auth/login")
+    assert len(captured) == 4  # 1 login + 3 chunks
+    for _url, t in captured[1:]:
+        assert t.read == pytest.approx(3.0)
+        assert t.connect == pytest.approx(3.0)
+
+    # When cold auth + first wave exhaust the deadline, remaining chunks are skipped and IntegrationError is raised.
+    captured.clear()
+    now[0] = 5200.0
+    client2 = QBittorrentClient(base_url=MOCK_QB_URL, username="admin", password="adminadmin")
+    client2._sid = None
+    total_chunks = QB_TORRENT_HASH_CHUNK_CONCURRENCY * 3
+    many_hashes = tuple(f"m{i:04d}" for i in range(TORRENT_HASH_CHUNK_SIZE * total_chunks))
+
+    class _ExpiringChunkClient:
+        async def request(self, method: str, url: str, **kwargs) -> httpx.Response:
+            captured.append((url, kwargs["timeout"]))
+            req = httpx.Request(method, url)
+            if url.endswith("/api/v2/auth/login"):
+                now[0] += 10.0
+                return httpx.Response(200, text="Ok.", headers={"set-cookie": "SID=chunk-sid-2"}, request=req)
+            now[0] += 3.0
+            await asyncio.sleep(0)
+            return httpx.Response(200, json=[], request=req)
+
+    async def fake_expiring_client():
+        return _ExpiringChunkClient()
+
+    monkeypatch.setattr(base_mod, "get_http_client", fake_expiring_client)
+
+    with pytest.raises(IntegrationError) as exc_info:
+        await client2._get_torrents_cached(None, many_hashes)
+
+    assert "timed out" in str(exc_info.value).lower()
+    chunk_calls = [u for u, _ in captured if u.endswith("/api/v2/torrents/info")]
+    assert len(chunk_calls) < total_chunks
+
+
+@pytest.mark.asyncio
+async def test_delete_torrents_fallback_skips_pending_items_after_deadline(monkeypatch):
+    """QBittorrentClient.delete_torrents fallback passes the active deadline to run_bounded_batch and skips expired items."""
+    from app import resilience as resilience_mod
+    from app.integrations import base as base_mod
+    from app.integrations import qbittorrent as qb_mod
+
+    now = [6000.0]
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(qb_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(resilience_mod.time, "monotonic", lambda: now[0])
+
+    client = QBittorrentClient(base_url=MOCK_QB_URL, username="admin", password="adminadmin")
+    attempted: list[str] = []
+
+    async def fake_delete_torrent(torrent_hash: str, delete_files: bool = True) -> bool:
+        attempted.append(torrent_hash)
+        now[0] += 3.0
+        await asyncio.sleep(0)
+        return True
+
+    monkeypatch.setattr(client, "delete_torrent", fake_delete_torrent)
+
+    hashes = [f"del{i:03d}" for i in range(12)]
+    with scoped_request_deadline(2.0):
+        ok = await client.delete_torrents(hashes)
+
+    assert ok is False
+    assert len(attempted) >= 1
+    assert len(attempted) < len(hashes)
+
 
 
 

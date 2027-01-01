@@ -29,6 +29,7 @@ from app.integrations.base import (
     ServiceClient,
     ServiceMaintenanceError,
     async_ttl_cache,
+    effective_request_deadline,
     log_integration_failure,
     scoped_request_deadline,
 )
@@ -565,6 +566,7 @@ class ArrClient(ServiceClient):
             remaining_ids,
             _delete_remaining,
             concurrency=ARR_QUEUE_DELETE_CONCURRENCY,
+            deadline=effective_request_deadline(),
         )
         if outcome.aborted and outcome.aborted_by is not None:
             raise outcome.aborted_by
@@ -579,6 +581,14 @@ class ArrClient(ServiceClient):
                     entry.item,
                     entry.error,
                 )
+            return False
+        if outcome.skipped_count > 0:
+            log.warning(
+                "[%s] Queue item delete stopped at deadline (%d deleted, %d skipped)",
+                self.name,
+                len(outcome.succeeded),
+                outcome.skipped_count,
+            )
             return False
         return all(outcome.values)
 

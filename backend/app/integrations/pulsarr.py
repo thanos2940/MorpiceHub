@@ -15,7 +15,6 @@ Verify against your instance's live spec at `<pulsarr>/api/docs`.
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import logging
 import time
 from collections.abc import Iterator
@@ -34,11 +33,11 @@ from app.integrations.base import (
     async_ttl_cache,
     log_integration_failure,
     sanitize_error_message,
+    scoped_request_deadline,
 )
 from app.resilience import run_bounded_batch
 
 if TYPE_CHECKING:
-    import httpx
     from sqlmodel import Session
 
     from app.models import User
@@ -56,25 +55,12 @@ _BULK_FALLBACK_STATUS_CODES = {404, 405, 501}
 # latency stays strictly below the frontend's 15s DEFAULT_TIMEOUT_MS window.
 PULSARR_BULK_FALLBACK_DEADLINE_SECONDS = 12.0
 
-_pulsarr_deadline_var: contextvars.ContextVar[float | None] = contextvars.ContextVar(
-    "_pulsarr_deadline_var", default=None
-)
-
-
 @contextmanager
 def _scoped_pulsarr_deadline(seconds: float | None = None) -> Iterator[float]:
-    """Scope a shared monotonic deadline in `_pulsarr_deadline_var`, inheriting any outer deadline."""
-    existing = _pulsarr_deadline_var.get()
-    if existing is not None:
-        yield existing
-        return
+    """Scope a shared monotonic deadline via `scoped_request_deadline`, tightening against any outer deadline."""
     budget = PULSARR_BULK_FALLBACK_DEADLINE_SECONDS if seconds is None else seconds
-    deadline = time.monotonic() + budget
-    token = _pulsarr_deadline_var.set(deadline)
-    try:
+    with scoped_request_deadline(budget) as deadline:
         yield deadline
-    finally:
-        _pulsarr_deadline_var.reset(token)
 
 
 class _EmptyBulkQuotaResult(Exception):
@@ -163,34 +149,6 @@ class PulsarrClient(ServiceClient):
         if self.api_key:
             headers["X-API-Key"] = self.api_key
         return headers
-
-    async def request(
-        self,
-        method: str,
-        path: str,
-        *,
-        params: dict | None = None,
-        json_body: Any = None,
-        json: Any = None,
-        headers: dict[str, str] | None = None,
-        base_url: str | None = None,
-        timeout: float | httpx.Timeout | None = None,
-        deadline: float | None = None,
-        max_attempts: int | None = None,
-    ) -> Any:
-        effective_deadline = _pulsarr_deadline_var.get() if deadline is None else deadline
-        return await super().request(
-            method,
-            path,
-            params=params,
-            json_body=json_body,
-            json=json,
-            headers=headers,
-            base_url=base_url,
-            timeout=timeout,
-            deadline=effective_deadline,
-            max_attempts=max_attempts,
-        )
 
     async def healthcheck(self) -> Any:
         return await self.get("/v1/watchlist-workflow/status")

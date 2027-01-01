@@ -13,8 +13,8 @@ import logging
 import math
 import re
 import time
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import Iterable
+from contextlib import AbstractContextManager
 from typing import Any
 
 from app.config import settings
@@ -22,9 +22,11 @@ from app.integrations.base import (
     TTL_LIVE,
     IntegrationError,
     ServiceClient,
+    _request_deadline_var,
     async_ttl_cache,
+    effective_request_deadline,
     format_transport_error,
-    get_active_deadline,
+    scoped_request_deadline,
 )
 from app.redaction import redact_secrets, sanitize_error_message
 from app.resilience import run_bounded_batch
@@ -62,30 +64,16 @@ AUTH_FAILURE_COOLDOWN = 60.0
 # strictly below the frontend's 15s DEFAULT_TIMEOUT_MS window.
 QB_REQUEST_DEADLINE_SECONDS = 12.0
 
-_qb_deadline_var: contextvars.ContextVar[float | None] = contextvars.ContextVar(
-    "_qb_deadline_var", default=None
-)
 _qb_login_max_attempts_var: contextvars.ContextVar[int | None] = contextvars.ContextVar(
     "_qb_login_max_attempts_var", default=None
 )
 
 
-@contextmanager
-def _scoped_qb_deadline(seconds: float = QB_REQUEST_DEADLINE_SECONDS) -> Iterator[float]:
-    """Scope a shared monotonic deadline in `_qb_deadline_var`, honoring any outer deadline."""
-    proposed = time.monotonic() + seconds
-    existing = _qb_deadline_var.get()
-    ambient = get_active_deadline()
-    candidates = [d for d in (existing, ambient, proposed) if d is not None]
-    deadline = min(candidates)
-    if existing is not None and deadline == existing:
-        yield existing
-        return
-    token = _qb_deadline_var.set(deadline)
-    try:
-        yield deadline
-    finally:
-        _qb_deadline_var.reset(token)
+def _scoped_qb_deadline(
+    seconds: float = QB_REQUEST_DEADLINE_SECONDS,
+) -> AbstractContextManager[float]:
+    """Scope a shared monotonic deadline in `_request_deadline_var`, honoring any outer deadline."""
+    return scoped_request_deadline(seconds)
 
 
 def _normalize_hashes(hashes: Iterable[str] | None) -> tuple[str, ...] | None:
@@ -432,9 +420,7 @@ class QBittorrentClient(ServiceClient):
             "password": self.password or "",
         }
 
-        effective_deadline = (
-            deadline if deadline is not None else _qb_deadline_var.get()
-        )
+        effective_deadline = effective_request_deadline(deadline)
         effective_max_attempts = (
             max_attempts if max_attempts is not None else _qb_login_max_attempts_var.get()
         )
@@ -504,11 +490,12 @@ class QBittorrentClient(ServiceClient):
             self._sync_auth_credentials()
             if not self._sid:
                 if deadline is not None:
-                    token = _qb_deadline_var.set(deadline)
+                    effective = effective_request_deadline(deadline)
+                    token = _request_deadline_var.set(effective)
                     try:
                         await self._login()
                     finally:
-                        _qb_deadline_var.reset(token)
+                        _request_deadline_var.reset(token)
                 else:
                     await self._login()
                 return True
@@ -525,7 +512,7 @@ class QBittorrentClient(ServiceClient):
     ) -> Any:
         """Make an authenticated request to qBittorrent with session cookie and re-login retry."""
         base = self._require()
-        with _scoped_qb_deadline() as deadline:
+        with scoped_request_deadline(QB_REQUEST_DEADLINE_SECONDS) as deadline:
             logged_in = bool(await self._ensure_auth())
 
             url = f"{base}{path}"
@@ -667,20 +654,24 @@ class QBittorrentClient(ServiceClient):
         if not hashes or len(hashes) <= TORRENT_HASH_CHUNK_SIZE:
             return await self._fetch_torrents_request(filter_status, hashes)
 
-        await self._ensure_auth()
-        chunks = [
-            hashes[i : i + TORRENT_HASH_CHUNK_SIZE]
-            for i in range(0, len(hashes), TORRENT_HASH_CHUNK_SIZE)
-        ]
-        outcome = await run_bounded_batch(
-            chunks,
-            lambda chunk: self._fetch_torrents_request(filter_status, chunk),
-            concurrency=QB_TORRENT_HASH_CHUNK_CONCURRENCY,
-        )
+        with scoped_request_deadline(QB_REQUEST_DEADLINE_SECONDS) as deadline:
+            await self._ensure_auth()
+            chunks = [
+                hashes[i : i + TORRENT_HASH_CHUNK_SIZE]
+                for i in range(0, len(hashes), TORRENT_HASH_CHUNK_SIZE)
+            ]
+            outcome = await run_bounded_batch(
+                chunks,
+                lambda chunk: self._fetch_torrents_request(filter_status, chunk),
+                concurrency=QB_TORRENT_HASH_CHUNK_CONCURRENCY,
+                deadline=deadline,
+            )
         if outcome.aborted and outcome.aborted_by is not None:
             raise outcome.aborted_by
         if outcome.has_errors:
             raise outcome.errors[0].error  # type: ignore[misc]
+        if outcome.skipped_count > 0:
+            raise IntegrationError(self.name, "request timed out: deadline exceeded")
         batches = outcome.values
         return merge_torrents_by_hash(*batches)
 
@@ -746,11 +737,12 @@ class QBittorrentClient(ServiceClient):
 
     async def get_download_telemetry(self) -> dict[str, Any]:
         """Full telemetry payload including active downloads and global transfer metrics."""
-        await self._ensure_auth()
-        transfer, parsed_torrents = await asyncio.gather(
-            self.get_transfer_info(),
-            self.get_non_seeding_torrents_summary(),
-        )
+        with scoped_request_deadline(QB_REQUEST_DEADLINE_SECONDS):
+            await self._ensure_auth()
+            transfer, parsed_torrents = await asyncio.gather(
+                self.get_transfer_info(),
+                self.get_non_seeding_torrents_summary(),
+            )
 
         dl_speed = _safe_int(transfer.get("dl_info_speed"))
         up_speed = _safe_int(transfer.get("up_info_speed"))
@@ -793,13 +785,14 @@ class QBittorrentClient(ServiceClient):
         torrents by lowercased hash. Callers must not mutate the returned dicts
         in place.
         """
-        await self._ensure_auth()
-        batches = await asyncio.gather(
-            *(
-                self.get_torrents_summary(filter_status=status)
-                for status in NON_SEEDING_TORRENT_FILTERS
+        with scoped_request_deadline(QB_REQUEST_DEADLINE_SECONDS):
+            await self._ensure_auth()
+            batches = await asyncio.gather(
+                *(
+                    self.get_torrents_summary(filter_status=status)
+                    for status in NON_SEEDING_TORRENT_FILTERS
+                )
             )
-        )
         return merge_torrents_by_hash(*batches)
 
     async def get_torrents_summary(
@@ -958,6 +951,7 @@ class QBittorrentClient(ServiceClient):
                 normalized,
                 _delete_one,
                 concurrency=QB_TORRENT_DELETE_CONCURRENCY,
+                deadline=effective_request_deadline(),
             )
             if outcome.aborted and outcome.aborted_by is not None:
                 raise outcome.aborted_by
@@ -972,6 +966,14 @@ class QBittorrentClient(ServiceClient):
                         entry.item,
                         redact_secrets(str(entry.error)),
                     )
+                return False
+            if outcome.skipped_count > 0:
+                log.warning(
+                    "[%s] Bulk torrent delete stopped at deadline (%d deleted, %d skipped)",
+                    self.name,
+                    len(outcome.succeeded),
+                    outcome.skipped_count,
+                )
                 return False
             return all(outcome.values)
 
@@ -1010,7 +1012,7 @@ class QBittorrentClient(ServiceClient):
             return False
         data = {"hashes": clean_hash}
         try:
-            with _scoped_qb_deadline():
+            with scoped_request_deadline(QB_REQUEST_DEADLINE_SECONDS):
                 try:
                     await self.request_qb("POST", "/api/v2/torrents/resume", data=data)
                 except IntegrationError as exc:
@@ -1066,7 +1068,7 @@ class QBittorrentClient(ServiceClient):
         if not self.configured:
             return False
         target = 1 if int(mode) else 0
-        with _scoped_qb_deadline():
+        with scoped_request_deadline(QB_REQUEST_DEADLINE_SECONDS):
             try:
                 await self.request_qb("POST", "/api/v2/transfer/setSpeedLimitsMode", data={"mode": target})
                 return True

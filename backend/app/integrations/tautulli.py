@@ -382,7 +382,8 @@ class TautulliClient(ServiceClient):
         if self._is_root_discovery_negatively_cached(base):
             return None
 
-        if deadline is not None and deadline - time.monotonic() <= 0:
+        effective_deadline = effective_request_deadline(deadline)
+        if effective_deadline is not None and effective_deadline - time.monotonic() <= 0:
             log.debug("HTTP root discovery for Tautulli skipped: command deadline exceeded")
             return None
 
@@ -391,7 +392,7 @@ class TautulliClient(ServiceClient):
                 "GET",
                 base,
                 follow_redirects=False,
-                deadline=deadline,
+                deadline=effective_deadline,
                 max_attempts=1,
             )
         except (CircuitBreakerOpenError, ServiceMaintenanceError) as exc:
