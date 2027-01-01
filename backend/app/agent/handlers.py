@@ -4746,28 +4746,19 @@ async def prepare_download_media(
                 resolved_type = "show"
             elif rad_cand:
                 resolved_type = "movie"
+            elif (
+                (
+                    isinstance(son_res, ServiceMaintenanceError)
+                    and not isinstance(rad_res, ServiceMaintenanceError)
+                )
+                or (
+                    isinstance(son_res, IntegrationError)
+                    and not isinstance(rad_res, IntegrationError)
+                )
+                or (sonarr.configured and not radarr.configured)
+            ):
+                resolved_type = "show"
             else:
-                # Neither lookup returned matches. If one of the services failed
-                # (outage, circuit breaker, or maintenance), propagate that failure
-                # instead of hiding a Sonarr/Radarr outage as "Not found".
-                for svc_name, res in (("sonarr", son_res), ("radarr", rad_res)):
-                    if isinstance(res, ServiceMaintenanceError):
-                        raise res
-                    if isinstance(res, CircuitBreakerOpenError):
-                        return _download_breaker_failure(svc_name, title, res, ctx.locale)
-                    if isinstance(res, IntegrationError):
-                        _, en_lower, _, el_lower, _ = _download_service_labels(svc_name)
-                        return _download_failure(
-                            svc_name,
-                            title,
-                            res.public_message,
-                            message=(
-                                f"Δεν ήταν δυνατή η αναζήτηση για το «{title}» γιατί {el_lower} δεν ανταποκρίνεται αυτή τη στιγμή. Δοκίμασε ξανά σε λίγο."
-                                if el
-                                else f"Could not look up {title} because {en_lower} is currently unavailable. Please try again shortly."
-                            ),
-                            retryable=True,
-                        )
                 resolved_type = "movie"
 
     if resolved_type == "movie":
@@ -4775,8 +4766,22 @@ async def prepare_download_media(
     else:
         service, client = "sonarr", sonarr
 
+    en_title, en_lower, el_title, el_lower, el_locative = _download_service_labels(service)
+
+    def _lookup_integration_failure(target_title: str, exc: IntegrationError) -> dict:
+        return _download_failure(
+            service,
+            target_title,
+            exc.public_message,
+            message=(
+                f"Δεν μπόρεσα να αναζητήσω το «{target_title}» γιατί {el_lower} επέστρεψε σφάλμα. Δοκίμασε ξανά σε λίγο."
+                if el
+                else f"Could not look up {target_title} because {en_lower} returned an error. Please try again shortly."
+            ),
+            retryable=True,
+        )
+
     if not client.configured:
-        en_title, _, el_title, _, _ = _download_service_labels(service)
         return _download_failure(
             service,
             title,
@@ -4796,18 +4801,7 @@ async def prepare_download_media(
         if isinstance(cached_lookup, CircuitBreakerOpenError):
             return _download_breaker_failure(service, title, cached_lookup, ctx.locale)
         if isinstance(cached_lookup, IntegrationError):
-            _, en_lower, _, el_lower, _ = _download_service_labels(service)
-            return _download_failure(
-                service,
-                title,
-                cached_lookup.public_message,
-                message=(
-                    f"Δεν ήταν δυνατή η αναζήτηση για το «{title}» γιατί {el_lower} δεν ανταποκρίνεται αυτή τη στιγμή. Δοκίμασε ξανά σε λίγο."
-                    if el
-                    else f"Could not look up {title} because {en_lower} is currently unavailable. Please try again shortly."
-                ),
-                retryable=True,
-            )
+            return _lookup_integration_failure(title, cached_lookup)
         candidates = cached_lookup
     else:
         try:
@@ -4817,18 +4811,7 @@ async def prepare_download_media(
         except CircuitBreakerOpenError as exc:
             return _download_breaker_failure(service, title, exc, ctx.locale)
         except IntegrationError as exc:
-            _, en_lower, _, el_lower, _ = _download_service_labels(service)
-            return _download_failure(
-                service,
-                title,
-                exc.public_message,
-                message=(
-                    f"Δεν ήταν δυνατή η αναζήτηση για το «{title}» γιατί {el_lower} δεν ανταποκρίνεται αυτή τη στιγμή. Δοκίμασε ξανά σε λίγο."
-                    if el
-                    else f"Could not look up {title} because {en_lower} is currently unavailable. Please try again shortly."
-                ),
-                retryable=True,
-            )
+            return _lookup_integration_failure(title, exc)
 
     if year:
         exact = [c for c in candidates if c.get("year") == year]
@@ -4839,7 +4822,11 @@ async def prepare_download_media(
             service,
             title,
             f"Not found on {service.title()} lookup for {title}.",
-            message=f"Δεν βρέθηκε το «{title}»." if el else f"Could not find '{title}'.",
+            message=(
+                f"Δεν βρέθηκε το «{title}» {el_locative}."
+                if el
+                else f"Could not find {title} in {en_lower}."
+            ),
             retryable=False,
         )
 
@@ -4861,7 +4848,7 @@ async def prepare_download_media(
         except CircuitBreakerOpenError as exc:
             return _download_breaker_failure(service, resolved_title, exc, ctx.locale)
         except IntegrationError as exc:
-            return _download_failure(service, resolved_title, exc.public_message)
+            return _lookup_integration_failure(resolved_title, exc)
 
     if library is None:
         limit_summary = await _fetch_limit_summary(ctx)

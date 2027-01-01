@@ -690,8 +690,214 @@ async def test_prepare_download_media_maps_breaker_and_sanitizes_integration_err
     assert res_err["ok"] is False
     assert res_err["error"] == "[radarr] HTTP 502"
     assert res_err["error_diagnosis"] == "[radarr] HTTP 502"
+    assert res_err["retryable"] is True
     assert "192.168.1.50" not in res_err["error"]
     assert "topsecret" not in res_err["error"]
+    assert "Radarr" not in res_err["message"]
+    assert "Sonarr" not in res_err["message"]
+    if locale == "el":
+        assert "η διαχείριση ταινιών" in res_err["message"]
+    else:
+        assert "the movie manager" in res_err["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+async def test_prepare_download_media_propagates_sonarr_inference_failures(
+    owner: User,
+    db,
+    monkeypatch,
+    locale: str,
+):
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "lookup", AsyncMock(return_value=[]))
+
+    # 1. Sonarr in maintenance while Radarr returns [] -> re-raises to _dispatch
+    monkeypatch.setattr(
+        sonarr,
+        "lookup",
+        AsyncMock(side_effect=ServiceMaintenanceError("sonarr")),
+    )
+    with pytest.raises(ServiceMaintenanceError) as exc_info:
+        await prepare_download_media(_ctx(owner, db, locale=locale), title="Severance")
+    assert exc_info.value.service == "sonarr"
+
+    dispatched = await _dispatch(
+        _ctx(owner, db, locale=locale),
+        "download_media",
+        {"title": "Severance"},
+    )
+    assert dispatched["maintenance"] is True
+    assert dispatched["retryable"] is True
+    assert dispatched["note"] == MAINTENANCE_MODEL_NOTE
+    assert "Sonarr" not in dispatched["error"]
+    assert "Radarr" not in dispatched["error"]
+    if locale == "el":
+        assert "Η διαχείριση σειρών" in dispatched["error"]
+    else:
+        assert "The series manager" in dispatched["error"]
+
+    # 2. Sonarr circuit breaker open while Radarr returns [] -> structured breaker failure
+    monkeypatch.setattr(
+        sonarr,
+        "lookup",
+        AsyncMock(side_effect=CircuitBreakerOpenError("sonarr", retry_after=22)),
+    )
+    res_breaker = await prepare_download_media(
+        _ctx(owner, db, locale=locale),
+        title="Severance",
+    )
+    assert res_breaker["ok"] is False
+    assert res_breaker["service"] == "sonarr"
+    assert res_breaker["circuit_breaker_open"] is True
+    assert res_breaker["retryable"] is True
+    assert res_breaker["retry_after"] == 22
+    assert "22" in res_breaker["error"]
+    assert "Sonarr" not in res_breaker["error"]
+    assert "Radarr" not in res_breaker["error"]
+
+    # 3. Sonarr IntegrationError while Radarr returns [] -> localized retryable failure
+    monkeypatch.setattr(
+        sonarr,
+        "lookup",
+        AsyncMock(
+            side_effect=IntegrationError(
+                "sonarr",
+                "HTTP 503 from http://sonarr.internal:8989/api?apikey=secret",
+                status_code=503,
+            )
+        ),
+    )
+    res_err = await prepare_download_media(
+        _ctx(owner, db, locale=locale),
+        title="Severance",
+    )
+    assert res_err["ok"] is False
+    assert res_err["service"] == "sonarr"
+    assert res_err["retryable"] is True
+    assert res_err["error"] == "[sonarr] HTTP 503"
+    assert res_err["error_diagnosis"] == "[sonarr] HTTP 503"
+    assert "sonarr.internal" not in res_err["message"]
+    assert "secret" not in res_err["message"]
+    assert "Sonarr" not in res_err["message"]
+    assert "Radarr" not in res_err["message"]
+    if locale == "el":
+        assert "η διαχείριση σειρών" in res_err["message"]
+    else:
+        assert "the series manager" in res_err["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+async def test_prepare_download_media_localizes_unconfigured_not_found_and_lookup_errors(
+    owner: User,
+    db,
+    monkeypatch,
+    locale: str,
+):
+    # 1. Both unconfigured -> localized movie-manager unconfigured message
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: False))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: False))
+    res_unconf_rad = await prepare_download_media(
+        _ctx(owner, db, locale=locale),
+        title="Arrival",
+    )
+    assert res_unconf_rad["ok"] is False
+    assert res_unconf_rad["service"] == "radarr"
+    assert res_unconf_rad["retryable"] is False
+    assert res_unconf_rad["error"] == "Radarr is not configured on this server."
+    assert res_unconf_rad["error_diagnosis"] == "Radarr is not configured on this server."
+    assert "Radarr" not in res_unconf_rad["message"]
+    assert "Sonarr" not in res_unconf_rad["message"]
+    if locale == "el":
+        assert res_unconf_rad["message"] == "Η διαχείριση ταινιών δεν έχει ρυθμιστεί σε αυτόν τον διακομιστή."
+    else:
+        assert res_unconf_rad["message"] == "The movie manager is not configured on this server."
+
+    # 2. Explicit show unconfigured -> localized series-manager unconfigured message
+    res_unconf_son = await prepare_download_media(
+        _ctx(owner, db, locale=locale),
+        title="Severance",
+        media_type="show",
+    )
+    assert res_unconf_son["ok"] is False
+    assert res_unconf_son["service"] == "sonarr"
+    assert res_unconf_son["retryable"] is False
+    assert res_unconf_son["error"] == "Sonarr is not configured on this server."
+    assert res_unconf_son["error_diagnosis"] == "Sonarr is not configured on this server."
+    assert "Radarr" not in res_unconf_son["message"]
+    assert "Sonarr" not in res_unconf_son["message"]
+    if locale == "el":
+        assert res_unconf_son["message"] == "Η διαχείριση σειρών δεν έχει ρυθμιστεί σε αυτόν τον διακομιστή."
+    else:
+        assert res_unconf_son["message"] == "The series manager is not configured on this server."
+
+    # 3. Only Sonarr configured and returns [] -> localized series-manager not-found (not false Radarr unconfigured)
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(sonarr, "lookup", AsyncMock(return_value=[]))
+    res_sonarr_only_nf = await prepare_download_media(
+        _ctx(owner, db, locale=locale),
+        title="Unknown Show",
+    )
+    assert res_sonarr_only_nf["ok"] is False
+    assert res_sonarr_only_nf["service"] == "sonarr"
+    assert res_sonarr_only_nf["retryable"] is False
+    assert res_sonarr_only_nf["error"] == "Not found on Sonarr lookup for Unknown Show."
+    assert res_sonarr_only_nf["error_diagnosis"] == "Not found on Sonarr lookup for Unknown Show."
+    assert "Radarr" not in res_sonarr_only_nf["message"]
+    assert "Sonarr" not in res_sonarr_only_nf["message"]
+    if locale == "el":
+        assert res_sonarr_only_nf["message"] == "Δεν βρέθηκε το «Unknown Show» στη διαχείριση σειρών."
+    else:
+        assert res_sonarr_only_nf["message"] == "Could not find Unknown Show in the series manager."
+
+    # 4. Both configured and both return [] -> localized movie-manager not-found
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "lookup", AsyncMock(return_value=[]))
+    res_both_nf = await prepare_download_media(
+        _ctx(owner, db, locale=locale),
+        title="Unknown Movie",
+    )
+    assert res_both_nf["ok"] is False
+    assert res_both_nf["service"] == "radarr"
+    assert res_both_nf["retryable"] is False
+    assert res_both_nf["error"] == "Not found on Radarr lookup for Unknown Movie."
+    assert res_both_nf["error_diagnosis"] == "Not found on Radarr lookup for Unknown Movie."
+    assert "Radarr" not in res_both_nf["message"]
+    assert "Sonarr" not in res_both_nf["message"]
+    if locale == "el":
+        assert res_both_nf["message"] == "Δεν βρέθηκε το «Unknown Movie» στη διαχείριση ταινιών."
+    else:
+        assert res_both_nf["message"] == "Could not find Unknown Movie in the movie manager."
+
+    # 5. IntegrationError during get_by_external_id -> localized retryable message
+    monkeypatch.setattr(
+        radarr,
+        "lookup",
+        AsyncMock(return_value=[{"title": "Arrival", "year": 2016, "tmdbId": 329865}]),
+    )
+    monkeypatch.setattr(
+        radarr,
+        "get_by_external_id",
+        AsyncMock(side_effect=IntegrationError("radarr", "HTTP 500", status_code=500)),
+    )
+    res_lib_err = await prepare_download_media(
+        _ctx(owner, db, locale=locale),
+        title="Arrival",
+        media_type="movie",
+    )
+    assert res_lib_err["ok"] is False
+    assert res_lib_err["service"] == "radarr"
+    assert res_lib_err["retryable"] is True
+    assert res_lib_err["error"] == "[radarr] HTTP 500"
+    assert res_lib_err["error_diagnosis"] == "[radarr] HTTP 500"
+    assert "Radarr" not in res_lib_err["message"]
+    assert "Sonarr" not in res_lib_err["message"]
+    if locale == "el":
+        assert "η διαχείριση ταινιών" in res_lib_err["message"]
+    else:
+        assert "the movie manager" in res_lib_err["message"]
 
 
 @pytest.mark.asyncio

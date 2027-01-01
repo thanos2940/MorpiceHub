@@ -37,7 +37,11 @@ from app.agent.handlers import (
     prepare_request_media,
 )
 from app.integrations.arr import RadarrClient, SonarrClient, radarr, sonarr
-from app.integrations.base import IntegrationError, ServiceMaintenanceError
+from app.integrations.base import (
+    CircuitBreakerOpenError,
+    IntegrationError,
+    ServiceMaintenanceError,
+)
 from app.integrations.plex import plex
 from app.integrations.plex_discover import plex_discover
 from app.integrations.pulsarr import pulsarr
@@ -823,6 +827,110 @@ async def test_prepare_download_media_handles_inference_integration_errors(
     monkeypatch.setattr(radarr, "lookup", radarr_boom)
     with pytest.raises(ValueError, match="bad payload"):
         await prepare_download_media(ctx, title="Missing Movie")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["en", "el"])
+async def test_prepare_download_media_sonarr_inference_failures_and_partial_maintenance(
+    db: Session, owner: User, monkeypatch, locale: str
+):
+    """Healthy Radarr matches still win over Sonarr maintenance; empty Radarr propagates Sonarr failures."""
+    radarr_calls = 0
+    sonarr_calls = 0
+
+    async def radarr_found(title: str):
+        nonlocal radarr_calls
+        radarr_calls += 1
+        return [{"title": "Arrival", "year": 2016, "tmdbId": 329865}]
+
+    async def radarr_lib(ext_id: int):
+        return {
+            "id": 42,
+            "tmdbId": ext_id,
+            "monitored": True,
+            "hasFile": False,
+            "tags": [],
+        }
+
+    async def sonarr_maint(title: str):
+        nonlocal sonarr_calls
+        sonarr_calls += 1
+        raise ServiceMaintenanceError("sonarr")
+
+    monkeypatch.setattr(type(radarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(type(sonarr), "configured", property(lambda self: True))
+    monkeypatch.setattr(radarr, "lookup", radarr_found)
+    monkeypatch.setattr(radarr, "get_by_external_id", radarr_lib)
+    monkeypatch.setattr(sonarr, "lookup", sonarr_maint)
+
+    ctx = _ctx(db, owner, locale=locale)
+
+    # Case 1: Radarr succeeds while Sonarr is in maintenance -> selects Radarr without failing
+    res_ok = await prepare_download_media(ctx, title="Arrival")
+    assert radarr_calls == 1
+    assert sonarr_calls == 1
+    assert res_ok["confirmation"]["media_type"] == "movie"
+    assert res_ok["confirmation"]["title"] == "Arrival"
+
+    # Case 2: Radarr returns [] while Sonarr is in maintenance -> re-raises ServiceMaintenanceError
+    radarr_calls = 0
+    sonarr_calls = 0
+
+    async def radarr_empty(title: str):
+        nonlocal radarr_calls
+        radarr_calls += 1
+        return []
+
+    monkeypatch.setattr(radarr, "lookup", radarr_empty)
+    with pytest.raises(ServiceMaintenanceError) as maint_exc:
+        await prepare_download_media(ctx, title="Severance")
+    assert maint_exc.value.service == "sonarr"
+    assert radarr_calls == 1
+    assert sonarr_calls == 1
+
+    # Case 3: Radarr returns [] while Sonarr circuit breaker is open -> returns breaker failure without re-lookup
+    radarr_calls = 0
+    sonarr_calls = 0
+
+    async def sonarr_breaker(title: str):
+        nonlocal sonarr_calls
+        sonarr_calls += 1
+        raise CircuitBreakerOpenError("sonarr", retry_after=15)
+
+    monkeypatch.setattr(sonarr, "lookup", sonarr_breaker)
+    res_breaker = await prepare_download_media(ctx, title="Severance")
+    assert radarr_calls == 1
+    assert sonarr_calls == 1
+    assert res_breaker["ok"] is False
+    assert res_breaker["service"] == "sonarr"
+    assert res_breaker["circuit_breaker_open"] is True
+    assert res_breaker["retryable"] is True
+    assert res_breaker["retry_after"] == 15
+
+    # Case 4: Radarr returns [] while Sonarr raises IntegrationError -> returns localized retryable failure without re-lookup
+    radarr_calls = 0
+    sonarr_calls = 0
+
+    async def sonarr_fail(title: str):
+        nonlocal sonarr_calls
+        sonarr_calls += 1
+        raise IntegrationError("sonarr", "Sonarr lookup timeout")
+
+    monkeypatch.setattr(sonarr, "lookup", sonarr_fail)
+    res_err = await prepare_download_media(ctx, title="Severance")
+    assert radarr_calls == 1
+    assert sonarr_calls == 1
+    assert res_err["ok"] is False
+    assert res_err["service"] == "sonarr"
+    assert res_err["retryable"] is True
+    assert res_err["error"] == "[sonarr] timed out"
+    assert res_err["error_diagnosis"] == "[sonarr] timed out"
+    assert "Sonarr" not in res_err["message"]
+    assert "Radarr" not in res_err["message"]
+    if locale == "el":
+        assert "η διαχείριση σειρών" in res_err["message"]
+    else:
+        assert "the series manager" in res_err["message"]
 
 
 # ---------------------------------------------------------------------------
