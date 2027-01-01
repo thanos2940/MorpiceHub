@@ -741,20 +741,31 @@ async def test_repeat_45s_poll_emits_zero_plex_searches_and_does_not_cache_trans
     monkeypatch.setattr(plex, "search", counting_plex_search)
 
     # Poll 1: Film 00-03 resolve and cache in _resolve_plex_url; Film 04 fails transiently
+    # in warm_plex_lookups and is NOT retried inline within the same request.
     payload1 = await requests_router.get_my_requests(limit=50, offset=0, user=perf_user)
     by_title1 = {r["title"]: r["plex_url"] for r in payload1["requests"]}
     for i in range(4):
         assert by_title1[f"Cached Plex Film {i:02d}"] is not None
-    # Film 04 failed in warm_plex_lookups (first call) and recovered in _resolve_plex_url, OR
-    # let's test direct transient error recovery explicitly below.
-    assert len(search_calls) >= 5
+    assert by_title1["Cached Plex Film 04"] is None
+    assert "plex" in payload1["degraded"]
+    assert search_calls.count("Cached Plex Film 04") == 1
 
     # Poll 2 (45s later, plex.search 30s TTL expired, _resolve_plex_url 300s TTL still warm):
+    # Film 00-03 hit _resolve_plex_url cache with 0 plex.search calls; Film 04 was not cached
+    # on its transient failure and recovers on this poll.
     search_calls.clear()
     plex.search.cache_clear() if hasattr(plex.search, "cache_clear") else None
     payload2 = await requests_router.get_my_requests(limit=50, offset=0, user=perf_user)
     by_title2 = {r["title"]: r["plex_url"] for r in payload2["requests"]}
     assert all(by_title2[f"Cached Plex Film {i:02d}"] is not None for i in range(5))
+    assert set(search_calls) == {"Cached Plex Film 04"}
+
+    # Poll 3 (45s later, all 5 cached in _resolve_plex_url): 0 plex.search calls.
+    search_calls.clear()
+    plex.search.cache_clear() if hasattr(plex.search, "cache_clear") else None
+    payload3 = await requests_router.get_my_requests(limit=50, offset=0, user=perf_user)
+    by_title3 = {r["title"]: r["plex_url"] for r in payload3["requests"]}
+    assert all(by_title3[f"Cached Plex Film {i:02d}"] is not None for i in range(5))
     assert search_calls == [], f"Expected 0 plex.search calls on repeat poll, got {search_calls}"
 
     # Verify transient error inside _resolve_plex_url is never cached

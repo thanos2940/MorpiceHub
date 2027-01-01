@@ -17,6 +17,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
 
@@ -38,7 +39,6 @@ from app.integrations.base import (
     call_integration,
     is_service_in_maintenance,
     log_integration_failure,
-    scoped_deadline,
     scoped_request_deadline,
 )
 from app.integrations.download_health import (
@@ -55,7 +55,7 @@ from app.integrations.plex import plex
 from app.integrations.plex_discover import plex_discover
 from app.integrations.pulsarr import ensure_pulsarr_user_id, is_limited_for, pulsarr
 from app.models import ACTIVE_AUDIT_RESULTS, RequestAudit, Role, User
-from app.resilience import OutageTracker
+from app.resilience import OutageTracker, run_bounded_batch
 
 log = logging.getLogger(__name__)
 
@@ -705,6 +705,21 @@ build_availability_index.cache_clear = _availability_index_cache.clear  # type: 
 _plex_availability_degraded: ContextVar[list[bool] | None] = ContextVar(
     "_plex_availability_degraded", default=None
 )
+_plex_warmup_outcome: ContextVar[PlexWarmupOutcome | None] = ContextVar(
+    "_plex_warmup_outcome", default=None
+)
+
+
+@contextmanager
+def scope_plex_warmup_outcome(
+    outcome: PlexWarmupOutcome | None,
+) -> Iterator[PlexWarmupOutcome | None]:
+    """Scope a ``PlexWarmupOutcome`` so ``_plex_has_title`` skips aborted or skipped titles."""
+    token = _plex_warmup_outcome.set(outcome)
+    try:
+        yield outcome
+    finally:
+        _plex_warmup_outcome.reset(token)
 
 
 @contextmanager
@@ -724,27 +739,96 @@ def _mark_plex_availability_degraded() -> None:
         flag[0] = True
 
 
+_PLEX_AVAILABILITY_OUTAGE_KEY = "plex"
+PLEX_WARMUP_CONCURRENCY = 6
+PLEX_WARMUP_DEFAULT_DEADLINE_SECONDS = 4.0
+PLEX_WARMUP_DEFAULT_MAX_TITLES = 50
+
+
+class _PlexWarmupAbortError(Exception):
+    """Internal sentinel used to abort ``run_bounded_batch`` on Plex auth errors."""
+
+    def __init__(self, cause: BaseException) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+
+
+@dataclass(slots=True)
+class PlexWarmupOutcome:
+    """Structured result of ``warm_plex_lookups``."""
+
+    warmed_titles: frozenset[str] = field(default_factory=frozenset)
+    failed_titles: frozenset[str] = field(default_factory=frozenset)
+    skipped_titles: frozenset[str] = field(default_factory=frozenset)
+    aborted: bool = False
+    aborted_by: BaseException | None = None
+    first_error: BaseException | None = None
+    deadline_exceeded: bool = False
+    maintenance: bool = False
+    unavailable: bool = False
+
+    @property
+    def should_skip_all(self) -> bool:
+        return self.aborted or self.unavailable or self.maintenance
+
+    def should_skip(self, title: str | None) -> bool:
+        if self.should_skip_all:
+            return True
+        if not title:
+            return False
+        return title in self.skipped_titles or title in self.failed_titles
+
+
 async def _plex_has_title(title: str, year: int | None, media_type: str | None) -> bool:
     """Last resort for titles no *arr instance manages (e.g. hand-added media)."""
     if not plex.configured:
         return False
+    warmup = _plex_warmup_outcome.get()
+    if warmup is not None and warmup.should_skip(title):
+        _mark_plex_availability_degraded()
+        log.debug("Skipped Plex library check for %s (warmup aborted or skipped)", title)
+        return False
     if is_service_in_maintenance("plex"):
         _mark_plex_availability_degraded()
+        _availability_outages.clear(_PLEX_AVAILABILITY_OUTAGE_KEY)
+        log.debug("Skipped Plex library check for %s (maintenance mode)", title)
         return False
     try:
         results = await plex.search(title, limit=5)
     except ServiceMaintenanceError:
         _mark_plex_availability_degraded()
+        _availability_outages.clear(_PLEX_AVAILABILITY_OUTAGE_KEY)
         log.debug("Skipped Plex library check for %s (maintenance mode)", title)
         return False
     except CircuitBreakerOpenError as exc:
         _mark_plex_availability_degraded()
-        log.debug("Skipped Plex library check for %s (circuit breaker open): %s", title, exc)
+        _availability_outages.record_failure(
+            _PLEX_AVAILABILITY_OUTAGE_KEY,
+            log,
+            "Plex library check degraded (circuit breaker open): %s",
+            exc,
+            repeat_message="Skipped Plex library check for %s (circuit breaker open): %s",
+            repeat_args=(title, exc),
+        )
         return False
     except Exception as exc:  # noqa: BLE001
         _mark_plex_availability_degraded()
-        log.warning("Failed to check Plex library for %s: %s", title, exc)
+        _availability_outages.record_failure(
+            _PLEX_AVAILABILITY_OUTAGE_KEY,
+            log,
+            "Failed to check Plex library for %s: %s",
+            title,
+            exc,
+            repeat_message="Plex library check still failing for %s: %s",
+            repeat_args=(title, exc),
+        )
         return False
+
+    _availability_outages.record_recovery(
+        _PLEX_AVAILABILITY_OUTAGE_KEY,
+        log,
+        "Plex library checks recovered",
+    )
 
     for item in results or []:
         if not _matches_title(title, item.get("title") or ""):
@@ -761,43 +845,161 @@ async def warm_plex_lookups(
     titles: list[str],
     *,
     gate: asyncio.Semaphore | None = None,
-    deadline_seconds: float = 4.0,
-) -> None:
+    concurrency: int = PLEX_WARMUP_CONCURRENCY,
+    max_titles: int | None = PLEX_WARMUP_DEFAULT_MAX_TITLES,
+    deadline_seconds: float | None = PLEX_WARMUP_DEFAULT_DEADLINE_SECONDS,
+) -> PlexWarmupOutcome:
     """Prime the Plex search cache for titles the *arr index could not answer.
 
-    Bounded by a shared monotonic deadline and abort event so a slow or failing
-    Plex server never blows up `/api/requests/me` latency.
+    Runs through ``scoped_request_deadline`` and ``run_bounded_batch`` with a
+    configurable concurrency limit, title cap, and shared monotonic deadline.
+    Aborts immediately on ``CircuitBreakerOpenError``, ``ServiceMaintenanceError``,
+    and Plex HTTP 401/403 authentication/authorization errors.
     """
-    if not plex.configured or is_service_in_maintenance("plex") or plex.breaker.is_open:
-        return
-    pending = [t for t in dict.fromkeys(titles) if t]
+    if not plex.configured:
+        return PlexWarmupOutcome()
+
+    unique_titles = [t for t in dict.fromkeys(titles) if t]
+    if not unique_titles:
+        return PlexWarmupOutcome()
+
+    if is_service_in_maintenance("plex"):
+        _availability_outages.clear(_PLEX_AVAILABILITY_OUTAGE_KEY)
+        return PlexWarmupOutcome(
+            skipped_titles=frozenset(unique_titles),
+            aborted=True,
+            aborted_by=ServiceMaintenanceError("plex"),
+            maintenance=True,
+            unavailable=True,
+        )
+
+    capped_titles: list[str] = []
+    if max_titles is not None:
+        limit = max(0, int(max_titles))
+        pending = unique_titles[:limit]
+        capped_titles = unique_titles[limit:]
+    else:
+        pending = unique_titles
+
     if not pending:
-        return
+        return PlexWarmupOutcome(skipped_titles=frozenset(capped_titles))
 
-    sem = gate or asyncio.Semaphore(6)
-    abort_event = asyncio.Event()
+    if deadline_seconds is not None and deadline_seconds <= 0:
+        return PlexWarmupOutcome(
+            skipped_titles=frozenset(unique_titles),
+            deadline_exceeded=True,
+        )
 
-    async def warm(title: str) -> None:
-        if abort_event.is_set() or plex.breaker.is_open or is_service_in_maintenance("plex"):
-            return
-        async with sem:
-            if abort_event.is_set() or plex.breaker.is_open or is_service_in_maintenance("plex"):
-                return
+    deadline_cm = (
+        scoped_request_deadline(deadline_seconds)
+        if deadline_seconds is not None
+        else nullcontext(None)
+    )
+
+    with deadline_cm as deadline:
+        async def _warm_one(title: str) -> str:
+            async def _call() -> str:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Plex warmup deadline exceeded")
+                    await asyncio.wait_for(plex.search(title, limit=5), timeout=remaining)
+                else:
+                    await plex.search(title, limit=5)
+                return title
+
             try:
-                await plex.search(title, limit=5)
+                if gate is not None:
+                    async with gate:
+                        return await _call()
+                return await _call()
             except (CircuitBreakerOpenError, ServiceMaintenanceError):
-                abort_event.set()
-            except Exception:  # noqa: BLE001, S110
-                # The inline check re-runs this and reports unavailable.
-                pass
+                raise
+            except IntegrationError as exc:
+                if exc.status_code in {401, 403}:
+                    raise _PlexWarmupAbortError(exc) from exc
+                raise
 
-    with scoped_deadline(deadline_seconds):
-        try:
-            async with asyncio.timeout(deadline_seconds):
-                await asyncio.gather(*(warm(title) for title in pending))
-        except TimeoutError:
-            abort_event.set()
-            log.debug("Plex lookup warmup hit %.1fs deadline (%d titles)", deadline_seconds, len(pending))
+        batch = await run_bounded_batch(
+            pending,
+            _warm_one,
+            concurrency=concurrency,
+            abort_exceptions=(
+                CircuitBreakerOpenError,
+                ServiceMaintenanceError,
+                _PlexWarmupAbortError,
+            ),
+            deadline=deadline,
+        )
+
+    raw_aborted_by = batch.aborted_by
+    aborted_by = (
+        raw_aborted_by.cause
+        if isinstance(raw_aborted_by, _PlexWarmupAbortError)
+        else raw_aborted_by
+    )
+    aborted = aborted_by is not None
+    maintenance = isinstance(aborted_by, ServiceMaintenanceError)
+    unavailable = aborted
+
+    warmed_titles = frozenset(entry.item for entry in batch.succeeded)
+    failed_titles = frozenset(entry.item for entry in batch.errors)
+    skipped_titles = frozenset(
+        [entry.item for entry in batch.items if entry.skipped] + capped_titles
+    )
+    first_error = batch.errors[0].error if batch.errors else None
+    deadline_exceeded = (
+        deadline is not None
+        and (
+            time.monotonic() >= deadline
+            or any(isinstance(entry.error, TimeoutError) for entry in batch.errors)
+        )
+        and (bool(skipped_titles - frozenset(capped_titles)) or bool(failed_titles))
+    )
+
+    if maintenance:
+        _availability_outages.clear(_PLEX_AVAILABILITY_OUTAGE_KEY)
+    elif aborted and aborted_by is not None:
+        _availability_outages.record_failure(
+            _PLEX_AVAILABILITY_OUTAGE_KEY,
+            log,
+            "Plex warmup aborted: %s",
+            aborted_by,
+            repeat_message="Plex warmup still aborted: %s",
+            repeat_args=(aborted_by,),
+        )
+    elif failed_titles or deadline_exceeded:
+        reason = (
+            str(first_error).strip()
+            if first_error is not None and str(first_error).strip()
+            else ("deadline exceeded" if deadline_exceeded else type(first_error).__name__)
+        )
+        _availability_outages.record_failure(
+            _PLEX_AVAILABILITY_OUTAGE_KEY,
+            log,
+            "Plex warmup degraded: %s",
+            reason,
+            repeat_message="Plex warmup still degraded: %s",
+            repeat_args=(reason,),
+        )
+    elif warmed_titles:
+        _availability_outages.record_recovery(
+            _PLEX_AVAILABILITY_OUTAGE_KEY,
+            log,
+            "Plex library checks recovered",
+        )
+
+    return PlexWarmupOutcome(
+        warmed_titles=warmed_titles,
+        failed_titles=failed_titles,
+        skipped_titles=skipped_titles,
+        aborted=aborted,
+        aborted_by=aborted_by,
+        first_error=first_error,
+        deadline_exceeded=deadline_exceeded,
+        maintenance=maintenance,
+        unavailable=unavailable,
+    )
 
 
 async def is_media_available_on_server(

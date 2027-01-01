@@ -973,6 +973,7 @@ async def check_ready_once() -> int:
     # Imported here: the requests router imports half the app, and this
     # module is imported by some of that half.
     from app.integrations.omnisub import omnisub
+    from app.media_requests import PlexWarmupOutcome
     from app.routers.requests import (
         build_availability_index,
         is_media_complete_on_server,
@@ -1085,9 +1086,22 @@ async def check_ready_once() -> int:
             *(parsed_meta.get(a.id, (None, None, None, None)) if a.id is not None else (None, None, None, None)),
         )
     ]
+    warmup_outcome = PlexWarmupOutcome()
     if titles_to_warm:
         try:
-            await warm_plex_lookups(titles_to_warm)
+            raw_warmup = await warm_plex_lookups(
+                titles_to_warm,
+                deadline_seconds=5.0,
+                max_titles=50,
+            )
+            if isinstance(raw_warmup, PlexWarmupOutcome):
+                warmup_outcome = raw_warmup
+                if (
+                    warmup_outcome.aborted
+                    or warmup_outcome.unavailable
+                    or warmup_outcome.deadline_exceeded
+                ) and not warmup_outcome.maintenance:
+                    _last_ready_check_degraded = True
         except Exception as exc:  # noqa: BLE001 - inline check will retry
             log.debug("Ready watcher: warm_plex_lookups failed (%s)", exc)
 
@@ -1101,6 +1115,14 @@ async def check_ready_once() -> int:
             if audit.id is not None
             else (None, None, None, None)
         )
+        if not _is_answered_by_index(
+            index, audit, year, season, tmdb_id, tvdb_id
+        ) and warmup_outcome.should_skip(audit.title):
+            log.debug(
+                "Ready watcher: skipped %r (Plex warmup aborted or skipped)",
+                audit.title,
+            )
+            return audit, None
         async with check_sem:
             try:
                 avail = await is_media_complete_on_server(

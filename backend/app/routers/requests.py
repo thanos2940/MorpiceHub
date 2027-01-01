@@ -75,6 +75,7 @@ from app.media_requests import (
     _select_best_queue_match,
     _strip_episode_suffix,
     _title_tokens,
+    PlexWarmupOutcome,
     build_availability_index,
     dispatch_arr_auto_search,
     fetch_upcoming_and_recent,
@@ -82,6 +83,7 @@ from app.media_requests import (
     is_media_complete_on_server,
     remove_watchlist_request,
     resolve_media_completion_and_queue_status,
+    scope_plex_warmup_outcome,
     submit_watchlist_request,
     track_plex_availability_degraded,
     warm_plex_lookups,
@@ -101,6 +103,36 @@ from app.services.live_snapshot import filter_user_live_state, live_collector
 from app.services.request_state import enrich_request_item_state
 
 log = logging.getLogger(__name__)
+
+# Per-pass Plex warmup budgets for GET /requests/me. Combined worst-case budget
+# (3.0s + 2.5s = 5.5s) leaves generous headroom under the frontend's 15s timeout.
+_REQUESTS_AVAILABILITY_WARMUP_DEADLINE_SECONDS = 3.0
+_REQUESTS_DEEPLINK_WARMUP_DEADLINE_SECONDS = 2.5
+_REQUESTS_WARMUP_MAX_TITLES = 50
+
+
+def _record_plex_warmup_degradation(
+    outcome: PlexWarmupOutcome,
+    degraded: dict[str, str],
+    maintenance: list[str],
+) -> None:
+    if outcome.maintenance:
+        record_maintenance(maintenance, "plex")
+        return
+    if outcome.aborted or outcome.unavailable:
+        degraded.setdefault(
+            "plex",
+            sanitize_error_message(outcome.aborted_by or "Plex unavailable"),
+        )
+        return
+    if outcome.deadline_exceeded or outcome.failed_titles:
+        raw_reason = str(outcome.first_error).strip() if outcome.first_error is not None else ""
+        reason = (
+            raw_reason
+            if raw_reason
+            else ("Plex lookup timed out" if outcome.deadline_exceeded else "Plex lookup failed")
+        )
+        degraded.setdefault("plex", sanitize_error_message(reason))
 
 router = APIRouter(prefix="/requests", tags=["requests"])
 
@@ -1288,6 +1320,7 @@ async def get_my_requests(
                     pinned_older_warm_titles.append(older_audit.title)
                     pinned_older_ids.append(older_audit.id)
 
+    availability_warmup = PlexWarmupOutcome()
     if not is_live_scope:
         warm_candidates = [a.title for a in audit_records]
         if effective_offset == 0:
@@ -1303,13 +1336,18 @@ async def get_my_requests(
             ]
             warm_candidates += dl_lookup_titles + pinned_older_warm_titles + wl_warm_titles
 
-        await warm_plex_lookups(
+        raw_warmup = await warm_plex_lookups(
             [
                 title
                 for title in warm_candidates
                 if title and not availability.has(title)
-            ]
+            ],
+            deadline_seconds=_REQUESTS_AVAILABILITY_WARMUP_DEADLINE_SECONDS,
+            max_titles=_REQUESTS_WARMUP_MAX_TITLES,
         )
+        if isinstance(raw_warmup, PlexWarmupOutcome):
+            availability_warmup = raw_warmup
+            _record_plex_warmup_degradation(availability_warmup, degraded, maintenance)
 
     items: list[dict[str, Any]] = []
     processed_titles: set[tuple[str | None, str]] = set()
@@ -1441,7 +1479,10 @@ async def get_my_requests(
             status_val = "cancelled"
         else:
             # Check if already available/downloaded on server (playable file)
-            with track_plex_availability_degraded() as plex_degraded_flag:
+            with (
+                scope_plex_warmup_outcome(availability_warmup),
+                track_plex_availability_degraded() as plex_degraded_flag,
+            ):
                 is_available = await is_media_available_on_server(
                     title=audit.title,
                     year=parsed_year,
@@ -1780,18 +1821,19 @@ async def get_my_requests(
                 tvdb_id=dl_tvdb_id,
             )
 
-            dl_has_file = (
-                False
-                if is_live_scope
-                else await is_media_available_on_server(
-                    title=dl_lookup_title,
-                    year=dl_year,
-                    media_type=dl_media_type,
-                    index=availability,
-                    tmdb_id=dl_tmdb_id,
-                    tvdb_id=dl_tvdb_id,
+            with scope_plex_warmup_outcome(availability_warmup):
+                dl_has_file = (
+                    False
+                    if is_live_scope
+                    else await is_media_available_on_server(
+                        title=dl_lookup_title,
+                        year=dl_year,
+                        media_type=dl_media_type,
+                        index=availability,
+                        tmdb_id=dl_tmdb_id,
+                        tvdb_id=dl_tvdb_id,
+                    )
                 )
-            )
             dl_in_library = (
                 False
                 if is_live_scope
@@ -1925,12 +1967,13 @@ async def get_my_requests(
                 processed_titles.add((_normalize_media_type(wl_type), norm))
 
             wl_year = wl.get("year")
-            is_wl_available = await is_media_available_on_server(
-                title=wl_title,
-                year=wl_year,
-                media_type=wl_type,
-                index=availability,
-            )
+            with scope_plex_warmup_outcome(availability_warmup):
+                is_wl_available = await is_media_available_on_server(
+                    title=wl_title,
+                    year=wl_year,
+                    media_type=wl_type,
+                    index=availability,
+                )
             monitored_val = availability.get_monitored(
                 title=wl_title,
                 year=wl_year,
@@ -1947,18 +1990,19 @@ async def get_my_requests(
                 year=wl_year,
                 media_type=wl_type,
             )
-            wl_resolution = await resolve_media_completion_and_queue_status(
-                title=wl_title,
-                year=wl_year,
-                media_type=wl_type,
-                availability=availability,
-                on_server=is_wl_available,
-                queue_index=queue_index,
-                user_radarr_queue=user_radarr_queue,
-                user_sonarr_queue=user_sonarr_queue,
-                fallback_status="queued",
-                completed_status="completed",
-            )
+            with scope_plex_warmup_outcome(availability_warmup):
+                wl_resolution = await resolve_media_completion_and_queue_status(
+                    title=wl_title,
+                    year=wl_year,
+                    media_type=wl_type,
+                    availability=availability,
+                    on_server=is_wl_available,
+                    queue_index=queue_index,
+                    user_radarr_queue=user_radarr_queue,
+                    user_sonarr_queue=user_sonarr_queue,
+                    fallback_status="queued",
+                    completed_status="completed",
+                )
             wl_status = wl_resolution["status"]
             wl_stuck_info = wl_resolution["stuck_info"]
             wl_eta = wl_resolution["eta"]
@@ -2011,7 +2055,7 @@ async def get_my_requests(
         ]
     )
     if completed_items and plex.configured and settings.plex_machine_id:
-        if is_service_in_maintenance("plex"):
+        if is_service_in_maintenance("plex") or availability_warmup.maintenance:
             log.debug("Skipped Plex deep-link resolution for %s (maintenance mode)", user.username)
             record_maintenance(maintenance, "plex")
             for it in items:
@@ -2024,19 +2068,37 @@ async def get_my_requests(
                     if not _resolve_plex_url.cache_has(
                         it["title"], it.get("year"), it.get("media_type")
                     )
+                    and not availability_warmup.should_skip(it["title"])
                 )
             )
             plex_gate = asyncio.Semaphore(6)
-            if uncached_completed_titles:
-                await warm_plex_lookups(uncached_completed_titles, gate=plex_gate)
+            deeplink_warmup = PlexWarmupOutcome()
+            if uncached_completed_titles and not availability_warmup.should_skip_all:
+                raw_deeplink_warmup = await warm_plex_lookups(
+                    uncached_completed_titles,
+                    gate=plex_gate,
+                    deadline_seconds=_REQUESTS_DEEPLINK_WARMUP_DEADLINE_SECONDS,
+                    max_titles=_REQUESTS_WARMUP_MAX_TITLES,
+                )
+                if isinstance(raw_deeplink_warmup, PlexWarmupOutcome):
+                    deeplink_warmup = raw_deeplink_warmup
+                    _record_plex_warmup_degradation(deeplink_warmup, degraded, maintenance)
 
             async def _bounded_resolve_plex_url(
                 title: str, year: int | None, media_type: str | None
             ) -> str | None:
+                if _resolve_plex_url.cache_has(title, year, media_type):
+                    return await _resolve_plex_url(title, year, media_type)
+                if availability_warmup.should_skip(title) or deeplink_warmup.should_skip(title):
+                    return None
                 async with plex_gate:
                     try:
                         return await _resolve_plex_url(title, year, media_type)
-                    except Exception:  # noqa: BLE001 - best-effort deep link
+                    except ServiceMaintenanceError:
+                        record_maintenance(maintenance, "plex")
+                        return None
+                    except Exception as exc:  # noqa: BLE001 - best-effort deep link
+                        degraded.setdefault("plex", sanitize_error_message(exc))
                         return None
 
             urls = await asyncio.gather(
