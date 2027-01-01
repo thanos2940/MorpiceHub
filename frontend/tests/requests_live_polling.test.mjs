@@ -239,6 +239,111 @@ describe("mergeLiveRequests and mergeLiveServiceHealth", () => {
     assert.equal(untrackedRes.items[0].title, "Interstellar");
   });
 
+  it("does not prepend unmatched page-1 items into retained older pages when updateOnly is true, avoiding ghost queued cards after cancellation", () => {
+    const olderCompleted = makeItem({
+      id: "older-1",
+      audit_id: 51,
+      rating_key: "rk-51",
+      title: "Blade Runner 2049",
+      status: "completed",
+      progress: 100,
+      has_file: true,
+      plex_url: "https://app.plex.tv/br2049",
+    });
+    const olderDownloading = makeItem({
+      id: "older-2",
+      audit_id: 52,
+      rating_key: "rk-52",
+      title: "Tenet",
+      status: "downloading",
+      progress: 20,
+      download_speed: "4.0 MB/s",
+      eta: "25m",
+    });
+    const page1Active = makeItem({
+      id: "page1-active",
+      audit_id: 201,
+      rating_key: "rk-201",
+      title: "Dune: Part Two",
+      status: "downloading",
+      progress: 45,
+      download_speed: "12.0 MB/s",
+      eta: "6m",
+    });
+
+    // 1. Live poll with only unmatched page-1 item: retained older list is untouched (same reference)
+    const unchangedOlder = [olderCompleted];
+    const noMatchRes = requestsMod.mergeLiveRequests(unchangedOlder, [page1Active], {
+      downloadsDegraded: false,
+      updateOnly: true,
+    });
+    assert.equal(noMatchRes.items, unchangedOlder);
+
+    // 2. Live poll with both an unmatched page-1 item and a matching older item:
+    //    matching older item updates in place, unmatched page-1 item is NOT prepended
+    const retainedOlder = [olderCompleted, olderDownloading];
+    const mergedOlder = requestsMod.mergeLiveRequests(
+      retainedOlder,
+      [
+        page1Active,
+        makeItem({
+          id: "older-2",
+          audit_id: 52,
+          rating_key: null,
+          poster: null,
+          title: "Tenet",
+          status: "downloading",
+          progress: 68,
+          download_speed: "9.5 MB/s",
+          eta: "8m",
+        }),
+      ],
+      { downloadsDegraded: false, updateOnly: true },
+    );
+    assert.equal(mergedOlder.items.length, 2);
+    assert.deepEqual(
+      mergedOlder.items.map((item) => item.id),
+      ["older-1", "older-2"],
+    );
+    assert.equal(mergedOlder.items[1].progress, 68);
+    assert.equal(mergedOlder.items[1].download_speed, "9.5 MB/s");
+    assert.equal(mergedOlder.items[1].poster, "https://img.example/dune2.jpg");
+
+    // 3. Page-1 active item is cancelled and absent from the next fresh page-1 response:
+    //    reconcileRetainedOlderRequests does not fabricate a ghost queued card or trigger older-page refetch
+    const retainedAfterOnlyPage1Live = requestsMod.mergeLiveRequests(
+      [olderCompleted],
+      [page1Active],
+      { downloadsDegraded: false, updateOnly: true },
+    ).items;
+    const freshPage1AfterCancel = [
+      makeItem({
+        id: "page1-other",
+        audit_id: 200,
+        title: "Arrival",
+        status: "completed",
+        progress: 100,
+        has_file: true,
+      }),
+    ];
+    const reconciled = requestsMod.reconcileRetainedOlderRequests(
+      retainedAfterOnlyPage1Live,
+      freshPage1AfterCancel,
+      { downloadsDegraded: false },
+    );
+    assert.equal(reconciled.hasDepartedMoving, false);
+    assert.deepEqual(
+      reconciled.items.map((item) => item.id),
+      ["older-1"],
+    );
+    const mergedPages = requestsMod.mergeRequestPages(freshPage1AfterCancel, reconciled.items);
+    assert.equal(
+      mergedPages.some((item) => item.id === "page1-active"),
+      false,
+      "Cancelled page-1 download must not reappear as a ghost card from retained older pages",
+    );
+  });
+
   it("mergeLiveServiceHealth preserves unrelated full-load notices while updating live-checked services", () => {
     const merged = requestsMod.mergeLiveServiceHealth(
       { pulsarr: "Quota API timeout", radarr: "Old radarr error" },
