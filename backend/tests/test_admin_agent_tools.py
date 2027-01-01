@@ -398,27 +398,77 @@ async def test_prepare_admin_review_pulsarr_approval_guards_and_paths(
     assert prep_reject["confirmation"]["title"] == "The Bear"
     assert prep_reject["confirmation"]["requester"] == "7"
 
-    # Missing approval ID -> fails closed without fabricating a confirmation card
-    prep_missing = await prepare_admin_review_pulsarr_approval(
+    # Valid matched dict without title still falls back to Request #<id>
+    async def fake_untitled():
+        return [{"id": "55", "media_type": "movie", "username": "maria"}]
+
+    monkeypatch.setattr(handlers.pulsarr, "get_all_pending_approvals", fake_untitled)
+    owner.locale = "en"
+    prep_untitled = await prepare_admin_review_pulsarr_approval(
+        ToolContext(user=owner, session=db), "55", "approve"
+    )
+    assert prep_untitled["confirmation"]["title"] == "Request #55"
+    assert prep_untitled["confirmation"]["media_type"] == "movie"
+    assert prep_untitled["confirmation"]["requester"] == "maria"
+
+    # Unmatched request ID fails closed in EN and EL without fabricating a confirmation card
+    monkeypatch.setattr(handlers.pulsarr, "get_all_pending_approvals", fake_pending)
+    monkeypatch.setattr(handlers.pulsarr, "get_approval_requests", fake_all)
+    owner.locale = "en"
+    not_found_en = await prepare_admin_review_pulsarr_approval(
         ToolContext(user=owner, session=db), "99999", "approve"
     )
-    assert "confirmation" not in prep_missing
-    assert prep_missing["ok"] is False
-    assert prep_missing["retryable"] is False
-    assert "99999" in prep_missing["error"]
+    assert "confirmation" not in not_found_en
+    assert not_found_en["ok"] is False
+    assert not_found_en["retryable"] is False
+    assert "99999" in not_found_en["error"]
+    assert "no approval request found" in not_found_en["error"].lower()
 
-    # Lookup raises IntegrationError -> fails closed without fabricating a confirmation card
+    owner.locale = "el"
+    not_found_el = await prepare_admin_review_pulsarr_approval(
+        ToolContext(user=owner, session=db), "99999", "approve"
+    )
+    assert "confirmation" not in not_found_el
+    assert not_found_el["ok"] is False
+    assert not_found_el["retryable"] is False
+    assert "99999" in not_found_el["error"]
+    assert "Δεν βρέθηκε" in not_found_el["error"]
+
+    # Lookup raises IntegrationError -> fails closed in EN and EL without fabricating a confirmation card
     async def fail_lookup():
         raise IntegrationError("pulsarr", "timeout")
 
     monkeypatch.setattr(handlers.pulsarr, "get_all_pending_approvals", fail_lookup)
-    prep_failed = await prepare_admin_review_pulsarr_approval(
+    owner.locale = "en"
+    err_en = await prepare_admin_review_pulsarr_approval(
         ToolContext(user=owner, session=db), "77", "approve"
     )
-    assert "confirmation" not in prep_failed
-    assert prep_failed["ok"] is False
-    assert prep_failed["retryable"] is True
-    assert "error" in prep_failed
+    assert "confirmation" not in err_en
+    assert err_en["ok"] is False
+    assert err_en["retryable"] is True
+    assert "Could not load approval requests from Pulsarr" in err_en["error"]
+
+    owner.locale = "el"
+    err_el = await prepare_admin_review_pulsarr_approval(
+        ToolContext(user=owner, session=db), "77", "approve"
+    )
+    assert "confirmation" not in err_el
+    assert err_el["ok"] is False
+    assert err_el["retryable"] is True
+    assert "Pulsarr" in err_el["error"]
+
+    # Pending lookup misses and secondary lookup raises IntegrationError -> returns retryable lookup error
+    monkeypatch.setattr(handlers.pulsarr, "get_all_pending_approvals", fake_pending)
+    monkeypatch.setattr(handlers.pulsarr, "get_approval_requests", fail_lookup)
+    owner.locale = "en"
+    err_secondary = await prepare_admin_review_pulsarr_approval(
+        ToolContext(user=owner, session=db), "77", "approve"
+    )
+    assert "confirmation" not in err_secondary
+    assert err_secondary["ok"] is False
+    assert err_secondary["retryable"] is True
+    assert "Could not load approval requests from Pulsarr" in err_secondary["error"]
+    assert "no approval request found" not in err_secondary["error"].lower()
 
 
 @pytest.mark.asyncio
