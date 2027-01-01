@@ -406,6 +406,9 @@ test("AuthProvider and AccountPage gate offline notice, preserve offline cold bo
     }
   };
 
+  /** Lets a chain of mocked calls and their state updates finish. */
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+
   const prevStorage = globalThis.localStorage;
   const prevFetch = globalThis.fetch;
   const prevWindow = globalThis.window;
@@ -620,6 +623,110 @@ test("AuthProvider and AccountPage gate offline notice, preserve offline cold bo
     assert.equal(observedAuth.pendingLocaleSync, false);
     assert.equal(observedAuth.localeSyncFailed, false);
     assert.equal(reloadContainer.textContent.includes(i18nMod.el.account.languageOffline), false);
+
+    // --- Scenario 3b: any answered API call replays the queued language, without
+    // a browser "online" event, and the replay's own calls don't start another ---
+    isNetworkDown = true;
+    await act(async () => {
+      globalThis.window.dispatchEvent({ type: "offline" });
+      await observedAuth.setLocale("en");
+      await flush();
+    });
+    assert.equal(observedAuth.pendingLocaleSync, true);
+    isNetworkDown = false;
+    patchPayloads.length = 0;
+    let reconnects = 0;
+    const stopCounting = apiMod.subscribeApiTransport((event) => {
+      if (event.type === "reconnect") reconnects += 1;
+    });
+    await act(async () => {
+      await apiMod.api.config();
+      await settle();
+    });
+    stopCounting();
+    assert.deepEqual(patchPayloads, [{ locale: "en" }]);
+    assert.equal(reconnects, 1, "recovery must be announced once");
+    assert.equal(observedAuth.offline, false);
+    assert.equal(observedAuth.pendingLocaleSync, false);
+    assert.equal(observedAuth.user?.locale, "en");
+    assert.equal(offlineStoreMod.readPendingLocale(alice.id), null);
+
+    // --- Scenario 3c: a language picked while the replay is in flight wins,
+    // whether the replay then succeeds or fails ---
+    for (const replayStatus of [200, 500]) {
+      serverUser = { ...serverUser, locale: "en" };
+      isNetworkDown = true;
+      await act(async () => {
+        globalThis.window.dispatchEvent({ type: "offline" });
+        await observedAuth.setLocale("el");
+        await flush();
+      });
+      isNetworkDown = false;
+      const answer = globalThis.fetch;
+      let releaseReplay;
+      const replayGate = new Promise((resolve) => {
+        releaseReplay = resolve;
+      });
+      let gated = false;
+      globalThis.fetch = async (url, init) => {
+        if (!gated && (init?.method ?? "GET").toUpperCase() === "PATCH") {
+          gated = true;
+          await replayGate;
+          return replayStatus === 200
+            ? jsonResponse({ ...serverUser, locale: "el" }, 200)
+            : jsonResponse({ detail: "Server error" }, replayStatus);
+        }
+        return answer(url, init);
+      };
+      patchPayloads.length = 0;
+      await act(async () => {
+        const refreshing = observedAuth.refresh();
+        await settle();
+        assert.equal(gated, true, "the queued language must be replaying");
+        // "en" is what the cached user still says, but "el" is already on its way.
+        assert.equal(await observedAuth.setLocale("en"), true);
+        releaseReplay();
+        await refreshing;
+        await settle();
+      });
+      globalThis.fetch = answer;
+      assert.deepEqual(patchPayloads, [{ locale: "en" }], "the newer pick must reach the server");
+      assert.equal(i18n.language, "en");
+      assert.equal(observedAuth.user?.locale, "en");
+      assert.equal(offlineStoreMod.readOfflineUser()?.locale, "en");
+      assert.equal(offlineStoreMod.readPendingLocale(alice.id), null);
+      assert.equal(observedAuth.pendingLocaleSync, false);
+      assert.equal(observedAuth.localeSyncFailed, false);
+    }
+
+    // --- Scenario 3d: a language saved while /auth/me is in flight isn't undone by it ---
+    {
+      const answer = globalThis.fetch;
+      let releaseMe;
+      const meGate = new Promise((resolve) => {
+        releaseMe = resolve;
+      });
+      globalThis.fetch = async (url, init) => {
+        if (url.endsWith("/auth/me") && (init?.method ?? "GET").toUpperCase() === "GET") {
+          const stale = { ...serverUser };
+          await meGate;
+          return jsonResponse(stale, 200);
+        }
+        return answer(url, init);
+      };
+      await act(async () => {
+        const refreshing = observedAuth.refresh();
+        await settle();
+        assert.equal(await observedAuth.setLocale("el"), true);
+        releaseMe();
+        await refreshing;
+        await settle();
+      });
+      globalThis.fetch = answer;
+      assert.equal(i18n.language, "el");
+      assert.equal(observedAuth.user?.locale, "el");
+      assert.equal(offlineStoreMod.readOfflineUser()?.locale, "el");
+    }
 
     // --- Scenario 4: Reconnect PATCH failure (HTTP 500) keeps chosen language locally & shows languageSyncFailed ---
     isNetworkDown = true;

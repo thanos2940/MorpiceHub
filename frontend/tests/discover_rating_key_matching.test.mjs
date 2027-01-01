@@ -185,7 +185,7 @@ test("matchDiscoverCandidateStatus skips composite fallback when both sides have
   );
 });
 
-test("buildDiscoverStatusIndex ignores cancelled requests and hiddenWatchlistKeys", () => {
+test("buildDiscoverStatusIndex ignores cancelled requests and hiddenWatchlistKeys and maps held_reason to held", () => {
   const index = buildDiscoverStatusIndex(
     [
       makeRequest({
@@ -204,6 +204,24 @@ test("buildDiscoverStatusIndex ignores cancelled requests and hiddenWatchlistKey
         media_type: "movie",
         status: "queued",
       }),
+      makeRequest({
+        id: "51",
+        rating_key: "rk-held-quota",
+        title: "Quota Held Film",
+        year: 2024,
+        media_type: "movie",
+        status: "queued",
+        held_reason: "quota_exceeded",
+      }),
+      makeRequest({
+        id: "52",
+        rating_key: "rk-held-pending",
+        title: "Pending Approval Show",
+        year: 2024,
+        media_type: "show",
+        status: "queued",
+        held_reason: "pending_approval",
+      }),
     ],
     new Set(["rk-hidden"]),
   );
@@ -221,6 +239,20 @@ test("buildDiscoverStatusIndex ignores cancelled requests and hiddenWatchlistKey
       index,
     ),
     null,
+  );
+  assert.equal(
+    matchDiscoverCandidateStatus(
+      { rating_key: "rk-held-quota", title: "Quota Held Film", year: 2024, media_type: "movie" },
+      index,
+    ),
+    "held",
+  );
+  assert.equal(
+    matchDiscoverCandidateStatus(
+      { rating_key: "rk-held-pending", title: "Pending Approval Show", year: 2024, media_type: "show" },
+      index,
+    ),
+    "held",
   );
 });
 

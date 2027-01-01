@@ -86,6 +86,13 @@ test("Layout swipes between the tab roots in tab-bar order and lets the pill fol
   assert.match(layout, /ref=\{mobilePillRef\}\s+data-mobile-tab-pill=""/);
   assert.match(layout, /<TabSwipeLeadingContext\.Provider value=\{swipeLeadingRef\}>/);
   assert.match(layout, /window\.matchMedia\("\(max-width: 1023px\)"\)/);
+  for (const file of ["components/Layout.tsx", "components/Sheet.tsx", "components/DetailSurface.tsx", "hooks/useTabSwipe.ts"]) {
+    assert.doesNotMatch(
+      readSrc(file),
+      /\b(?:addListener|removeListener)\b/,
+      `${file} must not use the deprecated MediaQueryList listener methods`,
+    );
+  }
   assert.match(layout, /touch-pan-y/);
   assert.match(layout, /import\("\.\.\/hooks\/useTabSwipe"\)/);
   assert.doesNotMatch(layout, /^import\s+(?!type\b)[^;]*from\s+["']\.\.\/hooks\/useTabSwipe["']/m);
