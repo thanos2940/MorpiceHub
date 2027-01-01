@@ -750,10 +750,248 @@ test("DownloadsTab renders framed ServiceStatusNotice with Retry for maintenance
     const tFixed = i18n.getFixedT(lang);
     for (const key of [
       "requests.degradedTitle",
+      "requests.leavingDegradedTitle",
       "status.downloadsMaintenanceTitle",
       "status.downloadsUnavailableTitle",
     ]) {
       assert.ok(tFixed(key) && tFixed(key) !== key, `Missing ${lang} translation for ${key}`);
     }
+    assert.doesNotMatch(
+      tFixed("requests.leavingDegradedWarning"),
+      /Maintainerr/i,
+      `requests.leavingDegradedWarning must not expose Maintainerr jargon in ${lang}`,
+    );
   }
+});
+
+test("DiscoverSearchSection consolidates overlapping searchMaintenance + searchError into one banner and uses ServiceStatusNotice on empty errors", async () => {
+  for (const lang of ["en", "el"]) {
+    const tFixed = i18n.getFixedT(lang);
+    const candidate = {
+      rating_key: "rk-1",
+      title: "Dune: Part Two",
+      year: 2024,
+      media_type: "movie",
+      thumb: null,
+      summary: null,
+    };
+
+    // Populated results with BOTH searchMaintenance and searchError render exactly ONE banner
+    const populatedBothHtml = await renderInLang(
+      lang,
+      React.createElement(DiscoverSearchSection, {
+        searchType: "all",
+        onSearchTypeChange: () => {},
+        searching: true,
+        hasSearched: true,
+        searchError: true,
+        searchMaintenance: true,
+        committedQuery: "Dune",
+        candidates: [candidate],
+        visibleRequests: [],
+        requestingKeys: {},
+        requestedKeys: {},
+        hiddenWatchlistKeys: new Set(),
+        onRetrySearch: () => {},
+        onClearSearch: () => {},
+        onRequest: () => {},
+      }),
+    );
+    assert.equal((populatedBothHtml.match(/class="status-banner /g) || []).length, 1);
+    assert.equal((populatedBothHtml.match(/class="status-banner-retry"/g) || []).length, 1);
+    assert.match(populatedBothHtml, /role="alert"/);
+    assert.match(populatedBothHtml, /disabled=""/);
+
+    // Empty search error renders framed ServiceStatusNotice with Retry and Clear search
+    const emptyErrorHtml = await renderInLang(
+      lang,
+      React.createElement(DiscoverSearchSection, {
+        searchType: "all",
+        onSearchTypeChange: () => {},
+        searching: false,
+        hasSearched: true,
+        searchError: true,
+        searchMaintenance: false,
+        committedQuery: "Dune",
+        candidates: [],
+        visibleRequests: [],
+        requestingKeys: {},
+        requestedKeys: {},
+        hiddenWatchlistKeys: new Set(),
+        onRetrySearch: () => {},
+        onClearSearch: () => {},
+        onRequest: () => {},
+      }),
+    );
+    assert.match(emptyErrorHtml, /role="alert"/);
+    assert.match(emptyErrorHtml, /card px-6 py-10/);
+    assert.match(emptyErrorHtml, new RegExp(`>${tFixed("common.retry")}<`));
+    assert.match(emptyErrorHtml, new RegExp(`>${tFixed("requests.clearSearch")}<`));
+  }
+});
+
+test("SubtitleLibraryPicker renders framed ServiceStatusNotice with Clear search and retrying lockout for empty searchError, maintenance, and degraded states", async () => {
+  const baseProps = {
+    configured: true,
+    hasQuery: true,
+    selected: null,
+    candidates: [],
+    candidateButtonRefs: { current: new Map() },
+    hasSearched: true,
+    searching: false,
+    searchError: null,
+    maintenanceServices: null,
+    degradedServices: null,
+    committedQuery: "Dune",
+    onChooseCandidate: () => {},
+    onRetrySearch: () => {},
+    onClearSearch: () => {},
+    isShow: false,
+    downloadedSeasons: [],
+    scope: null,
+    onPickScope: () => {},
+    lookupLoading: false,
+    lookupError: null,
+    onRetryLookup: () => {},
+    lookup: null,
+    redo: false,
+    redoHint: "",
+    onSetRedo: () => {},
+    isWhole: true,
+    workSeasons: [],
+    seasons: [],
+    pickedSeasons: new Set(),
+    onSelectAllSeasons: () => {},
+    onClearSeasons: () => {},
+    onToggleSeason: () => {},
+    pickable: [],
+    episodes: [],
+    picked: new Set(),
+    onSelectAllEpisodes: () => {},
+    onClearEpisodes: () => {},
+    onTogglePick: () => {},
+    hasWork: false,
+    canOfferRedo: false,
+  };
+
+  for (const lang of ["en", "el"]) {
+    const tFixed = i18n.getFixedT(lang);
+
+    const errHtml = await renderInLang(
+      lang,
+      React.createElement(SubtitleLibraryPicker, {
+        ...baseProps,
+        searchError: tFixed("subtitles.searchFailed"),
+      }),
+    );
+    assert.match(errHtml, /role="alert"/);
+    assert.match(errHtml, /card px-6 py-10/);
+    assert.match(errHtml, new RegExp(`>${tFixed("common.retry")}<`));
+    assert.match(errHtml, new RegExp(`>${tFixed("subtitles.clearSearch")}<`));
+  }
+
+  // All three empty-state ServiceStatusNotice blocks pass retrying={searching}
+  const pickerSrc = fs.readFileSync(
+    path.join(SRC_DIR, "pages/subtitles/SubtitleLibraryPicker.tsx"),
+    "utf8",
+  );
+  assert.equal((pickerSrc.match(/retrying=\{searching\}/g) || []).length >= 4, true);
+  assert.doesNotMatch(pickerSrc, /<div role="alert"/);
+});
+
+test("LeavingSoonTab renders unframed ServiceStatusNotice with dedicated degraded heading, plain copy, and retrying lockout in EN and EL", async () => {
+  const baseProps = {
+    loading: false,
+    items: [],
+    loadFailed: false,
+    maintenanceServices: null,
+    degradedServices: null,
+    hasDegraded: false,
+    retrying: true,
+    rescuingIds: {},
+    onRetry: () => {},
+    onRescue: () => {},
+    onShowAll: () => {},
+  };
+
+  for (const lang of ["en", "el"]) {
+    const tFixed = i18n.getFixedT(lang);
+
+    const degradedHtml = await renderInLang(
+      lang,
+      React.createElement(LeavingSoonTab, {
+        ...baseProps,
+        hasDegraded: true,
+      }),
+    );
+    assert.match(degradedHtml, /role="alert"/);
+    assert.doesNotMatch(degradedHtml, /card px-6 py-10/);
+    assert.match(degradedHtml, /disabled=""/);
+    assert.match(degradedHtml, new RegExp(tFixed("requests.leavingDegradedTitle")));
+    assert.doesNotMatch(degradedHtml, /Maintainerr/i);
+    assert.match(degradedHtml, new RegExp(`>${tFixed("requests.tabs.all")}<`));
+
+    const errorHtml = await renderInLang(
+      lang,
+      React.createElement(LeavingSoonTab, {
+        ...baseProps,
+        loadFailed: true,
+      }),
+    );
+    assert.match(errorHtml, /role="alert"/);
+    assert.match(errorHtml, /disabled=""/);
+    assert.match(
+      errorHtml.replace(/&#x27;/g, "'"),
+      new RegExp(tFixed("requests.leavingLoadFailed")),
+    );
+
+    const maintHtml = await renderInLang(
+      lang,
+      React.createElement(LeavingSoonTab, {
+        ...baseProps,
+        maintenanceServices: tFixed("requests.degradedServices.cleanup"),
+      }),
+    );
+    assert.match(maintHtml, /role="status"/);
+    assert.match(maintHtml, /disabled=""/);
+    assert.match(maintHtml, new RegExp(tFixed("requests.leavingMaintenanceTitle")));
+  }
+});
+
+test("Subtitles.tsx and Requests.tsx wire ServiceStatusNotice, resolveStatusBanner, resolveEmptyStatePrecedence, and retry lockouts", () => {
+  const subtitlesSrc = fs.readFileSync(path.join(SRC_DIR, "pages/Subtitles.tsx"), "utf8");
+  const requestsSrc = fs.readFileSync(path.join(SRC_DIR, "pages/Requests.tsx"), "utf8");
+
+  // Subtitles My Requests uses resolveStatusBanner, resolveEmptyStatePrecedence, mineRetrying, and force: true
+  assert.match(subtitlesSrc, /const \[mineRetrying, setMineRetrying\] = useState\(false\);/);
+  assert.match(subtitlesSrc, /const mineBanner = resolveStatusBanner\(\{/);
+  assert.match(subtitlesSrc, /const mineEmptyState = resolveEmptyStatePrecedence\(\{/);
+  assert.match(
+    subtitlesSrc,
+    /!offline && mine !== null && allRequests\.length > 0 && mineBanner && \(\s*<ServiceStatusNotice[\s\S]*?kind=\{mineBanner\.kind\}[\s\S]*?retrying=\{mineRetrying\}[\s\S]*?fetchMine\(true\)/,
+  );
+  assert.match(
+    subtitlesSrc,
+    /!offline && mineEmptyState === "maintenance" \? \(\s*<ServiceStatusNotice[\s\S]*?kind="maintenance"[\s\S]*?variant="empty"[\s\S]*?retrying=\{mineRetrying\}[\s\S]*?fetchMine\(true\)/,
+  );
+  assert.match(
+    subtitlesSrc,
+    /!offline && mineEmptyState === "degraded" \? \(\s*<ServiceStatusNotice[\s\S]*?kind="degraded"[\s\S]*?variant="empty"[\s\S]*?retrying=\{mineRetrying\}[\s\S]*?fetchMine\(true\)/,
+  );
+  assert.doesNotMatch(subtitlesSrc, /<EmptyState[\s\S]*?tone="amber"/);
+  assert.doesNotMatch(subtitlesSrc, /InlineErrorBanner/);
+
+  // Requests.tsx uses ServiceStatusNotice with retrying={requestsRetrying} across error, maintenance, and degraded empty states
+  assert.match(
+    requestsSrc,
+    /requestsEmptyState === "error" \? \([\s\S]*?<ServiceStatusNotice[\s\S]*?kind="error"[\s\S]*?variant="empty"[\s\S]*?framed=\{false\}[\s\S]*?retrying=\{requestsRetrying\}[\s\S]*?fetchMyRequests\(true\)/,
+  );
+  assert.match(
+    requestsSrc,
+    /requestsEmptyState === "maintenance" \? \(\s*<ServiceStatusNotice[\s\S]*?kind="maintenance"[\s\S]*?variant="empty"[\s\S]*?framed=\{false\}[\s\S]*?retrying=\{requestsRetrying\}/,
+  );
+  assert.match(
+    requestsSrc,
+    /requestsEmptyState === "degraded" \? \(\s*<ServiceStatusNotice[\s\S]*?kind="degraded"[\s\S]*?variant="empty"[\s\S]*?framed=\{false\}[\s\S]*?retrying=\{requestsRetrying\}/,
+  );
 });
