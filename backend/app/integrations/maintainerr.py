@@ -14,12 +14,16 @@ from app.integrations.base import (
     IntegrationError,
     ServiceClient,
     ServiceMaintenanceError,
-    scoped_deadline,
+    scoped_request_deadline,
 )
 from app.integrations.plex import plex
 from app.resilience import run_bounded_batch
 
 log = logging.getLogger(__name__)
+
+# Shared monotonic deadline for Maintainerr collections + Plex metadata lookup
+# so /requests/leaving-soon finishes strictly below the 15s frontend timeout.
+MAINTAINERR_LEAVING_SOON_DEADLINE_SECONDS = 12.0
 
 
 def _parse_iso(raw: str | None) -> datetime | None:
@@ -69,93 +73,93 @@ class MaintainerrClient(ServiceClient):
         if cached is not None and (time.monotonic() - cached[0]) < TTL_QUERY:
             return [dict(item) for item in cached[1]]
 
-        collections = await self.get("/api/collections")
-        if not isinstance(collections, list):
-            return []
+        with scoped_request_deadline(MAINTAINERR_LEAVING_SOON_DEADLINE_SECONDS) as deadline:
+            collections = await self.get("/api/collections")
+            if not isinstance(collections, list):
+                return []
 
-        now = datetime.now(UTC)
-        pending: list[dict[str, Any]] = []
-        for coll in collections:
-            if not isinstance(coll, dict) or not coll.get("isActive"):
-                continue
-            delete_after = int(coll.get("deleteAfterDays") or 0)
-            if delete_after <= 0:
-                continue
-            coll_id = coll.get("id")
-            coll_title = coll.get("sortTitle") or coll.get("title") or ""
-            coll_media_type = "movie" if coll.get("type") == 1 else "show"
-
-            for item in coll.get("media") or []:
-                if not isinstance(item, dict):
+            now = datetime.now(UTC)
+            pending: list[dict[str, Any]] = []
+            for coll in collections:
+                if not isinstance(coll, dict) or not coll.get("isActive"):
                     continue
-                ms_id = str(item.get("mediaServerId") or "").strip()
-                if not ms_id:
+                delete_after = int(coll.get("deleteAfterDays") or 0)
+                if delete_after <= 0:
                     continue
-                added_dt = _parse_iso(item.get("addDate"))
-                if added_dt is not None:
-                    delete_dt = added_dt + timedelta(days=delete_after)
-                    days_left = max(0, int(round((delete_dt - now).total_seconds() / 86400.0)))
-                    delete_at = delete_dt.isoformat()
-                else:
-                    days_left = delete_after
-                    delete_at = None
+                coll_id = coll.get("id")
+                coll_title = coll.get("sortTitle") or coll.get("title") or ""
+                coll_media_type = "movie" if coll.get("type") == 1 else "show"
 
-                image_path = item.get("image_path")
-                poster = (
-                    f"https://image.tmdb.org/t/p/w342{image_path}"
-                    if isinstance(image_path, str) and image_path.startswith("/")
-                    else None
-                )
-                pending.append(
-                    {
-                        "collection_id": coll_id,
-                        "collection_title": coll_title,
-                        "media_server_id": ms_id,
-                        "tmdb_id": item.get("tmdbId"),
-                        "media_type": coll_media_type,
-                        "days_left": days_left,
-                        "delete_at": delete_at,
-                        "poster": poster,
-                        "plex_url": plex.build_plex_web_url(ms_id),
-                    }
-                )
+                for item in coll.get("media") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    ms_id = str(item.get("mediaServerId") or "").strip()
+                    if not ms_id:
+                        continue
+                    added_dt = _parse_iso(item.get("addDate"))
+                    if added_dt is not None:
+                        delete_dt = added_dt + timedelta(days=delete_after)
+                        days_left = max(0, int(round((delete_dt - now).total_seconds() / 86400.0)))
+                        delete_at = delete_dt.isoformat()
+                    else:
+                        days_left = delete_after
+                        delete_at = None
 
-        if not pending:
-            self._leaving_soon_cache = (time.monotonic(), [])
-            return []
-
-        plex_degraded = False
-        if plex.configured:
-            unavailable_reason = getattr(plex, "unavailable_reason", None)
-            reason = unavailable_reason() if callable(unavailable_reason) else None
-            if reason == "maintenance":
-                if not allow_plex_fallback:
-                    log.debug("Maintainerr Plex metadata lookup skipped (maintenance mode)")
-                    raise ServiceMaintenanceError(plex.name)
-                plex_degraded = True
-            elif reason == "circuit_breaker_open":
-                if not allow_plex_fallback:
-                    exc = plex._breaker_open_error(plex.breaker.retry_after())
-                    log.debug(
-                        "Maintainerr Plex metadata lookup skipped (circuit breaker open): %s",
-                        exc,
+                    image_path = item.get("image_path")
+                    poster = (
+                        f"https://image.tmdb.org/t/p/w342{image_path}"
+                        if isinstance(image_path, str) and image_path.startswith("/")
+                        else None
                     )
-                    raise exc
-                plex_degraded = True
+                    pending.append(
+                        {
+                            "collection_id": coll_id,
+                            "collection_title": coll_title,
+                            "media_server_id": ms_id,
+                            "tmdb_id": item.get("tmdbId"),
+                            "media_type": coll_media_type,
+                            "days_left": days_left,
+                            "delete_at": delete_at,
+                            "poster": poster,
+                            "plex_url": plex.build_plex_web_url(ms_id),
+                        }
+                    )
 
-            if plex_degraded:
-                log.debug(
-                    "Maintainerr Plex metadata enrichment skipped (%s); serving fallback titles",
-                    reason,
-                )
-                for entry in pending:
-                    entry["title"] = f"Plex #{entry['media_server_id']}"
-                    entry["year"] = None
-                    entry["plex_enrichment_degraded"] = True
-            else:
-                get_metadata_batch = getattr(plex, "get_metadata_batch", None)
-                try:
-                    with scoped_deadline(8.0):
+            if not pending:
+                self._leaving_soon_cache = (time.monotonic(), [])
+                return []
+
+            plex_degraded = False
+            if plex.configured:
+                unavailable_reason = getattr(plex, "unavailable_reason", None)
+                reason = unavailable_reason() if callable(unavailable_reason) else None
+                if reason == "maintenance":
+                    if not allow_plex_fallback:
+                        log.debug("Maintainerr Plex metadata lookup skipped (maintenance mode)")
+                        raise ServiceMaintenanceError(plex.name)
+                    plex_degraded = True
+                elif reason == "circuit_breaker_open":
+                    if not allow_plex_fallback:
+                        exc = plex._breaker_open_error(plex.breaker.retry_after())
+                        log.debug(
+                            "Maintainerr Plex metadata lookup skipped (circuit breaker open): %s",
+                            exc,
+                        )
+                        raise exc
+                    plex_degraded = True
+
+                if plex_degraded:
+                    log.debug(
+                        "Maintainerr Plex metadata enrichment skipped (%s); serving fallback titles",
+                        reason,
+                    )
+                    for entry in pending:
+                        entry["title"] = f"Plex #{entry['media_server_id']}"
+                        entry["year"] = None
+                        entry["plex_enrichment_degraded"] = True
+                else:
+                    get_metadata_batch = getattr(plex, "get_metadata_batch", None)
+                    try:
                         if callable(get_metadata_batch):
                             metadata_by_key = await get_metadata_batch(
                                 [entry["media_server_id"] for entry in pending]
@@ -177,9 +181,16 @@ class MaintainerrClient(ServiceClient):
                                 pending,
                                 _fetch_metadata,
                                 concurrency=8,
+                                deadline=deadline,
                             )
                             if outcome.aborted and outcome.aborted_by is not None:
                                 if not allow_plex_fallback:
+                                    log.debug(
+                                        "Maintainerr Plex metadata lookup aborted after %d/%d item(s): %s",
+                                        len(outcome.succeeded),
+                                        len(pending),
+                                        outcome.aborted_by,
+                                    )
                                     raise outcome.aborted_by
                                 plex_degraded = True
                             elif not outcome.succeeded:
@@ -195,6 +206,13 @@ class MaintainerrClient(ServiceClient):
                                     if not allow_plex_fallback:
                                         raise first_integration_error
                                     plex_degraded = True
+                                elif outcome.skipped_count > 0:
+                                    if not allow_plex_fallback:
+                                        raise IntegrationError(
+                                            plex.name,
+                                            "request timed out: metadata batch deadline exceeded",
+                                        )
+                                    plex_degraded = True
 
                             for item_outcome in outcome.items:
                                 entry = item_outcome.item
@@ -208,22 +226,22 @@ class MaintainerrClient(ServiceClient):
                                     entry["year"] = None
                                     if plex_degraded:
                                         entry["plex_enrichment_degraded"] = True
-                except (ServiceMaintenanceError, CircuitBreakerOpenError, IntegrationError) as exc:
-                    if not allow_plex_fallback:
-                        raise
-                    plex_degraded = True
-                    log.debug(
-                        "Maintainerr Plex metadata enrichment failed (%s); serving fallback titles",
-                        exc,
-                    )
-                    for entry in pending:
-                        entry.setdefault("title", f"Plex #{entry['media_server_id']}")
-                        entry.setdefault("year", None)
-                        entry["plex_enrichment_degraded"] = True
-        else:
-            for entry in pending:
-                entry["title"] = f"Plex #{entry['media_server_id']}"
-                entry["year"] = None
+                    except (ServiceMaintenanceError, CircuitBreakerOpenError, IntegrationError) as exc:
+                        if not allow_plex_fallback:
+                            raise
+                        plex_degraded = True
+                        log.debug(
+                            "Maintainerr Plex metadata enrichment failed (%s); serving fallback titles",
+                            exc,
+                        )
+                        for entry in pending:
+                            entry.setdefault("title", f"Plex #{entry['media_server_id']}")
+                            entry.setdefault("year", None)
+                            entry["plex_enrichment_degraded"] = True
+            else:
+                for entry in pending:
+                    entry["title"] = f"Plex #{entry['media_server_id']}"
+                    entry["year"] = None
 
         pending.sort(key=lambda x: (x["days_left"], x.get("title") or ""))
         if not plex_degraded:
