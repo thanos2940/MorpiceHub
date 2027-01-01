@@ -90,22 +90,21 @@ _RETRY_IMAGE_OMITTED_NOTICE = (
 # without stampeding upstream LAN integrations.
 MAX_PARALLEL_READ_TOOLS = 4
 
-# Tools that read or write SQLite via ctx.session (or call helpers like
-# ensure_pulsarr_user_id that touch ctx.session) only need serialization when
-# a shared SQLModel Session is attached to ctx.session. In production chat
-# turns ctx.session is None and handlers use short-lived sessions via
-# ctx.run_db(...), so all read-only tools can run concurrently.
-SESSION_TOUCHING_TOOLS = frozenset(
+# Read-only tools that may access ctx.session when a caller provides an
+# explicit SQLModel Session (e.g. unit tests) must be serialized when
+# ctx.session is active so one Session is never shared across concurrent
+# coroutines. When ctx.session is None (normal streaming turns), each tool
+# opens its own short-lived session via ctx.run_db(...) as needed and can
+# run concurrently.
+SHARED_SESSION_READ_TOOLS = frozenset(
     {
         "check_media",
         "get_my_requests",
         "get_playback_logs",
-        "check_subtitles",
         "admin_get_server_health",
-        "admin_get_all_quotas",
         "admin_get_escalations",
     }
-) | WRITE_TOOLS
+)
 
 
 @dataclass
@@ -1077,7 +1076,8 @@ async def run_turn(
                 else:
                     seen_calls.add(call_key)
                     needs_serial = call.name in WRITE_TOOLS or (
-                        ctx.session is not None and call.name in SESSION_TOUCHING_TOOLS
+                        ctx.session is not None
+                        and call.name in SHARED_SESSION_READ_TOOLS
                     )
                     if needs_serial:
                         serial_indices.append(idx)
@@ -1085,8 +1085,9 @@ async def run_turn(
                         parallel_indices.append(idx)
 
             # Read-only tools run concurrently (bounded by MAX_PARALLEL_READ_TOOLS)
-            # whenever ctx.session is None; write-prep tools (and session-touching
-            # reads when a shared ctx.session is present) run serially afterwards.
+            # when ctx.session is None (or when they never touch ctx.session);
+            # shared-session reads with an active ctx.session and all
+            # WRITE_TOOLS run serially afterwards.
             if len(parallel_indices) > 1:
                 sem = asyncio.Semaphore(MAX_PARALLEL_READ_TOOLS)
 
