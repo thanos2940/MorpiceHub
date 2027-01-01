@@ -123,6 +123,27 @@ test("empty-conversation landing layout docks composer and quick prompts above -
   );
 });
 
+test('useTabReselect("/") landing branch scrolls both scrollRef.current and landingScrollRef.current to top', () => {
+  const match = chatSrc.match(
+    /useTabReselect\("\/",\s*\(\)\s*=>\s*\{[\s\S]*?\n\s*\}\);\n/,
+  );
+  assert.ok(match, 'Expected useTabReselect("/") handler in Chat.tsx');
+  const handler = match[0];
+  const elseBranchMatch = handler.match(/\}\s*else\s*\{([\s\S]*)\}\s*\}\);/);
+  assert.ok(elseBranchMatch, 'Expected landing else branch in useTabReselect("/")');
+  const elseBranch = elseBranchMatch[1];
+  assert.match(
+    elseBranch,
+    /scrollElementTo\(scrollRef\.current,\s*\{\s*top:\s*0\s*\}\)/,
+    'useTabReselect("/") landing branch should scroll scrollRef.current to { top: 0 }',
+  );
+  assert.match(
+    elseBranch,
+    /scrollElementTo\(landingScrollRef\.current,\s*\{\s*top:\s*0\s*\}\)/,
+    'useTabReselect("/") landing branch should scroll landingScrollRef.current to { top: 0 }',
+  );
+});
+
 test("StatusCard removes mobile left indent on download row/divider and allows flex-wrap without truncating counts", () => {
   assert.doesNotMatch(
     chatSrc,
