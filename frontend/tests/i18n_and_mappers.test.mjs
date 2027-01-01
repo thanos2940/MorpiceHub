@@ -54,6 +54,21 @@ test("guides Assistant CTA and rescue confirmation keys exist in both EN and EL"
   assert.equal(tEl("chat.confirm.rescueConfirm"), "Ναι, σώσε το");
 });
 
+test("chat.confirm.downloadBlurbNew uses plain language without Radarr or Sonarr jargon in EN and EL", () => {
+  const tEn = i18n.getFixedT("en");
+  const tEl = i18n.getFixedT("el");
+
+  const enBlurb = tEn("chat.confirm.downloadBlurbNew");
+  const elBlurb = tEl("chat.confirm.downloadBlurbNew");
+
+  assert.ok(enBlurb.trim().length > 0, "EN downloadBlurbNew must be non-empty");
+  assert.ok(elBlurb.trim().length > 0, "EL downloadBlurbNew must be non-empty");
+  assert.doesNotMatch(enBlurb, /radarr|sonarr/i, "EN downloadBlurbNew must not mention Radarr or Sonarr");
+  assert.doesNotMatch(elBlurb, /radarr|sonarr/i, "EL downloadBlurbNew must not mention Radarr or Sonarr");
+  assert.equal(enBlurb, "The server adds this title and starts searching for it now.");
+  assert.equal(elBlurb, "Ο server προσθέτει αυτόν τον τίτλο και ξεκινά την αναζήτηση τώρα.");
+});
+
 test("formatDaysLeft uses existing localized requests.daysLeft* keys in EN and EL", () => {
   const tEn = i18n.getFixedT("en");
   const tEl = i18n.getFixedT("el");
