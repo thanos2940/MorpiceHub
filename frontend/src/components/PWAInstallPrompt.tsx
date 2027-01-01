@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { findNextFocusableSibling, useTransitionFocus } from "../hooks/useTransitionFocus";
 import {
   dismissPWAInstallBanner,
   evaluatePWAInstallBanner,
@@ -25,6 +26,8 @@ export function PWAInstallBanner({ active = true }: { active?: boolean } = {}) {
   const [visible, setVisible] = useState(false);
   const [showModal, setShowModal] = useState(false);
   const [hasOpenedModal, setHasOpenedModal] = useState(false);
+  const cardRef = useRef<HTMLDivElement>(null);
+  const { captureTrigger, scheduleFocus } = useTransitionFocus();
 
   useEffect(() => {
     setVisible(evaluatePWAInstallBanner());
@@ -39,8 +42,11 @@ export function PWAInstallBanner({ active = true }: { active?: boolean } = {}) {
   const modalOpen = active && showModal;
 
   const dismiss = () => {
+    captureTrigger();
+    const nextSibling = findNextFocusableSibling(cardRef.current);
     dismissPWAInstallBanner();
     setVisible(false);
+    scheduleFocus(nextSibling);
   };
 
   const openModal = () => {
@@ -51,7 +57,10 @@ export function PWAInstallBanner({ active = true }: { active?: boolean } = {}) {
   return (
     <>
       {!isStandalone && visible && (
-        <div className="flex flex-col gap-3 rounded-card bg-surface px-4 py-3 animate-fade-up lg:hidden">
+        <div
+          ref={cardRef}
+          className="flex flex-col gap-3 rounded-card bg-surface px-4 py-3 animate-fade-up lg:hidden"
+        >
           <div className="flex items-start justify-between gap-1">
             <div className="flex min-w-0 flex-1 items-start gap-3">
               <span className="icon-tile tile-orange mt-0.5">

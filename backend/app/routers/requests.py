@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import time
 from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal, NamedTuple
@@ -39,6 +40,7 @@ from app.integrations.base import (
     log_integration_failure,
     record_maintenance,
     sanitize_error_message,
+    scoped_request_deadline,
 )
 from app.integrations.downloads import (
     get_filtered_download_telemetry,
@@ -346,6 +348,15 @@ async def leaving_soon(_: User = Depends(get_current_user)) -> dict[str, Any]:
     }
 
 
+# Shared deadline for POST /requests/leaving-soon/rescue (Maintainerr POST +
+# DELETE plus optional Plex metadata enrichment). Kept strictly below
+# frontend MULTI_HOP_MUTATION_TIMEOUT_MS (45s) with transport headroom.
+LEAVING_SOON_RESCUE_DEADLINE_SECONDS = 30.0
+# Short cap for the non-fatal Plex metadata lookup so a slow Plex server cannot
+# stall a completed Maintainerr rescue.
+LEAVING_SOON_RESCUE_METADATA_DEADLINE_SECONDS = 3.0
+
+
 @router.post("/leaving-soon/rescue")
 async def rescue_leaving_soon(
     payload: RescueRequest,
@@ -358,30 +369,32 @@ async def rescue_leaving_soon(
             error_code="cleanup_service_not_configured",
             detail="Cleanup protection is not configured on this server.",
         )
-    try:
-        res = await maintainerr.rescue_item(payload.media_server_id, payload.collection_id)
-    except IntegrationError as exc:
-        raise map_integration_error(
-            exc,
-            fallback_error_code="rescue_failed",
-            fallback_detail="Could not save this title right now.",
-            logger=log,
-            log_context=(
-                f"Maintainerr rescue failed for user {user.username} "
-                f"(media={payload.media_server_id}, collection={payload.collection_id})"
-            ),
-        ) from exc
-
-    resolved_title = (payload.title or "").strip() or None
-    resolved_media_type: str | None = None
-    if plex.configured and payload.media_server_id:
+    with scoped_request_deadline(LEAVING_SOON_RESCUE_DEADLINE_SECONDS):
         try:
-            meta = await plex.get_metadata(str(payload.media_server_id))
-            if isinstance(meta, dict):
-                resolved_title = resolved_title or meta.get("title")
-                resolved_media_type = meta.get("media_type")
-        except Exception:  # noqa: BLE001
-            pass
+            res = await maintainerr.rescue_item(payload.media_server_id, payload.collection_id)
+        except IntegrationError as exc:
+            raise map_integration_error(
+                exc,
+                fallback_error_code="rescue_failed",
+                fallback_detail="Could not save this title right now.",
+                logger=log,
+                log_context=(
+                    f"Maintainerr rescue failed for user {user.username} "
+                    f"(media={payload.media_server_id}, collection={payload.collection_id})"
+                ),
+            ) from exc
+
+        resolved_title = (payload.title or "").strip() or None
+        resolved_media_type: str | None = None
+        if plex.configured and payload.media_server_id:
+            try:
+                with scoped_request_deadline(LEAVING_SOON_RESCUE_METADATA_DEADLINE_SECONDS):
+                    meta = await plex.get_metadata(str(payload.media_server_id))
+                if isinstance(meta, dict):
+                    resolved_title = resolved_title or meta.get("title")
+                    resolved_media_type = meta.get("media_type")
+            except Exception:  # noqa: BLE001
+                pass
 
     mutation = SharedMutationAudit(
         user_id=user.id or 0,
@@ -2062,6 +2075,396 @@ async def get_my_requests(
     }
 
 
+_SEARCH_ENRICH_TIMEOUT_S = 3.5
+# Shared budget across every enrichment step, so a hung Plex cannot multiply the
+# per-call timeout by the candidate count and outlive the client's 15s timeout.
+_SEARCH_ENRICH_BUDGET_S = 6.0
+
+
+def _parse_audit_year(detail: str | None) -> int | None:
+    if not detail:
+        return None
+    try:
+        data = json.loads(detail)
+        if isinstance(data, dict):
+            year = data.get("year")
+            if isinstance(year, int):
+                return year
+            if isinstance(year, str) and year.strip().isdigit():
+                return int(year.strip())
+            return None
+    except Exception:
+        if "year:" in detail:
+            try:
+                return int(detail.split("year:")[1].strip())
+            except Exception:
+                return None
+    return None
+
+
+def _years_match_or_none(a: int | None, b: int | None) -> bool:
+    if a is None or b is None:
+        return True
+    try:
+        return abs(int(a) - int(b)) <= 1
+    except (TypeError, ValueError):
+        return True
+
+
+async def _enrich_search_candidates(
+    raw_candidates: list[dict[str, Any]],
+    *,
+    user: User,
+    degraded: dict[str, str],
+    maintenance: list[str],
+    timeout_s: float = _SEARCH_ENRICH_TIMEOUT_S,
+) -> list[dict[str, Any]]:
+    """Enrich Plex Discover candidates with server availability, audit history, and held state.
+
+    Runs enrichment lookups concurrently with bounded timeouts so slow or offline
+    integrations degrade gracefully without failing search.
+    """
+    candidates = [dict(c) for c in raw_candidates if isinstance(c, dict)]
+    if not candidates:
+        return candidates
+
+    budget_deadline = time.monotonic() + _SEARCH_ENRICH_BUDGET_S
+
+    def step_timeout() -> float:
+        # The small floor lets checks answered from the in-memory index still finish.
+        return max(0.05, min(timeout_s, budget_deadline - time.monotonic()))
+
+    existing_pulsarr_uid = (
+        str(user.pulsarr_user_id) if getattr(user, "pulsarr_user_id", None) else None
+    )
+
+    def _load_user_audits_and_maintenance(
+        db_session: Session,
+    ) -> list[tuple[str, str, str | None, str, str, str | None]]:
+        ensure_maintenance_state_loaded(session=db_session)
+        rows = db_session.exec(
+            select(
+                RequestAudit.title,
+                RequestAudit.media_type,
+                RequestAudit.external_id,
+                RequestAudit.backend,
+                RequestAudit.result,
+                RequestAudit.detail,
+            )
+            .where(RequestAudit.user_id == user.id)
+            .where(col(RequestAudit.result).notin_(("cancelled", "rejected", "error")))
+            .order_by(desc(RequestAudit.created_at), desc(RequestAudit.id))
+        ).all()
+        return list(rows)
+
+    audit_rows: list[tuple[str, str, str | None, str, str, str | None]] = []
+    try:
+        audit_rows = await run_db(_load_user_audits_and_maintenance)
+    except Exception as exc:
+        log.warning("Failed to load user audits for search enrichment: %s", redact_secrets(str(exc)))
+
+    async def _fetch_availability() -> _AvailabilityIndex | None:
+        return await asyncio.wait_for(build_availability_index(), timeout=step_timeout())
+
+    async def _fetch_quota() -> dict[str, Any] | None:
+        pid = existing_pulsarr_uid
+        if not pid:
+            pid_outcome = await call_integration(
+                "pulsarr",
+                lambda: asyncio.wait_for(
+                    resolve_pulsarr_user_id(user, raise_on_error=True),
+                    timeout=step_timeout(),
+                ),
+                default=None,
+                degraded=degraded,
+                maintenance=maintenance,
+                logger=log,
+                context=f"Pulsarr user id resolution for search ({user.username})",
+            )
+            pid = pid_outcome.value
+        if not pid:
+            return None
+        summary_outcome = await call_integration(
+            "pulsarr",
+            lambda: asyncio.wait_for(
+                pulsarr.get_user_limit_summary(pid),
+                timeout=step_timeout(),
+            ),
+            default=None,
+            degraded=degraded,
+            maintenance=maintenance,
+            logger=log,
+            context=f"Pulsarr quota fetch for search ({user.username})",
+        )
+        summary = summary_outcome.value
+        if isinstance(summary, dict) and summary.get("degraded"):
+            partial_err = sanitize_error_message(
+                summary.get("degraded_reason") or "Pulsarr quota data is partially unavailable"
+            )
+            log.warning("Partial Pulsarr quota failure during search for %s: %s", user.username, partial_err)
+            degraded.setdefault("pulsarr", partial_err)
+        return summary if isinstance(summary, dict) else None
+
+    tasks: list[Any] = []
+    task_keys: list[str] = []
+
+    if radarr.configured or sonarr.configured:
+        tasks.append(_fetch_availability())
+        task_keys.append("availability")
+
+    if pulsarr.configured:
+        tasks.append(_fetch_quota())
+        task_keys.append("quota")
+
+    availability: _AvailabilityIndex | None = None
+    limit_summary: dict[str, Any] | None = None
+
+    if tasks:
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for key, res in zip(task_keys, results):
+            if isinstance(res, ServiceMaintenanceError):
+                source = (res.service or key).strip().lower()
+                record_maintenance(maintenance, source)
+                continue
+            if isinstance(res, TimeoutError):
+                source = "availability" if key == "availability" else "pulsarr"
+                log.warning("Search enrichment %s timed out for %s", key, user.username)
+                degraded.setdefault(source, f"{source.title()} lookup timed out")
+                continue
+            if isinstance(res, Exception):
+                source = (
+                    res.service
+                    if isinstance(res, IntegrationError) and res.service
+                    else ("availability" if key == "availability" else "pulsarr")
+                )
+                sanitized = log_integration_failure(
+                    log,
+                    f"Search enrichment {key} failed for {user.username}",
+                    res,
+                    service=source,
+                )
+                degraded.setdefault(source, sanitized)
+                continue
+            if key == "availability" and isinstance(res, _AvailabilityIndex):
+                availability = res
+                for src, err_msg in (res.degraded or {}).items():
+                    degraded.setdefault(str(src), sanitize_error_message(err_msg))
+                for src in res.maintenance or ():
+                    record_maintenance(maintenance, str(src))
+            elif key == "quota" and isinstance(res, dict):
+                limit_summary = res
+
+    # Warm Plex library lookups for candidates not already confirmed available in *arr
+    plex_availability_degraded = False
+    if plex.configured:
+        if is_service_in_maintenance("plex"):
+            record_maintenance(maintenance, "plex")
+        else:
+            plex_warm_titles: list[str] = []
+            for c in candidates:
+                c_title = str(c.get("title") or "").strip()
+                c_year = c.get("year")
+                c_mt = c.get("media_type") or "movie"
+                if not c_title:
+                    continue
+                if availability is not None:
+                    is_show = _is_show_media_type(c_mt)
+                    if is_show:
+                        if availability.is_complete(c_title, c_year, c_mt) or availability.in_library(
+                            c_title, c_year, "show"
+                        ):
+                            continue
+                    elif availability.has(c_title, c_year, c_mt):
+                        continue
+                plex_warm_titles.append(c_title)
+            if plex_warm_titles:
+                try:
+                    await asyncio.wait_for(warm_plex_lookups(plex_warm_titles), timeout=step_timeout())
+                except TimeoutError:
+                    plex_availability_degraded = True
+                    log.warning("Search enrichment Plex warmup timed out for %s", user.username)
+                except Exception as exc:
+                    plex_availability_degraded = True
+                    log_integration_failure(
+                        log,
+                        f"Search enrichment Plex warmup failed for {user.username}",
+                        exc,
+                        service="plex",
+                    )
+
+    # Index user's non-cancelled RequestAudit history
+    audit_by_rk: dict[str, str] = {}
+    audit_by_kind_title: dict[tuple[str, str], list[tuple[int | None, str, str | None]]] = {}
+    for a_title, a_mt, a_ext_id, a_backend, a_result, a_detail in audit_rows:
+        res_norm = (a_result or "").strip().lower()
+        a_status = "completed" if res_norm == "completed" else "queued"
+        rk = (
+            str(a_ext_id).strip()
+            if a_backend == "pulsarr" and a_ext_id and str(a_ext_id).strip()
+            else None
+        )
+        if rk and rk not in audit_by_rk:
+            audit_by_rk[rk] = a_status
+        norm_title = _normalize_title(a_title)
+        if norm_title:
+            mt_norm = _normalize_media_type(a_mt)
+            audit_by_kind_title.setdefault((mt_norm, norm_title), []).append(
+                (_parse_audit_year(a_detail), a_status, rk)
+            )
+
+    # Index Pulsarr pending_items and watchlist_items
+    pending_index = _PendingItemIndex(
+        limit_summary.get("pending_items") if isinstance(limit_summary, dict) else None
+    )
+    wl_by_rk: dict[str, dict[str, Any]] = {}
+    wl_by_kind_title: dict[tuple[str, str], list[tuple[int | None, dict[str, Any], str | None]]] = {}
+    if isinstance(limit_summary, dict):
+        for entry in [
+            *(limit_summary.get("pending_items") or ()),
+            *(limit_summary.get("watchlist_items") or ()),
+        ]:
+            if not isinstance(entry, dict):
+                continue
+            w_rk = str(entry.get("rating_key") or "").strip() or None
+            if w_rk and w_rk not in wl_by_rk:
+                wl_by_rk[w_rk] = entry
+            w_title = str(entry.get("title") or "").strip()
+            w_norm = _normalize_title(w_title) if w_title else ""
+            if w_norm:
+                w_mt = _normalize_media_type(entry.get("media_type"))
+                wl_by_kind_title.setdefault((w_mt, w_norm), []).append(
+                    (entry.get("year"), entry, w_rk)
+                )
+
+    def _find_audit_status(
+        rk: str | None, title: str, media_type: str, year: int | None
+    ) -> str | None:
+        if rk and rk in audit_by_rk:
+            return audit_by_rk[rk]
+        norm = _normalize_title(title)
+        if not norm:
+            return None
+        bucket = audit_by_kind_title.get((_normalize_media_type(media_type), norm))
+        if not bucket:
+            return None
+        for a_year, a_status, a_rk in bucket:
+            if rk and a_rk and rk != a_rk:
+                continue
+            if _years_match_or_none(year, a_year):
+                return a_status
+        return None
+
+    def _find_watchlist_entry(
+        rk: str | None, title: str, media_type: str, year: int | None
+    ) -> dict[str, Any] | None:
+        if rk and rk in wl_by_rk:
+            return wl_by_rk[rk]
+        norm = _normalize_title(title)
+        if not norm:
+            return None
+        bucket = wl_by_kind_title.get((_normalize_media_type(media_type), norm))
+        if not bucket:
+            return None
+        for w_year, entry, w_rk in bucket:
+            if rk and w_rk and rk != w_rk:
+                continue
+            if _years_match_or_none(year, w_year):
+                return entry
+        return None
+
+    for candidate in candidates:
+        c_title = str(candidate.get("title") or "").strip()
+        c_year = candidate.get("year")
+        c_mt = str(candidate.get("media_type") or "movie")
+        c_rk = str(candidate.get("rating_key") or "").strip() or None
+
+        is_complete = False
+        if c_title and (availability is not None or (plex.configured and not is_service_in_maintenance("plex"))):
+            try:
+                with track_plex_availability_degraded() as plex_degraded_flag:
+                    is_complete = await asyncio.wait_for(
+                        is_media_complete_on_server(
+                            title=c_title,
+                            year=c_year,
+                            media_type=c_mt,
+                            index=availability,
+                        ),
+                        timeout=step_timeout(),
+                    )
+                if plex_degraded_flag[0]:
+                    plex_availability_degraded = True
+            except TimeoutError:
+                plex_availability_degraded = True
+            except Exception:
+                plex_availability_degraded = True
+
+        if is_complete:
+            candidate["available_on_server"] = True
+            candidate["existing_status"] = "completed"
+            candidate["held_reason"] = None
+            continue
+
+        item_in_library = bool(
+            availability is not None
+            and c_title
+            and availability.in_library(title=c_title, year=c_year, media_type=c_mt)
+        )
+        wl_entry = _find_watchlist_entry(c_rk, c_title, c_mt, c_year)
+        audit_status = _find_audit_status(c_rk, c_title, c_mt, c_year)
+
+        existing_status: str | None = None
+        held_reason: str | None = None
+
+        if wl_entry is not None:
+            w_status = str(wl_entry.get("status") or "").strip().lower()
+            if w_status in {"available", "completed"}:
+                existing_status = "completed"
+            else:
+                explicitly_held = w_status in {"quota_exceeded", "watchlist_cap", "pending_approval", "pending", "held"}
+                held_reason = _resolve_held_reason(
+                    status_val="queued",
+                    in_library=item_in_library,
+                    has_file=False,
+                    title=c_title,
+                    media_type=c_mt,
+                    rating_key=c_rk,
+                    limit_summary=limit_summary,
+                    explicitly_held=explicitly_held,
+                    pending_index=pending_index,
+                )
+                if not held_reason and explicitly_held:
+                    held_reason = (
+                        "quota_exceeded"
+                        if w_status == "quota_exceeded"
+                        else ("watchlist_cap" if w_status == "watchlist_cap" else "pending_approval")
+                    )
+                existing_status = "held" if held_reason else "queued"
+        elif audit_status is not None:
+            if audit_status == "completed":
+                existing_status = "completed"
+            else:
+                held_reason = _resolve_held_reason(
+                    status_val="queued",
+                    in_library=item_in_library,
+                    has_file=False,
+                    title=c_title,
+                    media_type=c_mt,
+                    rating_key=c_rk,
+                    limit_summary=limit_summary,
+                    pending_index=pending_index,
+                )
+                existing_status = "held" if held_reason else "queued"
+
+        candidate["available_on_server"] = False
+        candidate["existing_status"] = existing_status
+        candidate["held_reason"] = held_reason
+
+    if plex_availability_degraded and "plex" not in maintenance:
+        degraded.setdefault("plex", "Plex library availability check unavailable")
+
+    return candidates
+
+
 @router.post("/search")
 async def search_media(
     payload: SearchRequest,
@@ -2088,8 +2491,19 @@ async def search_media(
         logger=log,
         context="Plex Discover search",
     )
+    raw_candidates = outcome.value if isinstance(outcome.value, list) else []
+    enriched_candidates = (
+        await _enrich_search_candidates(
+            raw_candidates,
+            user=user,
+            degraded=degraded,
+            maintenance=maintenance,
+        )
+        if raw_candidates
+        else []
+    )
     return {
-        "candidates": outcome.value,
+        "candidates": enriched_candidates,
         "degraded": degraded,
         "maintenance": maintenance,
     }
@@ -2584,6 +2998,28 @@ async def trigger_auto_search(
             message_key = "requests.errors.auto_search_failed"
         monitored_val = bool(res["monitored"]) if "monitored" in res else is_ok
 
+        is_admin = getattr(user, "role", None) in {Role.ADMIN, "admin"}
+        has_warning = bool(res.get("warning") or res.get("warning_code"))
+        if has_warning and not is_admin:
+            if command_sent:
+                message_text = (
+                    "Movie auto-search dispatched."
+                    if media_kind == "movie"
+                    else "Series auto-search dispatched."
+                )
+            else:
+                message_text = (
+                    "Movie is already in the library."
+                    if media_kind == "movie"
+                    else "Series is already in the library."
+                )
+        else:
+            message_text = res.get("message") or (
+                "Movie is monitored and auto-search dispatched."
+                if media_kind == "movie"
+                else "Series is monitored and auto-search dispatched."
+            )
+
         response_payload: dict[str, Any] = {
             # PROJECT.md contract fields
             "status": "success" if is_ok else "error",
@@ -2600,11 +3036,7 @@ async def trigger_auto_search(
             "already_existed": already_existed,
             "has_file": has_file,
             "search_initiated": command_sent,
-            "message": res.get("message") or (
-                "Movie is monitored and auto-search dispatched."
-                if media_kind == "movie"
-                else "Series is monitored and auto-search dispatched."
-            ),
+            "message": message_text,
             "item": {
                 "title": res.get("title") or payload.title,
                 "year": res.get("year") or payload.year,
@@ -2613,10 +3045,13 @@ async def trigger_auto_search(
                 "episode": payload.episode,
             },
         }
-        if res.get("warning"):
-            response_payload["warning"] = res["warning"]
-        if res.get("diagnostic"):
-            response_payload["diagnostic"] = res["diagnostic"]
+        if res.get("warning_code"):
+            response_payload["warning_code"] = res["warning_code"]
+        if is_admin:
+            if res.get("warning"):
+                response_payload["warning"] = res["warning"]
+            if res.get("diagnostic"):
+                response_payload["diagnostic"] = res["diagnostic"]
         return response_payload
     except HTTPException:
         raise

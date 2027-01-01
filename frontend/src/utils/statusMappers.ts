@@ -146,6 +146,8 @@ export function localizeDownloadState(
       return t("status.stateQueued");
     case "checking":
       return t("status.stateChecking");
+    case "moving":
+      return t("status.stateMoving");
     case "seeding":
       return t("status.stateSeeding");
     case "completed":

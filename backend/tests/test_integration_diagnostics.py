@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from unittest.mock import AsyncMock
 
@@ -99,7 +100,7 @@ def test_integrations_force_bypass_and_single_service_test(
     r1 = as_owner.get("/api/status/integrations")
     assert r1.status_code == 200
     d1 = r1.json()
-    assert len(d1) == 8
+    assert len(d1) == 12
     assert d1["radarr"]["configured"] is True
     assert d1["radarr"]["reachable"] is False
     assert d1["radarr"]["status_code"] == 500
@@ -336,7 +337,7 @@ def test_integrations_status_exposes_circuit_breaker_for_all_eight_services(
     r = as_owner.get("/api/status/integrations?force=true")
     assert r.status_code == 200
     data = r.json()
-    assert len(data) == 8
+    assert len(data) == 12
     for name, diag in data.items():
         assert "circuit_breaker" in diag, f"missing circuit_breaker for {name}"
         cb = diag["circuit_breaker"]
@@ -350,6 +351,7 @@ def test_integrations_status_exposes_circuit_breaker_for_all_eight_services(
 @respx.mock
 def test_admin_test_resets_open_and_half_open_breaker_and_skips_in_maintenance(
     as_owner: TestClient,
+    db: Session,
     monkeypatch,
 ):
     monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
@@ -365,7 +367,7 @@ def test_admin_test_resets_open_and_half_open_breaker_and_skips_in_maintenance(
     assert radarr.breaker.state == "open"
     assert radarr.breaker.retry_after() > 0
 
-    # Manual Test Now resets the open breaker and runs a live upstream probe.
+    # Manual Test Now resets the open breaker, records an audit entry, and runs a live upstream probe.
     resp = as_owner.post("/api/admin/integrations/radarr/test")
     assert resp.status_code == 200
     body = resp.json()
@@ -377,7 +379,21 @@ def test_admin_test_resets_open_and_half_open_breaker_and_skips_in_maintenance(
     assert radarr.breaker.state == "closed"
     assert route.call_count == 1
 
-    # Half-open breaker is also reset by manual Test Now.
+    audits = db.exec(
+        select(SharedMutationAudit)
+        .where(SharedMutationAudit.kind == "integration_breaker_reset")
+        .order_by(SharedMutationAudit.id)
+    ).all()
+    assert len(audits) == 1
+    assert "radarr" in audits[0].title
+    assert json.loads(audits[0].detail_json) == {
+        "service": "radarr",
+        "previous_state": "open",
+        "previous_failures": radarr.breaker.threshold,
+        "source": "integration_test",
+    }
+
+    # Half-open breaker is also reset and audited by manual Test Now.
     for _ in range(radarr.breaker.threshold):
         radarr.breaker.record_failure()
     radarr.breaker._state = "half_open"
@@ -387,7 +403,20 @@ def test_admin_test_resets_open_and_half_open_breaker_and_skips_in_maintenance(
     assert resp_ho.json()["circuit_breaker"]["state"] == "closed"
     assert route.call_count == 2
 
-    # When in maintenance mode, manual Test Now does not reset an open breaker.
+    audits = db.exec(
+        select(SharedMutationAudit)
+        .where(SharedMutationAudit.kind == "integration_breaker_reset")
+        .order_by(SharedMutationAudit.id)
+    ).all()
+    assert len(audits) == 2
+    assert json.loads(audits[1].detail_json) == {
+        "service": "radarr",
+        "previous_state": "half_open",
+        "previous_failures": radarr.breaker.threshold,
+        "source": "integration_test",
+    }
+
+    # When in maintenance mode, manual Test Now does not reset an open breaker or write an audit row.
     for _ in range(radarr.breaker.threshold):
         radarr.breaker.record_failure()
     assert radarr.breaker.state == "open"
@@ -401,6 +430,13 @@ def test_admin_test_resets_open_and_half_open_breaker_and_skips_in_maintenance(
     assert resp_maint.json()["circuit_breaker"]["state"] == "open"
     assert radarr.breaker.state == "open"
     assert route.call_count == 2
+
+    audits_after_maint = db.exec(
+        select(SharedMutationAudit)
+        .where(SharedMutationAudit.kind == "integration_breaker_reset")
+        .order_by(SharedMutationAudit.id)
+    ).all()
+    assert len(audits_after_maint) == 2
 
 
 @respx.mock
@@ -485,6 +521,7 @@ def test_reset_breaker_endpoint_resets_audits_and_refreshes_cache(
     ).all()
     assert len(audits) == 1
     assert "radarr" in audits[0].title
+    assert json.loads(audits[0].detail_json)["source"] == "reset_breaker"
 
     # Subsequent cached GET returns the refreshed healthy/closed state without re-probing.
     r_cached_after = as_owner.get("/api/status/integrations")
@@ -611,6 +648,7 @@ def _trigger_qbittorrent_auth_cooldown(as_owner: TestClient) -> None:
 @respx.mock
 def test_qbittorrent_auth_cooldown_recovery_via_admin_test_and_maintenance_guard(
     as_owner: TestClient,
+    db: Session,
     monkeypatch: pytest.MonkeyPatch,
 ):
     _configure_qbittorrent_for_auth_recovery(monkeypatch)
@@ -639,7 +677,7 @@ def test_qbittorrent_auth_cooldown_recovery_via_admin_test_and_maintenance_guard
     assert r_paused.json()["qbittorrent"]["status_code"] == 403
     assert login_route.call_count == AUTH_FAILURE_THRESHOLD
 
-    # Manual Test Now clears auth cooldown even though the circuit breaker is closed.
+    # Manual Test Now clears auth cooldown and records an audit entry even though the circuit breaker is closed.
     allow_login = True
     r_test = as_owner.post("/api/admin/integrations/qbittorrent/test")
     assert r_test.status_code == 200
@@ -652,6 +690,20 @@ def test_qbittorrent_auth_cooldown_recovery_via_admin_test_and_maintenance_guard
     assert login_route.call_count == AUTH_FAILURE_THRESHOLD + 1
     assert transfer_route.call_count == 1
 
+    audits = db.exec(
+        select(SharedMutationAudit)
+        .where(SharedMutationAudit.kind == "integration_breaker_reset")
+        .order_by(SharedMutationAudit.id)
+    ).all()
+    assert len(audits) == 1
+    assert "qbittorrent" in audits[0].title
+    assert json.loads(audits[0].detail_json) == {
+        "service": "qbittorrent",
+        "previous_state": "closed",
+        "previous_failures": 0,
+        "source": "integration_test",
+    }
+
     # Failed post-recovery logins still count back toward AUTH_FAILURE_THRESHOLD (IP-ban protection).
     allow_login = False
     qbittorrent._sid = None
@@ -659,7 +711,7 @@ def test_qbittorrent_auth_cooldown_recovery_via_admin_test_and_maintenance_guard
     cooldown_before_maint = qbittorrent._auth_cooldown_until
     calls_before_maint = login_route.call_count
 
-    # Enabling maintenance and running Test Now in maintenance must preserve auth cooldown.
+    # Enabling maintenance and running Test Now in maintenance must preserve auth cooldown and skip audit.
     r_maint = as_owner.patch("/api/admin/integrations/qbittorrent", json={"maintenance": True})
     assert r_maint.status_code == 200
     assert qbittorrent._auth_cooldown_until == cooldown_before_maint
@@ -669,6 +721,13 @@ def test_qbittorrent_auth_cooldown_recovery_via_admin_test_and_maintenance_guard
     assert r_test_maint.json()["maintenance"] is True
     assert qbittorrent._auth_cooldown_until == cooldown_before_maint
     assert login_route.call_count == calls_before_maint
+
+    audits_after_maint = db.exec(
+        select(SharedMutationAudit)
+        .where(SharedMutationAudit.kind == "integration_breaker_reset")
+        .order_by(SharedMutationAudit.id)
+    ).all()
+    assert len(audits_after_maint) == 1
 
 
 @respx.mock
@@ -822,6 +881,44 @@ def test_admin_test_clears_service_caches_on_live_probe(
         assert resp_maint.status_code == 200
         assert resp_maint.json()["maintenance"] is True
         assert registry_clears == clears_after_maint_toggle
+    finally:
+        callbacks.remove(_on_registry_clear)
+
+
+@respx.mock
+def test_admin_test_healthy_closed_service_clears_caches_without_audit(
+    as_owner: TestClient,
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "radarr-key-123")
+    radarr.reset_recovery_state()
+    radarr.get_health.cache_clear()
+    assert radarr.has_active_recovery_state() is False
+
+    respx.get("http://radarr.test:7878/api/v3/system/status").mock(
+        return_value=httpx.Response(200, json={"version": "5.0.0"})
+    )
+
+    registry_clears = 0
+
+    def _on_registry_clear() -> None:
+        nonlocal registry_clears
+        registry_clears += 1
+
+    callbacks = _SERVICE_CACHE_REGISTRY.setdefault("radarr", [])
+    callbacks.append(_on_registry_clear)
+    try:
+        resp = as_owner.post("/api/admin/integrations/radarr/test")
+        assert resp.status_code == 200
+        assert resp.json()["reachable"] is True
+        assert registry_clears == 1
+
+        audits = db.exec(
+            select(SharedMutationAudit).where(SharedMutationAudit.kind == "integration_breaker_reset")
+        ).all()
+        assert audits == []
     finally:
         callbacks.remove(_on_registry_clear)
 

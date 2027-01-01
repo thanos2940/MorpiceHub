@@ -166,7 +166,16 @@ class Event:
     result: InteractionResult | None = None
 
 
-from app.integrations.base import CircuitBreaker
+from app.integrations.base import (
+    EXTERNAL_PROBE_TIMEOUT,
+    CircuitBreaker,
+    CircuitBreakerOpenError,
+    build_timeout,
+    format_transport_error,
+    is_service_in_maintenance,
+    sanitize_error_message,
+)
+from app.resilience import OutageTracker
 
 
 breaker = CircuitBreaker(
@@ -562,6 +571,8 @@ def _classify_sse_error(
 
 
 class GeminiClient:
+    name: str = "gemini"
+
     def __init__(self, *, google_search_incompat_ttl: float | None = None) -> None:
         self.base_url = settings.gemini_base_url.rstrip("/")
         self.api_key = settings.gemini_api_key
@@ -571,6 +582,8 @@ class GeminiClient:
         self.models = [
             m for m in (settings.gemini_model, settings.gemini_fallback_model) if m
         ]
+        self.breaker = breaker
+        self._probe_outages = OutageTracker()
         self._httpx_client: httpx.AsyncClient | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._sdk_client: genai.Client | None = None
@@ -661,6 +674,226 @@ class GeminiClient:
     def configured(self) -> bool:
         return bool(self.api_key)
 
+    def has_active_recovery_state(self) -> bool:
+        """Return True when circuit-breaker failures or a per-model 429 cooldown are active."""
+        return (
+            self.breaker.state != "closed"
+            or self.breaker.failures > 0
+            or any(self.rate_limit_retry_after(model) > 0 for model in self.models)
+        )
+
+    def reset_recovery_state(self) -> None:
+        """Reset transient failure/backoff state before an operator-triggered recovery probe."""
+        self.breaker.reset()
+        self.clear_rate_limit_cooldowns()
+        self.clear_google_search_capability_cache()
+
+    async def _ensure_http_client(self) -> httpx.AsyncClient:
+        """Build or reuse the dedicated Gemini httpx client for the current loop."""
+        loop = asyncio.get_running_loop()
+        if (
+            self._httpx_client is None
+            or self._httpx_client.is_closed
+            or self._loop is not loop
+        ):
+            self._httpx_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(120.0, connect=10.0),
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+                follow_redirects=True,
+            )
+            self._loop = loop
+            self._sdk_client = None
+        return self._httpx_client
+
+    async def probe(self) -> dict[str, Any]:
+        """Zero-token reachability and credential probe via model metadata GET. Never raises."""
+        checked_at = datetime.now(UTC).isoformat()
+        maintenance = is_service_in_maintenance(self.name)
+
+        if not self.configured:
+            return {
+                "configured": False,
+                "reachable": False,
+                "maintenance": maintenance,
+                "latency_ms": None,
+                "status_code": None,
+                "error": None,
+                "error_code": None,
+                "checked_at": None,
+                "circuit_breaker": self.breaker.snapshot(),
+            }
+
+        if maintenance:
+            self._probe_outages.clear(self.name)
+            return {
+                "configured": True,
+                "reachable": False,
+                "maintenance": True,
+                "latency_ms": 0,
+                "status_code": 503,
+                "error": "Service is in maintenance mode",
+                "error_code": "maintenance_mode",
+                "checked_at": checked_at,
+                "circuit_breaker": self.breaker.snapshot(),
+            }
+
+        allowed, is_probe = self.breaker.try_acquire()
+        if not allowed:
+            exc = CircuitBreakerOpenError(self.name, self.breaker.retry_after())
+            sanitized = sanitize_error_message(exc)
+            log.debug(
+                "%s health probe skipped (circuit breaker open): %s",
+                self.name,
+                sanitized,
+            )
+            return {
+                "configured": True,
+                "reachable": False,
+                "maintenance": False,
+                "latency_ms": None,
+                "status_code": None,
+                "error": sanitized,
+                "error_code": "circuit_breaker_open",
+                "checked_at": checked_at,
+                "circuit_breaker": self.breaker.snapshot(),
+            }
+
+        root_base, api_version = _split_base_url(self.base_url)
+        target_model = (self.models[0] if self.models else self.model or "").strip()
+        if target_model:
+            model_path = (
+                target_model
+                if target_model.startswith("models/")
+                else f"models/{target_model}"
+            )
+            url = f"{root_base}/{api_version}/{model_path}"
+            params: dict[str, Any] | None = None
+        else:
+            url = f"{root_base}/{api_version}/models"
+            params = {"pageSize": 1}
+
+        started = time.perf_counter()
+        try:
+            http_client = await self._ensure_http_client()
+            response = await http_client.get(
+                url,
+                params=params,
+                headers={
+                    "Accept": "application/json",
+                    "x-goog-api-key": self.api_key or "",
+                },
+                timeout=build_timeout(EXTERNAL_PROBE_TIMEOUT),
+            )
+            latency_ms = max(0, round((time.perf_counter() - started) * 1000))
+            if response.status_code >= 500:
+                self.breaker.record_failure()
+            else:
+                self.breaker.record_success()
+
+            if response.status_code < 400:
+                self._probe_outages.record_recovery(
+                    self.name,
+                    log,
+                    "%s health probe recovered (latency_ms=%s)",
+                    self.name,
+                    latency_ms,
+                )
+                return {
+                    "configured": True,
+                    "reachable": True,
+                    "maintenance": False,
+                    "latency_ms": latency_ms,
+                    "status_code": response.status_code,
+                    "error": None,
+                    "error_code": None,
+                    "checked_at": checked_at,
+                    "circuit_breaker": self.breaker.snapshot(),
+                }
+
+            detail = sanitize_error_message(response.text[:4000])
+            msg = (
+                f"HTTP {response.status_code}: {detail}"
+                if detail and detail != "Unknown error"
+                else f"HTTP {response.status_code}"
+            )
+            sanitized = sanitize_error_message(msg)
+            self._probe_outages.record_failure(
+                self.name,
+                log,
+                "%s health probe failed (status=%s, error_code=%s, latency_ms=%s): %s",
+                self.name,
+                response.status_code,
+                "http_error",
+                latency_ms,
+                sanitized,
+                repeat_message="%s health probe still failing (status=%s, error_code=%s, latency_ms=%s): %s",
+            )
+            return {
+                "configured": True,
+                "reachable": False,
+                "maintenance": False,
+                "latency_ms": latency_ms,
+                "status_code": response.status_code,
+                "error": sanitized,
+                "error_code": "http_error",
+                "checked_at": checked_at,
+                "circuit_breaker": self.breaker.snapshot(),
+            }
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            self.breaker.record_failure()
+            latency_ms = max(0, round((time.perf_counter() - started) * 1000))
+            sanitized = sanitize_error_message(format_transport_error(exc))
+            self._probe_outages.record_failure(
+                self.name,
+                log,
+                "%s health probe failed (status=%s, error_code=%s, latency_ms=%s): %s",
+                self.name,
+                None,
+                "unreachable",
+                latency_ms,
+                sanitized,
+                repeat_message="%s health probe still failing (status=%s, error_code=%s, latency_ms=%s): %s",
+            )
+            return {
+                "configured": True,
+                "reachable": False,
+                "maintenance": False,
+                "latency_ms": latency_ms,
+                "status_code": None,
+                "error": sanitized,
+                "error_code": "unreachable",
+                "checked_at": checked_at,
+                "circuit_breaker": self.breaker.snapshot(),
+            }
+        except Exception as exc:  # noqa: BLE001 - status reporting must not fail
+            latency_ms = max(0, round((time.perf_counter() - started) * 1000))
+            sanitized = sanitize_error_message(exc)
+            self._probe_outages.record_failure(
+                self.name,
+                log,
+                "%s health probe failed (status=%s, error_code=%s, latency_ms=%s): %s",
+                self.name,
+                None,
+                "unreachable",
+                latency_ms,
+                sanitized,
+                repeat_message="%s health probe still failing (status=%s, error_code=%s, latency_ms=%s): %s",
+            )
+            return {
+                "configured": True,
+                "reachable": False,
+                "maintenance": False,
+                "latency_ms": latency_ms,
+                "status_code": None,
+                "error": sanitized,
+                "error_code": "unreachable",
+                "checked_at": checked_at,
+                "circuit_breaker": self.breaker.snapshot(),
+            }
+        finally:
+            if is_probe:
+                self.breaker.cancel_probe()
+
     async def aclose(self) -> None:
         """Close the dedicated httpx connection pool if open on the active loop."""
         client = self._httpx_client
@@ -681,19 +914,7 @@ class GeminiClient:
 
     async def _get_sdk_client(self) -> genai.Client:
         """Build or reuse a dedicated Gemini `genai.Client` for the current loop."""
-        loop = asyncio.get_running_loop()
-        if (
-            self._httpx_client is None
-            or self._httpx_client.is_closed
-            or self._loop is not loop
-        ):
-            self._httpx_client = httpx.AsyncClient(
-                timeout=httpx.Timeout(120.0, connect=10.0),
-                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
-                follow_redirects=True,
-            )
-            self._loop = loop
-            self._sdk_client = None
+        http_client = await self._ensure_http_client()
 
         root_base, api_version = _split_base_url(self.base_url)
         key = (self.api_key or "", root_base, api_version)
@@ -703,7 +924,7 @@ class GeminiClient:
                 http_options={
                     "api_version": api_version,
                     "base_url": root_base,
-                    "httpx_async_client": self._httpx_client,
+                    "httpx_async_client": http_client,
                     # Fallback across models is handled explicitly in stream().
                     "retry_options": {"attempts": 1},
                 },
@@ -739,11 +960,15 @@ class GeminiClient:
             yield Event(kind="error", text="assistant_not_configured")
             return
 
-        allowed, is_probe = breaker.try_acquire()
+        if is_service_in_maintenance(self.name):
+            yield Event(kind="error", text="assistant_maintenance")
+            return
+
+        allowed, is_probe = self.breaker.try_acquire()
         if not allowed:
             yield Event(
                 kind="error",
-                text=f"assistant_unavailable:{breaker.retry_after()}",
+                text=f"assistant_unavailable:{self.breaker.retry_after()}",
             )
             return
 
