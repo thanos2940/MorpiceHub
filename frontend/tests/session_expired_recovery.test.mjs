@@ -317,7 +317,7 @@ describe("Session-expired recovery & badge polling pause", () => {
     );
 
     // refresh() clears sessionExpired on success and keeps user mounted on mid-session 401
-    assert.match(authSrc, /const me = await api\.me\(\);[\s\S]*?setSessionExpired\(false\);/);
+    assert.match(authSrc, /(?:const|let) me = await api\.me\(\);[\s\S]*?setSessionExpired\(false\);/);
     assert.match(
       authSrc,
       /error instanceof ApiError && error\.status === 401[\s\S]*?if\s*\(userRef\.current\)\s*\{[\s\S]*?setSessionExpired\(true\);/,
