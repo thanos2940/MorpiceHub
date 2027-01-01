@@ -1472,6 +1472,7 @@ def test_failed_stream_writes_no_conversation_message_or_rate_limit_event(
     from app.models import Conversation, Message, RateLimitEvent
 
     monkeypatch.setattr(settings, "rate_limit_messages_per_hour", 10)
+    monkeypatch.setattr(settings, "gemini_enable_google_search", False)
     monkeypatch.setattr(settings, "gemini_rate_limit_backoff_base", 0.0)
     monkeypatch.setattr(settings, "gemini_rate_limit_cooldown", 12.0)
     monkeypatch.setattr(gemini, "models", ["gemini-primary", "gemini-fallback"])
@@ -1517,6 +1518,7 @@ def test_retry_failed_first_turn_and_followup_turn_produce_single_rows(
     from app.models import Conversation, Message, MessageRole, RateLimitEvent
 
     monkeypatch.setattr(settings, "rate_limit_messages_per_hour", 10)
+    monkeypatch.setattr(settings, "gemini_enable_google_search", False)
     monkeypatch.setattr(gemini, "models", ["gemini-primary"])
     monkeypatch.setattr(breaker, "threshold", 5)
     breaker.reset()

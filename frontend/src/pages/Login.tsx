@@ -42,10 +42,14 @@ export default function LoginPage() {
   const [onCallback, setOnCallback] = useState(() =>
     isAuthCallbackPath(location.pathname),
   );
-  const { phase, authUrl, retryAfterSeconds, signIn: startSignIn, reset } = usePlexSignIn({
-    refresh,
-    onCallback,
-  });
+  const {
+    phase,
+    authUrl,
+    retryAfterSeconds,
+    retrySecondsLeft,
+    signIn: startSignIn,
+    reset,
+  } = usePlexSignIn({ refresh, onCallback });
   const signInButtonRef = useRef<HTMLButtonElement>(null);
   const cancelButtonRef = useRef<HTMLButtonElement>(null);
   const handoffButtonRef = useRef<HTMLButtonElement>(null);
@@ -109,7 +113,13 @@ export default function LoginPage() {
     });
   }, [phase, scheduleFocus]);
 
+  // On screen the wait counts down; what is spoken is the full wait, once.
+  // `retryAfterSeconds` holds still, so ticks never reach the live region.
   const unavailableMessage =
+    retrySecondsLeft !== null && retrySecondsLeft > 0
+      ? t("login.serverUnavailableRetry", { seconds: retrySecondsLeft })
+      : t("login.serverUnavailable");
+  const unavailableAnnouncement =
     retryAfterSeconds !== null && retryAfterSeconds > 0
       ? t("login.serverUnavailableRetry", { seconds: retryAfterSeconds })
       : t("login.serverUnavailable");
@@ -132,7 +142,7 @@ export default function LoginPage() {
       return;
     }
     if (phase === "unavailable" && !offline) {
-      announce(unavailableMessage, "assertive");
+      announce(unavailableAnnouncement, "assertive");
       return;
     }
     if (phase === "handoff") {
@@ -142,7 +152,7 @@ export default function LoginPage() {
     if (sessionExpired && phase === "idle") {
       announce(t("login.sessionExpired"), "assertive");
     }
-  }, [phase, offline, sessionExpired, unavailableMessage, t, announce]);
+  }, [phase, offline, sessionExpired, unavailableAnnouncement, t, announce]);
 
   return (
     <div className="mx-auto flex min-h-full w-full max-w-md shrink-0 flex-col px-6 pb-[calc(var(--safe-bottom)+24px)] pt-[calc(var(--nav-safe-top,var(--safe-top))+24px)] sm:py-12">
@@ -190,7 +200,7 @@ export default function LoginPage() {
         {phase === "unavailable" && !offline && (
           <div className="mb-4 flex gap-3 rounded-[16px] bg-warning/[0.1] p-4 text-left animate-fade-down">
             <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
-            <p className="text-subhead text-label">{unavailableMessage}</p>
+            <p className="text-subhead tabular-nums text-label">{unavailableMessage}</p>
           </div>
         )}
 

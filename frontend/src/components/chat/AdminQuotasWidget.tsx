@@ -14,11 +14,11 @@ export function AdminQuotasWidget({ widget }: { widget: AdminQuotasData }) {
   return (
     <section className="rounded-card bg-surface p-4 animate-fade-up">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5">
+        <div className="flex min-w-0 items-center gap-2.5">
           <span className="icon-tile tile-blue">
             <UserIcon className="h-[18px] w-[18px]" />
           </span>
-          <h2 className="text-body font-semibold text-label">
+          <h2 className="min-w-0 break-words text-body font-semibold text-label">
             {t("chat.widgets.adminQuotasTitle", { defaultValue: "User request quotas" })}
           </h2>
         </div>
@@ -48,7 +48,7 @@ export function AdminQuotasWidget({ widget }: { widget: AdminQuotasData }) {
             return (
               <li key={entry.user_id ?? `${entry.username}-${idx}`} className="px-3.5 py-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="truncate text-subhead font-semibold text-label">
+                  <span className="min-w-0 max-w-full break-words text-subhead font-semibold text-label [overflow-wrap:anywhere]">
                     {entry.username}
                   </span>
                   <div className="flex flex-wrap items-center gap-1.5">
