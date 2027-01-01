@@ -26,7 +26,7 @@ from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Generic, Literal, TypeVar
+from typing import Any, Generic, Literal, Protocol, TypeVar, runtime_checkable
 
 import httpx
 
@@ -50,6 +50,9 @@ TTL_METADATA = 300  # TMDB/TVDB metadata, user lists
 # 3x 3.0s + 0.9s = 9.9s for connect failures; 2x 3.0s + 0.9s + 6.0s = 12.9s).
 DEFAULT_TIMEOUT = 6.0
 DEFAULT_CONNECT_TIMEOUT = 3.0
+# Short timeout for external diagnostic probes so slow external hosts never
+# stall /api/status/integrations or /api/admin/overview.
+EXTERNAL_PROBE_TIMEOUT = 4.0
 
 SAFE_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 CONNECT_RETRY_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout)
@@ -100,8 +103,8 @@ _request_deadline_var: contextvars.ContextVar[float | None] = contextvars.Contex
 )
 
 
-def resolve_request_deadline(deadline: float | None = None) -> float | None:
-    """Return the tighter of an explicit monotonic deadline and `_request_deadline_var`."""
+def effective_request_deadline(deadline: float | None = None) -> float | None:
+    """Return the tighter (earlier) of `deadline` and any active scoped deadline."""
     ctx_deadline = _request_deadline_var.get()
     if deadline is not None and ctx_deadline is not None:
         return min(deadline, ctx_deadline)
@@ -740,7 +743,7 @@ _SERVICE_CACHE_REGISTRY: dict[str, list[Callable[[], None]]] = {}
 
 def clear_service_caches(
     service: str,
-    client: ServiceClient | None = None,
+    client: DiagnosticClient | None = None,
 ) -> None:
     """Clear all method caches on ``client`` and registered module-level caches for ``service``."""
     key = (service or "").strip().lower()
@@ -907,6 +910,23 @@ def async_ttl_cache(
     return decorator
 
 
+@runtime_checkable
+class DiagnosticClient(Protocol):
+    """Shared diagnostic contract for local and external integration clients."""
+
+    name: str
+    breaker: CircuitBreaker
+
+    @property
+    def configured(self) -> bool: ...
+
+    async def probe(self) -> dict[str, Any]: ...
+
+    def has_active_recovery_state(self) -> bool: ...
+
+    def reset_recovery_state(self) -> None: ...
+
+
 class ServiceClient:
     """Base class for a JSON HTTP upstream."""
 
@@ -944,6 +964,10 @@ class ServiceClient:
         """Return True when configured, not in maintenance, and circuit breaker is not open."""
         return self.unavailable_reason() is None
 
+    def has_active_recovery_state(self) -> bool:
+        """Return True when transient circuit-breaker failure state is active."""
+        return self.breaker.state != "closed" or self.breaker.failures > 0
+
     def reset_recovery_state(self) -> None:
         """Reset transient failure/backoff state before an operator-triggered recovery probe."""
         self.breaker.reset()
@@ -978,7 +1002,7 @@ class ServiceClient:
         record_read_timeout_failure: bool = True,
         **kwargs,
     ) -> httpx.Response:
-        effective_deadline = resolve_request_deadline(deadline)
+        effective_deadline = effective_request_deadline(deadline)
         if effective_deadline is not None and effective_deadline - time.monotonic() <= 0:
             raise httpx.TimeoutException("request deadline exceeded")
 
@@ -1063,7 +1087,7 @@ class ServiceClient:
         merged = {**self._headers(), **(headers or {})}
         body = json if json is not None else json_body
 
-        effective_deadline = resolve_request_deadline(deadline)
+        effective_deadline = effective_request_deadline(deadline)
 
         try:
             response = await self._send(

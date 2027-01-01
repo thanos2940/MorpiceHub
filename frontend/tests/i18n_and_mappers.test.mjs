@@ -54,6 +54,21 @@ test("guides Assistant CTA and rescue confirmation keys exist in both EN and EL"
   assert.equal(tEl("chat.confirm.rescueConfirm"), "Ναι, σώσε το");
 });
 
+test("chat.confirm.downloadBlurbNew uses plain language without Radarr or Sonarr jargon in EN and EL", () => {
+  const tEn = i18n.getFixedT("en");
+  const tEl = i18n.getFixedT("el");
+
+  const enBlurb = tEn("chat.confirm.downloadBlurbNew");
+  const elBlurb = tEl("chat.confirm.downloadBlurbNew");
+
+  assert.ok(enBlurb.trim().length > 0, "EN downloadBlurbNew must be non-empty");
+  assert.ok(elBlurb.trim().length > 0, "EL downloadBlurbNew must be non-empty");
+  assert.doesNotMatch(enBlurb, /radarr|sonarr/i, "EN downloadBlurbNew must not mention Radarr or Sonarr");
+  assert.doesNotMatch(elBlurb, /radarr|sonarr/i, "EL downloadBlurbNew must not mention Radarr or Sonarr");
+  assert.equal(enBlurb, "The server adds this title and starts searching for it now.");
+  assert.equal(elBlurb, "Ο server προσθέτει αυτόν τον τίτλο και ξεκινά την αναζήτηση τώρα.");
+});
+
 test("formatDaysLeft uses existing localized requests.daysLeft* keys in EN and EL", () => {
   const tEn = i18n.getFixedT("en");
   const tEl = i18n.getFixedT("el");
@@ -98,6 +113,8 @@ test("localizeDownloadState maps known and unknown states to plain language in E
   assert.equal(localizeDownloadState("stalled", tEn), "Stalled");
   assert.equal(localizeDownloadState("paused", tEn), "Paused");
   assert.equal(localizeDownloadState("delay", tEn), "Queued");
+  assert.equal(localizeDownloadState("checking", tEn), "Checking");
+  assert.equal(localizeDownloadState("moving", tEn), "Moving");
   assert.equal(localizeDownloadState("warning", tEn), "Error");
   assert.equal(localizeDownloadState("weird_backend_enum", tEn), "In progress");
   assert.equal(localizeDownloadState(null, tEn), "In progress");
@@ -108,6 +125,8 @@ test("localizeDownloadState maps known and unknown states to plain language in E
   assert.equal(localizeDownloadState("stalled", tEl), "Στάσιμη");
   assert.equal(localizeDownloadState("paused", tEl), "Σε παύση");
   assert.equal(localizeDownloadState("queued", tEl), "Στην ουρά");
+  assert.equal(localizeDownloadState("checking", tEl), "Έλεγχος");
+  assert.equal(localizeDownloadState("moving", tEl), "Μετακίνηση");
   assert.equal(localizeDownloadState("weird_backend_enum", tEl), "Σε εξέλιξη");
 });
 

@@ -20,14 +20,12 @@ from typing import Any
 from app.config import settings
 from app.integrations.base import (
     TTL_LIVE,
-    CircuitBreakerOpenError,
     IntegrationError,
     ServiceClient,
-    ServiceMaintenanceError,
     _request_deadline_var,
     async_ttl_cache,
+    effective_request_deadline,
     format_transport_error,
-    resolve_request_deadline,
     scoped_request_deadline,
 )
 from app.redaction import redact_secrets, sanitize_error_message
@@ -53,7 +51,7 @@ ACTIVE_DOWNLOAD_STATES = {
 }
 
 TORRENT_HASH_CHUNK_SIZE = 50
-NON_SEEDING_TORRENT_FILTERS = ("downloading", "paused", "errored")
+NON_SEEDING_TORRENT_FILTERS = ("downloading", "paused", "errored", "moving", "checking")
 _PARSED_SCOPED_CACHE_MAXSIZE = 64
 
 # Auth-failure guard: pause login attempts strictly below qBittorrent's default
@@ -347,6 +345,14 @@ class QBittorrentClient(ServiceClient):
         self._failed_relogin_error = None
         self._auth_credential_fingerprint = self._credential_fingerprint()
 
+    def has_active_recovery_state(self) -> bool:
+        """Return True when circuit breaker or auth-failure backoff state is active."""
+        return (
+            super().has_active_recovery_state()
+            or self._auth_failures > 0
+            or self._auth_cooldown_until is not None
+        )
+
     def reset_recovery_state(self) -> None:
         """Reset both circuit breaker and auth-failure cooldown before recovery probing."""
         super().reset_recovery_state()
@@ -414,7 +420,7 @@ class QBittorrentClient(ServiceClient):
             "password": self.password or "",
         }
 
-        effective_deadline = resolve_request_deadline(deadline)
+        effective_deadline = effective_request_deadline(deadline)
         effective_max_attempts = (
             max_attempts if max_attempts is not None else _qb_login_max_attempts_var.get()
         )
@@ -484,7 +490,7 @@ class QBittorrentClient(ServiceClient):
             self._sync_auth_credentials()
             if not self._sid:
                 if deadline is not None:
-                    effective = resolve_request_deadline(deadline)
+                    effective = effective_request_deadline(deadline)
                     token = _request_deadline_var.set(effective)
                     try:
                         await self._login()
@@ -741,7 +747,7 @@ class QBittorrentClient(ServiceClient):
         dl_speed = _safe_int(transfer.get("dl_info_speed"))
         up_speed = _safe_int(transfer.get("up_info_speed"))
 
-        # Active downloads are torrents that are currently downloading, stalled, queued, checking, or pausedDL
+        # Active downloads are torrents that are currently downloading, stalled, queued, checking, moving, or pausedDL
         # Torrents that are 100% complete and seeding/pausedUP are excluded.
         active_downloads = [
             t
@@ -773,7 +779,7 @@ class QBittorrentClient(ServiceClient):
         }
 
     async def get_non_seeding_torrents_summary(self) -> list[dict[str, Any]]:
-        """Return parsed summaries for non-seeding torrents (downloading, paused, errored).
+        """Return parsed summaries for non-seeding torrents (downloading, paused, errored, moving, checking).
 
         Queries ``NON_SEEDING_TORRENT_FILTERS`` in parallel and deduplicates
         torrents by lowercased hash. Callers must not mutate the returned dicts
@@ -879,7 +885,7 @@ class QBittorrentClient(ServiceClient):
             if ratio < 0.5:
                 continue
 
-            # Prioritize: downloading (4) > stalled/queued/checking (3) > paused (2) > seeding/completed (1)
+            # Prioritize: downloading (4) > stalled/queued/checking/moving (3) > paused (2) > seeding/completed (1)
             is_dl = item["state"] == "downloading"
             is_active = item["raw_state"] in ACTIVE_DOWNLOAD_STATES
             is_paused = item["state"] == "paused"
@@ -945,7 +951,7 @@ class QBittorrentClient(ServiceClient):
                 normalized,
                 _delete_one,
                 concurrency=QB_TORRENT_DELETE_CONCURRENCY,
-                deadline=resolve_request_deadline(),
+                deadline=effective_request_deadline(),
             )
             if outcome.aborted and outcome.aborted_by is not None:
                 raise outcome.aborted_by
@@ -1016,7 +1022,7 @@ class QBittorrentClient(ServiceClient):
                         raise
             self._clear_torrent_caches()
             return True
-        except (ServiceMaintenanceError, CircuitBreakerOpenError):
+        except IntegrationError:
             raise
         except Exception as exc:  # noqa: BLE001
             log.warning(
@@ -1036,7 +1042,7 @@ class QBittorrentClient(ServiceClient):
             await self.request_qb("POST", "/api/v2/torrents/reannounce", data={"hashes": clean_hash})
             self._clear_torrent_caches()
             return True
-        except (ServiceMaintenanceError, CircuitBreakerOpenError):
+        except IntegrationError:
             raise
         except Exception as exc:  # noqa: BLE001
             log.warning(

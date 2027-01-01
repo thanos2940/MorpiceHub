@@ -250,10 +250,11 @@ test("matchDiscoverCandidateStatus enforces stuck > importing > downloading > qu
   );
 });
 
-test("DISCOVER_STATUS_BADGE maps every DiscoverRequestStatus including importing to its semantic tone, label key, and icon", () => {
+test("DISCOVER_STATUS_BADGE maps every DiscoverRequestStatus including importing and held to its semantic tone, label key, and icon", () => {
   assert.deepStrictEqual(Object.keys(DISCOVER_STATUS_BADGE).sort(), [
     "completed",
     "downloading",
+    "held",
     "importing",
     "queued",
     "stuck",
@@ -261,6 +262,11 @@ test("DISCOVER_STATUS_BADGE maps every DiscoverRequestStatus including importing
   assert.deepStrictEqual(DISCOVER_STATUS_BADGE.importing, {
     toneClass: "bg-info/[0.14] text-info",
     labelKey: "requests.status.importing",
+    icon: "clock",
+  });
+  assert.deepStrictEqual(DISCOVER_STATUS_BADGE.held, {
+    toneClass: "bg-warning/[0.14] text-warning",
+    labelKey: "requests.status.held",
     icon: "clock",
   });
   assert.deepStrictEqual(DISCOVER_STATUS_BADGE.completed, {
@@ -324,7 +330,11 @@ test("Requests.tsx wires discoverStatusIndex to visibleRequests, syncs requested
   const src = fs.readFileSync("./src/pages/Requests.tsx", "utf-8");
   const discoverSrc = fs.readFileSync("./src/pages/requests/DiscoverSearchSection.tsx", "utf-8");
 
-  assert.match(discoverSrc, /const discoverStatusIndex = useMemo\(\s*\(\) => buildDiscoverStatusIndex\(visibleRequests\),\s*\[visibleRequests\],?\s*\)/);
+  assert.match(
+    discoverSrc,
+    /buildDiscoverStatusIndex\([\s\S]*watchlistHeldItems[\s\S]*hiddenWatchlistKeys/,
+  );
+  assert.match(src, /watchlistHeldItems=\{watchlistHeldItems\}/);
   assert.ok(!src.includes("requestStatusByNorm"), "Old title-only requestStatusByNorm map must be removed");
   assert.ok(!discoverSrc.includes("requestStatusByNorm"), "Old title-only requestStatusByNorm map must be removed");
   assert.match(discoverSrc, /!hiddenWatchlistKeys\.has\(c\.rating_key\)/);
@@ -336,10 +346,11 @@ test("Requests.tsx wires discoverStatusIndex to visibleRequests, syncs requested
   assert.ok(src.includes('bg-info/[0.14] text-info'), "importing badge must use info token");
   assert.ok(src.includes('bg-accent/[0.15] text-accent-text'), "downloading badge must use accent token");
   assert.ok(src.includes('bg-fill-2 text-label-2'), "queued badge must use neutral fill-2/label-2 token");
-  assert.ok(src.includes('bg-warning/[0.14] text-warning'), "stuck badge must use warning token");
+  assert.ok(src.includes('bg-warning/[0.14] text-warning'), "stuck/held badge must use warning token");
   assert.ok(src.includes('"requests.status.completed"'));
   assert.ok(src.includes('"requests.status.downloading"'));
   assert.ok(src.includes('"requests.status.importing"'));
+  assert.ok(src.includes('"requests.status.held"'));
   assert.ok(src.includes('"requests.status.queued"'));
   assert.ok(src.includes('"requests.status.stuck"'));
   assert.ok(discoverSrc.includes('t("requests.requested")'));
@@ -631,6 +642,144 @@ test("DiscoverSearchSection disables unrequested candidates when canRequest is f
     assert.ok(
       !enabledHtml.includes(`<span>${disabledLabel}</span>`),
       `Must not render "${disabledLabel}" when canRequest is true (${lang})`,
+    );
+  }
+});
+
+test("DiscoverSearchSection renders server-enriched Available, amber Held for quota_exceeded/watchlistHeldItems, and clears hiddenWatchlistKeys in EN and EL", async () => {
+  for (const lang of ["en", "el"]) {
+    const t = i18n.getFixedT(lang);
+    const availableLabel = t("requests.status.completed");
+    const heldLabel = t("requests.status.held");
+    const requestedLabel = t("requests.requested");
+    const requestLabel = t("requests.request");
+
+    const html = await renderDiscover({
+      lang,
+      props: {
+        candidates: [
+          {
+            rating_key: "rk-plex-avail",
+            title: "Dune: Part Two",
+            year: 2024,
+            media_type: "movie",
+            thumb: null,
+            summary: "Already on Plex",
+            available_on_server: true,
+            existing_status: "completed",
+            held_reason: null,
+          },
+          {
+            rating_key: "rk-quota-held",
+            title: "Dune: Prophecy",
+            year: 2024,
+            media_type: "show",
+            thumb: null,
+            summary: "Quota exceeded submission",
+          },
+          {
+            rating_key: "rk-wl-held",
+            title: "Dune Messiah",
+            year: 2026,
+            media_type: "movie",
+            thumb: null,
+            summary: "From watchlistHeldItems",
+          },
+          {
+            rating_key: "rk-already-avail-session",
+            title: "Dune",
+            year: 1984,
+            media_type: "movie",
+            thumb: null,
+            summary: "Already available on create",
+          },
+          {
+            rating_key: "rk-std-submitted",
+            title: "Children of Dune",
+            year: 2003,
+            media_type: "show",
+            thumb: null,
+            summary: "Standard watchlist submission",
+          },
+          {
+            rating_key: "rk-removed-wl",
+            title: "Removed From Watchlist",
+            year: 2025,
+            media_type: "movie",
+            thumb: null,
+            summary: "Removed by user",
+            existing_status: "held",
+            held_reason: "quota_exceeded",
+          },
+        ],
+        visibleRequests: [
+          {
+            id: "audit-removed",
+            rating_key: "rk-removed-wl",
+            title: "Removed From Watchlist",
+            year: 2025,
+            media_type: "movie",
+            status: "queued",
+            held_reason: "quota_exceeded",
+          },
+        ],
+        watchlistHeldItems: [
+          {
+            id: "wl-rk-wl-held",
+            rating_key: "rk-wl-held",
+            title: "Dune Messiah",
+            year: 2026,
+            media_type: "movie",
+            status: "queued",
+            held_reason: "watchlist_cap",
+          },
+        ],
+        requestedKeys: {
+          "rk-quota-held": {
+            title: "Dune: Prophecy",
+            media_type: "show",
+            year: 2024,
+            outcome: "quota_exceeded",
+          },
+          "rk-already-avail-session": {
+            title: "Dune",
+            media_type: "movie",
+            year: 1984,
+            outcome: "already_available",
+          },
+          "rk-std-submitted": {
+            title: "Children of Dune",
+            media_type: "show",
+            year: 2003,
+            outcome: "watchlist_submitted",
+          },
+        },
+        hiddenWatchlistKeys: new Set(["rk-removed-wl"]),
+      },
+    });
+
+    // Server-enriched Available + session already_available render green Available badge
+    assert.ok(
+      html.includes(`bg-positive/[0.14] text-positive`) &&
+        html.includes(`<span>${availableLabel}</span>`),
+      `Expected green Available badge in ${lang}`,
+    );
+    // quota_exceeded session + watchlistHeldItems render amber Held badge (warning token)
+    const heldMatches = html.match(new RegExp(`bg-warning/\\[0\\.14\\] text-warning[^>]*><svg[^>]*>[\\s\\S]*?</svg><span>${heldLabel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}</span>`, "g")) || [];
+    assert.strictEqual(
+      heldMatches.length,
+      2,
+      `Expected 2 amber Held badges (quota_exceeded session + watchlistHeldItems) in ${lang}, got ${heldMatches.length}`,
+    );
+    // Standard watchlist_submitted still renders Requested!
+    assert.ok(
+      html.includes(`<span>${requestedLabel}</span>`),
+      `Expected Requested! badge for standard watchlist_submitted in ${lang}`,
+    );
+    // Removed watchlist item clears both stale server & client badges and restores active Request button
+    assert.ok(
+      html.includes(`btn-tinted"><span>${requestLabel}</span>`),
+      `Expected active Request button for hiddenWatchlistKeys item in ${lang}`,
     );
   }
 });

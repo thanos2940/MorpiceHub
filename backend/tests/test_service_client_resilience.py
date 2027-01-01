@@ -1589,7 +1589,7 @@ async def test_pulsarr_scoped_deadline_tightens_against_outer_deadline(monkeypat
     with base_module.scoped_request_deadline(4.0) as outer:
         with pulsarr_module._scoped_pulsarr_deadline() as inner:
             assert inner == pytest.approx(outer)
-            assert base_module.resolve_request_deadline() == pytest.approx(9004.0)
+            assert base_module.effective_request_deadline() == pytest.approx(9004.0)
 
     # Outside any outer scope, it still allocates PULSARR_BULK_FALLBACK_DEADLINE_SECONDS.
     with pulsarr_module._scoped_pulsarr_deadline() as standalone:

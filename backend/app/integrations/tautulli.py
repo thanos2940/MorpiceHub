@@ -28,7 +28,7 @@ from app.integrations.base import (
     ServiceClient,
     ServiceMaintenanceError,
     async_ttl_cache,
-    resolve_request_deadline,
+    effective_request_deadline,
 )
 from app.redaction import redact_secrets
 
@@ -382,7 +382,7 @@ class TautulliClient(ServiceClient):
         if self._is_root_discovery_negatively_cached(base):
             return None
 
-        effective_deadline = resolve_request_deadline(deadline)
+        effective_deadline = effective_request_deadline(deadline)
         if effective_deadline is not None and effective_deadline - time.monotonic() <= 0:
             log.debug("HTTP root discovery for Tautulli skipped: command deadline exceeded")
             return None
@@ -519,7 +519,7 @@ class TautulliClient(ServiceClient):
         """Call a Tautulli API v2 command and unwrap its envelope."""
         query_params = {"apikey": self.api_key, "cmd": cmd, **params}
         failed_base_url = self.base_url
-        deadline = resolve_request_deadline(time.monotonic() + COMMAND_DEADLINE_SECONDS)
+        deadline = effective_request_deadline(time.monotonic() + COMMAND_DEADLINE_SECONDS)
         try:
             payload = await self.get("/api/v2", params=query_params, deadline=deadline)
         except IntegrationError as exc:
