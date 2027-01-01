@@ -1254,6 +1254,10 @@ export const en = {
       search_dispatched: "Search command dispatched.",
       already_in_library: "This title is already in the library.",
     },
+    warnings: {
+      monitored_state_update_failed: "Could not update the monitored state.",
+      generic: "Some library settings could not be updated automatically.",
+    },
     disabledBannerTitle: "Requests disabled for your account",
     disabledBannerBody: "New requests and manual searches are turned off. You can still view your history, cancel pending items, or manage your watchlist.",
     requestsDisabledButton: "Requests disabled",
@@ -2724,6 +2728,10 @@ export const el: typeof en = {
       added_to_library: "Προστέθηκε στη βιβλιοθήκη.",
       search_dispatched: "Στάλθηκε εντολή αναζήτησης.",
       already_in_library: "Αυτός ο τίτλος υπάρχει ήδη στη βιβλιοθήκη.",
+    },
+    warnings: {
+      monitored_state_update_failed: "Δεν ήταν δυνατή η ενημέρωση της κατάστασης παρακολούθησης.",
+      generic: "Ορισμένες ρυθμίσεις δεν μπόρεσαν να ενημερωθούν αυτόματα.",
     },
     disabledBannerTitle: "Τα αιτήματα είναι απενεργοποιημένα για τον λογαριασμό σου",
     disabledBannerBody: "Τα νέα αιτήματα και οι χειροκίνητες αναζητήσεις είναι απενεργοποιημένα. Μπορείς ακόμα να βλέπεις το ιστορικό σου, να ακυρώνεις εκκρεμή αιτήματα ή να διαχειρίζεσαι το Watchlist σου.",
