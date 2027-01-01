@@ -825,4 +825,276 @@ describe("chat action error classifier and localized recovery", () => {
       globalThis.window.clearInterval = prev.clearInterval;
     }
   });
+
+  it("classifyChatActionError preserves structured chat ApiError codes and isNonRetryableChatErrorCode identifies non-retryable codes", () => {
+    const { ApiError } = apiMod;
+    const { classifyChatActionError, isNonRetryableChatErrorCode } = chatErrorsMod;
+
+    const structuredCases = [
+      [400, "Message or image is required.", "empty_message"],
+      [400, "Invalid base64 image payload.", "invalid_image_payload"],
+      [400, "Unsupported image_mime_type.", "unsupported_image_type"],
+      [400, "Image size must be between 1 byte and 4 MB.", "image_too_large"],
+      [404, "Subtitle request not found", "subtitle_request_not_found"],
+      [403, "Not allowed to access this subtitle request", "subtitle_request_forbidden"],
+      [404, "Conversation not found", "conversation_not_found"],
+    ];
+
+    for (const [status, detail, code] of structuredCases) {
+      assert.equal(classifyChatActionError(new ApiError(status, detail, code)), code);
+      assert.equal(isNonRetryableChatErrorCode(code), true, `Expected ${code} to be non-retryable`);
+    }
+
+    assert.equal(
+      classifyChatActionError(new ApiError(404, "Turn not found", "turn_not_found"), {
+        conversationScoped: true,
+      }),
+      "turn_not_found",
+    );
+
+    // Retryable, cooldown, transport, and unknown codes remain retryable
+    for (const retryableCode of [
+      undefined,
+      "",
+      "turn_not_found",
+      "assistant_error",
+      "assistant_unreachable",
+      "request_timeout",
+      "offline",
+      "rate_limited:30",
+      "assistant_unavailable:45",
+      "escalation_failed",
+      "unauthorized",
+      "unknown_backend_code",
+    ]) {
+      assert.equal(
+        isNonRetryableChatErrorCode(retryableCode),
+        false,
+        `Expected ${String(retryableCode)} to remain retryable`,
+      );
+    }
+  });
+
+  it("streamChat emits structured error_code for 400/403/404 and falls back to assistant_error when absent or non-JSON", async () => {
+    const prevFetch = globalThis.fetch;
+    try {
+      const cases = [
+        {
+          status: 400,
+          body: { detail: "Message or image is required.", error_code: "empty_message" },
+          expected: "empty_message",
+        },
+        {
+          status: 400,
+          body: { detail: "Invalid base64 image payload.", error_code: "invalid_image_payload" },
+          expected: "invalid_image_payload",
+        },
+        {
+          status: 400,
+          body: { detail: "Unsupported MIME", error_code: "unsupported_image_type" },
+          expected: "unsupported_image_type",
+        },
+        {
+          status: 400,
+          body: { detail: "Too large", error_code: "image_too_large" },
+          expected: "image_too_large",
+        },
+        {
+          status: 403,
+          body: { detail: "Forbidden", error_code: "subtitle_request_forbidden" },
+          expected: "subtitle_request_forbidden",
+        },
+        {
+          status: 404,
+          body: { detail: "Subtitle request not found", error_code: "subtitle_request_not_found" },
+          expected: "subtitle_request_not_found",
+        },
+        {
+          status: 404,
+          body: { detail: "Conversation not found", error_code: "conversation_not_found" },
+          expected: "conversation_not_found",
+        },
+        {
+          status: 400,
+          body: { detail: "Plain validation error without error_code" },
+          expected: "assistant_error",
+        },
+        {
+          status: 404,
+          nonJson: true,
+          expected: "assistant_error",
+        },
+        {
+          status: 429,
+          body: { detail: { code: "rate_limited", retry_after: 15 } },
+          expected: "rate_limited:15",
+        },
+        {
+          status: 502,
+          body: { detail: "Bad gateway" },
+          expected: "assistant_unreachable",
+        },
+      ];
+
+      for (const tc of cases) {
+        const events = [];
+        globalThis.fetch = async () => ({
+          ok: false,
+          status: tc.status,
+          statusText: "Error",
+          headers: new Headers(),
+          async json() {
+            if (tc.nonJson) throw new SyntaxError("Unexpected token <");
+            return tc.body;
+          },
+        });
+
+        await apiMod.streamChat({
+          message: "hi",
+          onEvent: (ev) => events.push(ev),
+        });
+
+        assert.deepEqual(events, [{ type: "error", code: tc.expected }]);
+      }
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+
+  it("ErrorNotice localizes structured chat error codes in EN/EL and hides Retry for non-retryable codes", async () => {
+    const { stubDoc, StubHTMLElement } = createStubDom();
+    const prev = {
+      document: globalThis.document,
+      HTMLElement: globalThis.HTMLElement,
+      HTMLIFrameElement: globalThis.HTMLIFrameElement,
+      IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+      fetch: globalThis.fetch,
+    };
+
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    globalThis.document = stubDoc;
+    globalThis.HTMLElement = StubHTMLElement;
+    globalThis.HTMLIFrameElement = class extends StubHTMLElement {};
+    globalThis.window.HTMLElement = StubHTMLElement;
+    globalThis.window.HTMLIFrameElement = globalThis.HTMLIFrameElement;
+
+    const { createRoot } = await import("react-dom/client");
+    const { act } = React;
+    const i18n = i18nMod.default;
+    const container = stubDoc.createElement("div");
+    stubDoc.body.appendChild(container);
+    const root = createRoot(container);
+
+    const nonRetryableCodes = [
+      "empty_message",
+      "invalid_image_payload",
+      "unsupported_image_type",
+      "image_too_large",
+      "subtitle_request_not_found",
+      "subtitle_request_forbidden",
+      "conversation_not_found",
+    ];
+
+    try {
+      for (const lng of ["en", "el"]) {
+        apiMod.clearApiCache();
+        globalThis.fetch = async (url) => {
+          if (url.endsWith("/auth/me")) {
+            return jsonResponse({ id: 1, username: "alex", role: "viewer", locale: lng }, 200);
+          }
+          return jsonResponse({}, 200);
+        };
+
+        await i18n.changeLanguage(lng);
+        const t = i18n.getFixedT(lng);
+
+        await act(async () => {
+          root.render(
+            React.createElement(
+              I18nextProvider,
+              { i18n },
+              React.createElement(
+                MemoryRouter,
+                { initialEntries: ["/"] },
+                React.createElement(
+                  authMod.AuthProvider,
+                  { key: lng },
+                  React.createElement(
+                    "div",
+                    null,
+                    ...nonRetryableCodes.map((code) =>
+                      React.createElement(
+                        "div",
+                        { key: code, "data-testid": `notice-${code}` },
+                        React.createElement(chatMod.ErrorNotice, {
+                          code,
+                          onRetry: () => {},
+                        }),
+                      ),
+                    ),
+                    React.createElement(
+                      "div",
+                      { "data-testid": "notice-unknown" },
+                      React.createElement(chatMod.ErrorNotice, {
+                        code: "unexpected_unknown_code",
+                        onRetry: () => {},
+                      }),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await flushMicrotasks();
+        });
+
+        for (const code of nonRetryableCodes) {
+          const host = findAll(
+            container,
+            (n) => n.getAttribute?.("data-testid") === `notice-${code}`,
+          )[0];
+          const expectedText = t(`chat.errors.${code}`);
+          assert.notEqual(
+            expectedText,
+            t("chat.errors.assistant_error"),
+            `Expected dedicated translation for ${code} in ${lng}`,
+          );
+          assert.ok(
+            host.textContent.includes(expectedText),
+            `Expected localized copy for ${code} in ${lng}`,
+          );
+          const buttons = findAll(host, (n) => n.tagName === "BUTTON");
+          assert.equal(
+            buttons.length,
+            0,
+            `Retry button must be hidden for non-retryable code ${code} in ${lng}`,
+          );
+          if (lng === "el") {
+            assert.match(host.textContent, /[\u0370-\u03FF]/, `Greek text required for ${code}`);
+          }
+        }
+
+        // Unknown error codes fall back to assistant_error and keep Retry available
+        const unknownHost = findAll(
+          container,
+          (n) => n.getAttribute?.("data-testid") === "notice-unknown",
+        )[0];
+        assert.ok(unknownHost.textContent.includes(t("chat.errors.assistant_error")));
+        const retryBtn = findAll(unknownHost, (n) => n.tagName === "BUTTON").find((b) =>
+          b.textContent.includes(t("common.retry")),
+        );
+        assert.ok(retryBtn, `Expected Retry button to remain visible for unknown code in ${lng}`);
+      }
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      await i18n.changeLanguage("en");
+      globalThis.document = prev.document;
+      globalThis.HTMLElement = prev.HTMLElement;
+      globalThis.HTMLIFrameElement = prev.HTMLIFrameElement;
+      globalThis.IS_REACT_ACT_ENVIRONMENT = prev.IS_REACT_ACT_ENVIRONMENT;
+      globalThis.fetch = prev.fetch;
+    }
+  });
 });

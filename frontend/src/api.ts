@@ -3553,10 +3553,12 @@ export async function streamChat(
       }
       let detail: unknown = null;
       let bodyError: unknown = null;
+      let errorCode: string | undefined;
       try {
         const body = await response.json();
         detail = body?.detail ?? null;
         bodyError = body?.error ?? null;
+        errorCode = extractErrorCode(body)?.trim() || undefined;
       } catch {
         /* ignore */
       }
@@ -3582,6 +3584,13 @@ export async function streamChat(
       }
       if (response.status === 502 || response.status === 504) {
         onEvent({ type: "error", code: "assistant_unreachable" });
+        return;
+      }
+      if (
+        (response.status === 400 || response.status === 403 || response.status === 404) &&
+        errorCode
+      ) {
+        onEvent({ type: "error", code: errorCode });
         return;
       }
       onEvent({ type: "error", code: "assistant_error" });

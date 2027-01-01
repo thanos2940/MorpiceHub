@@ -29,7 +29,7 @@ export type ChatActionErrorCode =
   | "assistant_error"
   | (string & {});
 
-const STRUCTURED_CHAT_HTTP_ERROR_CODES = new Set<string>([
+const NON_RETRYABLE_CHAT_ERROR_CODES: ReadonlySet<string> = new Set([
   "empty_message",
   "invalid_image_payload",
   "unsupported_image_type",
@@ -37,8 +37,18 @@ const STRUCTURED_CHAT_HTTP_ERROR_CODES = new Set<string>([
   "subtitle_request_not_found",
   "subtitle_request_forbidden",
   "conversation_not_found",
+]);
+
+const STRUCTURED_CHAT_HTTP_ERROR_CODES: ReadonlySet<string> = new Set([
+  ...NON_RETRYABLE_CHAT_ERROR_CODES,
   "turn_not_found",
 ]);
+
+export function isNonRetryableChatErrorCode(code?: string): boolean {
+  if (!code) return false;
+  const base = code.split(":")[0];
+  return NON_RETRYABLE_CHAT_ERROR_CODES.has(base);
+}
 
 export interface ClassifyChatActionErrorOptions {
   /** Fallback error code when the thrown error does not match a specific HTTP/transport case. */
@@ -63,9 +73,6 @@ export function classifyChatActionError(
     if (err.status === 401) {
       return "unauthorized";
     }
-    if (conversationScoped && err.status === 404) {
-      return "conversation_not_found";
-    }
     if (err.status === 429) {
       if (
         typeof err.retryAfterSeconds === "number" &&
@@ -87,6 +94,9 @@ export function classifyChatActionError(
     const structuredCode = err.errorCode?.trim();
     if (structuredCode && STRUCTURED_CHAT_HTTP_ERROR_CODES.has(structuredCode)) {
       return structuredCode;
+    }
+    if (conversationScoped && err.status === 404) {
+      return "conversation_not_found";
     }
   }
   return fallbackCode;

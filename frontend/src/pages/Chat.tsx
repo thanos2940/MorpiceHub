@@ -193,6 +193,7 @@ import {
   classifyChatActionError,
   formatCooldownDuration,
   isCooldownErrorCode,
+  isNonRetryableChatErrorCode,
   parseCooldownSeconds,
   resolveConfirmationApiErrorMessage,
 } from "../utils/chatErrors";
@@ -5734,6 +5735,7 @@ export function ErrorNotice({
   const showRetry =
     Boolean(onRetry) &&
     base !== "assistant_not_configured" &&
+    !isNonRetryableChatErrorCode(code) &&
     !(base === "unauthorized" && sessionExpired);
   const showSignIn = !rawMessage && base === "unauthorized" && sessionExpired;
   const retryLabel = isCoolingDown
