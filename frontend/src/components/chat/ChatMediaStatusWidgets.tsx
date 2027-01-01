@@ -71,12 +71,13 @@ export function MediaStatusWidget({
         },
       )
     : null;
+  const isStuckDl = Boolean(dlPresentation?.isStuck);
   const isImportingDl = Boolean(dlPresentation?.isImporting);
   const stuckBlurb =
     dl && (dl.stuck || dl.stuck_reason || dl.stuck_explanation)
       ? getStuckCopy(dl.stuck_reason as StuckReason | null | undefined, dl.stuck_explanation).blurb
       : null;
-  const pct = dlPresentation?.pct ?? 0;
+  const displayProgress = dlPresentation?.progress ?? 0;
   const isIdleDl = Boolean(dlPresentation?.isIdle);
   const activeSpeed = dl ? getActiveDownloadSpeed(dl.speed) : null;
 
@@ -135,23 +136,31 @@ export function MediaStatusWidget({
         <div className="mt-3.5">
           <div className="flex items-baseline justify-between gap-3 text-footnote">
             <span className="min-w-0 whitespace-normal break-words text-label-2">
-              {isImportingDl || isIdleDl
-                ? dlPresentation?.sublineFallback
-                : eta
-                  ? t("now.timeLeft", { time: eta })
-                  : dlPresentation?.sublineFallback}
-              {!isImportingDl && activeSpeed && (
-                <span className="tabular-nums text-label-3"> · {activeSpeed}</span>
+              {isStuckDl ? (
+                <span className="text-warning">
+                  {t("requests.stoppedAt", { progress: Math.round(displayProgress) })}
+                </span>
+              ) : (
+                <>
+                  {isImportingDl || isIdleDl
+                    ? dlPresentation?.sublineFallback
+                    : eta
+                      ? t("now.timeLeft", { time: eta })
+                      : dlPresentation?.sublineFallback}
+                  {!isImportingDl && !isIdleDl && activeSpeed && (
+                    <span className="tabular-nums text-label-3"> · {activeSpeed}</span>
+                  )}
+                </>
               )}
             </span>
-            <span className={`shrink-0 font-semibold tabular-nums ${isImportingDl ? "text-info" : "text-label"}`}>
-              {isImportingDl ? 100 : Math.round(pct)}%
+            <span className={`shrink-0 font-semibold tabular-nums ${isStuckDl ? "text-warning" : isImportingDl ? "text-info" : "text-label"}`}>
+              {Math.round(displayProgress)}%
             </span>
           </div>
           <ProgressBar
             className="mt-1.5"
-            toneClass={dl.stuck ? "hub-progress-warn" : isImportingDl ? "hub-progress-info" : ""}
-            value={dlPresentation?.progress ?? 0}
+            toneClass={isStuckDl ? "hub-progress-warn" : isImportingDl ? "hub-progress-info" : ""}
+            value={displayProgress}
             max={100}
             ariaLabel={t("chat.widgets.progressLabel", { title: widget.title })}
           />
@@ -298,10 +307,10 @@ export function DownloadsWidget({
               stuck: item.stuck,
             },
             t,
-            { preserveExplicitIdleState: true },
+            { preserveExplicitIdleState: true, importingFullProgress: true },
           );
           const {
-            pct,
+            isStuck,
             isImporting,
             isIdle,
             badgeClass,
@@ -332,23 +341,29 @@ export function DownloadsWidget({
 
               <div className="mt-1.5 flex items-baseline justify-between gap-3 text-footnote">
                 <span className="min-w-0 whitespace-normal break-words text-label-2">
-                  {isImporting || isIdle
-                    ? sublineFallback
-                    : [eta ? t("now.timeLeft", { time: eta }) : null, activeSpeed]
-                        .filter(Boolean)
-                        .join(" · ") || sublineFallback}
+                  {isStuck ? (
+                    <span className="text-warning">
+                      {t("requests.stoppedAt", { progress: Math.round(progress) })}
+                    </span>
+                  ) : isImporting || isIdle ? (
+                    sublineFallback
+                  ) : (
+                    [eta ? t("now.timeLeft", { time: eta }) : null, activeSpeed]
+                      .filter(Boolean)
+                      .join(" · ") || sublineFallback
+                  )}
                 </span>
-                <span className={`shrink-0 font-semibold tabular-nums ${isImporting ? "text-info" : "text-label"}`}>
-                  {Math.round(pct)}%
+                <span className={`shrink-0 font-semibold tabular-nums ${isStuck ? "text-warning" : isImporting ? "text-info" : "text-label"}`}>
+                  {Math.round(progress)}%
                 </span>
               </div>
 
               <ProgressBar
                 className="mt-1.5"
-                toneClass={item.stuck ? "hub-progress-warn" : isImporting ? "hub-progress-info" : ""}
+                toneClass={isStuck ? "hub-progress-warn" : isImporting ? "hub-progress-info" : ""}
                 value={progress}
                 max={100}
-                ariaLabel={`${item.title} ${Math.round(pct)}%`}
+                ariaLabel={`${item.title} ${Math.round(progress)}%`}
               />
 
               {stuckBlurb && (
