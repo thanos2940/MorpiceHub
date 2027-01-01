@@ -563,8 +563,8 @@ describe("narrow layouts", () => {
   });
 
   it("gives picker titles a floor so badges wrap below them", () => {
-    assert.match(pickerSrc, /TITLE_FLOOR = "min-w-\[min\(100%,calc\(9rem\*var\(--dt,1\)\)\)\] flex-1"/);
-    assert.equal((pickerSrc.match(/\$\{TITLE_FLOOR\}/g) ?? []).length, 2);
+    assert.equal((pickerSrc.match(/className="row-wrap items-center"/g) ?? []).length, 2);
+    assert.equal((pickerSrc.match(/className="row-wrap-body block"/g) ?? []).length, 2);
     assert.match(pickerSrc, /line-clamp-2 text-body \[overflow-wrap:anywhere\][\s\S]{0,120}\{episode\.title\}/);
     assert.match(pickerSrc, /row row-press min-w-0 flex-1/);
   });

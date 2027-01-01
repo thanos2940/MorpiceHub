@@ -165,9 +165,14 @@ test("Requests.tsx load-older buttons clamp min-width to 100%", () => {
 
 test("SubtitleLibraryPicker.tsx wraps row text and status badges on narrow screens", () => {
   const src = readSrc("pages/subtitles/SubtitleLibraryPicker.tsx");
-  const wraps = src.match(/flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1\.5 sm:flex-nowrap/g) ?? [];
+  const wraps = src.match(/className="row-wrap items-center"/g) ?? [];
+  const bodies = src.match(/className="row-wrap-body block"/g) ?? [];
   assert.ok(
     wraps.length >= 2,
-    `SubtitleLibraryPicker.tsx SeasonRow and EpisodeRow must wrap text and badge on narrow screens (found ${wraps.length})`,
+    `SubtitleLibraryPicker.tsx SeasonRow and EpisodeRow must use row-wrap on narrow screens (found ${wraps.length})`,
+  );
+  assert.ok(
+    bodies.length >= 2,
+    `SubtitleLibraryPicker.tsx SeasonRow and EpisodeRow must use row-wrap-body title floor (found ${bodies.length})`,
   );
 });

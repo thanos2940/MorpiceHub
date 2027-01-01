@@ -443,8 +443,8 @@ export function PlaybackHistoryWidget({
                   : null;
               return (
                 <li key={`${item.title}-${idx}`} className="px-3.5 py-2.5">
-                  <div className="flex flex-col items-start gap-1.5 sm:flex-row sm:justify-between sm:gap-2">
-                    <p className="min-w-0 max-w-full sm:flex-1 line-clamp-2 break-words text-subhead font-semibold text-label" title={item.title}>
+                  <div className="row-wrap items-start">
+                    <p className="row-wrap-body line-clamp-2 break-words text-subhead font-semibold text-label" title={item.title}>
                       {item.title}
                     </p>
                     <span className={`tag tag-wrap sm:shrink-0 ${item.is_transcoding ? "tag-amber" : "tag-green"}`}>

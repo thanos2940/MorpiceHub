@@ -240,7 +240,7 @@ test("the offline composer explains itself and the landing no longer claims to b
 
 test("Greek widget rows stack below sm so badges and sizes never squeeze the title", async () => {
   const longTitle = "Ο Άρχοντας των Δαχτυλιδιών: Η Επιστροφή του Βασιλιά";
-  const stacked = /class="flex flex-col items-start gap-1\.5 sm:flex-row[^"]*"><p class="([^"]*)"/;
+  const wrapped = /class="row-wrap items-start"><p class="([^"]*)"/;
   const downloads = await render(
     "el",
     React.createElement(DownloadsWidget, {
@@ -256,8 +256,9 @@ test("Greek widget rows stack below sm so badges and sizes never squeeze the tit
     }),
   );
   for (const html of [downloads, history]) {
-    const title = html.match(stacked);
-    assert.ok(title, "title and badge must stack on phones");
+    const title = html.match(wrapped);
+    assert.ok(title, "title and badge must use shared row-wrap floor on phones");
+    assert.match(title[1], /\brow-wrap-body\b/);
     assert.match(title[1], /line-clamp-2 break-words/);
     assert.doesNotMatch(title[1], /truncate/);
   }

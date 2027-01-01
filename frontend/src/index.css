@@ -522,6 +522,17 @@
     @apply btn btn-gray min-h-[44px] min-w-[44px] shrink-0 whitespace-nowrap px-3.5 py-2 text-footnote font-semibold;
   }
 
+  /* Wrapping row header/body primitives: enforce an 11rem (176px) minimum
+     title floor so long localized status badges wrap cleanly below the title
+     on narrow mobile screens instead of crushing it, while staying inline on
+     sm+ viewports and when short badges fit beside 11rem. */
+  .row-wrap {
+    @apply flex min-w-0 flex-1 flex-wrap justify-between gap-x-3 gap-y-1.5 sm:flex-nowrap;
+  }
+  .row-wrap-body {
+    @apply min-w-[min(100%,11rem)] flex-1;
+  }
+
   /* --- Surfaces ---------------------------------------------------------- */
   .card {
     @apply rounded-card bg-surface;

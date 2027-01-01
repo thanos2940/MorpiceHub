@@ -219,8 +219,8 @@ test("MutationsTab and AdminSessionsWidget wrap long status badges without colla
   const sessionsSrc = widgetsSrc.slice(sessionsStart, sessionsEnd);
   assert.match(
     sessionsSrc,
-    /<div className="flex flex-wrap items-start justify-between gap-2">\s*<div className="min-w-0 flex-1 basis-(?:[1-9]\d*|\[[^\]]+\])">/,
-    "AdminSessionsWidget session header row must use flex-wrap and a non-zero flex basis on the title column",
+    /<div className="row-wrap items-start">\s*<div className="row-wrap-body">/,
+    "AdminSessionsWidget session header row must use shared .row-wrap and .row-wrap-body title floor",
   );
   assert.match(
     sessionsSrc,
