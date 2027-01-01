@@ -753,7 +753,15 @@ class GeminiClient:
             last_fallback_reason: str | None = None
             fallback_input: str | list[dict] | None = None
             rate_limited_waits: list[float] = []
+            rate_limited_with_search: list[str] = []
             rate_limit_attempt = 0
+            has_custom_functions = bool(
+                tools
+                and any(
+                    isinstance(t, dict) and t.get("type") == "function"
+                    for t in tools
+                )
+            )
 
             owner_model: str | None = None
             if previous_interaction_id:
@@ -847,6 +855,12 @@ class GeminiClient:
                                         else float(settings.gemini_rate_limit_cooldown)
                                     )
                                     rate_limited_waits.append(wait_s)
+                                    if (
+                                        has_custom_functions
+                                        and self.is_google_search_enabled(model)
+                                        and model not in rate_limited_with_search
+                                    ):
+                                        rate_limited_with_search.append(model)
                                     mapped_error = f"assistant_rate_limited:{max(1, math.ceil(wait_s))}"
                                 elif err_base in {
                                     "assistant_retryable_timeout",
@@ -900,8 +914,9 @@ class GeminiClient:
                                         )
                                     break
                                 # 429 uses its own per-model cooldown and must not trip the circuit breaker.
-                                if err_base != "assistant_rate_limited":
-                                    breaker.record_failure()
+                                if err_base == "assistant_rate_limited":
+                                    break
+                                breaker.record_failure()
                                 yield last_error
                                 return
 
@@ -920,6 +935,60 @@ class GeminiClient:
                     break
 
             if last_fallback_reason == "assistant_rate_limited":
+                # Google's Interactions API returns a generic HTTP 429 ("You exceeded your
+                # current quota...") when google_search grounding has zero quota, even when
+                # the underlying model itself is healthy. If every attempted model hit 429
+                # while google_search was attached, probe once without google_search before
+                # failing the turn.
+                if rate_limited_with_search:
+                    probe_model = rate_limited_with_search[0]
+                    probe_prev_id = (
+                        previous_interaction_id
+                        if previous_interaction_id and probe_model == owner_model
+                        else None
+                    )
+                    probe_input = user_input
+                    if (
+                        previous_interaction_id
+                        and probe_prev_id is None
+                        and fallback_input is not None
+                    ):
+                        probe_input = fallback_input
+                    log.warning(
+                        "All Gemini models returned HTTP 429 with google_search attached; probing %s without google_search",
+                        probe_model,
+                    )
+                    probe_emitted = False
+                    async for event in self._stream_once(
+                        model=probe_model,
+                        user_input=probe_input,
+                        system_instruction=system_instruction,
+                        tools=tools,
+                        previous_interaction_id=probe_prev_id,
+                        thinking_level=effective_thinking,
+                        allow_google_search=False,
+                    ):
+                        if event.kind == "error":
+                            if probe_emitted:
+                                yield event
+                                return
+                            break
+                        if event.kind == "text":
+                            probe_emitted = True
+                        if event.kind == "complete":
+                            for m in rate_limited_with_search:
+                                self._mark_google_search_incompatible(m)
+                                with self._rate_limit_lock:
+                                    self._rate_limit_until.pop(m, None)
+                            log.warning(
+                                "Gemini probe without google_search succeeded on %s; cached google_search incompatibility for %s",
+                                probe_model,
+                                rate_limited_with_search,
+                            )
+                            yield event
+                            return
+                        yield event
+
                 wait_s = min(rate_limited_waits) if rate_limited_waits else float(settings.gemini_rate_limit_cooldown)
                 yield Event(
                     kind="error",
@@ -947,13 +1016,16 @@ class GeminiClient:
         tools: list[dict] | None = None,
         previous_interaction_id: str | None = None,
         thinking_level: str = "low",
+        allow_google_search: bool = True,
     ) -> AsyncIterator[Event]:
         """One interaction against one specific model."""
         has_custom_functions = bool(
             tools and any(isinstance(t, dict) and t.get("type") == "function" for t in tools)
         )
         should_combine_search = bool(
-            has_custom_functions and self.is_google_search_enabled(model)
+            allow_google_search
+            and has_custom_functions
+            and self.is_google_search_enabled(model)
         )
         search_attempts = (True, False) if should_combine_search else (False,)
         deferred_search_incompat = False

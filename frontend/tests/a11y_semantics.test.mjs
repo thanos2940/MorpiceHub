@@ -89,8 +89,8 @@ test("All visual progress bars expose progressbar role, value bounds, and access
   const chat = readSrc("pages/Chat.tsx");
   assert.match(chat, /role="progressbar"[\s\S]*?aria-valuemin=\{0\}[\s\S]*?aria-valuemax=\{100\}[\s\S]*?aria-valuenow=[\s\S]*?aria-label=/, "Chat inline download progress bar must expose progressbar ARIA semantics");
 
-  const requests = readSrc("pages/Requests.tsx");
-  assert.match(requests, /<AnimatedProgress[\s\S]*?ariaLabel=\{t\("chat\.widgets\.progressLabel"/, "Requests AnimatedProgress must pass localized ariaLabel");
+  const requestRow = readSrc("components/RequestRow.tsx");
+  assert.match(requestRow, /<AnimatedProgress[\s\S]*?ariaLabel=\{t\("chat\.widgets\.progressLabel"/, "Requests AnimatedProgress must pass localized ariaLabel");
 
   const subtitles = readSrc("pages/Subtitles.tsx");
   assert.match(subtitles, /<AnimatedProgress[\s\S]*?ariaLabel=\{t\("subtitles\.progressAria"/, "Subtitles AnimatedProgress must pass localized ariaLabel");

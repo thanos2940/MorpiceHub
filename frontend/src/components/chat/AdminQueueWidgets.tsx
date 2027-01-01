@@ -63,11 +63,11 @@ export function AdminApprovalsWidget({
   return (
     <section className="rounded-card bg-surface p-4 animate-fade-up">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5">
+        <div className="flex min-w-0 items-center gap-2.5">
           <span className="icon-tile tile-amber">
             <ShieldIcon className="h-[18px] w-[18px]" />
           </span>
-          <h2 className="text-body font-semibold text-label">
+          <h2 className="min-w-0 break-words text-body font-semibold text-label">
             {t("chat.widgets.adminApprovalsTitle", { defaultValue: "Pending approvals" })}
           </h2>
         </div>
@@ -116,7 +116,7 @@ export function AdminApprovalsWidget({
                   />
 
                   <div className="min-w-0 flex-1">
-                    <p className="truncate text-subhead font-semibold text-label" title={item.title}>
+                    <p className="line-clamp-2 break-words text-subhead font-semibold text-label" title={item.title}>
                       {item.title}
                     </p>
                     <div className="mt-1 flex flex-wrap items-center gap-1.5">
@@ -197,11 +197,11 @@ export function AdminEscalationsWidget({
   return (
     <section className="rounded-card bg-surface p-4 animate-fade-up">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5">
+        <div className="flex min-w-0 items-center gap-2.5">
           <span className="icon-tile tile-violet">
             <BellIcon className="h-[18px] w-[18px]" />
           </span>
-          <h2 className="text-body font-semibold text-label">
+          <h2 className="min-w-0 break-words text-body font-semibold text-label">
             {t("chat.widgets.adminEscalationsTitle", { defaultValue: "User escalations" })}
           </h2>
         </div>
@@ -226,13 +226,13 @@ export function AdminEscalationsWidget({
             return (
               <li key={item.id} className="px-3.5 py-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <span className="font-mono text-caption text-label-3">#{item.id}</span>
-                    <span className="truncate text-subhead font-semibold text-label">
+                  <div className="flex min-w-0 max-w-full items-baseline gap-2">
+                    <span className="shrink-0 font-mono text-caption text-label-3">#{item.id}</span>
+                    <span className="min-w-0 break-words text-subhead font-semibold text-label [overflow-wrap:anywhere]">
                       {item.user}
                     </span>
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     {createdText && <span className="text-caption text-label-3">{createdText}</span>}
                     <span className={`tag ${statusTagClass(effectiveStatus)}`}>{statusLabel}</span>
                   </div>
