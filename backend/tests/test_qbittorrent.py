@@ -23,8 +23,10 @@ from app.integrations.base import (
     get_http_client,
 )
 from app.integrations.qbittorrent import (
+    ACTIVE_DOWNLOAD_STATES,
     AUTH_FAILURE_COOLDOWN,
     AUTH_FAILURE_THRESHOLD,
+    NON_SEEDING_TORRENT_FILTERS,
     QB_REQUEST_DEADLINE_SECONDS,
     QB_TORRENT_HASH_CHUNK_CONCURRENCY,
     TORRENT_HASH_CHUNK_SIZE,
@@ -164,7 +166,14 @@ def test_normalize_state():
     assert normalize_state("uploading") == "seeding"
     assert normalize_state("stalledUP") == "seeding"
     assert normalize_state("queuedDL") == "queued"
+    assert normalize_state("checkingDL") == "checking"
+    assert normalize_state("checkingUP") == "checking"
+    assert normalize_state("checkingResumeData") == "checking"
+    assert normalize_state("moving") == "moving"
+    assert normalize_state("allocating") == "allocating"
     assert normalize_state("error") == "error"
+    assert {"moving", "checkingUP", "checkingResumeData"}.issubset(ACTIVE_DOWNLOAD_STATES)
+    assert NON_SEEDING_TORRENT_FILTERS == ("downloading", "paused", "errored", "moving", "checking")
 
 
 def test_parse_torrent_optional_timestamps():
@@ -660,6 +669,62 @@ async def test_find_download_fuzzy_articles_and_digits():
     m4 = await qbittorrent.find_download("Remux")
     assert m4 is not None
     assert "Dune" in m4["name"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_state", ["moving", "checkingUP", "checkingResumeData"])
+@respx.mock
+async def test_find_download_ranks_moving_and_checking_in_active_tier(raw_state: str):
+    """find_download must rank moving, checkingUP, and checkingResumeData above paused and completed items."""
+    torrents = [
+        {
+            "hash": "seed-1",
+            "name": "Interstellar.2014.1080p.BluRay",
+            "progress": 1.0,
+            "dlspeed": 0,
+            "upspeed": 500000,
+            "eta": 8640000,
+            "state": "uploading",
+            "size": 10000000000,
+            "downloaded": 10000000000,
+        },
+        {
+            "hash": "paused-1",
+            "name": "Interstellar.2014.1080p.BluRay",
+            "progress": 0.5,
+            "dlspeed": 0,
+            "upspeed": 0,
+            "eta": 8640000,
+            "state": "pausedDL",
+            "size": 10000000000,
+            "downloaded": 5000000000,
+        },
+        {
+            "hash": f"active-{raw_state}",
+            "name": "Interstellar.2014.1080p.BluRay",
+            "progress": 1.0,
+            "dlspeed": 0,
+            "upspeed": 0,
+            "eta": 8640000,
+            "state": raw_state,
+            "size": 10000000000,
+            "downloaded": 10000000000,
+        },
+    ]
+    respx.post(f"{MOCK_QB_URL}/api/v2/auth/login").respond(
+        status_code=200,
+        text="Ok.",
+        headers={"set-cookie": "SID=sid-1; HttpOnly; path=/"},
+    )
+    respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").respond(
+        status_code=200,
+        json=torrents,
+    )
+
+    match = await qbittorrent.find_download("Interstellar")
+    assert match is not None
+    assert match["hash"] == f"active-{raw_state}"
+    assert match["raw_state"] == raw_state
 
 
 @pytest.mark.asyncio
@@ -1542,7 +1607,7 @@ async def test_get_torrents_summary_parses_scoped_only_and_invalidates_on_cache_
 @pytest.mark.asyncio
 @respx.mock
 async def test_get_download_telemetry_queries_only_non_seeding_filters_and_dedupes():
-    """get_download_telemetry must query downloading, paused, and errored filters (never unfiltered)."""
+    """get_download_telemetry must query downloading, paused, errored, moving, and checking filters (never unfiltered)."""
     respx.post(f"{MOCK_QB_URL}/api/v2/auth/login").respond(
         status_code=200,
         text="Ok.",
@@ -1613,6 +1678,17 @@ async def test_get_download_telemetry_queries_only_non_seeding_filters_and_dedup
                 "size": 1000000000,
                 "downloaded": 1000000000,
             },
+            {
+                "hash": "completed-stopped",
+                "name": "Stopped.Completed.Movie.2020",
+                "progress": 1.0,
+                "dlspeed": 0,
+                "upspeed": 0,
+                "eta": 8640000,
+                "state": "stoppedUP",
+                "size": 1000000000,
+                "downloaded": 1000000000,
+            },
         ],
         "errored": [
             {
@@ -1639,6 +1715,55 @@ async def test_get_download_telemetry_queries_only_non_seeding_filters_and_dedup
                 "downloaded": 600000000,
             },
         ],
+        "moving": [
+            {
+                "hash": "moving-1",
+                "name": "Moving.Movie.2025.1080p",
+                "progress": 1.0,
+                "dlspeed": 0,
+                "upspeed": 0,
+                "eta": 8640000,
+                "state": "moving",
+                "size": 2000000000,
+                "downloaded": 2000000000,
+            },
+        ],
+        "checking": [
+            {
+                "hash": "checking-up-1",
+                "name": "CheckingUP.Movie.2025.1080p",
+                "progress": 1.0,
+                "dlspeed": 0,
+                "upspeed": 0,
+                "eta": 8640000,
+                "state": "checkingUP",
+                "size": 2000000000,
+                "downloaded": 2000000000,
+            },
+            {
+                "hash": "checking-resume-1",
+                "name": "CheckingResume.Movie.2025.1080p",
+                "progress": 1.0,
+                "dlspeed": 0,
+                "upspeed": 0,
+                "eta": 8640000,
+                "state": "checkingResumeData",
+                "size": 2000000000,
+                "downloaded": 2000000000,
+            },
+            # Overlap with moving batch to verify case-insensitive hash deduplication.
+            {
+                "hash": "MOVING-1",
+                "name": "Moving.Movie.2025.1080p",
+                "progress": 1.0,
+                "dlspeed": 0,
+                "upspeed": 0,
+                "eta": 8640000,
+                "state": "moving",
+                "size": 2000000000,
+                "downloaded": 2000000000,
+            },
+        ],
     }
 
     def _responder(request):
@@ -1650,12 +1775,27 @@ async def test_get_download_telemetry_queries_only_non_seeding_filters_and_dedup
     respx.get(f"{MOCK_QB_URL}/api/v2/torrents/info").mock(side_effect=_responder)
 
     telemetry = await qbittorrent.get_download_telemetry()
-    assert set(seen_filters) == {"downloading", "paused", "errored"}
-    assert len(seen_filters) == 3
+    assert set(seen_filters) == {"downloading", "paused", "errored", "moving", "checking"}
+    assert len(seen_filters) == 5
 
-    returned_hashes = {d["hash"].lower() for d in telemetry["downloads"]}
-    assert returned_hashes == {"dl-1", "stalled-1", "paused-dl", "stopped-dl", "err-1"}
-    assert telemetry["active_count"] == 5
+    by_hash = {d["hash"].lower(): d for d in telemetry["downloads"]}
+    assert set(by_hash) == {
+        "dl-1",
+        "stalled-1",
+        "paused-dl",
+        "stopped-dl",
+        "err-1",
+        "moving-1",
+        "checking-up-1",
+        "checking-resume-1",
+    }
+    assert by_hash["moving-1"]["state"] == "moving"
+    assert by_hash["moving-1"]["progress"] == 100.0
+    assert by_hash["checking-up-1"]["state"] == "checking"
+    assert by_hash["checking-up-1"]["progress"] == 100.0
+    assert by_hash["checking-resume-1"]["state"] == "checking"
+    assert by_hash["checking-resume-1"]["progress"] == 100.0
+    assert telemetry["active_count"] == 8
 
 
 # --------------------------------------------------------------------------
@@ -2305,10 +2445,11 @@ async def test_four_concurrent_401_403_coalesce_failed_auth_relogin():
 @pytest.mark.asyncio
 @respx.mock
 async def test_four_concurrent_401_403_coalesce_successful_relogin_in_telemetry():
-    """get_download_telemetry (4 concurrent calls) re-authenticates once and reuses the new SID."""
+    """get_download_telemetry (1 transfer + 5 filter calls) re-authenticates once and reuses the new SID."""
     client = QBittorrentClient(base_url=MOCK_QB_URL, username="admin", password="adminadmin")
     client._sid = "expired-telemetry-sid"
 
+    total_concurrent = 1 + len(NON_SEEDING_TORRENT_FILTERS)
     expired_seen = 0
     all_expired = asyncio.Event()
 
@@ -2316,7 +2457,7 @@ async def test_four_concurrent_401_403_coalesce_successful_relogin_in_telemetry(
         nonlocal expired_seen
         if request.headers.get("cookie") == "SID=expired-telemetry-sid":
             expired_seen += 1
-            if expired_seen == 4:
+            if expired_seen == total_concurrent:
                 all_expired.set()
             else:
                 await all_expired.wait()
@@ -2328,7 +2469,7 @@ async def test_four_concurrent_401_403_coalesce_successful_relogin_in_telemetry(
         nonlocal expired_seen
         if request.headers.get("cookie") == "SID=expired-telemetry-sid":
             expired_seen += 1
-            if expired_seen == 4:
+            if expired_seen == total_concurrent:
                 all_expired.set()
             else:
                 await all_expired.wait()
@@ -2350,7 +2491,7 @@ async def test_four_concurrent_401_403_coalesce_successful_relogin_in_telemetry(
     assert telemetry["active_count"] == 1
     assert login_route.call_count == 1
     assert transfer_route.call_count == 2
-    assert torrents_route.call_count == 6
+    assert torrents_route.call_count == 2 * len(NON_SEEDING_TORRENT_FILTERS)
     assert client._sid == "fresh-telemetry-sid"
 
 
