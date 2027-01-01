@@ -380,6 +380,9 @@ export interface RequestSearchCandidate {
   thumb: string | null;
   summary: string;
   guid?: string;
+  existing_status?: "completed" | "downloading" | "importing" | "queued" | "stuck" | "held" | null;
+  held_reason?: "quota_exceeded" | "watchlist_cap" | "pending_approval" | null;
+  available_on_server?: boolean;
 }
 
 export interface AutoSearchPayload {
@@ -414,6 +417,7 @@ export interface AutoSearchResult {
   media_type?: string;
   blocked_by_limit?: boolean;
   warning?: string | null;
+  warning_code?: string | null;
   diagnostic?: string | null;
   quota?: UserQuotaSummary | null;
   item?: {
@@ -1271,6 +1275,18 @@ function isDegradedErrorPayload(path: string, data: unknown): boolean {
       }
     }
   }
+  if (
+    pathname === "/admin/overview" &&
+    record.services &&
+    typeof record.services === "object" &&
+    !Array.isArray(record.services) &&
+    isDegradedErrorPayload("/status/integrations", record.services)
+  ) {
+    return true;
+  }
+  if (pathname === "/admin/quotas" && record.maintenance === true) {
+    return true;
+  }
   if (hasNonEmptyRecord(record.degraded)) {
     return true;
   }
@@ -1296,6 +1312,23 @@ function isDegradedErrorPayload(path: string, data: unknown): boolean {
   return false;
 }
 
+function evictDegradedCacheEntry(cacheKey: string, data: unknown): void {
+  responseCache.delete(cacheKey);
+  const queryIndex = cacheKey.indexOf("?");
+  const pathname = queryIndex === -1 ? cacheKey : cacheKey.slice(0, queryIndex);
+  if (pathname === "/admin/overview" && data && typeof data === "object" && !Array.isArray(data)) {
+    const services = (data as Record<string, unknown>).services;
+    if (
+      services &&
+      typeof services === "object" &&
+      !Array.isArray(services) &&
+      isDegradedErrorPayload("/status/integrations", services)
+    ) {
+      responseCache.delete("/status/integrations");
+    }
+  }
+}
+
 /**
  * Directly update a cached GET entry and notify subscribers.
  * Used e.g. to clear `/subtitles/unseen` to `{ unseen: 0 }` when visiting `/subtitles`.
@@ -1304,7 +1337,7 @@ export function setApiCache<T>(path: string, data: T): void {
   const policy = getCachePolicy(path);
   if (!policy) return;
   if (isDegradedErrorPayload(path, data)) {
-    responseCache.delete(path);
+    evictDegradedCacheEntry(path, data);
     return;
   }
   writeCacheEntry(path, data, policy);
@@ -1376,7 +1409,6 @@ export interface OfflineSnapshotMeta {
 }
 
 const offlinePayloadMeta = new WeakMap<object, OfflineSnapshotMeta>();
-const lastOfflineSnapshotAtByPath = new Map<string, number>();
 
 /** Returns whether the API transport currently considers the hub unreachable. */
 export function isTransportOffline(): boolean {
@@ -1390,14 +1422,6 @@ export function isTransportOffline(): boolean {
 export function getOfflineSnapshotMeta(payload: unknown): OfflineSnapshotMeta | null {
   if (!payload || typeof payload !== "object") return null;
   return offlinePayloadMeta.get(payload as object) ?? null;
-}
-
-/**
- * Returns the `savedAt` timestamp for the most recent offline fallback served
- * for `path` (or `null` once a live response succeeds or cache is cleared).
- */
-export function getLastOfflineSnapshotAt(path: string): number | null {
-  return lastOfflineSnapshotAtByPath.get(path) ?? null;
 }
 
 /** Subscribe to transport-level API events (offline, online, reconnect, HTTP 401). */
@@ -1434,7 +1458,6 @@ export function clearApiCache(): void {
   const previouslyCached = Array.from(responseCache.keys());
   responseCache.clear();
   inFlight.clear();
-  lastOfflineSnapshotAtByPath.clear();
   clearOfflineStore();
   for (const key of previouslyCached) {
     notifyCacheListeners(key, undefined);
@@ -1930,9 +1953,8 @@ function fetchAndCache<T>(
             // matching fingerprint guarantees the response is non-degraded and
             // identical — skip JSON.parse, listener notifications, and
             // redundant offline localStorage writes.
-            lastOfflineSnapshotAtByPath.delete(path);
             if (isOfflineEligiblePath(cacheKey)) {
-              touchOfflineApiResponse(cacheKey, existing.data);
+              touchOfflineApiResponse(cacheKey, existing.data, fingerprint);
             }
             return refreshCacheEntry<T>(cacheKey, existing, policy).data;
           }
@@ -1947,7 +1969,7 @@ function fetchAndCache<T>(
         let changed = true;
         if (policy) {
           if (degraded) {
-            responseCache.delete(cacheKey);
+            evictDegradedCacheEntry(cacheKey, data);
             changed = false;
           } else {
             const written = writeCacheEntry(cacheKey, data, policy, fingerprint);
@@ -1957,13 +1979,12 @@ function fetchAndCache<T>(
         }
         if (!degraded) {
           if (isOfflineEligiblePath(cacheKey)) {
-            if (changed) saveOfflineApiResponse(cacheKey, result);
-            else touchOfflineApiResponse(cacheKey, result);
+            if (changed) saveOfflineApiResponse(cacheKey, result, fingerprint);
+            else touchOfflineApiResponse(cacheKey, result, fingerprint);
           } else if (changed) {
             persistOfflineChatSnapshot(cacheKey, result);
           }
         }
-        lastOfflineSnapshotAtByPath.delete(path);
         return result;
       }
 
@@ -1976,7 +1997,7 @@ function fetchAndCache<T>(
       let changed = true;
       if (policy) {
         if (degraded) {
-          responseCache.delete(cacheKey);
+          evictDegradedCacheEntry(cacheKey, data);
           changed = false;
         } else {
           const written = writeCacheEntry(cacheKey, data, policy);
@@ -1992,7 +2013,6 @@ function fetchAndCache<T>(
           persistOfflineChatSnapshot(cacheKey, result);
         }
       }
-      lastOfflineSnapshotAtByPath.delete(path);
       return result;
     })
     .finally(() => {
@@ -2070,7 +2090,6 @@ async function request<T>(
         if (error instanceof NetworkError) {
           const fallback = readOfflineApiSnapshot<T>(path);
           if (fallback !== null) {
-            lastOfflineSnapshotAtByPath.set(path, fallback.savedAt);
             if (fallback.data && typeof fallback.data === "object") {
               offlinePayloadMeta.set(fallback.data as object, {
                 offline: true,

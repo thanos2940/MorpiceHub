@@ -1987,6 +1987,36 @@ test("ChunkErrorBoundary overlay renders portaled modal alertdialog, traps Tab, 
     assert.equal(container.inert, false, "#root inert must clear after Escape dismissal");
     assertActive(trigger, "focus must restore to prior triggering element after dismissal");
 
+    // Tapping the dimmed backdrop dismisses too; tapping inside the card does not.
+    await act(async () => {
+      open = true;
+      renderHost();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    const reopened = dom.findAll(dom.doc.body, (el) => el.getAttribute("role") === "alertdialog")[0];
+    const backdrop = dom.findAll(
+      reopened.parentNode,
+      (el) => el.getAttribute("aria-hidden") === "true" && /\bbg-black\/55\b/.test(el.className),
+    )[0];
+    assert.ok(backdrop, "overlay must dim the inert page behind it");
+    assert.match(backdrop.className, /\babsolute inset-0\b/);
+    await act(async () => {
+      reopened.click();
+    });
+    assert.equal(dismissCalls, 1, "a tap inside the card must not dismiss it");
+    assert.equal(container.inert, true);
+    await act(async () => {
+      backdrop.click();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    assert.equal(dismissCalls, 2, "a backdrop tap must call onDismiss");
+    assert.equal(container.inert, false, "#root must be usable again after a backdrop tap");
+    assertActive(trigger, "focus must return to the trigger after a backdrop tap");
+
     // Reopen, remove the trigger before closing -> focus must fall back to #main-content.
     await act(async () => {
       open = true;
@@ -2064,6 +2094,21 @@ test("ChunkErrorBoundary overlay without onDismiss treats Escape as a no-op whil
       dom.findAll(dom.doc.body, (el) => el.getAttribute("role") === "alertdialog").length,
       1,
       "Escape must be a no-op when onDismiss is omitted",
+    );
+
+    // So is tapping the backdrop, which still dims the inert page.
+    const backdrop = dom.findAll(
+      dialog.parentNode,
+      (el) => el.getAttribute("aria-hidden") === "true" && /\bbg-black\/55\b/.test(el.className),
+    )[0];
+    assert.ok(backdrop, "backdrop must render without onDismiss");
+    await act(async () => {
+      backdrop.click();
+    });
+    assert.equal(
+      dom.findAll(dom.doc.body, (el) => el.getAttribute("role") === "alertdialog").length,
+      1,
+      "a backdrop tap must be a no-op when onDismiss is omitted",
     );
 
     // Retry button remains focusable and trapped via Tab / Shift+Tab.

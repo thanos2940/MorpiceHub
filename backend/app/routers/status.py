@@ -15,29 +15,32 @@ from typing import Any
 from fastapi import APIRouter, Depends, Query
 from sqlmodel import Session, col, desc, select
 
+from app.agent.gemini import gemini
 from app.async_utils import empty_dict, empty_list
 from app.auth.deps import get_current_user, require_admin
+from app.auth.plex_oauth import plex_tv
 from app.config import settings
 from app.db import get_session
 from app.errors import extract_degradation_metadata
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import (
     CircuitBreakerOpenError,
+    DiagnosticClient,
     IntegrationError,
-    ServiceClient,
     ServiceMaintenanceError,
     TTL_METADATA,
     async_ttl_cache,
     call_integration,
-    clear_service_caches,
     format_service_unavailable_reason,
     is_service_in_maintenance,
     log_integration_failure,
     scoped_request_deadline,
 )
+from app.integrations.discord import discord
 from app.integrations.maintainerr import maintainerr
 from app.integrations.omnisub import omnisub
 from app.integrations.plex import plex
+from app.integrations.plex_discover import plex_discover
 from app.integrations.pulsarr import pulsarr
 from app.integrations.qbittorrent import qbittorrent
 from app.integrations.tautulli import tautulli
@@ -46,7 +49,7 @@ from app.models import Escalation, Role, User, ensure_utc
 log = logging.getLogger(__name__)
 router = APIRouter(tags=["status"])
 
-INTEGRATION_CLIENTS: dict[str, ServiceClient] = {
+INTEGRATION_CLIENTS: dict[str, DiagnosticClient] = {
     "plex": plex,
     "tautulli": tautulli,
     "radarr": radarr,
@@ -55,6 +58,10 @@ INTEGRATION_CLIENTS: dict[str, ServiceClient] = {
     "qbittorrent": qbittorrent,
     "omnisub": omnisub,
     "maintainerr": maintainerr,
+    "gemini": gemini,
+    "discord": discord,
+    "plex_discover": plex_discover,
+    "plex_tv": plex_tv,
 }
 
 _SERVICE_LABELS: dict[str, str] = {
@@ -66,7 +73,22 @@ _SERVICE_LABELS: dict[str, str] = {
     "qbittorrent": "qBittorrent",
     "omnisub": "Omnisub",
     "maintainerr": "Maintainerr",
+    "gemini": "Gemini",
+    "discord": "Discord",
+    "plex_discover": "Plex Discover",
+    "plex-discover": "Plex Discover",
+    "plex_tv": "Plex.tv",
+    "plex.tv": "Plex.tv",
 }
+
+
+def resolve_maintenance_key(service: str) -> str:
+    """Resolve a registry key (e.g. 'plex_discover') to its client's maintenance key."""
+    key = (service or "").strip().lower()
+    client = INTEGRATION_CLIENTS.get(key)
+    if client is not None:
+        return client.name.strip().lower()
+    return key
 
 
 def get_disk_metrics() -> list[dict[str, Any]]:
@@ -447,17 +469,10 @@ def _update_cached_integration(service: str, result: dict[str, Any]) -> None:
         _probe_integrations.cache_set(updated)
 
 
-async def probe_single_integration(
-    service: str,
-    *,
-    reset_breaker: bool = False,
-) -> dict[str, Any]:
+async def probe_single_integration(service: str) -> dict[str, Any]:
     """Run a live diagnostic probe for one integration and refresh its cached state."""
     key = service.strip().lower()
     client = INTEGRATION_CLIENTS[key]
-    if reset_breaker and not is_service_in_maintenance(key):
-        client.reset_recovery_state()
-        clear_service_caches(key, client)
     result = await client.probe()
     _update_cached_integration(key, result)
     return result
