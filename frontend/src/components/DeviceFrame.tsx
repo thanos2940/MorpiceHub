@@ -85,7 +85,7 @@ export default function DeviceFrame({
         onError={() => setImageFailed(true)}
         className={
           expanded
-            ? "max-h-[84dvh] max-w-[92vw] rounded-2xl object-contain"
+            ? "max-h-[84dvh] max-w-full rounded-2xl object-contain"
             : "h-full w-full object-cover"
         }
       />
@@ -237,7 +237,7 @@ export default function DeviceFrame({
       {zoomed &&
         typeof document !== "undefined" &&
         createPortal(
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 pt-[max(16px,var(--safe-top))] pb-[max(16px,var(--safe-bottom))] animate-fade-in">
+          <div className="fixed inset-0 z-50 flex items-center justify-center pt-[max(16px,var(--safe-top))] pb-[max(16px,var(--safe-bottom))] pl-[max(16px,var(--safe-left))] pr-[max(16px,var(--safe-right))] animate-fade-in">
             <div
               aria-hidden="true"
               onClick={() => setZoomed(false)}
@@ -253,7 +253,7 @@ export default function DeviceFrame({
               className="relative z-10 flex max-h-[calc(100dvh-var(--safe-top)-var(--safe-bottom)-32px)] w-full max-w-2xl flex-col outline-none"
             >
               {/* In flow, above the preview, so it never covers the zoomed screen. */}
-              <div className="mb-2 flex shrink-0 items-center justify-end">
+              <div className="flex shrink-0 items-center justify-end pb-2">
                 <button
                   type="button"
                   onClick={() => setZoomed(false)}
