@@ -211,6 +211,20 @@ export function resolveSubtitleErrorMessage(
   return resolveSubtitleError(err, t, fallback).message;
 }
 
+const SUBTITLE_REASON_CODE_RE = /^[a-z][a-z0-9_]*$/;
+
+/**
+ * Localize known Omnisub machine reason codes (e.g. `image_subtitles_only`) via
+ * `subtitles.reason.*`, falling back to the trimmed original string for unknown
+ * codes or free-form diagnostic text.
+ */
+export function formatSubtitleReason(value: string, t: TFunction): string {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  if (!SUBTITLE_REASON_CODE_RE.test(trimmed)) return trimmed;
+  return t(`subtitles.reason.${trimmed}`, { defaultValue: trimmed });
+}
+
 /** Known Omnisub / hub reason codes mapped onto existing EN/EL catalog keys. */
 export const SUBTITLE_REASON_KEYS: Readonly<Record<string, ParseKeys>> = {
   image_subtitles_only: "subtitles.reason.image_subtitles_only",
