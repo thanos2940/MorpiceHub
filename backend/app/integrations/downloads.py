@@ -585,6 +585,7 @@ class _TelemetryOutcomeState:
 
     degraded_reasons: list[str] = field(default_factory=list)
     maintenance_reasons: list[str] = field(default_factory=list)
+    maintenance_services: list[str] = field(default_factory=list)
     degraded: dict[str, str] = field(default_factory=dict)
     circuit_breakers: dict[str, int] = field(default_factory=dict)
     integration_errors: list[IntegrationError] = field(default_factory=list)
@@ -595,6 +596,24 @@ class _TelemetryOutcomeState:
     def combined_reason(self) -> str | None:
         all_reasons = [*self.degraded_reasons, *self.maintenance_reasons]
         return "; ".join(all_reasons) if all_reasons else None
+
+    def attach_metadata(
+        self,
+        result: dict[str, Any],
+        *,
+        include_queue_records: bool = False,
+        include_degraded: bool = True,
+    ) -> dict[str, Any]:
+        """Attach structured degraded, circuit-breaker, and maintenance keys additively."""
+        if include_degraded and self.degraded:
+            result["degraded"] = self.degraded
+        if self.circuit_breakers:
+            result["circuit_breakers"] = self.circuit_breakers
+        if self.maintenance_services:
+            result["maintenance_services"] = list(self.maintenance_services)
+        if include_queue_records and self.integration_errors:
+            result["_integration_errors"] = self.integration_errors
+        return result
 
     def record_outcome(
         self,
@@ -611,6 +630,8 @@ class _TelemetryOutcomeState:
         """
         if paused or isinstance(outcome, ServiceMaintenanceError):
             self.maintenance_reasons.append(f"{display_name} is in maintenance mode")
+            if service_key not in self.maintenance_services:
+                self.maintenance_services.append(service_key)
             self.paused_services += 1
             self.integration_errors.append(
                 outcome
@@ -658,6 +679,7 @@ async def get_filtered_download_telemetry(
         if is_service_in_maintenance("qbittorrent"):
             result = _telemetry([], available=False, reason="qBittorrent is in maintenance mode")
             result["maintenance"] = True
+            result["maintenance_services"] = ["qbittorrent"]
             if include_queue_records:
                 result["_integration_errors"] = [ServiceMaintenanceError("qbittorrent")]
             return result
@@ -667,6 +689,7 @@ async def get_filtered_download_telemetry(
         except ServiceMaintenanceError as exc:
             result = _telemetry([], available=False, reason="qBittorrent is in maintenance mode")
             result["maintenance"] = True
+            result["maintenance_services"] = ["qbittorrent"]
             if include_queue_records:
                 result["_integration_errors"] = [exc]
             return result
@@ -767,9 +790,11 @@ async def get_filtered_download_telemetry(
             reason=combined_reason,
         )
         result["maintenance"] = True
-        if include_queue_records and outcomes.integration_errors:
-            result["_integration_errors"] = outcomes.integration_errors
-        return result
+        return outcomes.attach_metadata(
+            result,
+            include_queue_records=include_queue_records,
+            include_degraded=False,
+        )
 
     if (
         configured_services > 0
@@ -782,11 +807,11 @@ async def get_filtered_download_telemetry(
             reason=combined_reason,
         )
         result["degraded"] = outcomes.degraded
-        if outcomes.circuit_breakers:
-            result["circuit_breakers"] = outcomes.circuit_breakers
-        if include_queue_records and outcomes.integration_errors:
-            result["_integration_errors"] = outcomes.integration_errors
-        return result
+        return outcomes.attach_metadata(
+            result,
+            include_queue_records=include_queue_records,
+            include_degraded=False,
+        )
 
     # --- Filter authorized queue records before touching qBittorrent torrents
     authorized_records: list[tuple[dict, str]] = []
@@ -803,13 +828,10 @@ async def get_filtered_download_telemetry(
 
     if not authorized_records:
         result = _telemetry([], connection_status=connection_status, reason=combined_reason)
-        if outcomes.degraded:
-            result["degraded"] = outcomes.degraded
-        if outcomes.circuit_breakers:
-            result["circuit_breakers"] = outcomes.circuit_breakers
-        if include_queue_records and outcomes.integration_errors:
-            result["_integration_errors"] = outcomes.integration_errors
-        return result
+        return outcomes.attach_metadata(
+            result,
+            include_queue_records=include_queue_records,
+        )
 
     # --- Torrent client: best effort ----------------------------------------
     # A dead qBittorrent is precisely when things are stuck, so its absence
@@ -869,11 +891,11 @@ async def get_filtered_download_telemetry(
                     reason=combined_reason,
                 )
                 result["degraded"] = outcomes.degraded
-                if outcomes.circuit_breakers:
-                    result["circuit_breakers"] = outcomes.circuit_breakers
-                if include_queue_records and outcomes.integration_errors:
-                    result["_integration_errors"] = outcomes.integration_errors
-                return result
+                return outcomes.attach_metadata(
+                    result,
+                    include_queue_records=include_queue_records,
+                    include_degraded=False,
+                )
 
     qb_unavailable = (not qb_configured) or qb_paused or ("qbittorrent" in outcomes.degraded)
     torrent_index = _TorrentIndex(torrents)
@@ -971,13 +993,10 @@ async def get_filtered_download_telemetry(
     visible.sort(key=_sort_key, reverse=True)
 
     result = _telemetry(visible, connection_status=connection_status, reason=combined_reason)
-    if outcomes.degraded:
-        result["degraded"] = outcomes.degraded
-    if outcomes.circuit_breakers:
-        result["circuit_breakers"] = outcomes.circuit_breakers
-    if include_queue_records and outcomes.integration_errors:
-        result["_integration_errors"] = outcomes.integration_errors
-    return result
+    return outcomes.attach_metadata(
+        result,
+        include_queue_records=include_queue_records,
+    )
 
 
 def _classify_stuck_summary_outcome(

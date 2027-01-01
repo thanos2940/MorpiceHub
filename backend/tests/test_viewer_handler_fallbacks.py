@@ -815,7 +815,11 @@ async def test_check_media_radarr_and_sonarr_outages_not_found_bilingual_chips(
 
     res = await check_media(ctx, "Unknown Film")
     assert res["found"] is False
-    assert "the movie manager and the series manager did not respond" in res["note"]
+    if locale == "el":
+        assert "η διαχείριση ταινιών και η διαχείριση σειρών δεν ανταποκρίθηκαν" in res["note"]
+        assert "did not respond" not in res["note"]
+    else:
+        assert "the movie manager and the series manager did not respond" in res["note"]
     labels = [opt["label"] for opt in res["_options"]]
     assert expected_request_label in labels
     assert expected_new_label in labels

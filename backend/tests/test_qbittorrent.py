@@ -831,7 +831,8 @@ async def test_check_media_paused_or_completed_note(db: Session, viewer: User, m
 
     assert result["found"] is True
     assert result["downloading"]["status"] == "paused"
-    assert "paused in qbittorrent" in result["note"].lower()
+    assert "qbittorrent" not in result["note"].lower()
+    assert "παύση" in result["note"].lower() or "paused" in result["note"].lower()
     assert result["downloading"]["download_speed"] == "0 B/s"
 
 

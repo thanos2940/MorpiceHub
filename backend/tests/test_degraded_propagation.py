@@ -205,11 +205,15 @@ async def test_get_download_status_returns_error_and_escalate_when_unavailable(
         ),
     )
 
+    viewer.locale = "en"
     res = await get_download_status(ToolContext(user=viewer, session=db))
     assert "error" in res
     assert res["available"] is False
-    assert "qbittorrent" in res["degraded"]
-    assert "radarr" in res["degraded"]
+    assert "degraded" not in res
+    assert "the download service" in res["error"].lower()
+    assert "the movie manager" in res["error"].lower()
+    assert "qbittorrent" not in res["error"].lower()
+    assert "radarr" not in res["error"].lower()
     assert res.get("_options")
     assert any(opt.get("intent") == "escalate" for opt in res["_options"])
 
@@ -233,9 +237,11 @@ async def test_get_download_status_attaches_degraded_when_partial_and_empty(
         ),
     )
 
+    viewer.locale = "en"
     res = await get_download_status(ToolContext(user=viewer, session=db))
-    assert res["degraded"] == {"radarr": "HTTP 503"}
-    assert "radarr" in res["note"].lower()
+    assert "degraded" not in res
+    assert "the movie manager" in res["note"].lower()
+    assert "radarr" not in res["note"].lower()
     assert "no active downloads" not in res["note"].lower()
 
 
@@ -262,13 +268,16 @@ async def test_get_download_status_attaches_degraded_when_query_not_found(
         AsyncMock(return_value=None),
     )
 
+    viewer.locale = "en"
     res = await get_download_status(
         ToolContext(user=viewer, session=db),
         query="Dune",
     )
     assert res["found"] is False
-    assert res["degraded"] == {"sonarr": "timed out"}
+    assert "degraded" not in res
     assert "partially degraded" in res["note"].lower()
+    assert "the series manager" in res["note"].lower()
+    assert "sonarr" not in res["note"].lower()
 
 
 # ---------------------------------------------------------------------------
