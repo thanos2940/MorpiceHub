@@ -2221,3 +2221,20 @@ test("ErrorBoundary focuses fallback heading on error and keeps recovery buttons
     );
   });
 });
+
+test("isChunkLoadError identifies dynamic-import failures and rejects ordinary TypeErrors", async () => {
+  await withDom(async () => {});
+  const { isChunkLoadError, attemptChunkRecoveryReload } = await viteServer.ssrLoadModule("/src/utils/chunkRecovery.ts");
+  assert.equal(isChunkLoadError(new Error("Failed to fetch dynamically imported module: https://example/assets/StreamsTab-123.js")), true);
+  assert.equal(isChunkLoadError(new Error("Importing a module script failed.")), true);
+  assert.equal(isChunkLoadError(new Error("error loading dynamically imported module")), true);
+  assert.equal(isChunkLoadError(new Error("Loading chunk 42 failed.")), true);
+  assert.equal(isChunkLoadError(new Error("Unable to preload CSS for /hub/assets/StreamsTab.css")), true);
+  const named = new Error("boom");
+  named.name = "ChunkLoadError";
+  assert.equal(isChunkLoadError(named), true);
+  assert.equal(isChunkLoadError(new TypeError("Cannot read properties of undefined (reading 'map')")), false);
+  assert.equal(isChunkLoadError(null), false);
+  // In non-HTTP test environments, attemptChunkRecoveryReload is a safe no-op returning false.
+  assert.equal(attemptChunkRecoveryReload(false), false);
+});
