@@ -182,8 +182,18 @@ export default function StreamsTab({
     announce(`${heroPillLabel}. ${heroTitle}`, "polite");
   }, [announce, heroIsAlert, heroPillLabel, heroState, heroTitle, isPending]);
 
-  const disks = overview?.disks ?? serverLoad?.disks ?? [];
-  const arrHealth = overview?.arr_health ?? serverLoad?.arr_health ?? { radarr: [], sonarr: [] };
+  const disks = Array.isArray(overview?.disks)
+    ? overview.disks
+    : Array.isArray(serverLoad?.disks)
+      ? serverLoad.disks
+      : [];
+  const rawArrHealth = overview?.arr_health ?? serverLoad?.arr_health;
+  const arrHealth = {
+    radarr: Array.isArray(rawArrHealth?.radarr) ? rawArrHealth.radarr : [],
+    sonarr: Array.isArray(rawArrHealth?.sonarr) ? rawArrHealth.sonarr : [],
+    degraded: rawArrHealth?.degraded,
+    status: rawArrHealth?.status,
+  };
   const arrWarnings = [
     ...arrHealth.radarr.map((w) => ({ service: "Radarr", ...w })),
     ...arrHealth.sonarr.map((w) => ({ service: "Sonarr", ...w })),
@@ -193,16 +203,17 @@ export default function StreamsTab({
     key,
     name: formatIntegrationName(key),
     state: resolveArrServiceState(arrHealth, key, overview?.services),
-    warningCount: arrHealth[key]?.length ?? 0,
+    warningCount: arrHealth[key].length,
     errorDetail: arrHealth.degraded?.[key]?.trim() || undefined,
   }));
   const arrErrors = arrServices.filter((s) => s.state === "error");
   const allArrUnconfigured = arrServices.every((s) => s.state === "unconfigured");
+  const sessions = Array.isArray(sessionsData?.sessions) ? sessionsData.sessions : [];
   // Once the hero says why streams cannot be shown, a second card under it
   // could only repeat or contradict it. Known sessions stay visible.
   const heroExplainsStreams =
     (heroIsAlert || isMaintenance || isUnconfigured) &&
-    (sessionsData?.sessions.length ?? 0) === 0;
+    sessions.length === 0;
 
   if (isPending) return <StreamsPendingSkeleton label={t("common.loading")} />;
 
@@ -486,12 +497,12 @@ export default function StreamsTab({
           <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-1">
             <div className="flex min-w-0 items-center gap-2">
               <h2 className="section-title pb-0">{t("status.allStreamsTitle")}</h2>
-              {(sessionsData?.sessions.length ?? 0) > 0 && (
+              {sessions.length > 0 && (
                 <span className="tag tag-orange shrink-0 gap-1.5 tabular-nums">
                   {!offline && !refreshFailed && (
                     <span aria-hidden="true" className="dot-live h-1.5 w-1.5 rounded-full bg-current" />
                   )}
-                  {sessionsData?.sessions.length}
+                  {sessions.length}
                 </span>
               )}
             </div>
@@ -520,7 +531,7 @@ export default function StreamsTab({
               onRetry={onRetry}
               retrying={retrying}
             />
-          ) : sessionsData.sessions.length === 0 ? (
+          ) : sessions.length === 0 ? (
             <EmptyState
               framed
               icon={<PlayIcon className="h-7 w-7" />}
@@ -528,8 +539,8 @@ export default function StreamsTab({
               blurb={t("admin.ops.noActiveStreamsBlurb")}
             />
           ) : (
-            sessionsData.sessions.map((session) => {
-              const isDirect = !session.diagnosis.is_transcoding;
+            sessions.map((session) => {
+              const isDirect = !session.diagnosis?.is_transcoding;
               const mbps = session.bandwidth_kbps
                 ? `${(session.bandwidth_kbps / 1000).toFixed(1)} Mbps`
                 : null;
