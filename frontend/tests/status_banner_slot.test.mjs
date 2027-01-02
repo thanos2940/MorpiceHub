@@ -40,7 +40,7 @@ test("safe-top coordination omits duplicate NavBar padding when a status banner 
   assert.match(indexCss, /--nav-safe-top:\s*var\(--safe-top\);/);
   assert.match(indexCss, /\[data-status-banner="active"\]\s*\{\s*--nav-safe-top:\s*0px;\s*\}/);
   assert.match(indexCss, /\.pt-nav-safe\s*\{\s*padding-top:\s*var\(--nav-safe-top,\s*var\(--safe-top\)\);\s*\}/);
-  assert.match(navBarSrc, /className="nav-bar sticky top-0 z-30 shrink-0 pt-nav-safe"/);
+  assert.match(navBarSrc, /className="nav-bar group\/nav sticky top-0 z-30 shrink-0 pt-nav-safe"/);
 });
 
 test("SessionExpiredBanner and OfflineBanner use wrapped frosted-glass cards with >=44px hit targets", () => {

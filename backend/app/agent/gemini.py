@@ -21,7 +21,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 import httpx
@@ -31,6 +31,11 @@ from google.genai import _interactions_errors as interactions_errors
 from app.config import settings
 
 log = logging.getLogger(__name__)
+
+# Bounded same-model retry for transient transport errors (e.g. ConnectError,
+# RemoteProtocolError, APIConnectionError) before failing over to a secondary model.
+TRANSPORT_SAME_MODEL_RETRIES = 1
+TRANSPORT_RETRY_BACKOFF_S = 0.2
 
 _THOUGHT_KINDS = frozenset(
     {"thought", "thinking", "thought_summary", "thought_signature"}
@@ -161,7 +166,16 @@ class Event:
     result: InteractionResult | None = None
 
 
-from app.integrations.base import CircuitBreaker
+from app.integrations.base import (
+    EXTERNAL_PROBE_TIMEOUT,
+    CircuitBreaker,
+    CircuitBreakerOpenError,
+    build_timeout,
+    format_transport_error,
+    is_service_in_maintenance,
+    sanitize_error_message,
+)
+from app.resilience import OutageTracker
 
 
 breaker = CircuitBreaker(
@@ -271,8 +285,8 @@ def _parse_retry_after(response: Any) -> float | None:
     try:
         dt = email.utils.parsedate_to_datetime(text)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return max(0.0, (dt - datetime.now(timezone.utc)).total_seconds())
+            dt = dt.replace(tzinfo=UTC)
+        return max(0.0, (dt - datetime.now(UTC)).total_seconds())
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -557,6 +571,8 @@ def _classify_sse_error(
 
 
 class GeminiClient:
+    name: str = "gemini"
+
     def __init__(self, *, google_search_incompat_ttl: float | None = None) -> None:
         self.base_url = settings.gemini_base_url.rstrip("/")
         self.api_key = settings.gemini_api_key
@@ -566,6 +582,8 @@ class GeminiClient:
         self.models = [
             m for m in (settings.gemini_model, settings.gemini_fallback_model) if m
         ]
+        self.breaker = breaker
+        self._probe_outages = OutageTracker()
         self._httpx_client: httpx.AsyncClient | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._sdk_client: genai.Client | None = None
@@ -656,6 +674,226 @@ class GeminiClient:
     def configured(self) -> bool:
         return bool(self.api_key)
 
+    def has_active_recovery_state(self) -> bool:
+        """Return True when circuit-breaker failures or a per-model 429 cooldown are active."""
+        return (
+            self.breaker.state != "closed"
+            or self.breaker.failures > 0
+            or any(self.rate_limit_retry_after(model) > 0 for model in self.models)
+        )
+
+    def reset_recovery_state(self) -> None:
+        """Reset transient failure/backoff state before an operator-triggered recovery probe."""
+        self.breaker.reset()
+        self.clear_rate_limit_cooldowns()
+        self.clear_google_search_capability_cache()
+
+    async def _ensure_http_client(self) -> httpx.AsyncClient:
+        """Build or reuse the dedicated Gemini httpx client for the current loop."""
+        loop = asyncio.get_running_loop()
+        if (
+            self._httpx_client is None
+            or self._httpx_client.is_closed
+            or self._loop is not loop
+        ):
+            self._httpx_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(120.0, connect=10.0),
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+                follow_redirects=True,
+            )
+            self._loop = loop
+            self._sdk_client = None
+        return self._httpx_client
+
+    async def probe(self) -> dict[str, Any]:
+        """Zero-token reachability and credential probe via model metadata GET. Never raises."""
+        checked_at = datetime.now(UTC).isoformat()
+        maintenance = is_service_in_maintenance(self.name)
+
+        if not self.configured:
+            return {
+                "configured": False,
+                "reachable": False,
+                "maintenance": maintenance,
+                "latency_ms": None,
+                "status_code": None,
+                "error": None,
+                "error_code": None,
+                "checked_at": None,
+                "circuit_breaker": self.breaker.snapshot(),
+            }
+
+        if maintenance:
+            self._probe_outages.clear(self.name)
+            return {
+                "configured": True,
+                "reachable": False,
+                "maintenance": True,
+                "latency_ms": 0,
+                "status_code": 503,
+                "error": "Service is in maintenance mode",
+                "error_code": "maintenance_mode",
+                "checked_at": checked_at,
+                "circuit_breaker": self.breaker.snapshot(),
+            }
+
+        allowed, is_probe = self.breaker.try_acquire()
+        if not allowed:
+            exc = CircuitBreakerOpenError(self.name, self.breaker.retry_after())
+            sanitized = sanitize_error_message(exc)
+            log.debug(
+                "%s health probe skipped (circuit breaker open): %s",
+                self.name,
+                sanitized,
+            )
+            return {
+                "configured": True,
+                "reachable": False,
+                "maintenance": False,
+                "latency_ms": None,
+                "status_code": None,
+                "error": sanitized,
+                "error_code": "circuit_breaker_open",
+                "checked_at": checked_at,
+                "circuit_breaker": self.breaker.snapshot(),
+            }
+
+        root_base, api_version = _split_base_url(self.base_url)
+        target_model = (self.models[0] if self.models else self.model or "").strip()
+        if target_model:
+            model_path = (
+                target_model
+                if target_model.startswith("models/")
+                else f"models/{target_model}"
+            )
+            url = f"{root_base}/{api_version}/{model_path}"
+            params: dict[str, Any] | None = None
+        else:
+            url = f"{root_base}/{api_version}/models"
+            params = {"pageSize": 1}
+
+        started = time.perf_counter()
+        try:
+            http_client = await self._ensure_http_client()
+            response = await http_client.get(
+                url,
+                params=params,
+                headers={
+                    "Accept": "application/json",
+                    "x-goog-api-key": self.api_key or "",
+                },
+                timeout=build_timeout(EXTERNAL_PROBE_TIMEOUT),
+            )
+            latency_ms = max(0, round((time.perf_counter() - started) * 1000))
+            if response.status_code >= 500:
+                self.breaker.record_failure()
+            else:
+                self.breaker.record_success()
+
+            if response.status_code < 400:
+                self._probe_outages.record_recovery(
+                    self.name,
+                    log,
+                    "%s health probe recovered (latency_ms=%s)",
+                    self.name,
+                    latency_ms,
+                )
+                return {
+                    "configured": True,
+                    "reachable": True,
+                    "maintenance": False,
+                    "latency_ms": latency_ms,
+                    "status_code": response.status_code,
+                    "error": None,
+                    "error_code": None,
+                    "checked_at": checked_at,
+                    "circuit_breaker": self.breaker.snapshot(),
+                }
+
+            detail = sanitize_error_message(response.text[:4000])
+            msg = (
+                f"HTTP {response.status_code}: {detail}"
+                if detail and detail != "Unknown error"
+                else f"HTTP {response.status_code}"
+            )
+            sanitized = sanitize_error_message(msg)
+            self._probe_outages.record_failure(
+                self.name,
+                log,
+                "%s health probe failed (status=%s, error_code=%s, latency_ms=%s): %s",
+                self.name,
+                response.status_code,
+                "http_error",
+                latency_ms,
+                sanitized,
+                repeat_message="%s health probe still failing (status=%s, error_code=%s, latency_ms=%s): %s",
+            )
+            return {
+                "configured": True,
+                "reachable": False,
+                "maintenance": False,
+                "latency_ms": latency_ms,
+                "status_code": response.status_code,
+                "error": sanitized,
+                "error_code": "http_error",
+                "checked_at": checked_at,
+                "circuit_breaker": self.breaker.snapshot(),
+            }
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            self.breaker.record_failure()
+            latency_ms = max(0, round((time.perf_counter() - started) * 1000))
+            sanitized = sanitize_error_message(format_transport_error(exc))
+            self._probe_outages.record_failure(
+                self.name,
+                log,
+                "%s health probe failed (status=%s, error_code=%s, latency_ms=%s): %s",
+                self.name,
+                None,
+                "unreachable",
+                latency_ms,
+                sanitized,
+                repeat_message="%s health probe still failing (status=%s, error_code=%s, latency_ms=%s): %s",
+            )
+            return {
+                "configured": True,
+                "reachable": False,
+                "maintenance": False,
+                "latency_ms": latency_ms,
+                "status_code": None,
+                "error": sanitized,
+                "error_code": "unreachable",
+                "checked_at": checked_at,
+                "circuit_breaker": self.breaker.snapshot(),
+            }
+        except Exception as exc:  # noqa: BLE001 - status reporting must not fail
+            latency_ms = max(0, round((time.perf_counter() - started) * 1000))
+            sanitized = sanitize_error_message(exc)
+            self._probe_outages.record_failure(
+                self.name,
+                log,
+                "%s health probe failed (status=%s, error_code=%s, latency_ms=%s): %s",
+                self.name,
+                None,
+                "unreachable",
+                latency_ms,
+                sanitized,
+                repeat_message="%s health probe still failing (status=%s, error_code=%s, latency_ms=%s): %s",
+            )
+            return {
+                "configured": True,
+                "reachable": False,
+                "maintenance": False,
+                "latency_ms": latency_ms,
+                "status_code": None,
+                "error": sanitized,
+                "error_code": "unreachable",
+                "checked_at": checked_at,
+                "circuit_breaker": self.breaker.snapshot(),
+            }
+        finally:
+            if is_probe:
+                self.breaker.cancel_probe()
+
     async def aclose(self) -> None:
         """Close the dedicated httpx connection pool if open on the active loop."""
         client = self._httpx_client
@@ -676,19 +914,7 @@ class GeminiClient:
 
     async def _get_sdk_client(self) -> genai.Client:
         """Build or reuse a dedicated Gemini `genai.Client` for the current loop."""
-        loop = asyncio.get_running_loop()
-        if (
-            self._httpx_client is None
-            or self._httpx_client.is_closed
-            or self._loop is not loop
-        ):
-            self._httpx_client = httpx.AsyncClient(
-                timeout=httpx.Timeout(120.0, connect=10.0),
-                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
-                follow_redirects=True,
-            )
-            self._loop = loop
-            self._sdk_client = None
+        http_client = await self._ensure_http_client()
 
         root_base, api_version = _split_base_url(self.base_url)
         key = (self.api_key or "", root_base, api_version)
@@ -698,7 +924,7 @@ class GeminiClient:
                 http_options={
                     "api_version": api_version,
                     "base_url": root_base,
-                    "httpx_async_client": self._httpx_client,
+                    "httpx_async_client": http_client,
                     # Fallback across models is handled explicitly in stream().
                     "retry_options": {"attempts": 1},
                 },
@@ -734,11 +960,15 @@ class GeminiClient:
             yield Event(kind="error", text="assistant_not_configured")
             return
 
-        allowed, is_probe = breaker.try_acquire()
+        if is_service_in_maintenance(self.name):
+            yield Event(kind="error", text="assistant_maintenance")
+            return
+
+        allowed, is_probe = self.breaker.try_acquire()
         if not allowed:
             yield Event(
                 kind="error",
-                text=f"assistant_unavailable:{breaker.retry_after()}",
+                text=f"assistant_unavailable:{self.breaker.retry_after()}",
             )
             return
 
@@ -748,7 +978,15 @@ class GeminiClient:
             last_fallback_reason: str | None = None
             fallback_input: str | list[dict] | None = None
             rate_limited_waits: list[float] = []
+            rate_limited_with_search: list[str] = []
             rate_limit_attempt = 0
+            has_custom_functions = bool(
+                tools
+                and any(
+                    isinstance(t, dict) and t.get("type") == "function"
+                    for t in tools
+                )
+            )
 
             owner_model: str | None = None
             if previous_interaction_id:
@@ -790,6 +1028,7 @@ class GeminiClient:
 
                 emitted = False
                 should_fallback = False
+                transport_attempt = 0
                 active_prev_id = (
                     previous_interaction_id
                     if previous_interaction_id and model == owner_model
@@ -808,87 +1047,173 @@ class GeminiClient:
                         fallback_input = built_fallback
                     active_input = fallback_input
 
-                async for event in self._stream_once(
-                    model=model,
-                    user_input=active_input,
-                    system_instruction=system_instruction,
-                    tools=tools,
-                    previous_interaction_id=active_prev_id,
-                    thinking_level=effective_thinking,
-                ):
-                    if event.kind == "error":
-                        err_base, _, err_arg = event.text.partition(":")
-                        fallback_reasons = {
-                            "assistant_rate_limited",
-                            "assistant_retryable_model_error",
-                            "assistant_retryable_timeout",
-                        }
-                        if err_base in fallback_reasons:
-                            last_fallback_reason = err_base
-                            if err_base == "assistant_rate_limited":
-                                parsed_wait: float | None = None
-                                if err_arg:
-                                    try:
-                                        parsed_wait = float(err_arg)
-                                    except ValueError:
-                                        parsed_wait = None
-                                wait_s = (
-                                    parsed_wait
-                                    if parsed_wait is not None and parsed_wait > 0
-                                    else float(settings.gemini_rate_limit_cooldown)
-                                )
-                                rate_limited_waits.append(wait_s)
-                                mapped_error = f"assistant_rate_limited:{max(1, math.ceil(wait_s))}"
-                            elif err_base == "assistant_retryable_timeout":
-                                mapped_error = "assistant_unreachable"
-                            else:
-                                mapped_error = "assistant_error"
-                            last_error = Event(
-                                kind="error",
-                                text=mapped_error,
-                            )
-                            if not emitted and position + 1 < len(candidate_models):
-                                should_fallback = True
+                while True:
+                    retry_same_model = False
+                    async for event in self._stream_once(
+                        model=model,
+                        user_input=active_input,
+                        system_instruction=system_instruction,
+                        tools=tools,
+                        previous_interaction_id=active_prev_id,
+                        thinking_level=effective_thinking,
+                    ):
+                        if event.kind == "error":
+                            err_base, _, err_arg = event.text.partition(":")
+                            fallback_reasons = {
+                                "assistant_rate_limited",
+                                "assistant_retryable_model_error",
+                                "assistant_retryable_timeout",
+                                "assistant_retryable_transport",
+                            }
+                            if err_base in fallback_reasons:
+                                last_fallback_reason = err_base
                                 if err_base == "assistant_rate_limited":
-                                    backoff = _compute_backoff_delay(
-                                        rate_limit_attempt,
-                                        retry_after=None,
+                                    parsed_wait: float | None = None
+                                    if err_arg:
+                                        try:
+                                            parsed_wait = float(err_arg)
+                                        except ValueError:
+                                            parsed_wait = None
+                                    wait_s = (
+                                        parsed_wait
+                                        if parsed_wait is not None and parsed_wait > 0
+                                        else float(settings.gemini_rate_limit_cooldown)
                                     )
-                                    rate_limit_attempt += 1
-                                    if backoff > 0:
+                                    rate_limited_waits.append(wait_s)
+                                    if (
+                                        has_custom_functions
+                                        and self.is_google_search_enabled(model)
+                                        and model not in rate_limited_with_search
+                                    ):
+                                        rate_limited_with_search.append(model)
+                                    mapped_error = f"assistant_rate_limited:{max(1, math.ceil(wait_s))}"
+                                elif err_base in {
+                                    "assistant_retryable_timeout",
+                                    "assistant_retryable_transport",
+                                }:
+                                    mapped_error = "assistant_unreachable"
+                                else:
+                                    mapped_error = "assistant_error"
+                                last_error = Event(
+                                    kind="error",
+                                    text=mapped_error,
+                                )
+                                if (
+                                    err_base == "assistant_retryable_transport"
+                                    and not emitted
+                                    and transport_attempt < TRANSPORT_SAME_MODEL_RETRIES
+                                ):
+                                    transport_attempt += 1
+                                    retry_same_model = True
+                                    log.warning(
+                                        "Gemini transport error on %s (attempt %d/%d); retrying same model",
+                                        model,
+                                        transport_attempt,
+                                        TRANSPORT_SAME_MODEL_RETRIES,
+                                    )
+                                    if TRANSPORT_RETRY_BACKOFF_S > 0:
+                                        await asyncio.sleep(TRANSPORT_RETRY_BACKOFF_S)
+                                    break
+                                if not emitted and position + 1 < len(candidate_models):
+                                    should_fallback = True
+                                    if err_base == "assistant_rate_limited":
+                                        backoff = _compute_backoff_delay(
+                                            rate_limit_attempt,
+                                            retry_after=None,
+                                        )
+                                        rate_limit_attempt += 1
+                                        if backoff > 0:
+                                            log.warning(
+                                                "Gemini model %s rate-limited; backing off %.2fs before falling back to %s",
+                                                model,
+                                                backoff,
+                                                candidate_models[position + 1],
+                                            )
+                                            await asyncio.sleep(backoff)
+                                    else:
                                         log.warning(
-                                            "Gemini model %s rate-limited; backing off %.2fs before falling back to %s",
+                                            "Gemini model %s failed (%s); falling back to %s",
                                             model,
-                                            backoff,
+                                            err_base,
                                             candidate_models[position + 1],
                                         )
-                                        await asyncio.sleep(backoff)
-                                else:
-                                    log.warning(
-                                        "Gemini model %s failed (%s); falling back to %s",
-                                        model,
-                                        err_base,
-                                        candidate_models[position + 1],
-                                    )
-                                break
-                            # 429 uses its own per-model cooldown and must not trip the circuit breaker.
-                            if err_base != "assistant_rate_limited":
+                                    break
+                                # 429 uses its own per-model cooldown and must not trip the circuit breaker.
+                                if err_base == "assistant_rate_limited":
+                                    break
                                 breaker.record_failure()
-                            yield last_error
+                                yield last_error
+                                return
+
+                            yield event
                             return
 
+                        emitted = emitted or event.kind == "text"
                         yield event
-                        return
+                        if event.kind == "complete":
+                            return
 
-                    emitted = emitted or event.kind == "text"
-                    yield event
-                    if event.kind == "complete":
-                        return
+                    if not retry_same_model:
+                        break
 
                 if not should_fallback:
                     break
 
             if last_fallback_reason == "assistant_rate_limited":
+                # Google's Interactions API returns a generic HTTP 429 ("You exceeded your
+                # current quota...") when google_search grounding has zero quota, even when
+                # the underlying model itself is healthy. If every attempted model hit 429
+                # while google_search was attached, probe once without google_search before
+                # failing the turn.
+                if rate_limited_with_search:
+                    probe_model = rate_limited_with_search[0]
+                    probe_prev_id = (
+                        previous_interaction_id
+                        if previous_interaction_id and probe_model == owner_model
+                        else None
+                    )
+                    probe_input = user_input
+                    if (
+                        previous_interaction_id
+                        and probe_prev_id is None
+                        and fallback_input is not None
+                    ):
+                        probe_input = fallback_input
+                    log.warning(
+                        "All Gemini models returned HTTP 429 with google_search attached; probing %s without google_search",
+                        probe_model,
+                    )
+                    probe_emitted = False
+                    async for event in self._stream_once(
+                        model=probe_model,
+                        user_input=probe_input,
+                        system_instruction=system_instruction,
+                        tools=tools,
+                        previous_interaction_id=probe_prev_id,
+                        thinking_level=effective_thinking,
+                        allow_google_search=False,
+                    ):
+                        if event.kind == "error":
+                            if probe_emitted:
+                                yield event
+                                return
+                            break
+                        if event.kind == "text":
+                            probe_emitted = True
+                        if event.kind == "complete":
+                            for m in rate_limited_with_search:
+                                self._mark_google_search_incompatible(m)
+                                with self._rate_limit_lock:
+                                    self._rate_limit_until.pop(m, None)
+                            log.warning(
+                                "Gemini probe without google_search succeeded on %s; cached google_search incompatibility for %s",
+                                probe_model,
+                                rate_limited_with_search,
+                            )
+                            yield event
+                            return
+                        yield event
+
                 wait_s = min(rate_limited_waits) if rate_limited_waits else float(settings.gemini_rate_limit_cooldown)
                 yield Event(
                     kind="error",
@@ -899,6 +1224,7 @@ class GeminiClient:
             if last_fallback_reason in {
                 "assistant_retryable_model_error",
                 "assistant_retryable_timeout",
+                "assistant_retryable_transport",
             }:
                 breaker.record_failure()
             yield last_error or Event(kind="error", text="assistant_error")
@@ -915,13 +1241,16 @@ class GeminiClient:
         tools: list[dict] | None = None,
         previous_interaction_id: str | None = None,
         thinking_level: str = "low",
+        allow_google_search: bool = True,
     ) -> AsyncIterator[Event]:
         """One interaction against one specific model."""
         has_custom_functions = bool(
             tools and any(isinstance(t, dict) and t.get("type") == "function" for t in tools)
         )
         should_combine_search = bool(
-            has_custom_functions and self.is_google_search_enabled(model)
+            allow_google_search
+            and has_custom_functions
+            and self.is_google_search_enabled(model)
         )
         search_attempts = (True, False) if should_combine_search else (False,)
         deferred_search_incompat = False
@@ -1279,9 +1608,8 @@ class GeminiClient:
                 interactions_errors.APIConnectionError,
                 httpx.TransportError,
             ) as exc:
-                breaker.record_failure()
-                log.error("Gemini unreachable: %s", exc)
-                yield Event(kind="error", text="assistant_unreachable")
+                log.error("Gemini transport error (%s): %s", model, exc)
+                yield Event(kind="error", text="assistant_retryable_transport")
                 return
 
             except Exception:  # a chat must never 500

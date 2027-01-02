@@ -13,12 +13,13 @@ import i18n from "i18next";
 
 import { subscribeApiTransport } from "../api";
 import { useModalDialog } from "../hooks/useModalDialog";
+import { attemptChunkRecoveryReload, isChunkLoadError } from "../utils/chunkRecovery";
 import { AlertIcon, Spinner } from "./Icons";
 import { SilentToastAnnouncer } from "./SilentToastAnnouncer";
 import type { ToastData } from "./Toast";
 
 export { retryableLazy, type RetryableLazyComponent } from "../utils/retryableLazy";
-export { SilentToastAnnouncer };
+export { attemptChunkRecoveryReload, isChunkLoadError, SilentToastAnnouncer };
 
 const FALLBACK_COPY = {
   el: {
@@ -116,7 +117,13 @@ function ChunkErrorOverlayDialog({
   if (typeof document === "undefined") return null;
 
   return createPortal(
-    <div className="pointer-events-none fixed inset-x-0 bottom-0 z-[75] flex justify-center px-4 pb-[calc(max(var(--tabbar-space),var(--safe-bottom))_+_16px)] pt-4">
+    <div className="fixed inset-0 z-[75] flex items-end justify-center px-4 pb-[calc(max(var(--tabbar-space),var(--safe-bottom))_+_16px)] pt-4">
+      {/* #root is inert behind this card, so dim it rather than leave it looking usable. */}
+      <div
+        aria-hidden="true"
+        className="absolute inset-0 animate-fade-in bg-black/55"
+        onClick={onDismiss}
+      />
       <div
         ref={panelRef}
         role="alertdialog"
@@ -124,7 +131,7 @@ function ChunkErrorOverlayDialog({
         aria-labelledby={titleId}
         aria-describedby={descId}
         tabIndex={-1}
-        className="material-thick pointer-events-auto w-full max-w-md rounded-card p-4 shadow-[0_16px_40px_-12px_rgb(0_0_0/0.75)] ring-1 ring-inset ring-white/[0.1] outline-none"
+        className="material-thick relative w-full max-w-md rounded-card p-4 shadow-[0_16px_40px_-12px_rgb(0_0_0/0.75)] ring-1 ring-inset ring-white/[0.1] outline-none"
       >
         <div className="flex items-start gap-3">
           <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-warning/[0.12] text-warning">
@@ -180,6 +187,7 @@ export class ChunkErrorBoundary extends Component<
 > {
   state: ChunkErrorBoundaryState = { hasError: false, retryKey: 0 };
   private unsubscribeTransport: (() => void) | null = null;
+  private lastErrorIsChunk = false;
 
   static getDerivedStateFromError(): Partial<ChunkErrorBoundaryState> {
     return { hasError: true };
@@ -203,6 +211,10 @@ export class ChunkErrorBoundary extends Component<
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error("Lazy chunk error caught by ChunkErrorBoundary:", error, info);
+    this.lastErrorIsChunk = isChunkLoadError(error);
+    if (this.lastErrorIsChunk) {
+      attemptChunkRecoveryReload(false);
+    }
   }
 
   componentDidUpdate(
@@ -223,6 +235,11 @@ export class ChunkErrorBoundary extends Component<
   }
 
   private handleRetry = () => {
+    if (this.lastErrorIsChunk && this.state.retryKey >= 1) {
+      if (attemptChunkRecoveryReload(true)) {
+        return;
+      }
+    }
     this.props.onRetry?.();
     this.setState((s) => ({ hasError: false, retryKey: s.retryKey + 1 }));
   };

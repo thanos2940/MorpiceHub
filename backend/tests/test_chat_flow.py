@@ -1457,6 +1457,7 @@ def test_failed_stream_writes_no_conversation_message_or_rate_limit_event(
     from app.models import Conversation, Message, RateLimitEvent
 
     monkeypatch.setattr(settings, "rate_limit_messages_per_hour", 10)
+    monkeypatch.setattr(settings, "gemini_enable_google_search", False)
     monkeypatch.setattr(settings, "gemini_rate_limit_backoff_base", 0.0)
     monkeypatch.setattr(settings, "gemini_rate_limit_cooldown", 12.0)
     monkeypatch.setattr(gemini, "models", ["gemini-primary", "gemini-fallback"])
@@ -1502,6 +1503,7 @@ def test_retry_failed_first_turn_and_followup_turn_produce_single_rows(
     from app.models import Conversation, Message, MessageRole, RateLimitEvent
 
     monkeypatch.setattr(settings, "rate_limit_messages_per_hour", 10)
+    monkeypatch.setattr(settings, "gemini_enable_google_search", False)
     monkeypatch.setattr(gemini, "models", ["gemini-primary"])
     monkeypatch.setattr(breaker, "threshold", 5)
     breaker.reset()
@@ -2053,6 +2055,151 @@ def test_arr_and_downloads_share_stuck_tracker_identity_key():
 
     assert arr_key == dl_key == f"show:{_norm_key(record['title'])}"
     assert queue_record_identity(record, "show", torrent={"hash": "AbCd1234"}) == "abcd1234"
+
+
+@pytest.mark.asyncio
+async def test_prepare_download_media_propagates_sonarr_outage_instead_of_not_found(
+    viewer, db, monkeypatch
+):
+    """When media_type is omitted and Radarr returns [] while Sonarr fails, propagate Sonarr outage."""
+    from app.agent import handlers
+    from app.agent.handlers import ToolContext
+    from app.integrations.arr import radarr, sonarr
+    from app.integrations.base import IntegrationError
+
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "rk")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "sk")
+
+    async def empty_radarr(_title):
+        return []
+
+    async def failing_sonarr(_title):
+        raise IntegrationError("sonarr", "Sonarr connection refused")
+
+    monkeypatch.setattr(radarr, "lookup", empty_radarr)
+    monkeypatch.setattr(sonarr, "lookup", failing_sonarr)
+
+    viewer.locale = "en"
+    res = await handlers.prepare_download_media(
+        ToolContext(user=viewer, session=db), title="Severance"
+    )
+    assert res["ok"] is False
+    assert res["service"] == "sonarr"
+    assert res["retryable"] is True
+    assert "Not found" not in (res.get("message") or "")
+    assert "Sonarr" not in (res.get("message") or "")
+
+
+@pytest.mark.asyncio
+async def test_get_download_status_exposes_partial_maintenance_and_localizes_labels(
+    viewer, db, monkeypatch
+):
+    """Partial maintenance in get_download_status exposes structured keys and hides raw service names."""
+    from app.agent import handlers
+    from app.agent.handlers import ToolContext
+    from app.integrations.arr import radarr, sonarr
+    from app.integrations.qbittorrent import qbittorrent
+
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "rk")
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "sk")
+    monkeypatch.setattr(qbittorrent, "base_url", "http://qb.test:8080")
+    monkeypatch.setattr(qbittorrent, "username", "admin")
+    monkeypatch.setattr(qbittorrent, "password", "pass")
+
+    async def fake_telemetry(_user):
+        return {
+            "available": True,
+            "downloads": [],
+            "reason": "Radarr is in maintenance mode",
+            "total_download_speed_human": "0 B/s",
+        }
+
+    monkeypatch.setattr(
+        "app.integrations.downloads.get_filtered_download_telemetry", fake_telemetry
+    )
+
+    viewer.locale = "el"
+    res = await handlers.get_download_status(ToolContext(user=viewer, session=db))
+    assert res["maintenance"] is True
+    assert res["maintenance_services"] == ["radarr"]
+    assert res.get("maintenance_note")
+    assert "radarr" not in (res.get("note") or "").lower()
+    assert "radarr" not in (res.get("maintenance_note") or "").lower()
+
+
+def test_chat_structured_http_errors_and_retry_after_header(
+    as_viewer, viewer, db, monkeypatch
+):
+    """Chat router returns structured error_codes, Retry-After on 429, and rejects oversized base64 before decode."""
+    from app.agent.loop import record_usage
+    from app.config import settings
+    from app.routers import chat as chat_router
+
+    # 1. Empty message -> structured empty_message
+    r_empty = as_viewer.post("/api/chat/stream", json={"message": "   "})
+    assert r_empty.status_code == 400
+    assert r_empty.json()["error_code"] == "empty_message"
+
+    # 2. Unsupported image mime -> structured unsupported_image_type
+    r_mime = as_viewer.post(
+        "/api/chat/stream",
+        json={"message": "hi", "image_base64": "AAAA", "image_mime_type": "image/gif"},
+    )
+    assert r_mime.status_code == 400
+    assert r_mime.json()["error_code"] == "unsupported_image_type"
+
+    # 3. Oversized base64 string -> rejected by length bound before b64decode
+    decode_called = False
+    orig_decode = chat_router.base64.b64decode
+
+    def _spy_decode(*args, **kwargs):
+        nonlocal decode_called
+        if args and isinstance(args[0], (str, bytes)) and len(args[0]) > 1000:
+            decode_called = True
+        return orig_decode(*args, **kwargs)
+
+    monkeypatch.setattr(chat_router.base64, "b64decode", _spy_decode)
+    huge_b64 = "A" * (chat_router.MAX_IMAGE_BASE64_CHARS + 10)
+    r_big = as_viewer.post(
+        "/api/chat/stream",
+        json={"message": "hi", "image_base64": huge_b64, "image_mime_type": "image/png"},
+    )
+    assert r_big.status_code == 400
+    assert r_big.json()["error_code"] == "image_too_large"
+    assert decode_called is False
+    monkeypatch.setattr(chat_router.base64, "b64decode", orig_decode)
+
+    # 4. Missing conversation -> structured conversation_not_found
+    r_missing = as_viewer.get("/api/chat/conversations/999999")
+    assert r_missing.status_code == 404
+    assert r_missing.json()["error_code"] == "conversation_not_found"
+
+    # 5. Rate limit 429 includes Retry-After >= 1 header
+    monkeypatch.setattr(settings, "rate_limit_messages_per_hour", 1)
+    record_usage(db, viewer)
+    r_429 = as_viewer.post("/api/chat/stream", json={"message": "blocked"})
+    assert r_429.status_code == 429
+    assert int(r_429.headers["Retry-After"]) >= 1
+    assert r_429.json()["detail"]["code"] == "rate_limited"
+
+
+def test_chat_stream_zero_cooldown_breaker_omits_zero_suffix(as_viewer, monkeypatch):
+    """When breaker is open with 0s remaining, stream emits assistant_unavailable (not :0)."""
+    from app.agent.gemini import breaker, gemini
+
+    monkeypatch.setattr(gemini, "api_key", "test-key")
+    monkeypatch.setattr(type(breaker), "is_open", property(lambda self: True))
+    monkeypatch.setattr(breaker, "retry_after", lambda: 0)
+
+    resp = as_viewer.post("/api/chat/stream", json={"message": "hello"})
+    assert resp.status_code == 200
+    events = parse_sse(resp.text)
+    assert events == [{"type": "error", "code": "assistant_unavailable"}]
+
 
 
 

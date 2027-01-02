@@ -1195,5 +1195,187 @@ async def test_dispatch_arr_auto_search_unified_pre_dispatch_guardrails(
     assert audit.external_id == ("777" if resolved_type == "movie" else "888")
 
 
+def test_endpoint_auto_search_monitor_put_failure_sanitizes_for_non_admin_and_preserves_for_admin(
+    client: TestClient, viewer: User, owner: User, db: Session, monkeypatch
+):
+    """POST /api/requests/auto-search forwards warning_code to all users, omits raw warning/diagnostic and raw exception message for non-admins, and keeps diagnostics for admins."""
+    monkeypatch.setattr(radarr, "base_url", "http://radarr.test:7878")
+    monkeypatch.setattr(radarr, "api_key", "test-key")
+    db.add(
+        RequestAudit(
+            user_id=viewer.id,
+            title="Inception",
+            media_type="movie",
+            year=2010,
+            backend="radarr",
+            external_id="27205",
+            result="submitted",
+        )
+    )
+    db.commit()
+
+    def _mock_radarr_monitor_put_failure(mock):
+        mock.get("/api/v3/movie", params={"tmdbId": "27205"}).respond(
+            200,
+            json=[
+                {
+                    "id": 55,
+                    "title": "Inception",
+                    "year": 2010,
+                    "tmdbId": 27205,
+                    "monitored": False,
+                    "hasFile": False,
+                    "tags": [],
+                }
+            ],
+        )
+        mock.get("/api/v3/tag").respond(200, json=[])
+        mock.put("/api/v3/movie/55").respond(400, json={"message": "Bad monitor payload /internal/radarr/db"})
+        mock.post("/api/v3/command").respond(201, json={"id": 999, "name": "MoviesSearch"})
+
+    # 1. Standard (non-admin) user: receives warning_code, no warning/diagnostic, and sanitized message
+    client.cookies.set(COOKIE_NAME, issue_session(viewer.id))
+    radarr.get_by_external_id.cache_clear()
+    radarr.lookup.cache_clear()
+    radarr.get_tags.cache_clear()
+    with respx.mock(base_url="http://radarr.test:7878") as mock:
+        _mock_radarr_monitor_put_failure(mock)
+        viewer_resp = client.post(
+            "/api/requests/auto-search",
+            json={"title": "Inception", "media_type": "movie", "year": 2010, "tmdb_id": 27205},
+        )
+
+    assert viewer_resp.status_code == 200
+    viewer_data = viewer_resp.json()
+    assert viewer_data["ok"] is True
+    assert viewer_data["monitored"] is False
+    assert viewer_data["warning_code"] == "monitored_state_update_failed"
+    assert "warning" not in viewer_data
+    assert "diagnostic" not in viewer_data
+    assert "Bad monitor payload" not in viewer_data["message"]
+    assert "/internal/radarr/db" not in viewer_data["message"]
+    assert "400" not in viewer_data["message"]
+    assert "Failed to update monitored state" not in viewer_data["message"]
+
+    # 2. Admin user: receives warning_code plus raw warning and diagnostic for troubleshooting
+    client.cookies.set(COOKIE_NAME, issue_session(owner.id))
+    radarr.get_by_external_id.cache_clear()
+    radarr.lookup.cache_clear()
+    radarr.get_tags.cache_clear()
+    with respx.mock(base_url="http://radarr.test:7878") as mock:
+        _mock_radarr_monitor_put_failure(mock)
+        admin_resp = client.post(
+            "/api/requests/auto-search",
+            json={"title": "Inception", "media_type": "movie", "year": 2010, "tmdb_id": 27205},
+        )
+
+    assert admin_resp.status_code == 200
+    admin_data = admin_resp.json()
+    assert admin_data["ok"] is True
+    assert admin_data["monitored"] is False
+    assert admin_data["warning_code"] == "monitored_state_update_failed"
+    assert admin_data["warning"].startswith("Failed to update monitored state:")
+    assert admin_data["diagnostic"]
+    assert "400" in admin_data["diagnostic"]
+
+
+def test_endpoint_auto_search_sonarr_episode_monitor_put_failure_sanitizes_for_non_admin(
+    client: TestClient, viewer: User, owner: User, monkeypatch
+):
+    """Sonarr episode monitor PUT failure via POST /api/requests/auto-search follows the same admin-only diagnostic boundary."""
+    monkeypatch.setattr(sonarr, "base_url", "http://sonarr.test:8989")
+    monkeypatch.setattr(sonarr, "api_key", "test-key")
+
+    def _mock_sonarr_episode_put_failure(mock):
+        mock.get("/api/v3/series", params={"tvdbId": "371980"}).respond(
+            200,
+            json=[
+                {
+                    "id": 88,
+                    "title": "Severance",
+                    "year": 2022,
+                    "tvdbId": 371980,
+                    "monitored": True,
+                    "seasons": [{"seasonNumber": 2, "monitored": True}],
+                    "tags": [],
+                }
+            ],
+        )
+        mock.get("/api/v3/tag").respond(200, json=[])
+        mock.get("/api/v3/episode", params={"seriesId": "88", "seasonNumber": "2"}).respond(
+            200,
+            json=[
+                {
+                    "id": 8801,
+                    "seriesId": 88,
+                    "seasonNumber": 2,
+                    "episodeNumber": 3,
+                    "monitored": False,
+                    "hasFile": False,
+                }
+            ],
+        )
+        mock.put("/api/v3/episode/8801").respond(422, json={"message": "Episode monitor locked"})
+        mock.post("/api/v3/command").respond(201, json={"id": 1001, "name": "EpisodeSearch"})
+
+    # Non-admin
+    client.cookies.set(COOKIE_NAME, issue_session(viewer.id))
+    sonarr.get_by_external_id.cache_clear()
+    sonarr.lookup.cache_clear()
+    sonarr.get_tags.cache_clear()
+    with respx.mock(base_url="http://sonarr.test:8989") as mock:
+        _mock_sonarr_episode_put_failure(mock)
+        viewer_resp = client.post(
+            "/api/requests/auto-search",
+            json={
+                "title": "Severance",
+                "media_type": "show",
+                "year": 2022,
+                "tvdb_id": 371980,
+                "season": 2,
+                "episode": 3,
+            },
+        )
+
+    assert viewer_resp.status_code == 200
+    viewer_data = viewer_resp.json()
+    assert viewer_data["ok"] is True
+    assert viewer_data["monitored"] is False
+    assert viewer_data["warning_code"] == "monitored_state_update_failed"
+    assert "warning" not in viewer_data
+    assert "diagnostic" not in viewer_data
+    assert "Episode monitor locked" not in viewer_data["message"]
+    assert "422" not in viewer_data["message"]
+
+    # Admin
+    client.cookies.set(COOKIE_NAME, issue_session(owner.id))
+    sonarr.get_by_external_id.cache_clear()
+    sonarr.lookup.cache_clear()
+    sonarr.get_tags.cache_clear()
+    with respx.mock(base_url="http://sonarr.test:8989") as mock:
+        _mock_sonarr_episode_put_failure(mock)
+        admin_resp = client.post(
+            "/api/requests/auto-search",
+            json={
+                "title": "Severance",
+                "media_type": "show",
+                "year": 2022,
+                "tvdb_id": 371980,
+                "season": 2,
+                "episode": 3,
+            },
+        )
+
+    assert admin_resp.status_code == 200
+    admin_data = admin_resp.json()
+    assert admin_data["ok"] is True
+    assert admin_data["monitored"] is False
+    assert admin_data["warning_code"] == "monitored_state_update_failed"
+    assert admin_data["warning"].startswith("Failed to update monitored state:")
+    assert admin_data["diagnostic"]
+    assert "422" in admin_data["diagnostic"]
+
+
+
 
 
