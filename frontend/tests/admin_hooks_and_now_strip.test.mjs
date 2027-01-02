@@ -390,6 +390,19 @@ describe("StreamsTab health hero", () => {
     assert.doesNotMatch(await render({ sessionsData: null }), /role="alert"/);
     assert.match(await render({ sessionsData: null, offline: true }), /role="alert"/);
   });
+
+  it("tolerates partial or missing arr_health, sessions, and session.diagnosis fields", async () => {
+    const html = await render({
+      overview: { services: { plex: { configured: true, reachable: true } }, arr_health: {} },
+      sessionsData: {
+        available: true,
+        sessions: [{ session_key: "s1", user: "nikos", title: "Dune", progress_percent: 42 }],
+        server_load: load0,
+      },
+    });
+    assert.ok(html.includes("Dune"));
+    assert.ok(html.includes("nikos"));
+  });
 });
 
 describe("Admin offline guards and tokens", () => {
