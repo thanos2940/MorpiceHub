@@ -201,95 +201,82 @@ export function MobileRequestsAlertStrip({
 
   if (!hasStuck && !hasQuota) return null;
 
-  // Stuck downloads always take priority on mobile because they need an owner report.
+  // Stuck downloads take priority on mobile, collapsed into a calm ~54px bar
+  // so request cards remain visible above the fold.
   if (hasStuck) {
     const quotaTitle = quota?.any_exceeded
       ? t("requests.quotaBannerTitle")
       : t("requests.quotaMeterTitle");
     const quotaCompact = quota ? formatQuotaCompactSummary(quota, t) : null;
-    const disclosureLabel = t("requests.mobileAlert.secondaryNotice", {
-      count: 1,
-      summary: quotaTitle,
-    });
+    const disclosureLabel = hasQuota
+      ? t("requests.mobileAlert.secondaryNotice", {
+          count: 1,
+          summary: quotaTitle,
+        })
+      : null;
 
     return (
       <section
         aria-label={t("requests.mobileAlert.regionLabel")}
-        className="mb-4 overflow-hidden rounded-card bg-surface ring-1 ring-inset ring-warning/25 animate-fade-down sm:hidden"
+        className="mb-3 overflow-hidden rounded-[18px] bg-surface ring-1 ring-inset ring-warning/20 animate-fade-down sm:hidden"
       >
-        <div className="space-y-3 p-3.5">
-          <div className="flex items-start gap-3">
-            <span className="icon-tile tile-amber">
-              <AlertIcon className="h-[18px] w-[18px] [stroke-width:2]" />
+        <button
+          type="button"
+          aria-expanded={expanded}
+          aria-controls={panelId}
+          onClick={() => setExpanded((v) => !v)}
+          className="row-press flex min-h-[44px] w-full items-center justify-between gap-2.5 px-3.5 py-2.5 text-left focus-visible:outline-offset-[-2px]"
+        >
+          <span className="flex min-w-0 flex-1 items-start gap-2.5">
+            <span
+              aria-hidden="true"
+              className="mt-[0.42em] h-2 w-2 shrink-0 rounded-full bg-warning"
+            />
+            <span className="min-w-0 flex-1">
+              <h2 className="whitespace-normal break-words text-subhead font-semibold leading-snug text-label">
+                {t("status.stuck.bannerTitle", { count: stuckCount })}
+              </h2>
+              {hasQuota && quotaCompact && (
+                <span className="mt-0.5 block whitespace-normal break-words text-caption leading-snug text-label-2 tabular-nums">
+                  {quotaCompact}
+                </span>
+              )}
             </span>
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center justify-between gap-1.5">
-                <h2 className="text-subhead font-semibold leading-snug text-label">
-                  {t("status.stuck.bannerTitle", { count: stuckCount })}
-                </h2>
-                <StuckBadge className="shrink-0" />
-              </div>
-              <p
-                className={`mt-0.5 text-footnote leading-snug text-label-2 ${
-                  !expanded && hasQuota ? "line-clamp-2" : ""
-                }`}
-              >
+          </span>
+          <span className="flex shrink-0 items-center gap-1.5">
+            <StuckBadge className="shrink-0" />
+            <ChevronDown
+              className={`h-4 w-4 text-label-3 transition-transform duration-300 ease-spring ${
+                expanded ? "rotate-180" : ""
+              }`}
+            />
+          </span>
+        </button>
+
+        <div
+          id={panelId}
+          aria-hidden={!expanded}
+          className={`grid transition-[grid-template-rows,opacity] duration-300 ease-spring ${
+            expanded ? "grid-rows-[1fr] opacity-100" : "invisible grid-rows-[0fr] opacity-0"
+          }`}
+        >
+          <div className="overflow-hidden">
+            <div className="space-y-3 border-t border-sep px-3.5 pb-3.5 pt-3">
+              <p className="text-footnote leading-snug text-label-2">
                 {t("status.stuck.bannerBlurb", { owner })}
               </p>
-            </div>
-          </div>
-          <ContactOwnerAction summary={stuckSummary} offline={offline} />
-        </div>
-
-        {hasQuota && (
-          <div className="border-t border-sep">
-            <button
-              type="button"
-              aria-expanded={expanded}
-              aria-controls={panelId}
-              onClick={() => setExpanded((v) => !v)}
-              className="row-press flex min-h-[44px] w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left focus-visible:outline-offset-[-2px]"
-            >
-              <span className="flex min-w-0 flex-1 items-start gap-2">
-                <span
-                  aria-hidden="true"
-                  className={`mt-[0.45em] h-1.5 w-1.5 shrink-0 rounded-full ${
-                    quota?.any_exceeded ? "bg-warning" : "bg-accent"
-                  }`}
-                />
-                <span className="min-w-0 flex-1">
-                  <span className="block whitespace-normal break-words text-caption font-medium leading-snug text-label">
-                    {disclosureLabel}
-                  </span>
-                  {quotaCompact && (
-                    <span className="mt-0.5 block text-caption leading-snug text-label-2 tabular-nums">
-                      {quotaCompact}
-                    </span>
+              <ContactOwnerAction summary={stuckSummary} offline={offline} tone="tinted" />
+              {hasQuota && quota && (
+                <div className="space-y-2.5 border-t border-sep pt-3">
+                  {disclosureLabel && (
+                    <p className="text-caption font-medium text-label-2">{disclosureLabel}</p>
                   )}
-                </span>
-              </span>
-              <ChevronDown
-                className={`h-4 w-4 shrink-0 text-label-3 transition-transform duration-300 ease-spring ${
-                  expanded ? "rotate-180" : ""
-                }`}
-              />
-            </button>
-
-            <div
-              id={panelId}
-              aria-hidden={!expanded}
-              className={`grid transition-[grid-template-rows,opacity] duration-300 ease-spring ${
-                expanded ? "grid-rows-[1fr] opacity-100" : "invisible grid-rows-[0fr] opacity-0"
-              }`}
-            >
-              <div className="overflow-hidden">
-                <div className="space-y-3 border-t border-sep px-3.5 pb-3.5 pt-3">
-                  {quota && <QuotaMeterDetails quota={quota} lang={lang} hideTitle />}
+                  <QuotaMeterDetails quota={quota} lang={lang} hideTitle />
                 </div>
-              </div>
+              )}
             </div>
           </div>
-        )}
+        </div>
       </section>
     );
   }
@@ -303,8 +290,8 @@ export function MobileRequestsAlertStrip({
   return (
     <section
       aria-label={quotaTitle}
-      className={`mb-4 overflow-hidden rounded-card bg-surface animate-fade-down sm:hidden ${
-        exceeded ? "ring-1 ring-inset ring-warning/25" : ""
+      className={`mb-3 overflow-hidden rounded-[18px] bg-surface animate-fade-down sm:hidden ${
+        exceeded ? "ring-1 ring-inset ring-warning/20" : "ring-1 ring-inset ring-white/[0.06]"
       }`}
     >
       <button
@@ -373,10 +360,10 @@ export function QuotaMeterBanner({
   return (
     <section
       aria-label={exceeded ? t("requests.quotaBannerTitle") : t("requests.quotaMeterTitle")}
-      className={`mb-4 rounded-card bg-surface animate-fade-down ${
+      className={`mb-3 rounded-[18px] bg-surface animate-fade-down ${
         exceeded
-          ? "p-4 ring-1 ring-inset ring-warning/25 sm:p-5"
-          : "px-4 py-3.5"
+          ? "p-4 ring-1 ring-inset ring-warning/20"
+          : "px-4 py-3 ring-1 ring-inset ring-white/[0.06]"
       }`}
     >
       <div className="flex items-start gap-3">

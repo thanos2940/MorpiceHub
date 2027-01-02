@@ -140,14 +140,14 @@ test("MobileAlertStripSkeleton is mobile-only (sm:hidden) and supports stuck and
     assert.ok(stuckHtml.includes('role="status"'));
     assert.ok(stuckHtml.includes(`aria-label="${loadingLabel}"`));
     assert.match(stuckHtml, /\bsm:hidden\b/, "MobileAlertStripSkeleton must be sm:hidden");
-    assert.match(stuckHtml, /ring-warning\/25/, "Stuck skeleton should include subtle amber ring");
-    assert.match(stuckHtml, /h-11 w-full rounded-full/, "Stuck skeleton should include compact action bar");
+    assert.match(stuckHtml, /ring-warning\/20/, "Stuck skeleton should include subtle amber ring");
+    assert.match(stuckHtml, /min-h-\[54px\]/, "Stuck skeleton should match compact collapsed bar height");
 
     const stuckQuotaHtml = await renderEl(
       React.createElement(MobileAlertStripSkeleton, { variant: "stuck-with-quota" }),
       lang,
     );
-    assert.match(stuckQuotaHtml, /border-t border-sep/, "stuck-with-quota should include disclosure row divider");
+    assert.match(stuckQuotaHtml, /min-h-\[64px\]/, "stuck-with-quota should match compact two-line bar height");
 
     const quotaHtml = await renderEl(
       React.createElement(MobileAlertStripSkeleton, { variant: "quota" }),

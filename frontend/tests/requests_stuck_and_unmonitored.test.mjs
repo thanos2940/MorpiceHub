@@ -103,13 +103,13 @@ test("hard-stuck card (needs_owner: true) renders owner escalation primary CTA a
   });
 
   const reportText = i18n.t("status.stuck.reportInApp", { owner: "Thanos" });
-  assert.match(html, /class="btn[^"]*\bbtn-filled\b[^"]*"/);
+  assert.match(html, /class="btn[^"]*\bbg-danger\/\[0\.12\][^"]*"/);
   assert.ok(html.includes(reportText), "Expected owner escalation primary CTA for needs_owner: true");
   assert.ok(!html.includes(i18n.t("requests.searchNow")), "Must not render Search Now when needs_owner is true");
   assert.ok(html.includes(i18n.t("common.moreActions")), "Expected More actions button");
 });
 
-test("soft-stuck card (needs_owner: false or undefined) promotes Search Now to filled primary CTA and omits owner escalation", async () => {
+test("soft-stuck card (needs_owner: false or undefined) promotes Search Now to tinted primary CTA and omits owner escalation", async () => {
   for (const needsOwnerVal of [false, undefined]) {
     const html = await renderCard({
       status: "stuck",
@@ -120,8 +120,8 @@ test("soft-stuck card (needs_owner: false or undefined) promotes Search Now to f
 
     assert.match(
       html,
-      /aria-label="Search Now — Dune: Part Two" class="btn[^"]*\bbtn-filled\b[^"]*"/,
-      `Expected promoted filled Search Now CTA for needs_owner=${String(needsOwnerVal)}`,
+      /aria-label="Search Now — Dune: Part Two" class="btn[^"]*\bbtn-tinted\b[^"]*"/,
+      `Expected promoted tinted Search Now CTA for needs_owner=${String(needsOwnerVal)}`,
     );
     assert.ok(html.includes(">Search Now<"), "Expected Search Now label");
     assert.ok(

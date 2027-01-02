@@ -148,10 +148,12 @@ function readDismissed(): boolean {
 export function NotifyPrompt({
   show,
   variant,
+  compact = false,
   fallbackFocusRef,
 }: {
   show: boolean;
   variant: "requests" | "subtitles";
+  compact?: boolean;
   fallbackFocusRef?: RefObject<HTMLElement | null>;
 }) {
   const { t } = useTranslation();
@@ -271,6 +273,43 @@ export function NotifyPrompt({
       setBusy(false);
     }
   };
+
+  if (compact && !showDenied) {
+    return (
+      <div
+        ref={cardRef}
+        className="mt-4 flex flex-wrap items-center justify-between gap-2.5 rounded-[16px] bg-surface px-3.5 py-2.5 ring-1 ring-inset ring-white/[0.06] animate-fade-up"
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+          <BellIcon className="h-4 w-4 shrink-0 text-accent-text [stroke-width:2]" />
+          <div className="min-w-0">
+            <p className="text-footnote font-medium text-label">{t("push.promptTitle")}</p>
+            {hasError && (
+              <p className="mt-0.5 flex items-center gap-1 text-caption font-medium text-danger-text">
+                <AlertIcon className="h-3.5 w-3.5 shrink-0" />
+                <span>{t("push.failed")}</span>
+              </p>
+            )}
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <button
+            ref={enableButtonRef}
+            type="button"
+            disabled={busy}
+            onClick={() => void handleEnable()}
+            className="btn btn-sm btn-tinted"
+          >
+            {busy && <Spinner className="h-4 w-4" />}
+            <span>{failedAttempt ? t("push.retry") : t("push.enable")}</span>
+          </button>
+          <button type="button" onClick={dismiss} className="btn btn-plain text-footnote text-label-2">
+            {t("push.later")}
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div
