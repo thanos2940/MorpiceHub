@@ -4,6 +4,7 @@ import { BrowserRouter } from "react-router-dom";
 
 import App from "./App";
 import { AuthProvider } from "./auth";
+import { attemptChunkRecoveryReload } from "./utils/chunkRecovery";
 import ErrorBoundary from "./components/ErrorBoundary";
 import { LiveAnnouncerProvider } from "./components/LiveAnnouncer";
 import { ToastProvider } from "./components/ToastProvider";
@@ -92,6 +93,12 @@ if (basename && window.location.pathname === basename) {
     `${basename}/${window.location.search}${window.location.hash}`,
   );
 }
+
+// Auto-recover once when a stale cached shell fails to preload a retired Vite chunk.
+window.addEventListener("vite:preloadError", (event) => {
+  event.preventDefault();
+  attemptChunkRecoveryReload(false);
+});
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
