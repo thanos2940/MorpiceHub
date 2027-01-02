@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from app.config import settings
 from app.integrations.base import (
     TTL_QUERY,
+    CircuitBreakerOpenError,
     IntegrationError,
     ServiceClient,
     ServiceMaintenanceError,
-    async_ttl_cache,
+    scoped_deadline,
 )
 from app.integrations.plex import plex
 from app.resilience import run_bounded_batch
@@ -35,15 +37,37 @@ class MaintainerrClient(ServiceClient):
 
     def __init__(self) -> None:
         super().__init__(settings.maintainerr_url)
+        self._leaving_soon_cache: tuple[float, list[dict[str, Any]]] | None = None
+
+        async def _get_leaving_soon(*, allow_plex_fallback: bool = False) -> list[dict[str, Any]]:
+            return await self._get_leaving_soon_impl(allow_plex_fallback=allow_plex_fallback)
+
+        _get_leaving_soon.cache_clear = self._clear_leaving_soon_cache  # type: ignore[attr-defined]
+        self.get_leaving_soon = _get_leaving_soon  # type: ignore[method-assign]
+
+    def _clear_leaving_soon_cache(self) -> None:
+        self._leaving_soon_cache = None
 
     async def healthcheck(self) -> Any:
         return await self.get("/api/app/status")
 
-    @async_ttl_cache(ttl=TTL_QUERY)
-    async def get_leaving_soon(self) -> list[dict[str, Any]]:
-        """Active Maintainerr items scheduled for automatic deletion, soonest first."""
+    async def _get_leaving_soon_impl(
+        self, *, allow_plex_fallback: bool = False
+    ) -> list[dict[str, Any]]:
+        """Active Maintainerr items scheduled for automatic deletion, soonest first.
+
+        When ``allow_plex_fallback=True``, Plex metadata enrichment is optional:
+        if Plex is in maintenance, its circuit breaker is open, or metadata calls
+        fail, Maintainerr items are still returned with fallback titles
+        (``Plex #<id>``) and the degraded result is NOT cached so recovery
+        immediately restores real titles.
+        """
         if not self.configured:
             return []
+
+        cached = self._leaving_soon_cache
+        if cached is not None and (time.monotonic() - cached[0]) < TTL_QUERY:
+            return [dict(item) for item in cached[1]]
 
         collections = await self.get("/api/collections")
         if not isinstance(collections, list):
@@ -97,82 +121,113 @@ class MaintainerrClient(ServiceClient):
                 )
 
         if not pending:
+            self._leaving_soon_cache = (time.monotonic(), [])
             return []
 
+        plex_degraded = False
         if plex.configured:
             unavailable_reason = getattr(plex, "unavailable_reason", None)
             reason = unavailable_reason() if callable(unavailable_reason) else None
             if reason == "maintenance":
-                log.debug("Maintainerr Plex metadata lookup skipped (maintenance mode)")
-                raise ServiceMaintenanceError(plex.name)
-            if reason == "circuit_breaker_open":
-                exc = plex._breaker_open_error(plex.breaker.retry_after())
-                log.debug(
-                    "Maintainerr Plex metadata lookup skipped (circuit breaker open): %s",
-                    exc,
-                )
-                raise exc
+                if not allow_plex_fallback:
+                    log.debug("Maintainerr Plex metadata lookup skipped (maintenance mode)")
+                    raise ServiceMaintenanceError(plex.name)
+                plex_degraded = True
+            elif reason == "circuit_breaker_open":
+                if not allow_plex_fallback:
+                    exc = plex._breaker_open_error(plex.breaker.retry_after())
+                    log.debug(
+                        "Maintainerr Plex metadata lookup skipped (circuit breaker open): %s",
+                        exc,
+                    )
+                    raise exc
+                plex_degraded = True
 
-            get_metadata_batch = getattr(plex, "get_metadata_batch", None)
-            if callable(get_metadata_batch):
-                metadata_by_key = await get_metadata_batch(
-                    [entry["media_server_id"] for entry in pending]
+            if plex_degraded:
+                log.debug(
+                    "Maintainerr Plex metadata enrichment skipped (%s); serving fallback titles",
+                    reason,
                 )
                 for entry in pending:
-                    meta = metadata_by_key.get(entry["media_server_id"])
-                    if isinstance(meta, dict):
-                        entry["title"] = meta.get("title") or f"Plex #{entry['media_server_id']}"
-                        entry["year"] = meta.get("year")
-                        entry["media_type"] = meta.get("media_type") or entry["media_type"]
-                    else:
-                        entry["title"] = f"Plex #{entry['media_server_id']}"
-                        entry["year"] = None
+                    entry["title"] = f"Plex #{entry['media_server_id']}"
+                    entry["year"] = None
+                    entry["plex_enrichment_degraded"] = True
             else:
-                async def _fetch_metadata(entry: dict[str, Any]) -> dict | None:
-                    return await plex.get_metadata(entry["media_server_id"])
+                get_metadata_batch = getattr(plex, "get_metadata_batch", None)
+                try:
+                    with scoped_deadline(8.0):
+                        if callable(get_metadata_batch):
+                            metadata_by_key = await get_metadata_batch(
+                                [entry["media_server_id"] for entry in pending]
+                            )
+                            for entry in pending:
+                                meta = metadata_by_key.get(entry["media_server_id"])
+                                if isinstance(meta, dict):
+                                    entry["title"] = meta.get("title") or f"Plex #{entry['media_server_id']}"
+                                    entry["year"] = meta.get("year")
+                                    entry["media_type"] = meta.get("media_type") or entry["media_type"]
+                                else:
+                                    entry["title"] = f"Plex #{entry['media_server_id']}"
+                                    entry["year"] = None
+                        else:
+                            async def _fetch_metadata(entry: dict[str, Any]) -> dict | None:
+                                return await plex.get_metadata(entry["media_server_id"])
 
-                outcome = await run_bounded_batch(
-                    pending,
-                    _fetch_metadata,
-                    concurrency=8,
-                )
-                if outcome.aborted and outcome.aborted_by is not None:
+                            outcome = await run_bounded_batch(
+                                pending,
+                                _fetch_metadata,
+                                concurrency=8,
+                            )
+                            if outcome.aborted and outcome.aborted_by is not None:
+                                if not allow_plex_fallback:
+                                    raise outcome.aborted_by
+                                plex_degraded = True
+                            elif not outcome.succeeded:
+                                first_integration_error = next(
+                                    (
+                                        item_outcome.error
+                                        for item_outcome in outcome.errors
+                                        if isinstance(item_outcome.error, IntegrationError)
+                                    ),
+                                    None,
+                                )
+                                if first_integration_error is not None:
+                                    if not allow_plex_fallback:
+                                        raise first_integration_error
+                                    plex_degraded = True
+
+                            for item_outcome in outcome.items:
+                                entry = item_outcome.item
+                                meta = item_outcome.value if item_outcome.ok else None
+                                if isinstance(meta, dict):
+                                    entry["title"] = meta.get("title") or f"Plex #{entry['media_server_id']}"
+                                    entry["year"] = meta.get("year")
+                                    entry["media_type"] = meta.get("media_type") or entry["media_type"]
+                                else:
+                                    entry["title"] = f"Plex #{entry['media_server_id']}"
+                                    entry["year"] = None
+                                    if plex_degraded:
+                                        entry["plex_enrichment_degraded"] = True
+                except (ServiceMaintenanceError, CircuitBreakerOpenError, IntegrationError) as exc:
+                    if not allow_plex_fallback:
+                        raise
+                    plex_degraded = True
                     log.debug(
-                        "Maintainerr Plex metadata lookup aborted after %d/%d item(s): %s",
-                        len(outcome.succeeded),
-                        len(pending),
-                        outcome.aborted_by,
+                        "Maintainerr Plex metadata enrichment failed (%s); serving fallback titles",
+                        exc,
                     )
-                    raise outcome.aborted_by
-
-                if not outcome.succeeded:
-                    first_integration_error = next(
-                        (
-                            item_outcome.error
-                            for item_outcome in outcome.errors
-                            if isinstance(item_outcome.error, IntegrationError)
-                        ),
-                        None,
-                    )
-                    if first_integration_error is not None:
-                        raise first_integration_error
-
-                for item_outcome in outcome.items:
-                    entry = item_outcome.item
-                    meta = item_outcome.value if item_outcome.ok else None
-                    if isinstance(meta, dict):
-                        entry["title"] = meta.get("title") or f"Plex #{entry['media_server_id']}"
-                        entry["year"] = meta.get("year")
-                        entry["media_type"] = meta.get("media_type") or entry["media_type"]
-                    else:
-                        entry["title"] = f"Plex #{entry['media_server_id']}"
-                        entry["year"] = None
+                    for entry in pending:
+                        entry.setdefault("title", f"Plex #{entry['media_server_id']}")
+                        entry.setdefault("year", None)
+                        entry["plex_enrichment_degraded"] = True
         else:
             for entry in pending:
                 entry["title"] = f"Plex #{entry['media_server_id']}"
                 entry["year"] = None
 
         pending.sort(key=lambda x: (x["days_left"], x.get("title") or ""))
+        if not plex_degraded:
+            self._leaving_soon_cache = (time.monotonic(), [dict(item) for item in pending])
         return pending
 
     async def rescue_item(self, media_server_id: str, collection_id: int) -> dict[str, Any]:

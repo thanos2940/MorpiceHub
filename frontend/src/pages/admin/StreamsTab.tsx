@@ -1,4 +1,4 @@
-import type { CSSProperties } from "react";
+import { useEffect, useRef, type CSSProperties } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate } from "react-router-dom";
 
@@ -12,6 +12,7 @@ import {
   InfoIcon,
   PlayIcon,
 } from "../../components/Icons";
+import { useLiveAnnouncer } from "../../components/LiveAnnouncer";
 import { ProgressBar } from "../../components/Motion";
 import { ServiceStatusNotice } from "../../components/ServiceStatusNotice";
 import {
@@ -20,10 +21,44 @@ import {
   resolveTelemetryState,
 } from "../../utils/statusMappers";
 
+function StreamsPendingSkeleton({ label }: { label: string }) {
+  return (
+    <div role="status" aria-label={label} className="space-y-4">
+      <div className="rounded-card bg-surface p-4 sm:p-5">
+        <div className="flex items-center gap-4">
+          <div className="skeleton h-12 w-12 shrink-0 rounded-[14px]" />
+          <div className="min-w-0 flex-1 space-y-2">
+            <div className="skeleton h-3.5 w-24" />
+            <div className="skeleton h-5 w-48 max-w-full" />
+          </div>
+        </div>
+        <div className="skeleton mt-3 h-4 w-5/6" />
+        <div className="mt-4 flex flex-wrap gap-2 border-t border-sep pt-3.5">
+          <div className="skeleton h-7 w-28 rounded-full" />
+          <div className="skeleton h-7 w-24 rounded-full" />
+          <div className="skeleton h-7 w-28 rounded-full" />
+        </div>
+      </div>
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+        {Array.from({ length: 4 }, (_, i) => (
+          <div key={i} className="rounded-card bg-surface p-4">
+            <div className="skeleton h-3.5 w-16" />
+            <div className="skeleton mt-2 h-7 w-14" />
+            <div className="skeleton mt-1.5 h-3 w-20" />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 export interface StreamsTabProps {
   overview: AdminOverview | null;
   sessionsData: AdminSessionsResponse | null;
   hasStreamsError: boolean;
+  /** Localized reason the last refresh failed, shown in the hero over last-known data. */
+  streamsErrorMessage?: string;
+  offline?: boolean;
   retrying: boolean;
   onRetry: () => void;
 }
@@ -32,25 +67,37 @@ export default function StreamsTab({
   overview,
   sessionsData,
   hasStreamsError,
+  streamsErrorMessage,
+  offline = false,
   retrying,
   onRetry,
 }: StreamsTabProps) {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const { announce } = useLiveAnnouncer();
 
   const serverLoad = sessionsData?.server_load ?? null;
   const streamsUnreachable = Boolean(hasStreamsError) && !sessionsData;
   const telemetryState = sessionsData?.maintenance
     ? "maintenance"
     : resolveTelemetryState(serverLoad, streamsUnreachable);
+  // A failed refresh over last-known data must not leave a green hero behind:
+  // the hero is the single place this tab reports that it cannot see the server.
+  const refreshFailed = Boolean(hasStreamsError) && Boolean(sessionsData);
+  const heroState =
+    offline && !sessionsData
+      ? "unreachable"
+      : refreshFailed && telemetryState !== "maintenance"
+        ? offline
+          ? "unreachable"
+          : "error"
+        : telemetryState;
   const isMaintenance = telemetryState === "maintenance";
   const heroIsAlert =
     !isMaintenance &&
-    (telemetryState === "unreachable" ||
-      telemetryState === "error" ||
-      telemetryState === "offline");
-  const isDegraded = !isMaintenance && telemetryState === "degraded";
-  const isUnconfigured = !isMaintenance && telemetryState === "unconfigured";
+    (heroState === "unreachable" || heroState === "error" || heroState === "offline");
+  const isDegraded = !isMaintenance && heroState === "degraded";
+  const isUnconfigured = !isMaintenance && heroState === "unconfigured";
   const tone = isMaintenance
     ? "amber"
     : heroIsAlert
@@ -79,49 +126,74 @@ export default function StreamsTab({
         ? "text-warning"
         : "text-positive";
   const heroPillLabel =
-    telemetryState === "unreachable"
+    heroState === "unreachable"
       ? t("status.pillUnreachable")
       : isMaintenance
         ? t("status.pillMaintenance")
-        : telemetryState === "unconfigured"
+        : heroState === "unconfigured"
           ? t("status.telemetryUnconfiguredPill")
-          : telemetryState === "error"
+          : heroState === "error"
             ? t("status.telemetryErrorPill")
-            : telemetryState === "offline"
+            : heroState === "offline"
               ? t("status.pillOffline")
               : isDegraded
                 ? t("status.pillBusy")
                 : t("status.pillOnline");
   const heroTitle =
-    telemetryState === "unreachable"
+    heroState === "unreachable"
       ? t("status.hubUnreachable")
       : isMaintenance
         ? t("status.serverMaintenance")
-        : telemetryState === "unconfigured"
+        : heroState === "unconfigured"
           ? t("status.telemetryUnconfiguredTitle")
-          : telemetryState === "error"
+          : heroState === "error"
             ? t("status.telemetryErrorTitle")
-            : telemetryState === "offline"
+            : heroState === "offline"
               ? t("status.serverUnavailable")
               : isDegraded
                 ? t("status.serverDegraded")
                 : t("status.serverOperational");
   const heroSubtext =
-    telemetryState === "unreachable"
+    heroState === "unreachable"
       ? t("status.hubUnreachableSub")
       : isMaintenance
         ? t("status.maintenanceSub")
-        : telemetryState === "unconfigured"
+        : heroState === "unconfigured"
           ? t("status.telemetryUnconfiguredSub")
-          : telemetryState === "error"
-            ? t("status.telemetryErrorSub")
-            : telemetryState === "offline"
+          : heroState === "error"
+            ? ((refreshFailed && streamsErrorMessage) || t("status.telemetryErrorSub"))
+            : heroState === "offline"
               ? t("status.unavailable")
               : isDegraded
                 ? `${loadLabel} · ${t("status.transcodesCount", { count: serverLoad?.transcode_count ?? 0 })}`
                 : t("status.serverOperationalSub");
-  const disks = overview?.disks ?? serverLoad?.disks ?? [];
-  const arrHealth = overview?.arr_health ?? serverLoad?.arr_health ?? { radarr: [], sonarr: [] };
+
+  // With nothing loaded and nothing failed there is no verdict to show yet.
+  const isPending = !sessionsData && !hasStreamsError && !offline;
+
+  // Polls re-render this card constantly, so only a change of state is spoken.
+  // Outages speak through the hero's own role="alert".
+  const announcedStateRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (isPending) return;
+    const previous = announcedStateRef.current;
+    announcedStateRef.current = heroState;
+    if (previous === null || previous === heroState || heroIsAlert) return;
+    announce(`${heroPillLabel}. ${heroTitle}`, "polite");
+  }, [announce, heroIsAlert, heroPillLabel, heroState, heroTitle, isPending]);
+
+  const disks = Array.isArray(overview?.disks)
+    ? overview.disks
+    : Array.isArray(serverLoad?.disks)
+      ? serverLoad.disks
+      : [];
+  const rawArrHealth = overview?.arr_health ?? serverLoad?.arr_health;
+  const arrHealth = {
+    radarr: Array.isArray(rawArrHealth?.radarr) ? rawArrHealth.radarr : [],
+    sonarr: Array.isArray(rawArrHealth?.sonarr) ? rawArrHealth.sonarr : [],
+    degraded: rawArrHealth?.degraded,
+    status: rawArrHealth?.status,
+  };
   const arrWarnings = [
     ...arrHealth.radarr.map((w) => ({ service: "Radarr", ...w })),
     ...arrHealth.sonarr.map((w) => ({ service: "Sonarr", ...w })),
@@ -131,28 +203,35 @@ export default function StreamsTab({
     key,
     name: formatIntegrationName(key),
     state: resolveArrServiceState(arrHealth, key, overview?.services),
-    warningCount: arrHealth[key]?.length ?? 0,
+    warningCount: arrHealth[key].length,
     errorDetail: arrHealth.degraded?.[key]?.trim() || undefined,
   }));
   const arrErrors = arrServices.filter((s) => s.state === "error");
   const allArrUnconfigured = arrServices.every((s) => s.state === "unconfigured");
+  const sessions = Array.isArray(sessionsData?.sessions) ? sessionsData.sessions : [];
+  // Once the hero says why streams cannot be shown, a second card under it
+  // could only repeat or contradict it. Known sessions stay visible.
+  const heroExplainsStreams =
+    (heroIsAlert || isMaintenance || isUnconfigured) &&
+    sessions.length === 0;
+
+  if (isPending) return <StreamsPendingSkeleton label={t("common.loading")} />;
 
   return (
     <div className="space-y-4">
       {/* Server Health Summary */}
       <div
-        role={heroIsAlert ? "alert" : "status"}
         className="dot-field-corner relative overflow-hidden rounded-card bg-surface p-4 sm:p-5"
         style={
           {
             "--dot-field-color":
               tone === "red"
-                ? "var(--danger)"
+                ? "var(--color-danger)"
                 : tone === "amber"
-                  ? "var(--warning)"
+                  ? "var(--color-warning)"
                   : tone === "gray"
-                    ? "var(--label-3)"
-                    : "var(--positive)",
+                    ? "var(--color-label-3)"
+                    : "var(--color-positive)",
           } as CSSProperties
         }
       >
@@ -166,7 +245,14 @@ export default function StreamsTab({
               <CheckIcon className="h-6 w-6 [stroke-width:2.6]" />
             )}
           </span>
-          <div className="min-w-0 flex-1">
+          {/* Only the verdict is a live region, never the counts and chips around
+              it. The key remounts it so entering an outage is always spoken. */}
+          <div
+            key={heroIsAlert ? "alert" : "status"}
+            role={heroIsAlert ? "alert" : "status"}
+            aria-live={heroIsAlert ? undefined : "off"}
+            className="min-w-0 flex-1"
+          >
             <p
               className={`text-footnote font-semibold ${
                 tone === "red"
@@ -199,7 +285,7 @@ export default function StreamsTab({
           </div>
         )}
 
-        {serviceEntries.length > 0 && (
+        {serviceEntries.length > 0 && heroState !== "unreachable" && (
           <div className="relative z-[1] mt-4 flex flex-wrap gap-2 border-t border-sep pt-3.5">
             {serviceEntries.map(([name, state]) => {
               const displayName = formatIntegrationName(name);
@@ -406,145 +492,149 @@ export default function StreamsTab({
       )}
 
       {/* Active Streams */}
-      <div className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-1">
-          <div className="flex min-w-0 items-center gap-2">
-            <h2 className="section-title pb-0">{t("status.allStreamsTitle")}</h2>
-            {(sessionsData?.sessions.length ?? 0) > 0 && (
-              <span className="tag tag-orange shrink-0 gap-1.5 tabular-nums">
-                <span aria-hidden="true" className="dot-live h-1.5 w-1.5 rounded-full bg-current" />
-                {sessionsData?.sessions.length}
-              </span>
-            )}
+      {!heroExplainsStreams && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-1">
+            <div className="flex min-w-0 items-center gap-2">
+              <h2 className="section-title pb-0">{t("status.allStreamsTitle")}</h2>
+              {sessions.length > 0 && (
+                <span className="tag tag-orange shrink-0 gap-1.5 tabular-nums">
+                  {!offline && !refreshFailed && (
+                    <span aria-hidden="true" className="dot-live h-1.5 w-1.5 rounded-full bg-current" />
+                  )}
+                  {sessions.length}
+                </span>
+              )}
+            </div>
+            <Link to="/guides/playback-quality" className="btn btn-plain text-subhead">
+              {t("status.qualityGuide")}
+            </Link>
           </div>
-          <Link to="/guides/playback-quality" className="btn btn-plain text-subhead">
-            {t("status.qualityGuide")}
-          </Link>
-        </div>
 
-        {sessionsData?.maintenance ? (
-          <ServiceStatusNotice
-            kind="maintenance"
-            variant="empty"
-            framed
-            title={t("admin.ops.streamsMaintenanceTitle")}
-            message={t("admin.ops.streamsMaintenanceBlurb")}
-            onRetry={onRetry}
-            retrying={retrying}
-          />
-        ) : !sessionsData?.available ? (
-          <ServiceStatusNotice
-            kind="degraded"
-            variant="empty"
-            framed
-            title={t("status.unavailable")}
-            message={t("admin.ops.streamsUnavailableBlurb")}
-            onRetry={onRetry}
-            retrying={retrying}
-          />
-        ) : sessionsData.sessions.length === 0 ? (
-          <EmptyState
-            framed
-            icon={<PlayIcon className="h-7 w-7" />}
-            title={t("status.noActiveStreams")}
-            blurb={t("admin.ops.noActiveStreamsBlurb")}
-          />
-        ) : (
-          sessionsData.sessions.map((session) => {
-            const isDirect = !session.diagnosis.is_transcoding;
-            const mbps = session.bandwidth_kbps
-              ? `${(session.bandwidth_kbps / 1000).toFixed(1)} Mbps`
-              : null;
-            return (
-              <article
-                key={session.session_key}
-                className={`card-interactive rounded-card bg-surface p-4 sm:p-5 ${
-                  isDirect ? "" : "ring-1 ring-inset ring-warning/25"
-                }`}
-              >
-                <div className="flex items-start gap-3">
-                  <span
-                    className={`icon-tile h-10 w-10 rounded-[11px] ${
-                      isDirect ? "tile-green" : "tile-amber"
-                    }`}
-                  >
-                    <PlayIcon className="h-5 w-5 fill-current [stroke-width:1.5]" />
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="tag tag-gray min-w-0 max-w-full font-semibold text-label">
-                        <span className="min-w-0 break-words">
-                          {session.user || t("chat.widgets.unknownUser")}
+          {sessionsData?.maintenance ? (
+            <ServiceStatusNotice
+              kind="maintenance"
+              variant="empty"
+              framed
+              title={t("admin.ops.streamsMaintenanceTitle")}
+              message={t("admin.ops.streamsMaintenanceBlurb")}
+              onRetry={onRetry}
+              retrying={retrying}
+            />
+          ) : !sessionsData?.available ? (
+            <ServiceStatusNotice
+              kind="degraded"
+              variant="empty"
+              framed
+              title={t("status.unavailable")}
+              message={t("admin.ops.streamsUnavailableBlurb")}
+              onRetry={onRetry}
+              retrying={retrying}
+            />
+          ) : sessions.length === 0 ? (
+            <EmptyState
+              framed
+              icon={<PlayIcon className="h-7 w-7" />}
+              title={t("status.noActiveStreams")}
+              blurb={t("admin.ops.noActiveStreamsBlurb")}
+            />
+          ) : (
+            sessions.map((session) => {
+              const isDirect = !session.diagnosis?.is_transcoding;
+              const mbps = session.bandwidth_kbps
+                ? `${(session.bandwidth_kbps / 1000).toFixed(1)} Mbps`
+                : null;
+              return (
+                <article
+                  key={session.session_key}
+                  className={`card-interactive rounded-card bg-surface p-4 sm:p-5 ${
+                    isDirect ? "" : "ring-1 ring-inset ring-warning/25"
+                  }`}
+                >
+                  <div className="flex items-start gap-3">
+                    <span
+                      className={`icon-tile h-10 w-10 rounded-[11px] ${
+                        isDirect ? "tile-green" : "tile-amber"
+                      }`}
+                    >
+                      <PlayIcon className="h-5 w-5 fill-current [stroke-width:1.5]" />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="tag tag-gray min-w-0 max-w-full font-semibold text-label">
+                          <span className="min-w-0 break-words">
+                            {session.user || t("chat.widgets.unknownUser")}
+                          </span>
                         </span>
-                      </span>
-                      <p className="min-w-0 max-w-full whitespace-normal break-words text-body font-semibold text-label">
-                        {session.title || "Plex"}
+                        <p className="min-w-0 max-w-full whitespace-normal break-words text-body font-semibold text-label">
+                          {session.title || "Plex"}
+                        </p>
+                      </div>
+                      <p className="mt-0.5 min-w-0 whitespace-normal break-words text-subhead text-label-2">
+                        {[session.player, session.product, session.location?.toUpperCase(), mbps]
+                          .filter(Boolean)
+                          .join(" · ")}
                       </p>
-                    </div>
-                    <p className="mt-0.5 min-w-0 whitespace-normal break-words text-subhead text-label-2">
-                      {[session.player, session.product, session.location?.toUpperCase(), mbps]
-                        .filter(Boolean)
-                        .join(" · ")}
-                    </p>
-                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                      <span className={`tag ${isDirect ? "tag-green" : "tag-amber"}`}>
-                        {isDirect ? (
-                          <CheckIcon className="h-3.5 w-3.5 [stroke-width:2.6]" />
-                        ) : (
-                          <FlameIcon className="h-3.5 w-3.5" />
-                        )}
-                        {isDirect ? t("status.directPlay") : t("status.transcoding")}
-                      </span>
-                      {session.source_resolution && (
-                        <span className="tag tag-gray font-mono">
-                          {session.source_resolution}
-                          {session.stream_resolution &&
-                          session.stream_resolution !== session.source_resolution
-                            ? ` → ${session.stream_resolution}`
-                            : ""}
+                      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                        <span className={`tag ${isDirect ? "tag-green" : "tag-amber"}`}>
+                          {isDirect ? (
+                            <CheckIcon className="h-3.5 w-3.5 [stroke-width:2.6]" />
+                          ) : (
+                            <FlameIcon className="h-3.5 w-3.5" />
+                          )}
+                          {isDirect ? t("status.directPlay") : t("status.transcoding")}
                         </span>
-                      )}
+                        {session.source_resolution && (
+                          <span className="tag tag-gray font-mono">
+                            {session.source_resolution}
+                            {session.stream_resolution &&
+                            session.stream_resolution !== session.source_resolution
+                              ? ` → ${session.stream_resolution}`
+                              : ""}
+                          </span>
+                        )}
+                      </div>
                     </div>
                   </div>
-                </div>
-                <ProgressBar
-                  className="mt-3"
-                  active
-                  toneClass={isDirect ? "hub-progress-ok" : "hub-progress-warn"}
-                  value={Math.max(0, Math.min(100, session.progress_percent))}
-                  max={100}
-                  ariaLabel={t("status.watchedPercent", { percent: session.progress_percent })}
-                />
-                <div className="mt-4 flex flex-wrap gap-2 border-t border-sep pt-3.5">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      navigate("/", {
-                        state: {
-                          attachedStream: session,
-                          prompt: isDirect
-                            ? t("status.askAboutAdminStreamPrompt", {
-                                user: session.user || t("chat.widgets.unknownUser"),
-                                title: session.title || "Plex",
-                              })
-                            : t("status.askAboutAdminTranscodePrompt", {
-                                user: session.user || t("chat.widgets.unknownUser"),
-                                title: session.title || "Plex",
-                              }),
-                        },
-                      })
-                    }
-                    className="btn btn-sm btn-gray btn-wrap gap-1.5"
-                  >
-                    <ChatIcon className="h-4 w-4 shrink-0" />
-                    <span>{t("status.askAboutIt")}</span>
-                  </button>
-                </div>
-              </article>
-            );
-          })
-        )}
-      </div>
+                  <ProgressBar
+                    className="mt-3"
+                    active
+                    toneClass={isDirect ? "hub-progress-ok" : "hub-progress-warn"}
+                    value={Math.max(0, Math.min(100, session.progress_percent))}
+                    max={100}
+                    ariaLabel={t("status.watchedPercent", { percent: session.progress_percent })}
+                  />
+                  <div className="mt-4 flex flex-wrap gap-2 border-t border-sep pt-3.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        navigate("/", {
+                          state: {
+                            attachedStream: session,
+                            prompt: isDirect
+                              ? t("status.askAboutAdminStreamPrompt", {
+                                  user: session.user || t("chat.widgets.unknownUser"),
+                                  title: session.title || "Plex",
+                                })
+                              : t("status.askAboutAdminTranscodePrompt", {
+                                  user: session.user || t("chat.widgets.unknownUser"),
+                                  title: session.title || "Plex",
+                                }),
+                          },
+                        })
+                      }
+                      className="btn btn-sm btn-gray btn-wrap gap-1.5"
+                    >
+                      <ChatIcon className="h-4 w-4 shrink-0" />
+                      <span>{t("status.askAboutIt")}</span>
+                    </button>
+                  </div>
+                </article>
+              );
+            })
+          )}
+        </div>
+      )}
     </div>
   );
 }

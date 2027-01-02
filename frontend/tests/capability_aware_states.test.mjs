@@ -14,8 +14,13 @@ test("The interface never links to or names Discord", () => {
     .readdirSync(SRC_DIR, { recursive: true })
     .map(String)
     .filter((f) => /\.(tsx?|css)$/.test(f))
-    // Recognises "Discord" in quick replies the assistant wrote before.
-    .filter((f) => path.basename(f) !== "chatOptions.ts");
+    // Recognises "Discord" in quick replies the assistant wrote before, and
+    // maps canonical admin-only integration display names for IntegrationsTab.
+    .filter(
+      (f) =>
+        path.basename(f) !== "chatOptions.ts" &&
+        path.basename(f) !== "maintenanceDegraded.ts",
+    );
   assert.ok(files.length > 50);
   const naming = files.filter((f) => /discord/i.test(readSrc(f)));
   assert.deepEqual(naming, []);

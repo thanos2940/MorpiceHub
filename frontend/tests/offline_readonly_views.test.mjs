@@ -220,7 +220,7 @@ describe("RequestCard offline read-only rendering", () => {
     );
     assert.match(
       htmlStuck,
-      /<button[^>]*disabled=""[^>]*class="[^"]*btn-filled[^"]*"/,
+      /<button[^>]*disabled=""[^>]*aria-disabled="true"[^>]*>[\s\S]*?(?:Tell|Ενημέρωσε)/,
       "Report to owner primary button must be disabled offline",
     );
   });
@@ -335,7 +335,7 @@ describe("Chat StatusCard and Admin DownloadsTab offline read-only rendering", (
     );
 
     assert.ok(html.includes("Saved snapshot · Updated 8 min ago"));
-    assert.ok(html.includes("Reconnect to make changes."));
+    assert.ok(html.includes("Can&#x27;t reach the hub right now."));
     assert.equal(html.includes("dot-live"), false, "StatusCard must suppress dot-live offline");
     assert.equal(html.includes("sheen"), false, "StatusCard must suppress button sheen offline");
     assert.equal(html.includes("12m"), false, "StatusCard must suppress countdown ETA offline");

@@ -1,13 +1,26 @@
-import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { memo, useEffect, useMemo, useRef, type Dispatch, type SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
 
-import { api, isAbortError, type IntegrationDiagnostic } from "../../api";
+import {
+  api,
+  isAbortError,
+  type CircuitBreakerStatus,
+  type IntegrationDiagnostic,
+} from "../../api";
 import { CheckIcon, RefreshIcon, Spinner, XIcon } from "../../components/Icons";
 import { Switch } from "../../components/Switch";
 import type { ToastData } from "../../components/Toast";
+import type { OfflineActionGuard } from "../../hooks/useOfflineActionGuard";
+import { usePerKeyBusy } from "./adminFormatters";
+import { useTransitionFocus } from "../../hooks/useTransitionFocus";
+import { useVisibilityCountdown } from "../../hooks/useVisibilityCountdown";
 import { resolveAdminError, resolveProbeError } from "../../utils/adminLocalization";
 import { formatIntegrationName } from "../../utils/maintenanceDegraded";
 import { formatDateTime } from "./adminFormatters";
+import { guardedActionProps } from "./adminFormatters";
+
+/** Busy key for the whole-tab refresh; every other key is a service row. */
+const FORCE_REFRESH_KEY = "force-refresh";
 
 export interface IntegrationActionCoordinator {
   /**
@@ -29,6 +42,7 @@ export interface IntegrationActionCoordinator {
 export interface IntegrationsTabProps {
   integrations: Record<string, IntegrationDiagnostic>;
   lang: "el" | "en";
+  offlineGuard?: OfflineActionGuard;
   onSetIntegrations: Dispatch<SetStateAction<Record<string, IntegrationDiagnostic>>>;
   onMarkLoaded: () => void;
   onReloadOverview: (force?: boolean) => void;
@@ -42,6 +56,7 @@ export interface IntegrationsTabProps {
 export default function IntegrationsTab({
   integrations,
   lang,
+  offlineGuard,
   onSetIntegrations,
   onMarkLoaded,
   onReloadOverview,
@@ -57,24 +72,23 @@ export default function IntegrationsTab({
     }
   };
   const { t } = useTranslation();
-  const [testingService, setTestingService] = useState<string | null>(null);
-  const [togglingMaintenance, setTogglingMaintenance] = useState<string | null>(null);
-  const [resettingBreaker, setResettingBreaker] = useState<string | null>(null);
-  const [forceRefreshingIntegrations, setForceRefreshingIntegrations] = useState(false);
+  const { isBusy, runWithKey } = usePerKeyBusy();
+  const forceRefreshingIntegrations = isBusy(FORCE_REFRESH_KEY);
+  // The row key keeps test, reset and maintenance exclusive per service; the
+  // action key says which of the three buttons shows progress.
+  const runRowAction = (
+    service: string,
+    action: "test" | "maintenance" | "reset",
+    fn: () => Promise<void>,
+  ) => runWithKey(service, () => runWithKey(`${action}:${service}`, fn));
   const actionSeqRef = useRef(0);
+  const { captureTrigger, scheduleFocus } = useTransitionFocus();
   const forceRefreshAbortRef = useRef<AbortController | null>(null);
-  const mountedRef = useRef(true);
   const coordinatorRef = useRef(integrationCoordinator);
   coordinatorRef.current = integrationCoordinator;
-  const [countdownTick, setCountdownTick] = useState(0);
-  const breakerSyncRef = useRef<
-    Record<string, { baseSeconds: number; checkedAt: string | null | undefined; baseTick: number }>
-  >({});
 
   useEffect(() => {
-    mountedRef.current = true;
     return () => {
-      mountedRef.current = false;
       forceRefreshAbortRef.current?.abort();
       forceRefreshAbortRef.current = null;
       actionSeqRef.current += 1;
@@ -121,228 +135,182 @@ export default function IntegrationsTab({
   };
 
   const handleForceRefreshIntegrations = async () => {
-    if (forceRefreshingIntegrations) return;
-    const controller = new AbortController();
-    const refreshGen = beginIntegrationAction(controller);
-    setForceRefreshingIntegrations(true);
-    try {
-      const fresh = await api.integrations(true, { signal: controller.signal });
-      if (controller.signal.aborted || !isCurrentIntegrationGeneration(refreshGen)) return;
-      advanceIntegrationGeneration(false);
-      onSetIntegrations(fresh);
-      onMarkLoaded();
-    } catch (err) {
-      if (
-        isAbortError(err) ||
-        controller.signal.aborted ||
-        !isCurrentIntegrationGeneration(refreshGen)
-      ) {
-        return;
+    await runWithKey(FORCE_REFRESH_KEY, async () => {
+      const controller = new AbortController();
+      const refreshGen = beginIntegrationAction(controller);
+      try {
+        const fresh = await api.integrations(true, { signal: controller.signal });
+        if (controller.signal.aborted || !isCurrentIntegrationGeneration(refreshGen)) return;
+        advanceIntegrationGeneration(false);
+        onSetIntegrations(fresh);
+        onMarkLoaded();
+      } catch (err) {
+        if (
+          isAbortError(err) ||
+          controller.signal.aborted ||
+          !isCurrentIntegrationGeneration(refreshGen)
+        ) {
+          return;
+        }
+        const resolved = resolveAdminError(err, t, t("admin.loadError"));
+        onToast({
+          id: `int-refresh-err-${Date.now()}`,
+          type: "error",
+          title: t("common.error"),
+          message: resolved.message,
+          diagnostic: resolved.diagnostic,
+        });
+      } finally {
+        endIntegrationAction(controller);
       }
-      const resolved = resolveAdminError(err, t, t("admin.loadError"));
-      onToast({
-        id: `int-refresh-err-${Date.now()}`,
-        type: "error",
-        title: t("common.error"),
-        message: resolved.message,
-        diagnostic: resolved.diagnostic,
-      });
-    } finally {
-      endIntegrationAction(controller);
-      if (mountedRef.current) {
-        setForceRefreshingIntegrations(false);
-      }
-    }
+    });
   };
 
   const handleTestIntegration = async (service: string) => {
-    if (testingService || forceRefreshingIntegrations) return;
-    beginIntegrationAction();
-    setTestingService(service);
-    try {
-      const res = await api.testIntegration(service);
-      const updated: IntegrationDiagnostic = {
-        configured: res.configured,
-        reachable: res.reachable,
-        maintenance: res.maintenance,
-        latency_ms: res.latency_ms,
-        status_code: res.status_code,
-        error: res.error,
-        error_code: res.error_code,
-        checked_at: res.checked_at,
-        circuit_breaker: res.circuit_breaker,
-      };
-      advanceIntegrationGeneration();
-      onSetIntegrations((prev) => ({ ...prev, [service]: updated }));
-      const label = formatIntegrationName(service);
-      if (res.reachable) {
+    if (forceRefreshingIntegrations) return;
+    await runRowAction(service, "test", async () => {
+      beginIntegrationAction();
+      try {
+        const res = await api.testIntegration(service);
+        const updated: IntegrationDiagnostic = {
+          configured: res.configured,
+          reachable: res.reachable,
+          maintenance: res.maintenance,
+          latency_ms: res.latency_ms,
+          status_code: res.status_code,
+          error: res.error,
+          error_code: res.error_code,
+          checked_at: res.checked_at,
+          circuit_breaker: res.circuit_breaker,
+        };
+        advanceIntegrationGeneration();
+        onSetIntegrations((prev) => ({ ...prev, [service]: updated }));
+        const label = formatIntegrationName(service);
+        if (res.reachable) {
+          onToast({
+            id: `int-test-ok-${service}-${Date.now()}`,
+            type: "success",
+            title: label,
+            message:
+              res.latency_ms != null
+                ? t("admin.integrationDiag.testSuccess", { service: label, ms: res.latency_ms })
+                : t("admin.integrationDiag.testSuccessNoLatency", { service: label }),
+          });
+        } else {
+          const probeErr = resolveProbeError(res, t);
+          onToast({
+            id: `int-test-fail-${service}-${Date.now()}`,
+            type: "error",
+            title: t("admin.integrationDiag.testFailed", { service: label }),
+            message: probeErr.message,
+            diagnostic: probeErr.diagnostic,
+          });
+        }
+        completeIntegrationAction(service);
+      } catch (err) {
+        const resolved = resolveAdminError(err, t, t("admin.loadError"));
         onToast({
-          id: `int-test-ok-${service}-${Date.now()}`,
-          type: "success",
-          title: label,
-          message:
-            res.latency_ms != null
-              ? t("admin.integrationDiag.testSuccess", { service: label, ms: res.latency_ms })
-              : t("admin.integrationDiag.testSuccessNoLatency", { service: label }),
-        });
-      } else {
-        const probeErr = resolveProbeError(res, t);
-        onToast({
-          id: `int-test-fail-${service}-${Date.now()}`,
+          id: `int-test-err-${service}-${Date.now()}`,
           type: "error",
-          title: t("admin.integrationDiag.testFailed", { service: label }),
-          message: probeErr.message,
-          diagnostic: probeErr.diagnostic,
+          title: t("common.error"),
+          message: resolved.message,
+          diagnostic: resolved.diagnostic,
         });
+      } finally {
+        endIntegrationAction();
       }
-      completeIntegrationAction(service);
-    } catch (err) {
-      const resolved = resolveAdminError(err, t, t("admin.loadError"));
-      onToast({
-        id: `int-test-err-${service}-${Date.now()}`,
-        type: "error",
-        title: t("common.error"),
-        message: resolved.message,
-        diagnostic: resolved.diagnostic,
-      });
-    } finally {
-      endIntegrationAction();
-      if (mountedRef.current) {
-        setTestingService(null);
-      }
-    }
+    });
   };
 
   const handleToggleMaintenance = async (service: string, next: boolean) => {
-    if (togglingMaintenance || forceRefreshingIntegrations) return;
-    beginIntegrationAction();
-    setTogglingMaintenance(service);
-    try {
-      const res = await api.setIntegrationMaintenance(service, next);
-      advanceIntegrationGeneration();
-      onSetIntegrations((prev) => ({ ...prev, [service]: res.status }));
-      const label = formatIntegrationName(service);
-      onToast({
-        id: `int-maint-${service}-${Date.now()}`,
-        type: next ? "info" : "success",
-        title: label,
-        message: next
-          ? t("admin.integrationDiag.maintenanceEnabled", { service: label })
-          : t("admin.integrationDiag.maintenanceDisabled", { service: label }),
-      });
-      completeIntegrationAction(service);
-    } catch (err) {
-      const label = formatIntegrationName(service);
-      const resolved = resolveAdminError(err, t, t("admin.loadError"));
-      onToast({
-        id: `int-maint-err-${service}-${Date.now()}`,
-        type: "error",
-        title: t("admin.integrationDiag.maintenanceError", { service: label }),
-        message: resolved.message,
-        diagnostic: resolved.diagnostic,
-      });
-    } finally {
-      endIntegrationAction();
-      if (mountedRef.current) {
-        setTogglingMaintenance(null);
+    if (forceRefreshingIntegrations) return;
+    await runRowAction(service, "maintenance", async () => {
+      beginIntegrationAction();
+      try {
+        const res = await api.setIntegrationMaintenance(service, next);
+        advanceIntegrationGeneration();
+        onSetIntegrations((prev) => ({ ...prev, [service]: res.status }));
+        const label = formatIntegrationName(service);
+        onToast({
+          id: `int-maint-${service}-${Date.now()}`,
+          type: next ? "info" : "success",
+          title: label,
+          message: next
+            ? t("admin.integrationDiag.maintenanceEnabled", { service: label })
+            : t("admin.integrationDiag.maintenanceDisabled", { service: label }),
+        });
+        completeIntegrationAction(service);
+      } catch (err) {
+        const label = formatIntegrationName(service);
+        const resolved = resolveAdminError(err, t, t("admin.loadError"));
+        onToast({
+          id: `int-maint-err-${service}-${Date.now()}`,
+          type: "error",
+          title: t("admin.integrationDiag.maintenanceError", { service: label }),
+          message: resolved.message,
+          diagnostic: resolved.diagnostic,
+        });
+      } finally {
+        endIntegrationAction();
       }
-    }
+    });
   };
 
-  const handleResetBreaker = async (service: string) => {
-    if (resettingBreaker || forceRefreshingIntegrations) return;
-    beginIntegrationAction();
-    setResettingBreaker(service);
-    try {
-      const res = await api.resetIntegrationBreaker(service);
-      advanceIntegrationGeneration();
-      onSetIntegrations((prev) => ({ ...prev, [service]: res.status }));
-      const label = formatIntegrationName(service);
-      if (res.status.reachable) {
+  const handleResetBreaker = async (service: string, button: HTMLElement) => {
+    if (forceRefreshingIntegrations) return;
+    // Reset disappears once the breaker closes; "Test now" and the row stay.
+    const fallbacks = [button.nextElementSibling as HTMLElement | null, button.closest("li")];
+    await runRowAction(service, "reset", async () => {
+      beginIntegrationAction();
+      try {
+        const res = await api.resetIntegrationBreaker(service);
+        advanceIntegrationGeneration();
+        onSetIntegrations((prev) => ({ ...prev, [service]: res.status }));
+        const label = formatIntegrationName(service);
+        if (res.status.reachable) {
+          onToast({
+            id: `int-reset-ok-${service}-${Date.now()}`,
+            type: "success",
+            title: label,
+            message: t("admin.integrationDiag.breakerResetSuccess", { service: label }),
+          });
+        } else if (res.status.maintenance || !res.status.configured) {
+          onToast({
+            id: `int-reset-closed-${service}-${Date.now()}`,
+            type: "info",
+            title: label,
+            message: t("admin.integrationDiag.breakerResetClosed", { service: label }),
+          });
+        } else {
+          const probeErr = resolveProbeError(res.status, t);
+          onToast({
+            id: `int-reset-fail-${service}-${Date.now()}`,
+            type: "error",
+            title: t("admin.integrationDiag.breakerResetUnreachable", { service: label }),
+            message: probeErr.message,
+            diagnostic: probeErr.diagnostic,
+          });
+        }
+        completeIntegrationAction(service);
+      } catch (err) {
+        const label = formatIntegrationName(service);
+        const resolved = resolveAdminError(err, t, t("admin.loadError"));
         onToast({
-          id: `int-reset-ok-${service}-${Date.now()}`,
-          type: "success",
-          title: label,
-          message: t("admin.integrationDiag.breakerResetSuccess", { service: label }),
-        });
-      } else if (res.status.maintenance || !res.status.configured) {
-        onToast({
-          id: `int-reset-closed-${service}-${Date.now()}`,
-          type: "info",
-          title: label,
-          message: t("admin.integrationDiag.breakerResetClosed", { service: label }),
-        });
-      } else {
-        const probeErr = resolveProbeError(res.status, t);
-        onToast({
-          id: `int-reset-fail-${service}-${Date.now()}`,
+          id: `int-reset-err-${service}-${Date.now()}`,
           type: "error",
-          title: t("admin.integrationDiag.breakerResetUnreachable", { service: label }),
-          message: probeErr.message,
-          diagnostic: probeErr.diagnostic,
+          title: t("admin.integrationDiag.breakerResetError", { service: label }),
+          message: resolved.message,
+          diagnostic: resolved.diagnostic,
         });
+      } finally {
+        endIntegrationAction();
       }
-      completeIntegrationAction(service);
-    } catch (err) {
-      const label = formatIntegrationName(service);
-      const resolved = resolveAdminError(err, t, t("admin.loadError"));
-      onToast({
-        id: `int-reset-err-${service}-${Date.now()}`,
-        type: "error",
-        title: t("admin.integrationDiag.breakerResetError", { service: label }),
-        message: resolved.message,
-        diagnostic: resolved.diagnostic,
-      });
-    } finally {
-      endIntegrationAction();
-      if (mountedRef.current) {
-        setResettingBreaker(null);
-      }
-    }
+    });
+    captureTrigger(button);
+    scheduleFocus([button, ...fallbacks]);
   };
 
   const entries = Object.entries(integrations);
-  const activeOpenBreakers = new Set<string>();
-  const remainingRetrySecondsByService: Record<string, number> = {};
-  let hasActiveBreakerCountdown = false;
-
-  for (const [name, state] of entries) {
-    const breaker = state.circuit_breaker;
-    if (state.configured && breaker && breaker.state === "open" && breaker.retry_after_seconds > 0) {
-      activeOpenBreakers.add(name);
-      const prev = breakerSyncRef.current[name];
-      if (
-        !prev ||
-        prev.baseSeconds !== breaker.retry_after_seconds ||
-        prev.checkedAt !== state.checked_at
-      ) {
-        breakerSyncRef.current[name] = {
-          baseSeconds: breaker.retry_after_seconds,
-          checkedAt: state.checked_at,
-          baseTick: countdownTick,
-        };
-      }
-      const synced = breakerSyncRef.current[name];
-      const remaining = Math.max(0, synced.baseSeconds - (countdownTick - synced.baseTick));
-      remainingRetrySecondsByService[name] = remaining;
-      if (remaining > 0) {
-        hasActiveBreakerCountdown = true;
-      }
-    }
-  }
-  for (const key of Object.keys(breakerSyncRef.current)) {
-    if (!activeOpenBreakers.has(key)) {
-      delete breakerSyncRef.current[key];
-    }
-  }
-
-  useEffect(() => {
-    if (!hasActiveBreakerCountdown) return;
-    const timer = globalThis.setInterval(() => {
-      setCountdownTick((tick) => tick + 1);
-    }, 1_000);
-    return () => globalThis.clearInterval(timer);
-  }, [hasActiveBreakerCountdown]);
   const configuredEntries = entries.filter(([, s]) => s.configured);
   const pausedCount = configuredEntries.filter(([, s]) => Boolean(s.maintenance)).length;
   const activeConfiguredCount = configuredEntries.length - pausedCount;
@@ -367,7 +335,7 @@ export default function IntegrationsTab({
         </p>
         <button
           type="button"
-          disabled={forceRefreshingIntegrations}
+          {...guardedActionProps(offlineGuard, forceRefreshingIntegrations)}
           onClick={() => void handleForceRefreshIntegrations()}
           className="btn btn-sm btn-gray inline-flex items-center gap-2"
         >
@@ -388,11 +356,9 @@ export default function IntegrationsTab({
           const inMaintenance = state.configured && Boolean(state.maintenance);
           const breaker = state.circuit_breaker;
           const breakerTripped = Boolean(breaker && breaker.state !== "closed");
-          const remainingRetrySeconds =
-            remainingRetrySecondsByService[name] ?? breaker?.retry_after_seconds ?? 0;
-          const isTesting = testingService === name;
-          const isToggling = togglingMaintenance === name;
-          const isResetting = resettingBreaker === name;
+          const isTesting = isBusy(`test:${name}`);
+          const isResetting = isBusy(`reset:${name}`);
+          const rowLocked = forceRefreshingIntegrations || isBusy(name);
           const dotClass = !state.configured
             ? "bg-label-3"
             : inMaintenance
@@ -404,6 +370,7 @@ export default function IntegrationsTab({
           return (
             <li
               key={name}
+              tabIndex={-1}
               className={
                 state.configured
                   ? "flex flex-col gap-3 px-4 py-3.5"
@@ -458,27 +425,7 @@ export default function IntegrationsTab({
                   )}
 
                   {state.configured && breaker && breaker.state !== "closed" && (
-                    <span
-                      className={`tag tabular-nums ${
-                        breaker.state === "open" ? "tag-red" : "tag-amber"
-                      }`}
-                    >
-                      {breaker.state === "half_open"
-                        ? t("admin.integrationDiag.breakerHalfOpen", {
-                            failures: breaker.failures,
-                            threshold: breaker.threshold,
-                          })
-                        : remainingRetrySeconds > 0
-                          ? t("admin.integrationDiag.breakerOpenRetry", {
-                              failures: breaker.failures,
-                              threshold: breaker.threshold,
-                              seconds: remainingRetrySeconds,
-                            })
-                          : t("admin.integrationDiag.breakerOpen", {
-                              failures: breaker.failures,
-                              threshold: breaker.threshold,
-                            })}
-                    </span>
+                    <BreakerBadge breaker={breaker} checkedAt={state.checked_at} />
                   )}
                 </div>
               </div>
@@ -515,13 +462,8 @@ export default function IntegrationsTab({
                       {breakerTripped && (
                         <button
                           type="button"
-                          disabled={
-                            forceRefreshingIntegrations ||
-                            isResetting ||
-                            isTesting ||
-                            isToggling
-                          }
-                          onClick={() => void handleResetBreaker(name)}
+                          {...guardedActionProps(offlineGuard, rowLocked)}
+                          onClick={(event) => void handleResetBreaker(name, event.currentTarget)}
                           className="btn btn-sm btn-tinted inline-flex items-center gap-1.5"
                         >
                           {isResetting ? (
@@ -539,13 +481,7 @@ export default function IntegrationsTab({
 
                       <button
                         type="button"
-                        disabled={
-                          forceRefreshingIntegrations ||
-                          inMaintenance ||
-                          isTesting ||
-                          isToggling ||
-                          isResetting
-                        }
+                        {...guardedActionProps(offlineGuard, rowLocked || inMaintenance)}
                         onClick={() => void handleTestIntegration(name)}
                         className="btn btn-sm btn-gray inline-flex items-center gap-1.5"
                       >
@@ -567,12 +503,7 @@ export default function IntegrationsTab({
                         </span>
                         <Switch
                           checked={inMaintenance}
-                          disabled={
-                            forceRefreshingIntegrations ||
-                            isToggling ||
-                            isTesting ||
-                            isResetting
-                          }
+                          disabled={rowLocked || Boolean(offlineGuard?.offline)}
                           onChange={(next) => void handleToggleMaintenance(name, next)}
                           label={`${t("admin.integrationDiag.maintenance")} — ${displayName}`}
                         />
@@ -592,3 +523,37 @@ export default function IntegrationsTab({
     </div>
   );
 }
+
+/**
+ * Circuit-breaker tag with its cooldown. It owns the one-second timer, so a
+ * ticking countdown re-renders this badge and nothing else in the tab.
+ */
+export const BreakerBadge = memo(function BreakerBadge({
+  breaker,
+  checkedAt,
+}: {
+  breaker: CircuitBreakerStatus;
+  checkedAt: string | null | undefined;
+}) {
+  const { t } = useTranslation();
+  const isOpen = breaker.state === "open";
+  const retryAfter = isOpen ? breaker.retry_after_seconds : 0;
+  // Anchored when a new reading arrives: `checkedAt` distinguishes a fresh
+  // probe reporting the same number of seconds from an unchanged payload.
+  const deadline = useMemo(
+    () => (retryAfter > 0 ? Date.now() + retryAfter * 1_000 : null),
+    [retryAfter, checkedAt],
+  );
+  const seconds = useVisibilityCountdown(deadline);
+  const counts = { failures: breaker.failures, threshold: breaker.threshold };
+
+  return (
+    <span className={`tag tabular-nums ${isOpen ? "tag-red" : "tag-amber"}`}>
+      {!isOpen
+        ? t("admin.integrationDiag.breakerHalfOpen", counts)
+        : seconds > 0
+          ? t("admin.integrationDiag.breakerOpenRetry", { ...counts, seconds })
+          : t("admin.integrationDiag.breakerOpen", counts)}
+    </span>
+  );
+});
