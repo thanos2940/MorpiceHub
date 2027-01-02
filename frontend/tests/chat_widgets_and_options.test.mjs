@@ -1050,6 +1050,64 @@ test("resolveDownloadPresentation enforces stuck > importing > idle > active pri
   assert.equal(activeAtZeroWithSpeed.hasActiveGlow, true);
 });
 
+test("isIdleDownloadState and resolveDownloadPresentation treat hasLiveSpeed=false as active while preserving idle for hasLiveSpeed=true or omitted", () => {
+  const tEn = i18n.getFixedT("en");
+
+  // Unknown speed (Arr-only telemetry: hasLiveSpeed: false) must not be classified as idle
+  assert.equal(
+    isIdleDownloadState({ progress: 0, speed: null, hasLiveSpeed: false, stuck: false }),
+    false,
+  );
+  assert.equal(
+    isIdleDownloadState({ progress: 0, speed: "0 B/s", hasLiveSpeed: false, stuck: false }),
+    false,
+  );
+
+  // Confirmed live zero speed (qBittorrent: hasLiveSpeed: true) or legacy omitted/null stays idle at 0%
+  assert.equal(
+    isIdleDownloadState({ progress: 0, speed: "0 B/s", hasLiveSpeed: true, stuck: false }),
+    true,
+  );
+  assert.equal(
+    isIdleDownloadState({ progress: 0, speed: null, hasLiveSpeed: null, stuck: false }),
+    true,
+  );
+  assert.equal(
+    isIdleDownloadState({ progress: 0, speed: "0 B/s", stuck: false }),
+    true,
+  );
+  assert.equal(
+    isIdleDownloadState({ progress: 0, speed: "3.2 MB/s", hasLiveSpeed: true, stuck: false }),
+    false,
+  );
+
+  const arrOnlyAtZero = resolveDownloadPresentation(
+    { progress: 0, speed: null, hasLiveSpeed: false, state: "downloading", stuck: false },
+    tEn,
+    { activeBadgeLabel: tEn("requests.status.downloading"), minActiveProgress: 2 },
+  );
+  assert.equal(arrOnlyAtZero.phase, "active");
+  assert.equal(arrOnlyAtZero.isIdle, false);
+  assert.equal(arrOnlyAtZero.isActive, true);
+  assert.equal(arrOnlyAtZero.badgeClass, "tag-orange");
+  assert.equal(arrOnlyAtZero.badgeLabel, tEn("requests.status.downloading"));
+  assert.equal(arrOnlyAtZero.progress, 2);
+  assert.equal(arrOnlyAtZero.hasActiveGlow, true);
+
+  const liveZeroSpeed = resolveDownloadPresentation(
+    { progress: 0, speed: "0 B/s", hasLiveSpeed: true, state: "downloading", stuck: false },
+    tEn,
+    { activeBadgeLabel: tEn("requests.status.downloading"), minActiveProgress: 2 },
+  );
+  assert.equal(liveZeroSpeed.phase, "idle");
+  assert.equal(liveZeroSpeed.isIdle, true);
+  assert.equal(liveZeroSpeed.isActive, false);
+  assert.equal(liveZeroSpeed.badgeClass, "tag-gray");
+  assert.equal(liveZeroSpeed.badgeLabel, tEn("requests.waitingToStart"));
+  assert.equal(liveZeroSpeed.progress, 0);
+  assert.equal(liveZeroSpeed.hasActiveGlow, false);
+});
+
 test("DownloadsWidget and MediaStatusWidget render unified idle copy and 0% bar in EN and EL", async () => {
   const renderWidgets = async (lang, widgets) => {
     await i18n.changeLanguage(lang);
