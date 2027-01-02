@@ -13,12 +13,13 @@ import i18n from "i18next";
 
 import { subscribeApiTransport } from "../api";
 import { useModalDialog } from "../hooks/useModalDialog";
+import { attemptChunkRecoveryReload, isChunkLoadError } from "../utils/chunkRecovery";
 import { AlertIcon, Spinner } from "./Icons";
 import { SilentToastAnnouncer } from "./SilentToastAnnouncer";
 import type { ToastData } from "./Toast";
 
 export { retryableLazy, type RetryableLazyComponent } from "../utils/retryableLazy";
-export { SilentToastAnnouncer };
+export { attemptChunkRecoveryReload, isChunkLoadError, SilentToastAnnouncer };
 
 const FALLBACK_COPY = {
   el: {
@@ -186,6 +187,7 @@ export class ChunkErrorBoundary extends Component<
 > {
   state: ChunkErrorBoundaryState = { hasError: false, retryKey: 0 };
   private unsubscribeTransport: (() => void) | null = null;
+  private lastErrorIsChunk = false;
 
   static getDerivedStateFromError(): Partial<ChunkErrorBoundaryState> {
     return { hasError: true };
@@ -209,6 +211,10 @@ export class ChunkErrorBoundary extends Component<
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error("Lazy chunk error caught by ChunkErrorBoundary:", error, info);
+    this.lastErrorIsChunk = isChunkLoadError(error);
+    if (this.lastErrorIsChunk) {
+      attemptChunkRecoveryReload(false);
+    }
   }
 
   componentDidUpdate(
@@ -229,6 +235,11 @@ export class ChunkErrorBoundary extends Component<
   }
 
   private handleRetry = () => {
+    if (this.lastErrorIsChunk && this.state.retryKey >= 1) {
+      if (attemptChunkRecoveryReload(true)) {
+        return;
+      }
+    }
     this.props.onRetry?.();
     this.setState((s) => ({ hasError: false, retryKey: s.retryKey + 1 }));
   };
