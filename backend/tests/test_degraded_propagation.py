@@ -759,3 +759,56 @@ def test_requests_search_returns_maintenance_without_warning_on_service_maintena
     assert data["degraded"] == {}
     assert data["maintenance"] == ["plex_discover"]
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.asyncio
+async def test_admin_overview_and_server_health_degrade_gracefully_on_disk_oserror(
+    as_owner: TestClient,
+    owner: User,
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from app.routers import admin as admin_router
+
+    healthy_services = {"plex": {"ok": True, "configured": True}}
+    healthy_arr = {
+        "radarr": [],
+        "sonarr": [],
+        "degraded": {},
+        "status": {"radarr": "healthy", "sonarr": "healthy"},
+    }
+    monkeypatch.setattr(pulsarr, "base_url", "")
+    monkeypatch.setattr(pulsarr, "api_key", "")
+    monkeypatch.setattr(qbittorrent, "base_url", "")
+    monkeypatch.setattr(radarr, "base_url", "")
+    monkeypatch.setattr(radarr, "api_key", "")
+    monkeypatch.setattr(sonarr, "base_url", "")
+    monkeypatch.setattr(sonarr, "api_key", "")
+    monkeypatch.setattr(admin_router, "_probe_integrations", AsyncMock(return_value=healthy_services))
+    monkeypatch.setattr(status_router, "_probe_integrations", AsyncMock(return_value=healthy_services))
+    monkeypatch.setattr(admin_router, "get_arr_health_summary", AsyncMock(return_value=healthy_arr))
+    monkeypatch.setattr(status_router, "get_arr_health_summary", AsyncMock(return_value=healthy_arr))
+
+    def _failing_disks():
+        raise OSError(5, "Input/output error", "/mnt/private-nas/media")
+
+    monkeypatch.setattr(status_router, "get_disk_metrics", _failing_disks)
+
+    resp = as_owner.get("/api/admin/overview")
+    assert resp.status_code == 200
+    overview = resp.json()
+    assert overview["services"] == healthy_services
+    assert overview["arr_health"] == healthy_arr
+    assert overview["disks"] == []
+    assert "disks" in overview["degraded"]
+    assert "Input/output error" in overview["degraded"]["disks"]
+    assert "/mnt/private-nas/media" not in overview["degraded"]["disks"]
+
+    tool_res = await admin_get_server_health(ToolContext(user=owner, session=db))
+    assert "error" not in tool_res
+    assert tool_res["services"] == healthy_services
+    assert tool_res["disks"] == []
+    assert "disks" in tool_res["degraded"]
+    assert "Input/output error" in tool_res["degraded"]["disks"]
+    assert "/mnt/private-nas/media" not in tool_res["degraded"]["disks"]
+

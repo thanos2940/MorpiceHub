@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 from unittest.mock import AsyncMock
@@ -10,6 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi.testclient import TestClient
 
+from app import watchdog
 from app.integrations.arr import radarr, sonarr
 from app.integrations.base import IntegrationError, ServiceMaintenanceError
 from app.integrations.tautulli import tautulli
@@ -375,7 +377,7 @@ async def test_server_status_admin_probes_run_concurrently(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failing_probe", ["load", "arr", "disks"])
+@pytest.mark.parametrize("failing_probe", ["load", "arr"])
 async def test_server_status_admin_reraises_unexpected_probe_errors(
     failing_probe: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -403,20 +405,128 @@ async def test_server_status_admin_reraises_unexpected_probe_errors(
             AsyncMock(return_value={"radarr": [], "sonarr": [], "degraded": {}, "status": {}}),
         )
 
-    if failing_probe == "disks":
-
-        def _boom_disks():
-            raise OSError("disk read failed")
-
-        monkeypatch.setattr(status_router, "get_disk_metrics", _boom_disks)
-    else:
-        monkeypatch.setattr(status_router, "get_disk_metrics", lambda: [])
+    monkeypatch.setattr(status_router, "get_disk_metrics", lambda: [])
 
     admin_user = User(id=1, username="admin", plex_id="1", role=Role.ADMIN)
-    expected_exc = OSError if failing_probe == "disks" else RuntimeError
-    with pytest.raises(expected_exc):
+    with pytest.raises(RuntimeError):
         await server_status(user=admin_user)
     activity_mock.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["online", "unconfigured", "maintenance_flag", "integration_error"],
+)
+def test_server_status_admin_degrades_gracefully_when_disk_metrics_fail(
+    scenario: str,
+    as_owner: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    arr_payload = {
+        "radarr": [],
+        "sonarr": [],
+        "degraded": {},
+        "status": {"radarr": "healthy", "sonarr": "healthy"},
+    }
+    monkeypatch.setattr(
+        status_router,
+        "get_arr_health_summary",
+        AsyncMock(return_value=arr_payload),
+    )
+    monkeypatch.setattr(status_router, "is_service_in_maintenance", lambda _name: False)
+
+    def _boom_disks():
+        raise OSError(5, "Input/output error", "/mnt/failing-drive")
+
+    monkeypatch.setattr(status_router, "get_disk_metrics", _boom_disks)
+
+    if scenario == "unconfigured":
+        monkeypatch.setattr(tautulli, "base_url", "")
+        monkeypatch.setattr(tautulli, "api_key", "")
+    else:
+        monkeypatch.setattr(tautulli, "base_url", "http://tautulli.test:8181")
+        monkeypatch.setattr(tautulli, "api_key", "tautulli-key")
+
+    if scenario == "maintenance_flag":
+        monkeypatch.setattr(
+            status_router,
+            "is_service_in_maintenance",
+            lambda name: name == "tautulli",
+        )
+    elif scenario == "integration_error":
+        monkeypatch.setattr(
+            tautulli,
+            "get_activity",
+            AsyncMock(side_effect=IntegrationError("tautulli", "connection refused")),
+        )
+    elif scenario == "online":
+        monkeypatch.setattr(
+            tautulli,
+            "get_activity",
+            AsyncMock(return_value={"sessions": [{"session_id": "s1"}]}),
+        )
+
+    with caplog.at_level(logging.WARNING, logger="app.routers.status"):
+        resp = as_owner.get("/api/status")
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["disks"] == []
+    assert data["arr_health"] == arr_payload
+    if scenario == "online":
+        assert data["available"] is True
+        assert data["is_online"] is True
+        assert data["stream_count"] == 1
+    else:
+        assert data["available"] is False
+        assert data["is_online"] is False
+    assert any("Disk metrics probe failed" in rec.message for rec in caplog.records)
+
+
+def test_get_disk_metrics_isolates_per_drive_oserror(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    gib = 1024**3
+    monkeypatch.setattr(
+        watchdog,
+        "get_disk_thresholds",
+        lambda: [("D:\\", 50.0, 60.0), ("E:\\", 100.0, 120.0)],
+    )
+
+    def _fake_usage(path: str):
+        if path == "D:\\":
+            raise OSError(5, "Input/output error", path)
+        return (500 * gib, 420 * gib, 80 * gib)
+
+    monkeypatch.setattr(watchdog, "_default_disk_usage", _fake_usage)
+
+    with caplog.at_level(logging.WARNING, logger="app.routers.status"):
+        disks = status_router.get_disk_metrics()
+
+    assert disks == [
+        {
+            "path": "D:\\",
+            "total_gb": None,
+            "used_gb": None,
+            "free_gb": None,
+            "warn_gb": 50.0,
+            "recover_gb": 60.0,
+            "low": False,
+            "error": "Input/output error",
+        },
+        {
+            "path": "E:\\",
+            "total_gb": 500.0,
+            "used_gb": 420.0,
+            "free_gb": 80.0,
+            "warn_gb": 100.0,
+            "recover_gb": 120.0,
+            "low": True,
+        },
+    ]
+    assert any("D:\\" in rec.message for rec in caplog.records)
 
 
 @pytest.mark.asyncio

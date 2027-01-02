@@ -28,6 +28,7 @@ from app.integrations.base import (
     ServiceMaintenanceError,
     get_http_client,
     is_service_in_maintenance,
+    sanitize_error_message,
 )
 from app.integrations.discord import discord
 from app.integrations.downloads import (
@@ -373,10 +374,14 @@ def _default_disk_usage(path: str) -> tuple[int, int, int] | None:
         if not Path(path).exists():
             return None
         usage = shutil.disk_usage(path)
-        return (usage.total, usage.used, usage.free)
     except OSError as exc:
-        log.warning("Disk probe failed for %s: %s", path, exc)
+        log.warning(
+            "Disk usage probe failed for drive %s: %s",
+            path,
+            sanitize_error_message(exc),
+        )
         return None
+    return (usage.total, usage.used, usage.free)
 
 
 def _norm_title(title: str | None) -> str:
@@ -947,8 +952,14 @@ async def watchdog_check_once(
         return_exceptions=True,
     )
     for (drive, warn_gb, recover_gb), usage in zip(thresholds, disk_results, strict=True):
-        if isinstance(usage, Exception):
-            log.warning("Disk probe failed for %s: %s", drive, usage)
+        if isinstance(usage, BaseException):
+            if not isinstance(usage, Exception):
+                raise usage
+            log.warning(
+                "Watchdog disk probe failed for drive %s: %s",
+                drive,
+                sanitize_error_message(usage),
+            )
             continue
         if usage is None:
             continue
@@ -1516,19 +1527,48 @@ async def housekeeping_loop() -> None:
 
         now = time.monotonic()
         if now >= next_health_at:
+            step_errors: list[str] = []
             try:
                 async with asyncio.timeout(max(60.0, float(WATCHDOG_INTERVAL_SECONDS))):
-                    await watchdog_check_once(state)
-                    await check_backup_freshness(state)
-                    await asyncio.to_thread(save_persisted_state, state)
-                failures = 0
-                task_health.ok("watchdog_housekeeping")
+                    try:
+                        await watchdog_check_once(state)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        sanitized = sanitize_error_message(exc)
+                        step_errors.append(f"health: {sanitized}")
+                        log.warning("Watchdog health pass failed: %s", sanitized)
+
+                    try:
+                        await check_backup_freshness(state)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        sanitized = sanitize_error_message(exc)
+                        step_errors.append(f"backup: {sanitized}")
+                        log.warning("Watchdog backup freshness pass failed: %s", sanitized)
+
+                    try:
+                        await asyncio.to_thread(save_persisted_state, state)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        sanitized = sanitize_error_message(exc)
+                        step_errors.append(f"persist: {sanitized}")
+                        log.warning("Watchdog state persistence failed: %s", sanitized)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
+                sanitized = sanitize_error_message(exc)
+                step_errors.append(sanitized)
+                log.warning("Watchdog health/backup pass failed: %s", sanitized)
+
+            if step_errors:
                 failures += 1
-                task_health.failed("watchdog_housekeeping", failures, str(exc))
-                log.warning("Watchdog health/backup pass failed: %s", exc)
+                task_health.failed("watchdog_housekeeping", failures, "; ".join(step_errors))
+            else:
+                failures = 0
+                task_health.ok("watchdog_housekeeping")
             next_health_at = time.monotonic() + WATCHDOG_INTERVAL_SECONDS
 
         now = time.monotonic()

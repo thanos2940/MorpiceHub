@@ -395,7 +395,14 @@ async def get_server_health(
         or (sonarr.configured and not is_service_in_maintenance("sonarr"))
     )
 
-    approvals_res, downloads_res, activity_res, services_res, arr_health_res = await asyncio.gather(
+    (
+        approvals_res,
+        downloads_res,
+        activity_res,
+        services_res,
+        arr_health_res,
+        disks_res,
+    ) = await asyncio.gather(
         _fetch_pending_approvals_count()
         if (pulsarr.configured and not is_service_in_maintenance("pulsarr"))
         else _zero(),
@@ -409,6 +416,7 @@ async def get_server_health(
         else empty_dict(),
         probe_fn(),
         arr_fn(),
+        asyncio.to_thread(status_router.get_disk_metrics),
         return_exceptions=True,
     )
 
@@ -460,7 +468,22 @@ async def get_server_health(
             "status": {"radarr": "error", "sonarr": "error"},
         }
     )
-    disks = await asyncio.to_thread(status_router.get_disk_metrics)
+    if isinstance(disks_res, Exception):
+        detail = (
+            sanitize_error_message(disks_res.strerror or disks_res)
+            if isinstance(disks_res, OSError)
+            else None
+        )
+        sanitized = log_integration_failure(
+            log,
+            "Admin overview failed to probe disks",
+            disks_res,
+            detail=detail,
+        )
+        degraded["disks"] = sanitized
+    elif isinstance(disks_res, BaseException):
+        raise disks_res
+    disks = disks_res if isinstance(disks_res, list) else []
 
     return {
         "open_escalations": open_escalations,
