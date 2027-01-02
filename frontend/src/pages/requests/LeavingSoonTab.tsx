@@ -93,7 +93,7 @@ const LeavingSoonCard = memo(function LeavingSoonCard({
             {t("requests.offlineAction")}
           </p>
         )}
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-3">
           <button
             type="button"
             disabled={rescuing || offline}

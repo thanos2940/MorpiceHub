@@ -270,7 +270,7 @@ export function MediaTracksWidget({
       </div>
 
       {(widget.plex_url || (!hasGreekSub && onActionPrompt)) && (
-        <div className="mt-3 flex flex-wrap gap-2 border-t border-sep pt-3">
+        <div className="mt-3 flex flex-wrap gap-x-2 gap-y-3 border-t border-sep pt-3">
           {widget.plex_url && (
             <a
               href={widget.plex_url}

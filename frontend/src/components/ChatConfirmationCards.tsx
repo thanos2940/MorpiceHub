@@ -222,7 +222,7 @@ function ConfirmationErrorNotice({
         <p className="text-subhead text-label">{text}</p>
       </div>
       {(showRetry || showSignIn) && (
-        <div className="flex flex-wrap items-center justify-end gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-x-2 gap-y-3">
           {showRetry && (
             <button
               type="button"
