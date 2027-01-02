@@ -24,7 +24,7 @@ export function Poster({
         src={src}
         alt={alt}
         sizes={sizes}
-        className={`${className} ring-1 ring-white/10`}
+        className={`${className} shadow-[0_6px_16px_-6px_rgb(0_0_0/0.55)] ring-1 ring-white/10`}
         onError={() => setFailedSrc(src)}
       />
     );
@@ -32,7 +32,7 @@ export function Poster({
   return (
     <span
       aria-hidden="true"
-      className={`${className} flex shrink-0 items-center justify-center bg-fill-2 text-label-3`}
+      className={`${className} flex shrink-0 items-center justify-center bg-gradient-to-b from-surface-2 to-surface-solid text-label-3/70 ring-1 ring-inset ring-white/[0.08]`}
     >
       <FilmIcon className={iconClassName} />
     </span>

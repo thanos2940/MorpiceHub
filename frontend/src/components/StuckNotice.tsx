@@ -84,17 +84,23 @@ export function StuckBadge({ className = "" }: { className?: string }) {
 export function ContactOwnerAction({
   summary,
   offline = false,
+  tone = "filled",
+  compact = false,
 }: {
   summary: string;
   offline?: boolean;
+  tone?: "filled" | "tinted";
+  compact?: boolean;
 }) {
   const { t } = useTranslation();
   const { openReportIssue } = useReportIssue();
   const { owner_name: owner } = useAppConfig();
   const effectiveOffline = offline || Boolean(useOptionalAuth()?.offline);
+  const buttonTone = tone === "tinted" ? "btn-tinted" : "btn-filled";
+  const widthClass = compact ? "w-full sm:w-auto sm:shrink-0" : "w-full";
 
   return (
-    <div className="w-full space-y-1.5">
+    <div className={`${compact ? "w-full sm:w-auto" : "w-full"} space-y-1.5`}>
       {effectiveOffline && (
         <p className="text-footnote text-label-2">{t("requests.offlineAction")}</p>
       )}
@@ -102,9 +108,9 @@ export function ContactOwnerAction({
         type="button"
         disabled={effectiveOffline}
         onClick={() => openReportIssue({ initialSummary: summary })}
-        className="btn btn-filled h-auto min-h-[44px] w-full whitespace-normal py-2.5 text-center"
+        className={`btn ${buttonTone} h-auto min-h-[44px] ${widthClass} whitespace-normal py-2.5 text-center`}
       >
-        <SendIcon className="h-4 w-4" />
+        <SendIcon className="h-4 w-4 shrink-0" />
         <span>{t("status.stuck.reportInApp", { owner })}</span>
       </button>
     </div>
@@ -197,25 +203,23 @@ export function StuckBanner({
   return (
     <div
       role="status"
-      className="mb-4 rounded-card bg-surface p-4 ring-1 ring-inset ring-warning/25 animate-fade-down sm:p-5"
+      className="mb-3 rounded-[18px] bg-surface px-4 py-3 ring-1 ring-inset ring-warning/20 animate-fade-down"
     >
-      <div className="flex flex-col gap-4">
-        <div className="flex items-start gap-3">
-          <span className="icon-tile tile-amber">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex min-w-0 items-center gap-3">
+          <span className="icon-tile tile-amber h-9 w-9 shrink-0 rounded-[11px]">
             <AlertIcon className="h-[18px] w-[18px] [stroke-width:2]" />
           </span>
           <div className="min-w-0">
-            <h2 className="text-body font-semibold text-label">
+            <h2 className="text-subhead font-semibold text-label">
               {t("status.stuck.bannerTitle", { count })}
             </h2>
-            <p className="mt-0.5 text-subhead text-label-2">
+            <p className="mt-0.5 text-footnote text-label-2">
               {t("status.stuck.bannerBlurb", { owner })}
             </p>
           </div>
         </div>
-        <div className="w-full sm:w-auto">
-          <ContactOwnerAction summary={summary} offline={offline} />
-        </div>
+        <ContactOwnerAction summary={summary} offline={offline} tone="tinted" compact />
       </div>
     </div>
   );

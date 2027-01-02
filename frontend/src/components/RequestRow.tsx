@@ -513,15 +513,19 @@ export const RequestRow = memo(function RequestRow({
 
   return (
     <article
-      className={`card-interactive group flex flex-col rounded-card bg-surface p-3.5 ${
-        isStuck ? "ring-1 ring-inset ring-danger/25" : ""
+      className={`card-interactive group flex flex-col rounded-[18px] bg-surface p-3.5 ring-1 ring-inset ${
+        isStuck
+          ? "bg-danger/[0.025] ring-danger/20"
+          : isLive
+            ? "ring-accent/20"
+            : "ring-white/[0.06]"
       }`}
     >
       <div className="flex items-start gap-3">
         <Poster
           src={item.poster ?? item.thumb}
           alt=""
-          className="h-[72px] w-12 shrink-0 rounded-[8px]"
+          className="h-[72px] w-12 shrink-0 rounded-[10px]"
           iconClassName="h-5 w-5"
         />
 
@@ -529,12 +533,12 @@ export const RequestRow = memo(function RequestRow({
             the rest of the row and wraps by word instead of being squeezed. */}
         <div className="min-w-0 flex-1">
           <h2
-            className="line-clamp-3 min-w-0 break-words text-callout font-semibold text-label"
+            className="line-clamp-2 min-w-0 break-words text-[15px] font-semibold leading-snug tracking-[-0.01em] text-label"
             title={item.title}
           >
             {item.title}
           </h2>
-          <p className="mt-0.5 text-footnote text-label-3">
+          <p className="mt-0.5 text-caption text-label-3">
             {[
               item.year,
               item.season != null
@@ -549,7 +553,7 @@ export const RequestRow = memo(function RequestRow({
           </p>
           <p
             data-state={status.code}
-            className={`mt-1 flex min-w-0 items-start gap-1.5 text-footnote font-medium ${TONE_TEXT[status.tone]}`}
+            className={`mt-1.5 flex min-w-0 items-start gap-1.5 text-footnote font-medium ${TONE_TEXT[status.tone]}`}
           >
             {isStuck || status.code === "failed" ? (
               <AlertIcon className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -570,7 +574,7 @@ export const RequestRow = memo(function RequestRow({
             <AnimatedProgress
               value={Math.max(2, status.progress)}
               active={isLive}
-              className="mt-1.5 !h-1"
+              className="mt-2 !h-[3px]"
               toneClass={TONE_BAR[status.tone]}
               ariaLabel={t("chat.widgets.progressLabel", { title: item.title })}
             />
@@ -599,7 +603,9 @@ export const RequestRow = memo(function RequestRow({
             renderAction(
               primary,
               isStuck
-                ? "btn-filled min-w-0 flex-1"
+                ? primary === "report"
+                  ? "min-w-0 flex-1 bg-danger/[0.12] text-danger-text ring-1 ring-inset ring-danger/20 hover:bg-danger/[0.18] active:bg-danger/[0.24]"
+                  : "btn-tinted"
                 : primary === "plex" || (primary === "subtitles" && subBadge != null)
                   ? "btn-gray"
                   : "btn-tinted",
@@ -611,9 +617,9 @@ export const RequestRow = memo(function RequestRow({
               aria-haspopup="dialog"
               aria-expanded={actionsOpen}
               aria-label={`${t("common.moreActions")} — ${item.title}`}
-              className="btn btn-gray h-11 w-11 shrink-0 px-0"
+              className="btn btn-gray hit-44 h-9 w-9 shrink-0 rounded-full px-0"
             >
-              <MoreHorizontalIcon className="h-5 w-5 shrink-0" />
+              <MoreHorizontalIcon className="h-4 w-4 shrink-0" />
             </button>
           )}
         </div>

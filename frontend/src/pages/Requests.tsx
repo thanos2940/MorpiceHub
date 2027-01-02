@@ -2972,28 +2972,37 @@ export default function RequestsPage() {
   });
 
   const tabs = useMemo<{ key: TabKey; label: string; count: number; live?: boolean }[]>(
-    () => [
-      { key: "all", label: t("requests.tabs.all"), count: visibleRequests.length },
-      {
-        key: "downloading",
-        label: t("requests.tabs.downloading"),
-        count: countDownloading,
-        live: countDownloading > 0,
-      },
-      { key: "queued", label: t("requests.tabs.queued"), count: countQueued },
-      { key: "watchlist", label: t("requests.tabs.watchlist"), count: watchlistHeldItems.length },
-      { key: "completed", label: t("requests.tabs.completed"), count: countCompleted },
-      ...(stuckRequests.length > 0
-        ? [{ key: "stuck" as const, label: t("requests.tabs.stuck"), count: stuckRequests.length }]
-        : []),
-      ...(activeTab === "leaving" ||
-      (leavingConfigured && (leavingItems.length > 0 ||
-          hasLeavingMaintenance ||
-          hasLeavingDegraded ||
-          leavingLoadFailed))
-        ? [{ key: "leaving" as const, label: t("requests.tabs.leaving"), count: leavingItems.length }]
-        : []),
-    ],
+    () =>
+      (
+        [
+          { key: "all", label: t("requests.tabs.all"), count: visibleRequests.length },
+          {
+            key: "downloading",
+            label: t("requests.tabs.downloading"),
+            count: countDownloading,
+            live: countDownloading > 0,
+          },
+          { key: "queued", label: t("requests.tabs.queued"), count: countQueued },
+          { key: "watchlist", label: t("requests.tabs.watchlist"), count: watchlistHeldItems.length },
+          { key: "completed", label: t("requests.tabs.completed"), count: countCompleted },
+          ...(stuckRequests.length > 0
+            ? [{ key: "stuck" as const, label: t("requests.tabs.stuck"), count: stuckRequests.length }]
+            : []),
+          ...(activeTab === "leaving" ||
+          (leavingConfigured && (leavingItems.length > 0 ||
+              hasLeavingMaintenance ||
+              hasLeavingDegraded ||
+              leavingLoadFailed))
+            ? [{ key: "leaving" as const, label: t("requests.tabs.leaving"), count: leavingItems.length }]
+            : []),
+        ] as { key: TabKey; label: string; count: number; live?: boolean }[]
+      ).filter(
+        (tab) =>
+          tab.key === "all" ||
+          tab.key === "leaving" ||
+          tab.count > 0 ||
+          activeTab === tab.key,
+      ),
     [
       t,
       visibleRequests.length,
@@ -3276,7 +3285,7 @@ export default function RequestsPage() {
               </ScrollFadeStrip>
             ) : null}
 
-            <div className="mt-4 sm:mt-5">
+            <div className="mt-3 sm:mt-4">
               {mobileAlertSkeletonVariant && (
                 <MobileAlertStripSkeleton variant={mobileAlertSkeletonVariant} />
               )}
@@ -3358,16 +3367,7 @@ export default function RequestsPage() {
                       {activeTab === "watchlist" && (
                         <p className="mb-3 text-subhead text-label-2">{t("requests.watchlistTabBlurb")}</p>
                       )}
-                      {/* After the stuck warning: that one needs acting on, this
-                          one is only an offer. */}
-                      {requests.some((r) => ["downloading", "importing", "queued", "stuck"].includes(r.status)) && (
-                        <ChunkErrorBoundary variant="silent" onRetry={NotifyPrompt.reset}>
-                          <Suspense fallback={null}>
-                            <NotifyPrompt variant="requests" show />
-                          </Suspense>
-                        </ChunkErrorBoundary>
-                      )}
-                      <div key={activeTab} className="grid grid-cols-1 gap-3 md:grid-cols-2 animate-tab-content-in">
+                      <div key={activeTab} className="grid grid-cols-1 gap-2.5 md:grid-cols-2 md:gap-3 animate-tab-content-in">
                         {filteredRequests.map((item) => {
                           const rk = resolveRatingKey(item);
                           const subBadge = matchSubtitleStatusForCard(item, subtitleIndex);
@@ -3394,6 +3394,13 @@ export default function RequestsPage() {
                           );
                         })}
                       </div>
+                      {requests.some((r) => ["downloading", "importing", "queued", "stuck"].includes(r.status)) && (
+                        <ChunkErrorBoundary variant="silent" onRetry={NotifyPrompt.reset}>
+                          <Suspense fallback={null}>
+                            <NotifyPrompt variant="requests" compact show />
+                          </Suspense>
+                        </ChunkErrorBoundary>
+                      )}
                       {canLoadOlderInTab && (
                         <div className="mt-4 flex flex-col items-center gap-2">
                           {offline && (
