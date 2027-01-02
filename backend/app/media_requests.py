@@ -398,6 +398,9 @@ class _AvailabilityIndex:
         return positions
 
     def _monitored_for_position(self, position: int, season: int | None) -> bool | None:
+        cand_mon = self._rows[position][4]
+        if cand_mon is not None and not bool(cand_mon):
+            return False
         if season is not None:
             try:
                 season_num = int(season)
@@ -405,7 +408,6 @@ class _AvailabilityIndex:
                 season_num = None
             if season_num is not None and season_num in self._seasons[position]:
                 return self._seasons[position][season_num]
-        cand_mon = self._rows[position][4]
         return bool(cand_mon) if cand_mon is not None else None
 
     def _complete_for_position(self, position: int, season: int | None) -> bool:
