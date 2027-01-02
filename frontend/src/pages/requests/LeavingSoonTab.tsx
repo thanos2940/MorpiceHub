@@ -169,11 +169,11 @@ export default function LeavingSoonTab({
             maintenanceServices !== null
               ? t("requests.statusBanner.maintenance", { services: maintenanceServices })
               : null,
-          maintenanceSubmessage: t("requests.statusBanner.showingAvailable"),
+          maintenanceSubmessage: t("requests.statusBanner.leavingMetadataMaintenanceSub"),
           degradedMessage: degradedServices
             ? t("requests.statusBanner.degraded", { services: degradedServices })
             : t("requests.statusBanner.leavingDegraded"),
-          degradedSubmessage: t("requests.statusBanner.showingAvailable"),
+          degradedSubmessage: t("requests.statusBanner.leavingMetadataDegradedSub"),
           mixedMessage:
             maintenanceServices !== null
               ? degradedServices
@@ -183,7 +183,7 @@ export default function LeavingSoonTab({
                   })
                 : t("requests.statusBanner.leavingMixed", { maintenance: maintenanceServices })
               : null,
-          mixedSubmessage: t("requests.statusBanner.showingAvailable"),
+          mixedSubmessage: t("requests.statusBanner.leavingMetadataDegradedSub"),
         })
       : null;
 

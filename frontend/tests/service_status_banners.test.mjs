@@ -491,6 +491,80 @@ test("Consolidated status banners render once with one Retry button and deduplic
     assert.equal((leavingHtml.match(/class="status-banner /g) || []).length, 1);
     assert.equal((leavingHtml.match(/class="status-banner-retry"/g) || []).length, 1);
     assert.match(leavingHtml, /role="alert"/);
+    assert.match(leavingHtml, /Plex/);
+
+    // Populated LeavingSoonTab with Plex maintenance shows Plex metadata notice and active Keep it button
+    const leavingMaintHtml = await renderInLang(
+      lang,
+      React.createElement(LeavingSoonTab, {
+        loading: false,
+        items: [
+          {
+            collection_id: "c1",
+            media_server_id: "100",
+            title: "Plex #100",
+            media_type: "movie",
+            year: null,
+            days_left: 2,
+            poster: "https://image.tmdb.org/t/p/w342/poster.jpg",
+            plex_url: null,
+          },
+        ],
+        loadFailed: false,
+        maintenanceServices: "Plex",
+        degradedServices: null,
+        hasDegraded: false,
+        retrying: false,
+        rescuingIds: {},
+        onRetry: () => {},
+        onRescue: () => {},
+        onShowAll: () => {},
+      }),
+    );
+    assert.equal((leavingMaintHtml.match(/class="status-banner /g) || []).length, 1);
+    assert.match(leavingMaintHtml, /role="status"/);
+    assert.match(leavingMaintHtml, /Plex #100/);
+    assert.match(
+      leavingMaintHtml,
+      new RegExp(tFixed("requests.statusBanner.leavingMetadataMaintenanceSub").slice(0, 20)),
+    );
+    assert.doesNotMatch(leavingMaintHtml, /disabled=""/);
+
+    // Populated LeavingSoonTab with Plex degraded shows Plex metadata degraded notice
+    const leavingDegradedHtml = await renderInLang(
+      lang,
+      React.createElement(LeavingSoonTab, {
+        loading: false,
+        items: [
+          {
+            collection_id: "c1",
+            media_server_id: "101",
+            title: "Plex #101",
+            media_type: "movie",
+            year: null,
+            days_left: 3,
+            poster: "https://image.tmdb.org/t/p/w342/poster.jpg",
+            plex_url: null,
+          },
+        ],
+        loadFailed: false,
+        maintenanceServices: null,
+        degradedServices: "Plex",
+        hasDegraded: true,
+        retrying: false,
+        rescuingIds: {},
+        onRetry: () => {},
+        onRescue: () => {},
+        onShowAll: () => {},
+      }),
+    );
+    assert.equal((leavingDegradedHtml.match(/class="status-banner /g) || []).length, 1);
+    assert.match(leavingDegradedHtml, /role="alert"/);
+    assert.match(leavingDegradedHtml, /Plex #101/);
+    assert.match(
+      leavingDegradedHtml,
+      new RegExp(tFixed("requests.statusBanner.leavingMetadataDegradedSub").slice(0, 20)),
+    );
 
     // Populated SubtitleLibraryPicker with overlapping maintenance + degraded renders exactly one banner & Retry
     const pickerHtml = await renderInLang(

@@ -464,8 +464,15 @@ test("streaming benchmark: block-memoized parsing achieves O(N) scaling and <250
     return { totalMs: performance.now() - t0, perFrame };
   }
 
-  // Warm up V8 / marked lexer pipeline before timing
-  parseChunkWithMarked(buildRealisticMarkdown(400));
+  function median(values) {
+    const sorted = [...values].sort((a, b) => a - b);
+    return sorted[Math.floor(sorted.length / 2)];
+  }
+
+  // Warm up V8 / markdown pipeline before timing
+  const warmupDoc = buildRealisticMarkdown(400);
+  parseChunkWithMarked(warmupDoc);
+  splitStreamingMarkdownBlocks(warmupDoc);
 
   const sizes = [
     { chars: 500, chunks: 25 },
@@ -474,16 +481,24 @@ test("streaming benchmark: block-memoized parsing achieves O(N) scaling and <250
     { chars: 4000, chunks: 200 },
   ];
 
+  // Sample each memoized size multiple times and take the median so a single
+  // GC pause or OS scheduling preemption during parallel `node --test` runs
+  // does not skew the 2k -> 4k scaling ratio.
+  const MEMO_SAMPLES = 5;
   const results = {};
   for (const { chars, chunks } of sizes) {
     const doc = buildRealisticMarkdown(chars);
     const full = runFullDocumentBenchmark(doc, chunks);
-    const memoized = runBlockMemoizedBenchmark(doc, chunks);
+    const memoSamples = Array.from({ length: MEMO_SAMPLES }, () =>
+      runBlockMemoizedBenchmark(doc, chunks),
+    );
     const last10Full = full.perFrame.slice(-10).reduce((a, b) => a + b, 0) / 10;
-    const last10Memo = memoized.perFrame.slice(-10).reduce((a, b) => a + b, 0) / 10;
+    const last10Memo = median(
+      memoSamples.map((sample) => sample.perFrame.slice(-10).reduce((a, b) => a + b, 0) / 10),
+    );
     results[chars] = {
       fullTotalMs: full.totalMs,
-      memoTotalMs: memoized.totalMs,
+      memoTotalMs: median(memoSamples.map((sample) => sample.totalMs)),
       last10FullMs: last10Full,
       last10MemoMs: last10Memo,
     };
