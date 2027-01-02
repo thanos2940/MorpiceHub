@@ -220,7 +220,7 @@ describe("RequestCard offline read-only rendering", () => {
     );
     assert.match(
       htmlStuck,
-      /<button[^>]*disabled=""[^>]*class="[^"]*btn-filled[^"]*"/,
+      /<button[^>]*disabled=""[^>]*aria-disabled="true"[^>]*>[\s\S]*?(?:Tell|Ενημέρωσε)/,
       "Report to owner primary button must be disabled offline",
     );
   });
